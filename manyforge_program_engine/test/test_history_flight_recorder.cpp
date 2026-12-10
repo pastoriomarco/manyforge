@@ -5,6 +5,7 @@
 // run (F3 `last_stop_event_id`). The owner rig with its History sink.
 
 #include "owner_rig_support.hpp"
+#include "typed_values_support.hpp"
 
 #include <string>
 #include <vector>
@@ -16,6 +17,12 @@ namespace {
   static const CanonicalValue kNull;
   const CanonicalValue *found = value.is_object() ? value.find_object_member(name) : nullptr;
   return found != nullptr ? *found : kNull;
+}
+
+/// A motion's result (SubmitResult, l1_values.fbs:377-394) with the members
+/// the test leaves out at their neutral values (`ended_by` null).
+[[nodiscard]] CanonicalValue::Object Motion(CanonicalValue::Object value) {
+  return Completed("SubmitResult", std::move(value));
 }
 
 [[nodiscard]] OwnerRig HistoryRig(OwnerRigOptions options = {}) {
@@ -42,8 +49,8 @@ TEST(HistoryFlightRecorder, ACountedLeafIsCountedAndTheRunEndWritesItsCounts) {
   OwnerRigOptions options;
   options.counted_nodes = {"arm_move"};
   OwnerRig rig = HistoryRig(options);
-  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
-  rig.Result(rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
+  rig.Result(rig.Submit("arm_move"), Motion({{"outcome", Text("succeeded")}}));
+  rig.Result(rig.Submit("tool_move"), Motion({{"outcome", Text("succeeded")}}));
   ASSERT_EQ(rig.owner->state(), RunState::kSucceeded);
   ASSERT_EQ(rig.records.attempts.size(), 1U);
   EXPECT_EQ(Field(rig.records.attempts[0], "node_instance_id"), Text("tool_move"));
@@ -60,7 +67,7 @@ TEST(HistoryFlightRecorder, ACountedLeafIsCountedAndTheRunEndWritesItsCounts) {
 // Test 7: each trigger saves once.
 TEST(HistoryFlightRecorder, AFailedRunSavesItsFlightRecorder) {
   OwnerRig rig = HistoryRig();
-  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+  rig.Result(rig.Submit("arm_move"), Motion({{"outcome", Text("succeeded")}}));
   rig.Refuse(rig.Submit("tool_move"), "planning_no_feasible_plan");
   ASSERT_EQ(rig.owner->state(), RunState::kFailed);
   const auto saves = Saves(rig);
@@ -83,10 +90,9 @@ TEST(HistoryFlightRecorder, AFailurePauseSavesItsFlightRecorder) {
   OwnerRigOptions options;
   options.arm_policy = RecoveryPolicy::kPauseForOperator;
   OwnerRig rig = HistoryRig(options);
-  rig.Result(rig.Submit("arm_move"),
-             {{"outcome", Text("failed")},
+  rig.Result(rig.Submit("arm_move"), Motion({{"outcome", Text("failed")},
               {"terminal_error", Obj({{"code", Text("planning_no_feasible_plan")}, {"message", Text("no path")},
-                                      {"details", Obj({})}})}});
+                                      {"details", Obj({})}})}}));
   ASSERT_EQ(rig.owner->state(), RunState::kInterventionRequired);
   const auto saves = Saves(rig);
   ASSERT_EQ(saves.size(), 1U);

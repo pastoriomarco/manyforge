@@ -753,7 +753,6 @@ export type ProgramRunStateName =
   | 'halting'
   | 'halted'
   | 'stopping'
-  | 'finalizing'
   | 'stopped'
   | 'succeeded'
   | 'failed';
@@ -881,6 +880,8 @@ export interface ProgramRunStatus {
     string,
     'idle' | 'running' | 'stopping' | 'held' | 'success' | 'failure' | 'interrupted'
   >;
+  /** The run's Program values revision: raised on every value change (OD-470 (ao), W13). */
+  valuesRevision: number;
   activeOperationCount: number | null;
   operationFailures: ProgramRunOperationFailure[];
   /**
@@ -1770,8 +1771,15 @@ export interface SceneRuntimeCarriedObjectLoss {
     stop_motion: boolean;
   };
   scene_resource_id: string;
+  /**
+   * The gripper signal's answer (OD-499 (53) W2-2): `sent` until the host
+   * answers; absent when no signal was sent.
+   */
+  signal?: 'sent' | 'published' | 'not_applicable' | 'failed';
   /** The non-empty publication error code, present only when signal publication failed. */
   signal_error?: string;
+  /** A carrier Stop that never reached the Kernel: its typed error code (W2-1). */
+  stop_error?: string;
 }
 
 export interface SceneRuntimeProjection {
@@ -2143,7 +2151,14 @@ export interface ManagerStatusProjection {
     cellId: string;
     managerReady: boolean;
     runtime: ManagerRuntimeProjection;
+    /** OD-529: absent unless the Manager raised its own fault. */
+    fault?: ManagerFault;
   };
+}
+
+export interface ManagerFault {
+  code: string;
+  details: Record<string, string>;
 }
 
 export interface ManagerGraphProjection {

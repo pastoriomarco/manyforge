@@ -20,7 +20,21 @@ core::ComponentState Ros2ControlComponentAdapter::State(const std::int64_t now_n
   if (streams_) observation.streams = streams_(now_ns);
   observation.simulated = simulated_;
   if (goal_result_bound_) observation.goal_result_bound_ns = goal_result_bound_->count();
+  // The open goal's result becomes overdue one nanosecond after its bound.
+  result_overdue_at_.store(
+      observation.goal_running && observation.goal_past_end_ns && goal_result_bound_ &&
+              *observation.goal_past_end_ns <= goal_result_bound_->count()
+          ? now_ns + (goal_result_bound_->count() - *observation.goal_past_end_ns) + 1
+          : kNoChange,
+      std::memory_order_relaxed);
   return ros2_control_component_state(observation, now_ns);
+}
+
+std::optional<std::int64_t> Ros2ControlComponentAdapter::NextStateChangeAt(
+    const std::int64_t now_ns) const {
+  const auto at = result_overdue_at_.load(std::memory_order_relaxed);
+  if (at == kNoChange || at <= now_ns) return std::nullopt;
+  return at;
 }
 
 core::ActionResult Ros2ControlComponentAdapter::Run(const core::ComponentAction action,
@@ -79,6 +93,11 @@ Ros2ControlDriverRestartAdapter::Ros2ControlDriverRestartAdapter(
 
 core::ComponentState Ros2ControlDriverRestartAdapter::State(const std::int64_t now_ns) const {
   return lane_->State(now_ns);
+}
+
+std::optional<std::int64_t> Ros2ControlDriverRestartAdapter::NextStateChangeAt(
+    const std::int64_t now_ns) const {
+  return lane_->NextStateChangeAt(now_ns);
 }
 
 core::ActionResult Ros2ControlDriverRestartAdapter::Run(const core::ComponentAction action,

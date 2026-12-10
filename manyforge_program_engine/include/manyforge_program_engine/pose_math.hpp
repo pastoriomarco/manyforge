@@ -7,7 +7,10 @@
 
 #include "manyforge_program_engine/types.hpp"
 
+#include <manyforge_link_schema/node_parameters_native.generated.hpp>
+
 #include <array>
+#include <optional>
 #include <string>
 #include <variant>
 
@@ -35,6 +38,11 @@ struct PoseParts {
   Quaternion orientation{};
 };
 [[nodiscard]] std::variant<PoseParts, std::string> StoredPoseParts(const CanonicalValue &pose);
+/// The same of an authored pose (OD-493: typed; the reader admits exactly
+/// one of `xyzw` and `rpy_deg`, so only non-finite numbers are left).
+[[nodiscard]] std::variant<PoseParts, std::string> StoredPoseParts(const link::params::InlineVector<double, 3> &position,
+                                                                   const link::params::PoseOrientation &orientation);
+[[nodiscard]] std::variant<PoseParts, std::string> StoredPoseParts(const link::params::StoredPose &pose);
 
 /// `offset_pose`: without `axes` the offset is along the pose's own axes
 /// (p += R t, q = q ⊗ dq); with `axes` (the orientation, in the pose's
@@ -42,6 +50,12 @@ struct PoseParts {
 /// q = (A dq A⁻¹) ⊗ q. The result keeps the frame and the orientation form.
 [[nodiscard]] std::variant<CanonicalValue, std::string> OffsetPose(
     const CanonicalValue &pose, const CanonicalValue &offset, const Quaternion *axes);
+/// The same of an authored pose and offset (OD-493: typed; an absent offset
+/// is refused as a non-object one was): the moved pose keeps the frame and
+/// the orientation form (no -0.0, as the Program value it becomes).
+[[nodiscard]] std::variant<link::params::StoredPose, std::string> OffsetPose(
+    const link::params::StoredPose &pose, const std::optional<link::params::PoseOffset> &offset,
+    const Quaternion *axes);
 
 /// Euclidean distance and the shortest angle between two stored poses.
 struct PoseDistance {
@@ -50,11 +64,19 @@ struct PoseDistance {
 };
 [[nodiscard]] std::variant<PoseDistance, std::string> DistanceBetween(const CanonicalValue &a,
                                                                       const CanonicalValue &b);
+/// The same of two parsed poses.
+[[nodiscard]] std::variant<PoseDistance, std::string> DistanceBetween(const PoseParts &a, const PoseParts &b);
 
 /// `position_within_bounds`.
 [[nodiscard]] std::variant<bool, std::string> WithinBounds(const CanonicalValue *position,
                                                            const CanonicalValue *low,
                                                            const CanonicalValue *high,
                                                            bool inclusive);
+/// The same of an authored position and bounds (an absent bound reads as an
+/// absent value).
+[[nodiscard]] std::variant<bool, std::string> WithinBounds(
+    const link::params::InlineVector<double, 3> &position,
+    const std::optional<link::params::InlineVector<double, 3>> &low,
+    const std::optional<link::params::InlineVector<double, 3>> &high, bool inclusive);
 
 }  // namespace manyforge::program_engine

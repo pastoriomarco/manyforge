@@ -1350,6 +1350,8 @@ def _program_run_snapshot(*, state: str = "running") -> dict[str, Any]:
         "tree_status": "running",
         "halt": None,
         "node_status_revision": 1,
+        # The Program values store revision (p2.fbs RunStatus.values_revision).
+        "values_revision": 0,
         "node_statuses": {"root": "running"},
         # OD-443: UTC ns above 2^53 go out as exact text.
         "node_running_since_utc_ns": {"root": "1795000000000000000"},
@@ -2368,6 +2370,7 @@ def test_runtime_manager_scene_alarm_history_and_health_are_thin_reads() -> None
         assert client.get("/api/execution/history?limit=3").status_code == 200
         health = client.get("/api/health").json()
         assert health["status_scope"] == "headless_projection"
+        assert health["application_start_id"] == _APPLICATION_START_ID
         assert health["headless_projection_ready"] is True
         assert "ready" not in health
         assert "robot_readiness" not in health
@@ -2947,6 +2950,104 @@ def test_rest_command_owner_projection_does_not_block_asgi_event_loop() -> None:
         "status": 200,
         "completed_while_projection_waited": True,
     }
+
+
+def test_a_named_rest_route_records_a_runner_unavailable_status_read() -> None:
+    """Decision 129 (OD-470 (bj)): a named REST route's command makes its one
+    Program status read in its lane job, so a runner-unavailable read gets a
+    command History row, as on the WebSocket path (0.4.1: the route's own
+    read failed before the command, with no row)."""
+
+    class OfflineRunner(FakeProgramRunner):
+        def cycle_status(self, *, before_command: bool = False) -> dict[str, Any]:
+            raise ProgramRunnerClientError("program_runner_unavailable", "offline")
+
+    core = FakeCore()
+    core.applied_program = _applied_for_program_run()
+    service = _service(core, FakeManager(), program_runner=OfflineRunner())
+    recorded: list[tuple[str, Any]] = []
+    control_command = service.command_history.control_command
+
+    def recording(request: Any, **known: Any) -> bool:
+        recorded.append((request.command_envelope.command_kind, known.get("error")))
+        return control_command(request, **known)
+
+    service.command_history.control_command = recording  # type: ignore[method-assign]
+    body = {
+        **_caller(),
+        "scenario_id": "cell-pick",
+        "source_document_digest": "sha256:" + "6" * 64,
+        "expected_applied_record_digest": "sha256:" + "5" * 64,
+        "draft_program_revision": core.applied_program["program_revision"],
+    }
+    with TestClient(create_app(service=service)) as client:
+        response = client.post("/api/program/runs", json=body)
+    assert response.status_code != 200
+    assert response.json()["detail"]["code"] == "program_runner_unavailable"
+    assert [kind for kind, _error in recorded] == ["program_run"]
+    assert getattr(recorded[0][1], "code", None) == "program_runner_unavailable"
+
+
+def test_a_named_rest_route_refuses_a_full_lane_typed_without_a_history_row() -> None:
+    """As 0.4.1 (decision 129 keeps it): a named REST route's command that
+    meets a full ordinary lane is refused `execution_control_ingress_busy`
+    and gets no command History row."""
+
+    entered = threading.Semaphore(0)
+    release = threading.Event()
+
+    class HeldRunner(FakeProgramRunner):
+        def cycle_status(self, *, before_command: bool = False) -> dict[str, Any]:
+            if before_command:
+                entered.release()
+                if not release.wait(timeout=5.0):
+                    raise RuntimeError("test status release timed out")
+            return super().cycle_status()
+
+    core = FakeCore()
+    core.applied_program = _applied_for_program_run()
+    service = _service(core, FakeManager(), program_runner=HeldRunner())
+    recorded: list[str] = []
+    control_command = service.command_history.control_command
+
+    def recording(request: Any, **known: Any) -> bool:
+        recorded.append(request.command_envelope.command_kind)
+        return control_command(request, **known)
+
+    service.command_history.control_command = recording  # type: ignore[method-assign]
+    app = create_app(service=service)
+    body = {
+        **_caller(),
+        "scenario_id": "cell-pick",
+        "source_document_digest": "sha256:" + "6" * 64,
+        "expected_applied_record_digest": "sha256:" + "5" * 64,
+        "draft_program_revision": core.applied_program["program_revision"],
+    }
+
+    async def exercise() -> tuple[Any, list[str]]:
+        async with app.router.lifespan_context(app):
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                # The ordinary lane admits two; both wait in their status read.
+                held = [
+                    asyncio.create_task(client.post("/api/program/runs", json=body))
+                    for _ in range(2)
+                ]
+                try:
+                    for _ in range(2):
+                        assert await asyncio.to_thread(entered.acquire, True, 5.0)
+                    busy = await client.post("/api/program/runs", json=body)
+                    rows_at_busy = list(recorded)
+                finally:
+                    release.set()
+                    await asyncio.gather(*held, return_exceptions=True)
+                return busy, rows_at_busy
+
+    busy, rows_at_busy = asyncio.run(exercise())
+    assert busy.json()["detail"]["code"] == "execution_control_ingress_busy"
+    assert busy.status_code == _error_status("execution_control_ingress_busy")
+    assert rows_at_busy == []
 
 
 def test_non_executable_program_refuses_execute_but_not_manual_control() -> None:
@@ -3591,7 +3692,6 @@ def _status_reading_service(
 ) -> HeadlessService:
     service = _service(core, manager, program_runner=runner)
     assert service.apply_follower is not None
-    service.apply_follower._poll = 0.001  # noqa: SLF001
     return service
 
 
@@ -3655,13 +3755,16 @@ def test_a_status_read_wakes_the_runner_only_once_manager_source_names_it() -> N
                     "application_start_id": _APPLICATION_START_ID},
         )
         assert response.json()["state"] == "succeeded"
+        # Each change of the Manager's pushed status wakes one read (W2).
         deadline = time.monotonic() + 5
         while lagging_reads < 3 and time.monotonic() < deadline:
+            service.manager_status_changed()
             time.sleep(0.001)
         assert lagging_reads >= 3
         assert runner.reconciliations == 0  # never woken into the refusal
         core.committed_activation = _committed_activation(1)  # type: ignore[attr-defined]
         projected.set()
+        service.manager_status_changed()
         assert runner.wait_for(1)
     assert runner.reconciliations == 1
     assert runner.observed_activations == [_committed_activation(1)]
@@ -4744,7 +4847,7 @@ def test_skills_routes_use_exact_selected_environment_and_never_execute():
             },
             "program_context": {
                 "api_version": "manyforge.program.v5", "program_profile": "manyforge-cell-v1",
-                "catalog": {"api_version": "manyforge.node_catalog.v4", "content_version": "5.1.0"},
+                "catalog": {"api_version": "manyforge.node_catalog.v4", "content_version": "5.2.0"},
             },
         }
         result = client.post("/api/skills/expand", json=body)
@@ -6662,7 +6765,8 @@ def test_manager_reference_refusal_crosses_socket_to_http(tmp_path: Path, monkey
         connection, _ = server.accept()
         with connection:
             connection.recv(128 * 1024)
-            connection.send(rfc8785.dumps(wire))
+            # One marked packet, as the Manager sends a reply (packet_framing.hpp).
+            connection.send(b"\x02" + rfc8785.dumps(wire))
 
     worker = threading.Thread(target=serve, daemon=True)
     worker.start()

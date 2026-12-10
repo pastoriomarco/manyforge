@@ -1,1 +1,1 @@
-{"api_version":"manyforge.engine_link.v1","request_id":11,"seq":31,"type":"accepted","value":{"planning_job":{"error":null,"job_id":"pick.fixture","kind":"pick","planning_result":null,"schema_version":"manyforge.planning_job.v1","state":"accepted"}}}
+{"api_version":"manyforge.engine_link.v1","request_id":11,"type":"accepted","value":{"planning_job":{"error":null,"job_id":"pick.fixture","kind":"pick","planning_result":null,"schema_version":"manyforge.planning_job.v1","state":"accepted"}}}

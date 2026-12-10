@@ -1,0 +1,2756 @@
+// Types used by more than one interface (deduplicated from the per-interface
+// schemas; one definition each). Abbreviations as in execution_command.fbs
+// (ECH) and execution_reply.fbs (S, R).
+include "common.fbs";
+include "execution_error_details.fbs";
+
+namespace manyforge.link;
+
+enum ActionSource : ubyte { program_node, direct_control, robot_control, mcp, system }
+
+enum MotionCacheMode : ubyte { default_ (json: "default"), disable }
+
+enum MotionTargetMode : ubyte { absolute, relative }
+
+enum PlannerSearch : ubyte { rrt, rrt_connect }
+
+enum PlannerOptimize : ubyte { first, rrt_star, best_of_n }
+
+enum ContactReleaseEvidenceMode : ubyte { signed_penetration, binary_contact }
+
+/// IdentityFields, S:1693 (one value today).
+enum ControlManagementMode : ubyte { component_lifecycle }
+
+/// EncodeOperationState, R:1757.
+enum ParticipantPayloadKind : ubyte { motion, capability_command }
+
+/// to_string(StopKind), manyforge_core/types/stop_event.hpp:102.
+enum StopKind : ubyte {
+  groups, stop_all, halt, operation, cell_stop, rule_fail_node, rule_hold,
+  interrupt_rule, runner_loss, program_end, internal_fault, takeover,
+  runtime_collision, hold_timeout, operation_reset, prepared_dispatch_invalid,
+  planned_stop, stop_failed_halt, component_fault
+}
+
+/// to_string(StopEventResult).
+enum StopEventResult : ubyte { pending, no_effect, stopped, stopped_escalated, some_failed }
+
+/// to_string(StopPhase).
+enum StopPhase : ubyte { running, stopping, stopped, failed }
+/// A recovery assessment's `stop_phase`: to_string(StopPhase), or "" when the
+/// operation has no Stop (resource_addressed_kernel_status.cpp:35).
+enum RecoveryAssessmentStopPhase : ubyte { none_ (json: ""), running, stopping, stopped, failed }
+
+/// to_string(StopMode).
+enum StopMode : ubyte { ordinary, fault, interrupt, hard, spring_return }
+
+/// to_string(StopAttributionClass).
+enum StopAttributionClass : ubyte { program_own, rule, operator }
+
+/// to_string(ParticipantExecutionFactKind), core/types/execution_status.hpp:57.
+enum ParticipantExecutionFactKind : ubyte {
+  computed_completion, local_failure, cancelled_before_dispatch,
+  preempted_by_addressed_stop, preempted_by_replacement
+}
+
+/// to_string(ParticipantEffectKnowledge), core/types/execution_status.hpp:76.
+enum ParticipantEffectKnowledge : ubyte { no_effect, effect_settled, effect_uncertain }
+
+/// core/types/operation_runtime.hpp:142.
+enum OperationPreemptionKind : ubyte { preempted, superseded_unsent }
+
+/// core/types/operation_runtime.hpp:178.
+enum MotionTakeoverPath : ubyte { moving_replacement, spring_back_hold, ordinary_containment }
+
+/// to_string(RunFrozenLevel), core/types/stop_event.hpp:232.
+enum RunFrozenLevel : ubyte { none, halt, runner_loss, program_end }
+
+/// program_selection_release_block_reason_token,
+/// core/types/program_execution_control.hpp:92.
+enum ProgramSelectionReleaseBlockReason : ubyte {
+  cell_motion_admission_closed, program_run_admission_pending,
+  program_halt_active, stopping, stop_uncontained, operation_resident,
+  manual_operation_active
+}
+
+/// ProgramExecutionScopeValue, R:842 ("rule" or null).
+enum ScopeStoppedBy : ubyte { rule }
+
+/// to_string(ProgramCycleStateDTO), core/types/cell_admission.hpp:37.
+enum ProgramCycleState : ubyte {
+  idle_after_reset, starting, running, stopping, terminal_awaiting_reset,
+  intervention_or_recovery, resetting, recovery_required
+}
+
+/// core/src/component_state.cpp:13.
+enum ComponentLifecycle : ubyte { offline, not_prepared, prepared, enabled, fault }
+
+/// core/src/component_state.cpp:21.
+enum ComponentActivity : ubyte { idle, busy, unknown }
+
+/// core/src/component_state.cpp:27.
+enum StreamFreshness : ubyte { fresh, stale, none }
+
+/// core/src/component_state.cpp:33.
+enum ComponentCapability : ubyte {
+  reset_position, power_off, reboot, io_manual_write, io_output_readback, sim_reset
+}
+
+/// core/src/component_state.cpp:42.
+enum ComponentActionKind : ubyte {
+  prepare, enable, disable, recover, reset_position, power_off, reboot, sim_reset
+}
+
+/// core/src/component_state.cpp:53.
+enum ActionOutcome : ubyte { succeeded, failed, unknown }
+
+/// core/src/component_state.cpp:59.
+enum FaultCode : ubyte {
+  fault_protective_stop, fault_safeguard_stop, fault_limit_violation,
+  fault_self_collision, fault_motion_invalid, fault_drive, fault_communication,
+  fault_external_control, fault_stream_stale, fault_process_exited,
+  fault_vendor, component_owner_stalled, fault_ros_transport_failed
+}
+
+/// core/src/component_state.cpp:75.
+enum FaultOperatorAction : ubyte { enable, recover, none }
+
+/// core/src/component_state.cpp:81.
+enum ComponentStopCode : ubyte { estop }
+
+/// core/src/component_state.cpp:85.
+enum CellLatchCauseKind : ubyte { fault, offline, activity_unknown, stop }
+
+/// TargetsResponse, S:1909.
+enum TargetPresentation : ubyte { motion, gripper, unsupported }
+
+/// TargetsResponse, S:2005 ("component_not_enabled" or null).
+enum TargetUnavailableReason : ubyte { component_not_enabled }
+
+/// DirectControlGripperTargetValue, S:1500.
+enum CoordinateUnitKind : ubyte { angular_rad, linear_m }
+
+/// DirectControlGripperTargetValue, S:1564.
+enum GripperResourceSourceKind : ubyte { model_role, component_local }
+
+/// deployment program_binding.cpp:2205.
+enum IoSignalDirection : ubyte { input, output }
+
+/// deployment program_binding.cpp:2206.
+enum IoTransitionCapability : ubyte { sampled_only, captured }
+
+/// IoSignalObservationValue, R:2018 / IoQuality R:1981.
+enum IoSignalQuality : ubyte { missing, fresh, stale, invalid, unavailable }
+
+enum IoSignalLivenessMode : ubyte { in_process, periodic, change_only }
+
+enum IoSignalLivenessWarning : ubyte { liveness_unproven }
+
+/// gripper_command_state_name, core/types/gripper.hpp:37.
+enum GripperCommandState : ubyte { idle, executing, completed, failed }
+
+/// core::to_string(RequestReplayStatusDTO), configuration_fence.hpp:81.
+/// Decoder: execution_host_commands.cpp:2263 DecodeRequestReplayStatus.
+/// (An accepted Stop carries only accepted_new / replayed_exact,
+/// stop_intent.cpp:134.)
+enum RequestReplayStatus : ubyte {
+  accepted_new, replayed_exact, request_result_expired, request_id_conflict,
+  request_ledger_full
+}
+
+/// core::to_string(StopWidenReason), stop_event.hpp:180.
+enum StopWidenReason : ubyte {
+  none, unknown_target, malformed, key_conflict, stale_start, unreadable_kind
+}
+
+/// ControlName(OperationControlKind), execution_host_responses.cpp:650.
+enum OperationControlKind : ubyte { reset, acknowledge_completed }
+
+/// motion_retry_cause_name, execution_recovery_support.cpp:180.
+enum MotionRetryCause : ubyte {
+  not_eligible, planning_no_effect, collision_stop_nominal
+}
+
+/// motion_retry_effect_name, execution_recovery_support.cpp:192.
+enum MotionRetryEffect : ubyte { known_no_effect, effect_observed, effect_uncertain }
+
+/// motion_retry_ineligibility_reason_name, execution_recovery_support.cpp:204
+/// (stop_owner_active / stronger_authority_active from reason_codes.hpp:38,46).
+enum MotionRetryIneligibilityReason : ubyte {
+  none, not_retryable_state, failure_cause_not_retryable,
+  dispatch_absence_unproven, effect_uncertain, effect_observed,
+  validation_not_conclusive_collision, stop_owner_active,
+  stronger_authority_active, latch_present, stop_not_settled,
+  stop_not_nominal, stop_not_controlled, observation_not_qualified,
+  collision_not_conclusive, operation_in_flight, program_scope_required
+}
+
+enum CartesianSpeedMode : ubyte { constant_speed, time_optimal }
+
+enum CartesianFallbackPolicy : ubyte { fail_closed, allow_joint_space_fallback }
+
+enum PoseMotionType : ubyte { linear }
+
+enum PickPlaceKind : ubyte { pick, place }
+
+enum PlanningJobState : ubyte { accepted, planning, done, failed, cancelled }
+
+enum PickPlacePlanningStatus : ubyte { planned, no_feasible_candidate }
+
+enum PickCandidateStage : ubyte {
+  approach, descend, candidate_attach, candidate_detach, retreat
+}
+
+/// IoProgramBlackboardAcknowledgementStatus (execution_host_surface.cpp:928).
+enum BlackboardAckStatus : ubyte { accepted, superseded }
+
+/// The Node Mock simulation START status: always "accepted"
+/// (execution_host_surface.cpp:1065).
+enum MockSimulationStartStatus : ubyte { accepted }
+
+/// ProgramMockSimulationSignalDisposition (execution_host_surface.cpp:1056).
+enum MockSimulationSignalStatus : ubyte { applied, inactive }
+
+/// IoSignalObservationValue `value_type` (execution_host_responses.cpp:2045).
+enum IoValueType : ubyte { bool_ (json: "bool") }
+
+/// ComponentAction wire names (manyforge_core/src/component_state.cpp:41).
+enum ComponentAction : ubyte {
+  prepare, enable, disable, recover, reset_position, power_off, reboot, sim_reset
+}
+
+/// CellAdmissionClaimKindDTO (manyforge_core/src/cell_admission.cpp:160).
+enum CellAdmissionClaimKind : ubyte {
+  program_cycle,
+  program_reset,
+  authoring_mutation,
+  manager_apply,
+  authored_scene,
+  manual_operation,
+  intervention_or_recovery
+}
+
+/// ApplicationRoleText (manyforge_core/types/application_identity.hpp:79).
+enum ApplicationRole : ubyte {
+  manager,
+  logical_scene,
+  scene_runtime,
+  authored_scene_owner,
+  execution_host,
+  kernel,
+  program_runner,
+  headless,
+  headless_projection,
+  headless_alarm,
+  composer,
+  authoring_owner,
+  composer_snapshot,
+  manual_operation_owner,
+  intervention_or_recovery_owner,
+  pose_source,
+  model
+}
+
+/// CellAdmissionSettlementKindDTO (manyforge_core/src/cell_admission.cpp).
+enum CellAdmissionSettlementKind : ubyte {
+  owner_commit, proven_no_effect, terminal_effects_settled, explicit_reset
+}
+
+/// Operation and participant state (execution_host_responses.cpp:593-624
+/// StateName; "unknown" is its fallback).
+enum OperationStateName : ubyte {
+  queued, resolving, planning, validating, prepared, dispatching, executing,
+  stopping, completed, stopped, failed, interrupted, intervention_required,
+  cancelled_pre_dispatch, unknown
+}
+
+/// Trigger of a watch (D8): engine node_actions.cpp:434, 866; host
+/// execution_host_engine_elements.cpp:1214, execution_host_commands.cpp:1551.
+enum WatchTrigger : ubyte { level, edge }
+
+/// Request attribution (execution_host_commands.cpp:363-383).
+enum AttributionTransport : ubyte { ros, http, internal }
+
+enum AttributionAssurance : ubyte { unverified, externally_authenticated }
+
+enum RecoveryAction : ubyte {
+  retry_motion_from_current_state, acknowledge_and_continue, retry_after_scene_repair,
+  replan_from_stopped_state, reset_cycle, close_operation, unknown
+}
+
+enum ExecutionState : ubyte {
+  Idle, Planning, Validating, Executing, Interrupted, Stopping, Stopped, Completed,
+  Failed, InterventionRequired, Unknown
+}
+
+enum PreemptionResult : ubyte {
+  pending, succeeded, partial, backend_preempt_failed, none_required, unknown
+}
+
+enum RecoveryClass : ubyte {
+  none, runtime_collision, failed_validation, ordinary_operator_stop, unknown_fault,
+  ordinary_program_stop, unknown
+}
+
+enum RecoveryAssessmentStatus : ubyte {
+  unavailable, waiting, retry_ready, action_required, reset_required, unknown
+}
+
+enum MockIoNodeStartSchema : ubyte { v3 (json: "manyforge.mock_io_node_start.v3") }
+
+enum IoWatchConditionKind : ubyte { level }
+
+enum IoWatchRequestSchema : ubyte { v4 (json: "manyforge.io_watch_request.v4") }
+
+enum ProgramRunExecutionCaptureSchema : ubyte {
+  v2 (json: "manyforge.program_run_execution_capture.v2")
+}
+
+enum ProgramOperationQuerySchema : ubyte {
+  v3 (json: "manyforge.program_operation_query.v3")
+}
+
+union TcpSelector {
+  current:CurrentTcp,
+  default_of_target:DefaultTcpOfTarget,
+  entry:TcpEntrySelector
+}
+
+union MotionSpec {
+  joint_goal:JointGoal,
+  pose_goal:PoseGoal,
+  cartesian_path:CartesianPath
+}
+
+/// One side member, discriminated by `kind` (CRC:201).
+union CollisionRuleSelection {
+  component:CollisionRuleComponentSelection,
+  collision_body:CollisionRuleCollisionBodySelection,
+  link:CollisionRuleLinkSelection,
+  model_group:CollisionRuleModelGroupSelection,
+  attached_object:CollisionRuleAttachedObjectSelection,
+  scene_objects:CollisionRuleSceneObjectsSelection,
+  scene_object:CollisionRuleSceneObjectSelection,
+  active_tcp_contact_bodies:CollisionRuleActiveTcpContactBodiesSelection
+}
+
+union CoordinateEffort { angular_newton_meter:AngularEffort, linear_newton:LinearEffort }
+
+/// `command_value`, discriminated by `kind` (only `gripper_position`).
+union CapabilityCommandValue { gripper_position:GripperPositionCommandValue }
+
+union OperationPayload {
+  motion:MotionPayload,
+  capability_command:CapabilityCommandPayload,
+  set_tcp:SetTcpPayload
+}
+
+/// CoordinatePositionValue, R:1968 (json_tag "kind").
+union CoordinatePosition { angular_rad: AngularPosition, linear_m: LinearPosition }
+
+union MotionReference {
+  cell_frame: CellFrameReference,
+  component_frame: ComponentFrameReference,
+  component_body: ComponentBodyReference,
+  scene_resource: SceneResourceReference,
+  runtime_object: RuntimeObjectReference,
+  pose: PoseReference
+}
+
+/// target_observation (json_tag "kind").
+union TargetObservation {
+  io_signal: IoSignalTargetObservation,
+  frame_pose: FramePoseTargetObservation,
+  gripper_status: GripperStatusTargetObservation,
+  frame_transform: FrameTransformTargetObservation
+}
+
+/// MotionSpecValue (execution_host_responses.cpp:403); consumer
+/// node_actions.cpp:3876-3882 (approach pose_goal; descend/retreat
+/// cartesian_path).
+union ReportedMotionSpec { joint_goal:JointGoal, pose_goal:PoseGoal,
+                   named_target:NamedTarget, cartesian_path:CartesianPath }
+
+/// The I/O target observation echoed by set_mock_io_input
+/// (IoSignalResponseValue R:885, `kind` "io_signal"): the io_signal arm of
+/// query_target's TargetObservation, as a one-arm union so the table is shared.
+union IoTargetObservation { io_signal: IoSignalTargetObservation }
+
+// --- TCP selector (TCP:107, union by `kind`) -----------------------------
+table CurrentTcp {}
+
+table DefaultTcpOfTarget { target:TargetReference (required); }
+
+table TcpEntrySelector {
+  target:TargetReference (required);
+  frame:FrameReference (required);
+}
+
+// --- Motion specification (ECH:239, union by `kind`) ---------------------
+/// Consumer ECH:241 (exact 3). Producers PYM:1967, ENA MotionSpec.
+table JointGoal {
+  joint_names:[string] (required);
+  positions_rad:[double] (required);
+}
+
+/// Consumer ECH:277 (exact 9, or 10 with `speed_mode`). Producer PYM:2043.
+table CartesianPath {
+  waypoints:[Pose] (required);  // non-empty
+  max_translation_step_m:double;
+  max_rotation_step_rad:double;
+  speed_mode:CartesianSpeedMode = null (omittable);
+  max_angular_speed_rad_s:double;
+  max_linear_acceleration_mps2:double;
+  max_angular_acceleration_rad_s2:double;
+  fallback_policy:CartesianFallbackPolicy;
+  blend_radii_m:[double] (required);  // one per waypoint
+}
+
+// --- Motion payload pieces ----------------------------------------------
+/// Consumer ECH:464 (exact 3).
+table MotionTolerances {
+  joint_position_tol_rad:double;
+  translation_tol_m:double;
+  rotation_tol_rad:double;
+}
+
+/// Consumer ECH:466 (exact 3).
+table MotionSpeedProfile {
+  velocity_scale:double;
+  acceleration_scale:double;
+  max_tcp_linear_speed_mps:double = null (nullable);
+}
+
+/// Consumer ECH:468 (exact 2).
+table MotionTimeouts {
+  planning_timeout_s:double;
+  execution_timeout_s:double;
+}
+
+/// `planner`: any subset; an unset member is left out, never null (C20,
+/// OD-499 (55)): engine ENA:3633/4434 and Python MotionPlannerRequest
+/// (manyforge_headless_api/models.py serialize_planner) both omit it.
+table PlannerOverride {
+  search:PlannerSearch = null (omittable);
+  optimize:PlannerOptimize = null (omittable);
+  n:ulong = null (omittable);
+  collision_check_step_rad:double = null (omittable);
+  max_nodes:ulong = null (omittable);
+}
+
+/// Consumer ECH:392 (exact 3, each null or finite).
+table JointDynamicsLimit {
+  max_velocity_rad_s:double = null (nullable);
+  max_acceleration_rad_s2:double = null (nullable);
+  max_jerk_rad_s3:double = null (nullable);
+}
+
+/// One `per_joint_dynamics_limits` entry (json_map: joint name -> limit).
+table JointDynamicsLimitEntry {
+  joint_name:string (key, required);
+  limit:JointDynamicsLimit (required);
+}
+
+/// Consumer ECH:555 (exact 2).
+table RuntimeObjectBinding {
+  runtime_object_id:string (required);
+  scene_resource_id:string (required);
+}
+
+/// `motion_interrupt_scopes` must be an empty array (ECH:507); no member
+/// shape exists.
+table MotionInterruptScope {}
+
+// --- Collision rules (CRC:360, kMaxCollisionRules 64) --------------------
+table CollisionRuleComponentSelection { component_id:string (required); }
+
+table CollisionRuleCollisionBodySelection {
+  component_id:string (required);
+  collision_body_id:string (required);
+}
+
+table CollisionRuleLinkSelection {
+  component_id:string (required);
+  link:string (required);
+}
+
+/// `model_group` is refused in a move rule by ECH:530 (typed here because
+/// the codec CRC:221 decodes it).
+table CollisionRuleModelGroupSelection {
+  component_id:string (required);
+  group:string (required);
+}
+
+table CollisionRuleAttachedObjectSelection {
+  component_id:string (required);
+  collision_body_role_id:string (omittable);
+}
+
+table CollisionRuleSceneObjectsSelection {}
+
+table CollisionRuleSceneObjectSelection { scene_resource_id:string (required); }
+
+table CollisionRuleActiveTcpContactBodiesSelection {}
+
+/// CRC:300.
+table CollisionSpringGroup {
+  component_id:string (required);
+  element_id:string (required);
+  axis:[double] (required, capacity: 3);  // exactly 3 (manyforge_core/src/collision_rule_codec.cpp:303)
+}
+
+/// CRC:285: every member optional (absent, never null).
+table CollisionContactRule {
+  max_penetration_m:double = null (omittable);
+  end_from_fraction:double = null (omittable);
+  max_compression_step_m:double = null (omittable);
+  spring_group:CollisionSpringGroup (omittable);
+}
+
+/// CRC:312: exactly these 8.
+table CollisionReleaseRule {
+  release_evidence_mode:ContactReleaseEvidenceMode;
+  enforce_max_start_penetration:bool;
+  max_start_penetration_m:double;
+  release_tolerance_m:double;
+  min_release_progress_m:double;
+  require_separation_by_end:bool;
+  require_strictly_decreasing_penetration:bool;
+  allow_recontact:bool;
+}
+
+/// CRC:375: `rule_id` plus `a`/`b` (both or neither) plus exactly one of
+/// `clearance_m`, `contact`, `release`. Producers PYM CollisionRuleRequest
+/// (pops nulls), ENA binding().CollisionRules.
+table CollisionRule {
+  rule_id:string (required);
+  a:[CollisionRuleSelection] (omittable, json_tag: "kind");
+  b:[CollisionRuleSelection] (omittable, json_tag: "kind");
+  clearance_m:double = null (omittable);
+  contact:CollisionContactRule (omittable);
+  release:CollisionReleaseRule (omittable);
+}
+
+/// `payload` kind `motion`. Consumer ECH:441: 15 members plus optional
+/// `runtime_object_bindings`, `goal_frame_reference`, `planner`.
+/// Producers PYM:2783 MotionParticipantRequest, ENA:3612, ENA:4389.
+table MotionPayload {
+  move_id:string (required);
+  base_frame:FrameReference (required);
+  tcp_endpoint:TcpSelector (required, json_tag: "kind");
+  tolerances:MotionTolerances (required);
+  speed_profile:MotionSpeedProfile (required);
+  timeouts:MotionTimeouts (required);
+  cache_mode:MotionCacheMode;
+  planner:PlannerOverride (omittable);                       // absent when unset (OD-499 (55))
+  target_mode:MotionTargetMode;
+  target_reference:MotionReference (nullable, json_tag: "type");
+  offset_reference:MotionReference (nullable, json_tag: "type");
+  goal_frame_reference:MotionReference (omittable, json_tag: "type");  // F5
+  motion_interrupt_scopes:[MotionInterruptScope] (required, capacity: 0);  // must be empty, ECH:503
+  motion:MotionSpec (required, json_tag: "kind");
+  collision_rules:[CollisionRule] (required);
+  per_joint_dynamics_limits:[JointDynamicsLimitEntry] (required, json_map);
+  /// Both producers always send it; ECH:442 also accepts it absent (F6).
+  runtime_object_bindings:[RuntimeObjectBinding] (required);
+}
+
+table AngularEffort { value_nm:double; }
+
+table LinearEffort { value_n:double; }
+
+/// Consumer ECH:646 (exact 3 with `kind`).
+table GripperPositionCommandValue {
+  position:CoordinatePosition (required, json_tag: "kind");
+  max_effort:CoordinateEffort (nullable, json_tag: "kind");
+}
+
+/// Consumer ECH:667: exact 2, `{option_id, value_bool}` or `{option_id, value_s}`.
+/// Producers PYM:2384/2398, ENA:150-152.
+table CommandOption {
+  option_id:string (required);
+  value_bool:bool = null (omittable);
+  value_s:double = null (omittable);
+}
+
+/// `payload` kind `capability_command`. Consumer ECH:642 (exact 6).
+/// Producers PYM:2412, ENA:154.
+table CapabilityCommandPayload {
+  command_schema_id:string (required);
+  command_schema_revision:string (required);
+  command_value:CapabilityCommandValue (required, json_tag: "kind");
+  completion_timeout_s:double;
+  caller_options:[CommandOption] (required);
+}
+
+/// `payload` kind `set_tcp`. Consumer ECH:694 (exact 2).
+table SetTcpPayload {
+  tcp:TcpSelector (required, json_tag: "kind");
+}
+
+// --- Operation intent ---------------------------------------------------
+/// Consumer ECH:338 (exact 6). Producers PYM:1885, ENA:73. Attempt ids are
+/// decimal TEXT here (P-21 (a)).
+table ActionSpan {
+  action_source:ActionSource;
+  action_span_id:string (required);
+  program_run_id:ulong = null (nullable);
+  node_instance_id:string (nullable);
+  node_attempt_id:string (nullable);
+  parent_node_attempt_id:string (nullable);
+}
+
+/// Consumer ECH:747-773 (exact 4, or 5 with `execution_scope`).
+/// Producers PYM:2900 (never execution_scope), ENA:96 (always).
+table OperationIntentParticipant {
+  target:TargetReference (required);
+  required_capability_id:string (required);
+  action_span:ActionSpan (nullable);
+  payload:OperationPayload (required, json_tag: "kind");
+  execution_scope:NodeAddress (omittable);
+}
+
+/// Consumer ECH:730 (exact 3).
+table ManualProgramHandoverContext {
+  program_run_id:ulong;
+  claim_generation:ulong;
+  hold_revision:ulong;
+}
+
+/// Consumer ECH:724 DecodeOperation (exact 8, or 9 with `manual_handover`).
+/// Producers PYM:2965 OperationIntentRequest (pops a null manual_handover),
+/// ENA:87 OperationIntent (+ binding().IntentIdentity()).
+table OperationIntent {
+  request_context:RequestContext (required);
+  program_revision:string (required);
+  program_binding_id:string (required);
+  program_run_id:ulong = null (nullable);
+  expected_graph_revision:string (required);
+  expected_retained_bundle_id:string (required);
+  expected_scene_revision:SceneRevision (nullable);
+  participants:[OperationIntentParticipant] (required, capacity: 1);  // exactly one, ECH:741
+  manual_handover:ManualProgramHandoverContext (omittable);     // F7: also null accepted
+}
+
+/// Consumer ECH:994: `{program_binding_id, component_id, command_target_id}`
+/// or `{program_binding_id, group_targets}` (2..4096). Producer PYM:3537.
+table RuntimeScaleControlSelector {
+  program_binding_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  component_id:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  command_target_id:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  group_targets:[TargetReference] (omittable, capacity: "runtime:motion_targets");  // the group's distinct motion targets (status_stream.cpp:1629-1635)
+}
+
+// --- Program cycle status (Reset proofs, OD-139) ------------------------
+/// Consumers ECH:1196 (exact 5) and CAC:286.
+table AcceptedProgramReset {
+  request_key:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  request_payload_digest:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  reload_initial_scene:bool;
+  reset_robot_position:bool;
+  reset_claim_generation:ulong = null (nullable);
+}
+
+/// Consumers ECH:1178/1209 (cycle_generation >= 1) and CAC:260/263 (>= 0, F13).
+/// Producer ECO:861 KernelCycleStatus.
+table ProgramCycleStatus {
+  cycle_generation:ulong;
+  state:ProgramCycleState;
+  program_run_id:ulong = null (nullable);
+  cycle_claim_generation:ulong = null (nullable);
+  terminal_or_settlement_reference:string (nullable);
+  accepted_reset:AcceptedProgramReset (nullable);
+}
+
+/// ECH:1938 (root exact 4). Producers PYX:744, ENA:2147. The engine's
+/// Mock script rides beside it on its L1 row (l1_values.fbs SubmitMembers,
+/// BATCH-050-ROWS-2 C7).
+table SubmitCommand {
+  attribution:RequestAttribution (required);
+  operation:OperationIntent (required);
+}
+
+/// One member of an error's `details` (core::ErrorDTO::details is
+/// std::map<string,string>): JSON object key -> string.
+table TextEntry {
+  key:string (key, required);
+  value:string (required);
+}
+
+/// The execution host's error object. ErrorValue(error) R:21 writes
+/// {code, details, message} WITHOUT producer; ErrorValue(error, producer)
+/// R:34 (ErrorResponse R:42: "kernel") and the cell-admission codec
+/// cell_admission_command_codec.cpp:542 write producer. Consumers default a
+/// missing producer: manyforge_headless_api/execution.py:676 ("kernel"),
+/// cell_admission.py:313 ("kernel"), execution_host_engine_elements.cpp:351
+/// (the execution host receiver's producer). Differs from LinkError
+/// (producer required): several refusals write no producer (reported defect).
+/// OD-491 (157): `details` typed per code (ExecutionErrorDetails,
+/// execution_error_details.fbs, generated from
+/// data/execution_error_details.yaml; each typed member is still the JSON
+/// string the owner's string -> string details hold), every field bounded.
+/// A producer that cuts a text at its capacity or leaves out details entries
+/// beyond the rest count sets `truncated` (absent when nothing was cut, so
+/// today's JSON is unchanged); the full content stays in the problem's
+/// durable History record (OD-491 condition).
+/// An I/O rule row's, sample's or evaluation's error: its code and reason only
+/// (OD-511 (a)). The whole error stays once in the participant's
+/// `terminal_error` or `terminal_fact.error`; the text is the catalog's,
+/// rendered at presentation (C19).
+table ErrorCodeReason {
+  code:string (required, capacity: "identity");
+  /// The error's `reason` detail (ExecutionError fallback `reason`, "text").
+  reason:string (omittable, capacity: "text");
+}
+
+table ExecutionError {
+  code:string (required, capacity: "identity");
+  details:ExecutionErrorDetails (required, json_tag: "", json_discriminator: "code");
+  message:string (required, capacity: "message");
+  producer:string (omittable, capacity: "identity");
+  truncated:bool = null (omittable);
+}
+
+/// {component_id, command_target_id} (ProgramTargetReferenceDTO).
+table TargetReference {
+  component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  command_target_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+/// {component_id, frame_id} (ProgramFrameReferenceDTO).
+table FrameReference {
+  component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  frame_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+/// {component_id, signal_name} (ProgramSignalReferenceDTO).
+table SignalReference {
+  component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  signal_name:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+// --- Mock I/O script (engine MockScript node_actions.cpp:163-202; strict
+//     decoder execution_host_commands.cpp:1439-1462, 1356-1378) -------------
+
+table MockSignalChange {
+  after_ms:ulong;
+  value:bool;
+}
+
+table MockSignalRow {
+  signal:SignalReference (required);
+  start_value:bool;
+  change:MockSignalChange (nullable);
+}
+
+/// The `mock_simulation` member an I/O request (query_target,
+/// register_io_watch) or an interrupt motion's submit carries on the Mock
+/// lane; the element sends it as today's start_mock_io_node_simulation
+/// `request` (elements.cpp:1107-1137) and strips it.
+table MockIoNodeStart {
+  schema_version:MockIoNodeStartSchema;
+  program_binding_id:string (required);
+  claim_generation:ulong;
+  program_run_id:ulong;
+  node_instance_id:string (required);
+  node_attempt_id:ulong;
+  /// Decimal start index (a string on the wire).
+  node_start_index:string (required);
+  signals:[MockSignalRow] (required, capacity: "runtime:io_signals");  // OD-496 (18)
+}
+
+/// EncodeTcpEntryReference, manyforge_core/src/tcp_selector_codec.cpp:53;
+/// decoder DecodeTcpEntryReference :63 (exact 2+2+2 members).
+table TcpEntryReference {
+  target:TargetReference (required);
+  frame:FrameReference (required);
+}
+
+table PositionM { x_m:double; y_m:double; z_m:double; }
+
+table Quaternion { w:double; x:double; y:double; z:double; }
+
+/// PoseValue, R:80; request form DecodePose, execution_host_commands.cpp:178.
+table Pose {
+  orientation:Quaternion (required);
+  position_m:PositionM (required);
+}
+
+/// OperationParticipantIdValue, core/types/operation_member_id_json.hpp:17.
+table OperationParticipantId {
+  operation_id:ulong;
+  ordinal:ulong;
+}
+
+/// ControllerGoalIdValue, core/types/operation_member_id_json.hpp:25.
+table ControllerGoalId {
+  generation:ulong;
+  operation_id:ulong;
+  ordinal:ulong;
+}
+
+table AngularPosition { value_rad:double; }
+
+table LinearPosition { value_m:double; }
+
+/// IdentityValue/IdentityFields, S:1681-1710 (schema
+/// "manyforge.execution_identity.v3"). Consumer: execution.py:1807 reads
+/// identity.application_start_id.
+table ExecutionIdentity {
+  active_publication_generation:ulong;
+  application_start_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  cell_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  control_management_mode:ControlManagementMode;
+  graph_revision:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  retained_bundle_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  schema_version:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+/// DirectControlTargetValue S:452.
+table JointLimitRow {
+  max_acceleration_rad_s2:double = null (nullable);
+  max_position_rad:double;
+  max_velocity_rad_s:double;
+  min_position_rad:double;
+  source_joint_name:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+/// TargetsResponse S:1858.
+table ManualControl {
+  program_binding_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  program_revision:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+/// DirectControlGripperTargetValue S:1555.
+table GripperResource {
+  coordinate_kind:CoordinateUnitKind;
+  max_position:double = null (nullable);
+  min_position:double = null (nullable);
+  source_coordinate_name:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  source_kind:GripperResourceSourceKind;
+}
+
+/// A target row's `command` descriptor (S:1862 motion, S:1899 gripper). The
+/// shape is chosen by the SIBLING member `presentation` of ExecutionTarget,
+/// which no union form expresses (json_tag names a member of the union's own
+/// object); so one table, motion-only and gripper-only members omittable.
+/// See notes (finding T1).
+table TargetCommandDescriptor {
+  // motion only
+  base_frame:FrameReference (omittable);
+  frames:[FrameReference] (omittable, capacity: "runtime:target_frames");  // OD-491: bounded by its source (runtime:target_frames, common.fbs RuntimeCapacity)
+  joints:[JointLimitRow] (omittable, capacity: "runtime:target_joints");  // OD-491: bounded by its source (runtime:target_joints, common.fbs RuntimeCapacity)
+  planning_capability_ids:[string] (omittable, capacity: "runtime:planning_capabilities", string_capacity: "identity");  // OD-491: bounded by its source (runtime:planning_capabilities, common.fbs RuntimeCapacity)
+  // Value: the End-effector TCP row's `entry.frame`, copied from the retained
+  // direct-control descriptor artifact (S:493-501); JSON null when the robot
+  // has none. Present (maybe null) for motion, absent for gripper: modelled as
+  // an omittable Value so null stays a Value Null (finding T2).
+  tcp_frame:Value (omittable);
+  // Value: retained Stop-response metadata artifact
+  // (deployment::read_qualified_io_stop_response_metadata via
+  // product_backed_runtime_participant_resolver.cpp:495); null when
+  // unavailable. Present (maybe null) for motion, absent for gripper (T2).
+  stop_response:Value (omittable);
+  /// Only beside a null stop_response (S:1897).
+  stop_response_error:ExecutionError (omittable);
+  // gripper only
+  command_schema_id:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  command_schema_revision:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  resource:GripperResource (omittable);
+  // both
+  manual_control:ManualControl (required);
+  // Value: the retained direct-control descriptor artifact
+  // (composition.direct_control_motion_descriptor, S:520; gripper: the
+  // retained gripper descriptor plus `pneumatic_outputs`, S:1508-1538).
+  target_descriptor:Value (required);
+  target:TargetReference (required);
+}
+
+/// TargetsResponse S:1907 (supported) / S:1965 (unsupported: command null).
+table ExecutionTarget {
+  command:TargetCommandDescriptor (nullable);
+  command_target_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  operation_capability_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  presentation:TargetPresentation;
+}
+
+/// TargetsResponse S:2022.
+table TargetAvailability {
+  command_eligible:bool;
+  reason:TargetUnavailableReason = null (nullable);
+}
+
+/// TargetsResponse S:2021 (<= 128 components, <= 128 targets each: S:1823,
+/// S:2015).
+table TargetComponent {
+  availability:TargetAvailability (required);
+  controllable_component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  targets:[ExecutionTarget] (required, capacity: "runtime:component_targets");  // OD-491: bounded by its source (runtime:component_targets, common.fbs RuntimeCapacity)
+}
+
+/// A Program Binding `signal_bindings` row as normalized
+/// (deployment/src/program_binding.cpp:2200), copied unchanged (S:2052).
+table ProgramBindingSignal {
+  direction:IoSignalDirection;
+  reference:SignalReference (required);
+  runtime_unit_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  signal_descriptor_digest:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  target:TargetReference (required);
+  transition_capability:IoTransitionCapability;
+  value_type:string (required, capacity: "identity");  // always "bool"
+}
+
+/// S:2055.
+table IoSignalSource {
+  signal:SignalReference (required);
+  source_kind:string (required, capacity: "identity");  // provider profile (open)
+}
+
+/// S:2059.
+table IoSignalBindingRow {
+  program_binding_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  signal_sources:[IoSignalSource] (required, capacity: "runtime:io_signals");  // OD-491: bounded by its source (runtime:io_signals, common.fbs RuntimeCapacity)
+  signals:[ProgramBindingSignal] (required, capacity: "runtime:io_signals");  // OD-491: bounded by its source (runtime:io_signals, common.fbs RuntimeCapacity)
+  target:TargetReference (required);
+}
+
+/// S:2086 (read-only compiled system signals).
+table SystemSignalRow {
+  command_target_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  controllable_component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  direction:IoSignalDirection;  // always "input"
+  level:bool;
+  signal_name:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  source_kind:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  value_type:string (required, capacity: "identity");  // always "bool"
+}
+
+/// TargetsResponse S:2077 ("manyforge.execution_targets.v5"); logical
+/// product S:3826 (components empty, no optional members).
+/// OD-510 (6), amending OD-505 (72) A; C16: the host's capacities, derived
+/// once per Apply and carried by its L1 `cell` fact (l1_values.fbs
+/// CellValue.capacities): the members of common.fbs RuntimeCapacity the
+/// Deployment and the installed rule catalog fix (the run image's own,
+/// `nodes`, `groups`, `stored_keys`, the Program value bounds,
+/// `motion_targets`, `look_ahead_entries`, are the engine's). Each field is
+/// named as its RuntimeCapacity value (the generator checks it and emits
+/// FillHostRuntimeCapacities); the engine reserves each run's latches and its
+/// status stream from them.
+table HostRuntimeCapacities {
+  components:ulong;
+  participants:ulong;
+  participant_resources:ulong;
+  resources:ulong;
+  io_signals:ulong;
+  rules:ulong;
+  rule_read_keys:ulong;
+  rule_inputs:ulong;
+  stop_participants:ulong;
+  component_streams:ulong;
+  scene_resources:ulong;
+  component_targets:ulong;
+  program_bindings:ulong;
+  system_signals:ulong;
+  target_frames:ulong;
+  target_joints:ulong;
+  planning_capabilities:ulong;
+  control_domains:ulong;
+}
+
+table ExecutionTargets {
+  components:[TargetComponent] (required, capacity: "runtime:components");  // OD-491: bounded by its source (runtime:components, common.fbs RuntimeCapacity)
+  io_signal_bindings:[IoSignalBindingRow] (omittable, capacity: "runtime:program_bindings");  // OD-491: bounded by its source (runtime:program_bindings, common.fbs RuntimeCapacity)
+  schema_version:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  system_signals:[SystemSignalRow] (omittable, capacity: "runtime:system_signals");  // OD-491: bounded by its source (runtime:system_signals, common.fbs RuntimeCapacity)
+}
+
+/// targets: TargetsResponse S:2107; ExecuteLogicalProduct S:3837.
+table TargetsReply {
+  identity:ExecutionIdentity (required);
+  targets:ExecutionTargets (required);
+}
+
+/// ParticipantStopObservationValue R:1649.
+table ParticipantStopObservation {
+  phase:StopPhase;
+  attempt:ulong;
+  stop_event_id:ulong;
+  mode:StopMode;
+  attribution_class:StopAttributionClass;
+  plan_digest:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  containing_stage_id:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  containing_stage_index:ulong = null (nullable);
+  escalated:bool;
+}
+
+/// EncodeOperationState R:1783.
+table ParticipantTerminalFact {
+  kind:ParticipantExecutionFactKind;
+  effect:ParticipantEffectKnowledge;
+  error:ExecutionError (nullable);
+}
+
+/// EncodeOperationState R:1727.
+table OperationParticipant {
+  capability_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  capability_provider_binding_id:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  capability_provider_binding_revision:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  command_target_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  controllable_component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  control_binding_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  control_binding_revision:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  control_domain_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  control_domain_revision:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  command_id:ControllerGoalId (required);
+  participant_id:OperationParticipantId (required);
+  payload_kind:ParticipantPayloadKind;
+  resources:[string] (required, capacity: "runtime:participant_resources", string_capacity: "identity");  // the participant's resource ids (EncodeOperationState R:1727); each identity
+  state:OperationStateName;
+  terminal_error:ExecutionError (nullable);
+  stop:ParticipantStopObservation (nullable);
+  /// Absent in the event stream's operations table form (R:1778); always
+  /// present in every reply typed here.
+  progress:double = null (omittable);
+  terminal_fact:ParticipantTerminalFact (omittable);
+  execution_scope:NodeAddress (omittable);
+  /// The participant's I/O rule outcome rows (core io_rule_outcome_codec.cpp:
+  /// 739-756; one per interrupt scope the Kernel armed,
+  /// resource_addressed_kernel_io_rules.cpp:131-191), only when non-empty.
+  /// OD-511 (a): the operation's one captured node interrupt rule (the host
+  /// refuses caller scopes, execution_host_commands.cpp:664-665; the Kernel
+  /// adds exactly one scope, resource_addressed_execution_kernel_internal.hpp
+  /// :910-915): at most one row, whatever the global-rule count.
+  io_rule_outcomes:[IoRuleOutcome] (omittable, capacity: "1");
+}
+
+/// EncodeOperationState R:1820.
+table OperationPreemptionActor {
+  operation_id:ulong;
+  node_instance_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  node_attempt_id:ulong;
+}
+
+table OperationPreemption {
+  kind:OperationPreemptionKind;
+  by:OperationPreemptionActor (required);
+}
+
+/// EncodeOperationState R:1828.
+table MotionTakeover {
+  incumbent_operation_id:ulong;
+  path:MotionTakeoverPath;
+  cause:ExecutionError (nullable);
+  decided_at_ns:ulong;
+  elapsed_since_acceptance_ns:ulong;
+  preparation_budget_ns:ulong;
+  planning_budget_ns:ulong;
+  stop_event_id:ulong = null (nullable);
+}
+
+/// OperationStateValue / EncodeOperationState R:1852 (full form).
+table OperationState {
+  stop_event_id:ulong = null (nullable);
+  operation_id:ulong;
+  operation_revision:ulong;
+  participants:[OperationParticipant] (required, capacity: "runtime:participants");  // the operation's participants (EncodeOperationState R:1852)
+  program_binding_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  program_run_id:ulong = null (nullable);
+  runtime_scale_generation:ulong = null (nullable);
+  state:OperationStateName;
+  /// Absent only in the operations-table form (R:1810).
+  updated_at_ns:ulong = null (omittable);
+  preemption:OperationPreemption (omittable);
+  motion_takeover:MotionTakeover (omittable);
+}
+
+/// FaultValue R:2298.
+table ComponentFault {
+  clearable:bool;
+  code:FaultCode;
+  message:string (required, capacity: "message");  // OD-491 (160): message
+  operator_action:FaultOperatorAction;
+  since_ns:ulong;
+  since_utc_ns:ulong;
+  vendor_code:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  vendor_text:string (omittable, capacity: "message");  // OD-491 (160): message
+  concerns:[string] (omittable, capacity: "runtime:components", string_capacity: "identity");  // the owner's member components (component_state.hpp:95-97); each identity
+  // PROPOSED (behaviour row): 16 entries; producers write output_tail, task, ... (no declared bound)
+  details:[ComponentFaultDetail] (omittable, json_map, capacity: 16);
+}
+
+/// One fact of a component fault (core::Fault::details, a string -> string
+/// map: component_state.hpp:102-105), e.g. `output_tail`.
+table ComponentFaultDetail {
+  key:string (key, required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  value:string (required, capacity: 4096);  // the longest producer: output_tail, kLaunchOutputTailBytes (controller_launch_process.hpp:180-182)
+}
+
+/// ComponentStopValue R:2354.
+table ComponentStop {
+  code:ComponentStopCode;
+  message:string (required, capacity: "message");  // OD-491 (160): message
+  since_ns:ulong;
+  since_utc_ns:ulong;
+  vendor_code:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  vendor_text:string (omittable, capacity: "message");  // OD-491 (160): message
+}
+
+/// ActionResultValue R:2326.
+table ComponentActionError {
+  code:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  message:string (required, capacity: "message");  // OD-491 (160): message
+  vendor_code:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  vendor_text:string (omittable, capacity: "message");  // OD-491 (160): message
+}
+
+table ComponentActionPhase {
+  component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  action:ComponentActionKind;
+  outcome:ActionOutcome;
+  error:ComponentActionError (omittable);
+}
+
+/// ActionResultValue R:2321.
+table ComponentActionResult {
+  action:ComponentActionKind;
+  finished_at_ns:ulong;
+  outcome:ActionOutcome;
+  started_at_ns:ulong;
+  error:ComponentActionError (omittable);
+  phases:[ComponentActionPhase] (omittable, capacity: "runtime:components");  // one phase per member component (component_state.hpp:155-172)
+}
+
+table ComponentStream {
+  freshness:StreamFreshness;
+  stream_id:string (required, capacity: 64);  // kMaxStreamIdBytes (component_stream_health.hpp:46)
+  age_ns:ulong = null (omittable);
+}
+
+table ComponentDetail {
+  name:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  value:string (required, capacity: "text");  // OD-491 (160): short text
+}
+
+table ComponentEndpoint {
+  role_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  url:string (required, capacity: "text");  // OD-491 (160): short text
+}
+
+table ComponentRunningAction {
+  action:ComponentActionKind;
+  started_at_ns:ulong;
+}
+
+table ComponentReason {
+  code:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  message:string (required, capacity: "message");  // OD-491 (160): message
+}
+
+/// ComponentStateValue R:2363. Consumer run_readiness.cpp:254-300.
+table ComponentState {
+  activity:ComponentActivity;
+  capabilities:[ComponentCapability] (required, capacity: 6);  // distinct ComponentCapability values (6)
+  component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  lifecycle:ComponentLifecycle;
+  observed_at_ns:ulong;
+  streams:[ComponentStream] (required, capacity: "runtime:component_streams");  // the component's declared streams
+  details:[ComponentDetail] (omittable, capacity: 16);  // PROPOSED (behaviour row): adapter display facts have no declared bound; the xArm adapter writes 5 (xarm_owner_adapter.cpp:210-217)
+  endpoints:[ComponentEndpoint] (omittable, capacity: 256);  // one per provider-manifest endpoint role (kMaxProviderManifestEndpointRoles, provider_manifest.hpp:14)
+  action:ComponentRunningAction (omittable);
+  fault:ComponentFault (omittable);
+  stop:ComponentStop (omittable);
+  owner_id:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  role:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  last_action:ComponentActionResult (omittable);
+  reason:ComponentReason (omittable);
+}
+
+/// CellLatchValue R:2411.
+table CellLatchCause {
+  component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  kind:CellLatchCauseKind;
+  fault:ComponentFault (omittable);
+  stop:ComponentStop (omittable);
+  reason:ComponentReason (nullable);
+}
+
+table CellLatch {
+  causes:[CellLatchCause] (required, capacity: "runtime:components");  // one cause per component (cell_latch_causes over component states, resource_addressed_kernel_cell_latch.cpp:242-246)
+  latched:bool;
+}
+
+/// ActiveTcpBaselineValue S:3310.
+table ActiveTcpRobot {
+  component_id:string (required);
+  entry:TcpEntryReference (nullable);
+  registration_generation:ulong;
+  sequence:ulong;
+}
+
+/// RuntimeFaultsValue R:1867.
+table OperationJournalWriteFault {
+  write_kind:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  error:ExecutionError (required);
+  operation_id:ulong = null (nullable);
+  operation_revision:ulong = null (nullable);
+  request_key:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  program_run_id:ulong = null (nullable);
+  execution_scope:NodeAddress (nullable);
+  queue_full:bool;
+}
+
+/// ProgramRunnerLossValue, cell_admission_command_codec.cpp:577.
+table EstablishedCycle {
+  cycle_generation:ulong;
+  state:ProgramCycleState;
+  program_run_id:ulong = null (nullable);
+  cycle_claim_generation:ulong = null (nullable);
+  /// Always null today (codec :596); the cycle status's form (ProgramCycleStatus).
+  terminal_or_settlement_reference:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  /// Always null today (codec :597); the cycle status's form (ProgramCycleStatus).
+  accepted_reset:AcceptedProgramReset (nullable);
+}
+
+table ProgramRunnerLoss {
+  application_start_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  failure_predicate:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  message:string (required, capacity: "message");  // OD-491 (160): message
+  fault_code:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  established_cycle:EstablishedCycle (required);
+}
+
+table KernelInternalFault {
+  reason_code:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  later_count:ulong;
+}
+
+/// RuntimeFaultsValue R:1861. Consumer: execution.py:1840
+/// (_observe_runtime_fault_snapshot, via the stream state).
+table RuntimeFaults {
+  operation_journal_write_fault:OperationJournalWriteFault (nullable);
+  program_runner_loss:ProgramRunnerLoss (nullable);
+  kernel_internal_fault:KernelInternalFault (nullable);
+}
+
+/// ProgramRunHoldValue R:856.
+table ProgramRunHold {
+  program_run_id:ulong;
+  hold_revision:ulong;
+  frozen:RunFrozenLevel;
+  frozen_by:ulong = null (nullable);
+  all_groups_held:bool;
+  held_by_rule:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  frozen_kind:StopKind = null (nullable);
+  frozen_source_label:string (nullable, capacity: "text");  // kMaximumStopRequestLabelBytes 256 (operation_runtime.hpp:25)
+}
+
+table IoSignalLiveness {
+  mode:IoSignalLivenessMode;
+  warning:IoSignalLivenessWarning = null (nullable);
+}
+
+/// kind io_signal: IoSignalResponseValue R:885. Consumer node_actions.cpp:815
+/// (echo of schema_version, program_binding_id, kind, signal).
+table IoSignalTargetObservation {
+  evaluated_at_ns:ulong;
+  program_binding_id:string (required);
+  schema_version:string (required);
+  signal:SignalReference (required);
+  value:IoSignalObservation (required);
+}
+
+/// kind frame_pose: QueryTargetResponse S:1288. Consumer node_actions.cpp:1225
+/// (value.position_m / value.orientation).
+table FramePoseTargetObservation {
+  frame:FrameReference (required);
+  program_binding_id:string (required);
+  relative_to_frame:FrameReference (omittable);
+  schema_version:string (required);
+  source_epoch:string (required);
+  source_sequence:ulong;
+  target:TargetReference (required);
+  value:Pose (required);
+}
+
+/// QueryTargetResponse S:1257.
+table GripperStatusReport {
+  active_control_configuration_generation:ulong;
+  active_control_configuration_id:string (required);
+  command_id:ulong;
+  generation:ulong;
+  grasp_confirmed:bool = null (nullable);
+  observed_position:CoordinatePosition (nullable, json_tag: "kind");
+  revision:ulong;
+  source_epoch:string (required);
+  source_id:string (required);
+  source_revision:string (required);
+  state:GripperCommandState;
+}
+
+/// kind gripper_status: QueryTargetResponse S:1288. Consumer
+/// node_actions.cpp:1059 (value.state).
+table GripperStatusTargetObservation {
+  program_binding_id:string (required);
+  schema_version:string (required);
+  source_epoch:string (required);
+  source_sequence:ulong;
+  target:TargetReference (required);
+  value:GripperStatusReport (required);
+}
+
+/// Motion/frame reference, request form DecodeReference
+/// execution_host_commands.cpp:193 (json_tag "type").
+table CellFrameReference {}
+
+table ComponentFrameReference { frame:FrameReference (required); }
+
+table ComponentBodyRef {
+  component_id:string (required);
+  collision_body_id:string (required);
+}
+
+table ComponentBodyReference { body:ComponentBodyRef (required); }
+
+table SceneResourceReference {
+  scene_resource_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+table RuntimeObjectReference { runtime_object_id:string (required); }
+
+table PoseReference { pose:Pose (required); }
+
+/// SceneRevisionValue R:97.
+table SceneRevision {
+  content_hash:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  revision_id:ulong;
+  scene_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+/// kind frame_transform: FrameTransformResponse S:725. pose/source_frame/
+/// target_frame echo the request's exact JSON. Consumer node_actions.cpp:594,
+/// :1417 (value.position_m / value.orientation).
+table FrameTransformTargetObservation {
+  evaluated_at_ns:ulong;
+  pose:Pose (required);
+  program_binding_id:string (required);
+  resolution_evidence_digests:[string] (required);
+  scene_revision:SceneRevision (required);
+  schema_version:string (required);
+  source_frame:MotionReference (required, json_tag: "type");
+  target_frame:MotionReference (required, json_tag: "type");
+  value:Pose (required);
+}
+
+/// query_target: QueryTargetResponse S:1126 (io_signal via
+/// IoSignalQueryResponse S:756; frame_transform via FrameTransformResponse
+/// S:692). Consumer: execution.py:719 (require_success, passed through).
+table QueryTargetReply {
+  target_observation:TargetObservation (required, json_tag: "kind");
+}
+
+/// [held node index, requesting Program node index] (OD-342), R:826.
+table ProgramHeldNode (json_tuple) {
+  node_index:ulong;
+  stopped_by_node_index:ulong;
+}
+
+/// AcceptedValue participant assignment, execution_host_responses.cpp:631.
+table ParticipantAssignment {
+  input_index:ulong;
+  participant_id:OperationParticipantId (required);
+}
+
+/// ControlAcceptedValue, execution_host_responses.cpp:662.
+/// Consumers: gateway_events.cpp:189 (object|null in the pushed table);
+/// fixture l1/robot_reset_accepted.json.
+table OperationControlAccepted {
+  accepted_against_revision:ulong;
+  accepted_at_ns:long;   // int64 on every link (OD-470 (bb): one width)
+  control:OperationControlKind;
+  operation_id:ulong;
+  operation_revision_after_acceptance:ulong;
+  replay_status:RequestReplayStatus;
+  request_key:string (required);
+}
+
+/// StopAcceptedValue `covered` row, execution_host_responses.cpp:757.
+table StopAcceptedParticipant {
+  operation_id:ulong;
+  participant_ordinal:ulong;
+  started:bool;
+}
+
+/// StopAcceptedValue `stale_diagnostics` row, execution_host_responses.cpp:767.
+table StopStaleDiagnostic {
+  current_operation_revision:ulong;
+  expected_operation_revision:ulong;
+  operation_id:ulong;
+}
+
+/// StopAcceptedValue, execution_host_responses.cpp:754.
+/// Consumers: manager_daemon.cpp:6727 (accepted.event_id);
+/// execution_host_engine_elements.cpp:787 (event_id, or stop.event_id).
+table StopAccepted {
+  accepted_at_ns:long;   // int64 on every link (OD-470 (bb): one width)
+  applied:StopKind;
+  covered:[StopAcceptedParticipant] (required);
+  event_id:ulong;
+  hold_revision:ulong;
+  program_run_id:ulong = null (nullable);
+  replay_status:RequestReplayStatus;
+  request_key:string (required);
+  requested:StopKind;
+  stale_diagnostics:[StopStaleDiagnostic] (required);
+  stale_total:ulong;
+  widen_reason:StopWidenReason;
+}
+
+/// ProgramSelectionAcceptedValue, execution_host_responses.cpp:1295
+/// (schema_version "manyforge.program_execution_selection.v4").
+/// Consumer: node_actions.cpp:3253-3270 CaptureSelectionAccepted.
+table ProgramSelectionAccepted {
+  schema_version:string (required);
+  state:ProgramExecutionScope (nullable);
+  group_ids:[string] (required);
+  selected_node_indices:[ulong] (required);
+  stop:StopAccepted (required);
+}
+
+/// RecoveryAssessmentValue `retry_eligibility`, execution_host_responses.cpp:1430.
+table MotionRetryEligibility {
+  cause:MotionRetryCause;
+  effect:MotionRetryEffect;
+  eligible:bool;
+  reason:MotionRetryIneligibilityReason;
+}
+
+/// RecoveryAssessmentValue, execution_host_responses.cpp:1382.
+/// Consumers: execution_host_engine_elements.cpp:254-276 (allowed_actions,
+/// assessment_revision, control_command_epoch, execution_id);
+/// run_owner.cpp:593,1089,3211 (allowed_actions, resulting_assessment);
+/// node_actions.cpp:3209 (object). Fixture l1/apply_operation_recovery_*.json.
+table RecoveryAssessment {
+  /// capacity 7: distinct values of the closed RecoveryAction set (the Kernel
+  /// writes at most 3: execution_recovery_support.cpp:425, :484/:513, :548;
+  /// gripper_participant_engine.cpp:1005); decision 157 (structural part).
+  allowed_actions:[RecoveryAction] (required, capacity: "7");
+  assessed_at_ns:ulong;
+  assessment_revision:ulong;
+  backend_stop_confirmed:bool;
+  control_command_epoch:ulong;
+  /// capacity 1: the one stop event id, a uint64 in decimal (at most 20
+  /// bytes), written on exclusive branches (execution_recovery_support.cpp:508,
+  /// :516; gripper_participant_engine.cpp:1008); decision 157 (structural part).
+  evidence_refs:[string] (required, capacity: "1", string_capacity: 20);  // each a uint64 in decimal: at most 20 bytes (above)
+  execution_id:ulong;
+  execution_state:ExecutionState;
+  observed_state_at_rest:bool;
+  observed_state_authority_profile:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  observed_state_available:bool;
+  observed_state_fresh:bool;
+  observed_state_measured:bool;
+  observed_state_sequence:ulong;
+  observed_state_source_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  observed_state_valid_until_ns:ulong;
+  policy_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  preemption_result:PreemptionResult;
+  reason_code:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  recovery_class:RecoveryClass;
+  eligible_close:bool;
+  retry_admissible:bool;
+  retry_eligibility:MotionRetryEligibility (required);
+  /// "manyforge.kernel_recovery_assessment.v2" (recovery.hpp:186).
+  schema_version:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  source_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  status:RecoveryAssessmentStatus;
+  stop_event_id:ulong;
+  /// Text in the DTO (recovery.hpp:208), written only from to_string(StopPhase)
+  /// or "" (no Stop: resource_addressed_kernel_status.cpp:33-42,
+  /// gripper_participant_engine.cpp:999): an enum on the wire (OD-470 (bb)
+  /// "enum states").
+  stop_phase:RecoveryAssessmentStopPhase;
+  containing_stage_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  stop_owner_active:bool;
+  stronger_authority_active:bool;
+}
+
+/// RecoveryParticipantsValue row, execution_host_responses.cpp:1454.
+table RecoveryParticipant {
+  active_control_configuration_generation:ulong;
+  active_control_configuration_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  capability_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  capability_provider_binding_id:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  command_target_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  controllable_component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  control_binding_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  control_domain_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  control_route_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  operation_participant_id:OperationParticipantId (required);
+  resource_ids:[string] (required, capacity: "runtime:participant_resources", string_capacity: "identity");  // the participant's resource ids (execution_host_responses.cpp:1454); each identity
+}
+
+/// RecoveryActionResultValue, execution_host_responses.cpp:1490.
+/// Consumers: node_actions.cpp:2204,3207 (result.accepted,
+/// result.resulting_assessment); run_owner.cpp:1063-1089,1674,1755
+/// (accepted, error.code/message/details, resulting_assessment).
+table RecoveryActionResult {
+  accepted:bool;
+  action:RecoveryAction;
+  error:ExecutionError (nullable);
+  request_key:string (required);
+  resulting_assessment:RecoveryAssessment (required);
+}
+
+/// `apply_operation_recovery`: ApplyOperationRecoveryResponseValue,
+/// execution_host_responses.cpp:1021 (via surface 4292).
+table ApplyOperationRecoveryReply {
+  result:RecoveryActionResult (required);
+}
+
+/// `reset`: OperationControlResponseValue, execution_host_responses.cpp:680
+/// (via surface 4386). Fixture l1/robot_reset_accepted.json.
+table ResetReply {
+  accepted:OperationControlAccepted (required);
+  operations_change:ulong;
+}
+
+/// `stop`: ExecuteStop accepted_response, execution_host_surface.cpp:2783,2796.
+table StopReply { accepted:StopAccepted (required); }
+
+/// `stop_program_run`: execution_host_surface.cpp:2800.
+table StopProgramRunReply { accepted:StopAccepted (required); }
+
+/// `cell_stop`: execution_host_surface.cpp:2811.
+table CellStopReply { accepted:StopAccepted (required); }
+
+/// `stop_program_selection`: execution_host_surface.cpp:2770.
+/// Consumer: node_actions.cpp:3253; fixture l1/stop_program_selection_accepted.json.
+table StopProgramSelectionReply {
+  accepted:ProgramSelectionAccepted (required);
+}
+
+/// `release_halt`: execution_host_surface.cpp:3789 (ExecuteProgramCommand,
+/// also on the logical product). null: the run is not the current claim.
+table ReleaseHaltReply {
+  scope:ProgramExecutionScope (nullable);
+}
+
+/// `reset_robot_position`: execution_host_surface.cpp:3230: no members beyond
+/// api_version/command/ok.
+table ResetRobotPositionReply {}
+
+/// ProjectionRevisionValue (execution_host_responses.cpp:499).
+table ProjectionRevision {
+  graph_revision:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  retained_bundle_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  scene_revision:SceneRevision (required);
+}
+
+/// kind "pose_goal" (execution_host_responses.cpp:424). The linear members
+/// are written together iff the goal is linear; speed_mode only when set.
+table PoseGoal {
+  goal:Pose (required);
+  max_angular_acceleration_rad_s2:double = null (omittable);
+  max_angular_speed_rad_s:double = null (omittable);
+  max_linear_acceleration_mps2:double = null (omittable);
+  max_rotation_step_rad:double = null (omittable);
+  max_translation_step_m:double = null (omittable);
+  motion_type:PoseMotionType = null (omittable);
+  speed_mode:CartesianSpeedMode = null (omittable);
+}
+
+/// kind "named_target" (execution_host_responses.cpp:448).
+table NamedTarget {
+  name:string (required);
+}
+
+/// execution_host_responses.cpp:715-719.
+table ManualControlAvailability {
+  available:bool;
+  cleanup_required:bool;
+  unavailable_reason:string (nullable);
+}
+
+/// execution_host_responses.cpp:704-709.
+table ManualHandoverContext {
+  claim_generation:ulong;
+  hold_revision:ulong;
+  program_run_id:ulong;
+}
+
+/// execution_host_responses.cpp:703-710; consumer run_owner.cpp:741-775.
+table ManualHandover {
+  context:ManualHandoverContext (required);
+  producer_node_indices:[ulong] (required);
+}
+
+/// read_manual_handover. ManualHandoverResponseValue
+/// (execution_host_responses.cpp:694), from Execute
+/// (execution_host_surface.cpp:4051-4062); consumers: Program engine
+/// run_owner.cpp:741-775 (reads `handover.context`,
+/// `handover.producer_node_indices`); headless execution.py:754-765 passes it
+/// through; composer parsers/execution.ts:1989-2023 DISAGREES (see notes).
+table ReadManualHandoverReply {
+  availability:ManualControlAvailability (required);
+  handover:ManualHandover (nullable);
+  intent_digest:string (required);
+  request_key:string (required);
+}
+
+/// PickPlacePlanningResultValue (execution_host_responses.cpp:540-547).
+table PickCandidateStageReport {
+  error:ExecutionError (nullable);
+  stage:PickCandidateStage;
+  succeeded:bool;
+  trajectory_duration_s:double;
+  trajectory_waypoint_count:ulong;
+}
+
+/// execution_host_responses.cpp:549-553; consumer NoFeasibleMessage
+/// (node_actions.cpp:3810-3840).
+table PickCandidateReport {
+  candidate_index:ulong;
+  stages:[PickCandidateStageReport] (required);
+}
+
+/// PickCandidateValue (execution_host_responses.cpp:515). The two paths are
+/// always kind "cartesian_path" (MotionSpecValue of a CartesianPathDTO).
+table PickCandidate {
+  approach_pose:Pose (required);
+  candidate_index:ulong;
+  min_tcp_z_applied:bool;
+  pick_cartesian_path:ReportedMotionSpec (required, json_tag: "kind");
+  pick_pose:Pose (required);
+  retreat_cartesian_path:ReportedMotionSpec (required, json_tag: "kind");
+  retreat_pose:Pose (required);
+}
+
+/// execution_host_responses.cpp:559-569; consumer PortableOutput
+/// (node_actions.cpp:3846-3912).
+table PickPlacePlan {
+  approach_motion:ReportedMotionSpec (required, json_tag: "kind");
+  descend_motion:ReportedMotionSpec (required, json_tag: "kind");
+  predecessor_projection_revision:ProjectionRevision (required);
+  preview_successor_projection_revision:ProjectionRevision (required);
+  retreat_motion:ReportedMotionSpec (required, json_tag: "kind");
+}
+
+/// PickPlacePlanningResultValue (execution_host_responses.cpp:531), schema
+/// "manyforge.pick_place_planning_result.v1"; consumer Done
+/// (manyforge_program_engine/src/node_actions.cpp:3780-3805).
+table PickPlacePlanningResult {
+  attempted_candidate_count:ulong;
+  kind:PickPlaceKind;
+  last_attempted_candidate:PickCandidate (nullable);
+  plan:PickPlacePlan (nullable);
+  reports:[PickCandidateReport] (required);
+  schema_version:string (required);
+  selected_object_id:string (required);
+  sequence_id:string (required);
+  status:PickPlacePlanningStatus;
+}
+
+/// One planning job ("manyforge.planning_job.v1"). PlanningJobValue
+/// (execution_host_planning_jobs.cpp:52). `error` is the failed run's error
+/// object: ErrorValue without producer (execution_host_surface.cpp:4210) or
+/// ErrorResponse's with producer "kernel" (execution_host_surface.cpp:4195,
+/// 5167). Consumer PlanningAction::OnResult (node_actions.cpp:3464-3490).
+table PlanningJob {
+  error:ExecutionError (nullable);
+  job_id:string (required);
+  kind:PickPlaceKind;
+  planning_result:PickPlacePlanningResult (nullable);
+  schema_version:string (required);
+  state:PlanningJobState;
+}
+
+/// release_planning_job: no members beyond api_version/command/ok
+/// (execution_host_surface.cpp:5133-5137); consumer execution.py:1083.
+table ReleasePlanningJobReply {}
+
+/// reset_active_tcp: the robots after the reset; same producer
+/// (execution_host_surface.cpp:3949, :3822 logical product: []). Consumer
+/// node_actions.cpp:3985 reads only ok/error.
+table ResetActiveTcpReply {
+  robots:[ActiveTcpRobot] (required);
+}
+
+/// One acknowledged Mock simulation row (execution_host_surface.cpp:1055).
+/// Consumer: execution_host_engine_elements.cpp:1126 (status only), History.
+table MockSimulationSignalAck {
+  signal:SignalReference (required);
+  status:MockSimulationSignalStatus;
+}
+
+/// IoSignalObservationValue (execution_host_responses.cpp:2018); consumer
+/// ioSignals.ts:164-196 (exact keys).
+table IoSignalObservation {
+  liveness:IoSignalLiveness (nullable);
+  signal_name:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  value_type:IoValueType;
+  value:bool = null (nullable);
+  quality:IoSignalQuality;
+  source_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  /// The opaque source incarnation.
+  source_epoch:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  /// uint64 decimal text.
+  source_sequence:string (nullable, capacity: 20);  // 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  /// int64 text above 2^53.
+  receipt_age_ns:ulong = null (nullable);
+  /// uint64 decimal text.
+  continuity_loss_generation:string (required, capacity: 20);  // 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  error:ExecutionError (nullable);
+}
+
+/// IoWatchRegistrationValue (execution_host_responses.cpp:2071); consumer
+/// execution_host_surface_engine.cpp:703 (decodes it back).
+table IoWatchRegistration {
+  /// uint64 decimal text.
+  catalog_generation:string (required);
+  /// uint64 decimal text.
+  registration_id:string (required);
+  scope:IoWatchScope (required);
+}
+
+/// IoMatchedSampleValue (execution_host_responses.cpp:1994).
+table IoMatchedSample {
+  controllable_component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  signal_name:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  source_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  source_epoch:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  /// uint64 decimal text.
+  source_sequence:string (required, capacity: 20);  // 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  value:bool;
+  /// int64 text above 2^53.
+  received_at_ns:ulong;
+}
+
+/// One captured group's release block (ProgramGroupReleaseBlockDTO,
+/// program_execution_control.hpp:115; execution_host_responses.cpp:834-837).
+/// Consumer: run_owner.cpp:4289 (a group's Resume release check).
+table ProgramGroupReleaseBlock {
+  group_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  reason:ProgramSelectionReleaseBlockReason = null (nullable);
+}
+
+/// ProgramExecutionScopeValue (execution_host_responses.cpp:807); also the
+/// reply of read_program_execution_scope and release_halt (other parts).
+/// Consumers: manyforge_program_engine/src/node_actions.cpp:3292 (hold_revision,
+/// stopping/faulted indices), run_owner.cpp (scope).
+table ProgramExecutionScope {
+  /// Always "manyforge.program_execution_scope.v4".
+  schema_version:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  claim_generation:ulong;
+  program_run_id:ulong;
+  hold_revision:ulong;
+  /// Sparse captured node indices.
+  ready_node_indices:[ulong] (required, capacity: "runtime:nodes");  // captured node indices, each at most once
+  /// F3 edges (145, as RunScopeValue.scope): a node's first entry into
+  /// faulted, stopping (faulted before stopping in one row) or held
+  /// (node_actions.cpp:3828-3830, stop_outcome.cpp:359-361); `frozen`
+  /// (cycle_owner.cpp:948, 1024; run_owner.cpp:2102). Faulted and stopping
+  /// entries carry the row's hold_revision (`edge_value`), held entries 1.
+  held_node_indices:[ulong] (required, edge_member: "2", edge_element: "index", capacity: "runtime:nodes");  // captured node indices, each at most once
+  stopping_node_indices:[ulong] (required, edge_member: "1", edge_element: "index", edge_value: "hold_revision", capacity: "runtime:nodes");  // captured node indices, each at most once
+  faulted_node_indices:[ulong] (required, edge_member: "0", edge_element: "index", edge_value: "hold_revision", capacity: "runtime:nodes");  // captured node indices, each at most once
+  selection_release_block_reason:ProgramSelectionReleaseBlockReason = null (nullable);
+  /// Per captured group, in capture order (execution_host_responses.cpp:850).
+  group_release_block_reasons:[ProgramGroupReleaseBlock] (required, capacity: "runtime:groups");  // one per captured group (execution_host_responses.cpp:850)
+  stopped_by:ScopeStoppedBy = null (nullable);
+  rule_id:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  program_held_nodes:[ProgramHeldNode] (required, capacity: "runtime:nodes");  // one per held captured node
+  frozen:RunFrozenLevel (edge_member: "3", edge_element: "none");
+  frozen_by:ulong = null (nullable);
+  all_groups_held:bool;
+}
+
+/// The output write's error (IoOutputWriteResponseValue,
+/// execution_host_responses.cpp:1009): code and message only.
+table IoOutputWriteError {
+  code:string (required);
+  message:string (required);
+}
+
+/// SetOutputResult (execution_host_responses.cpp:1005); consumers
+/// manyforge_program_engine/src/node_actions.cpp:733-739 and :778-786,
+/// manyforge_headless_api/service.py:1368.
+table IoOutputWriteResult {
+  error:IoOutputWriteError (omittable);
+  outcome:ActionOutcome;
+}
+
+/// AdmissionValue (cell_admission_command_codec.cpp:535).
+table AuthoringAdmission {
+  admission_generation:ulong;
+  authoring_allowed:bool;
+}
+
+/// One configuration of a claim scope (cell_admission_command_codec.cpp:440).
+table ActiveConfigurationReference {
+  active_configuration_generation:ulong;
+  active_configuration_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  control_domain_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+/// ScopeValue (cell_admission_command_codec.cpp:434).
+table CellAdmissionScope {
+  configurations:[ActiveConfigurationReference] (required, capacity: "runtime:control_domains");  // OD-491: bounded by its source (runtime:control_domains, common.fbs RuntimeCapacity)
+  resources:[string] (required, capacity: "runtime:resources", string_capacity: "identity");  // OD-491: bounded by its source (runtime:resources, common.fbs RuntimeCapacity)
+}
+
+/// intervention_evidence (cell_admission_command_codec.cpp:456).
+table CellAdmissionInterventionEvidence {
+  offer_digest:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  offer_transaction_id:ulong = null (nullable);
+  offering_owner_role:ApplicationRole;
+  parent_program_cycle_claim_generation:ulong = null (nullable);
+}
+
+/// program_cycle_evidence (cell_admission_command_codec.cpp:472).
+table CellAdmissionProgramCycleEvidence {
+  applied_program_revision:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  draft_program_revision:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+/// program_node_evidence (cell_admission_command_codec.cpp:482).
+table CellAdmissionProgramNodeEvidence {
+  program_run_id:ulong;
+  parent_program_cycle_claim_generation:ulong;
+  node_instance_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  node_attempt_id:ulong;
+  owner_api:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+/// IntentValue (cell_admission_command_codec.cpp:451); consumer the codec's
+/// own Intent decoder (cell_admission_command_codec.cpp:176, 8 or 9 members).
+table CellAdmissionClaimIntent {
+  claim_kind:CellAdmissionClaimKind;
+  expected_admission_generation:ulong;
+  intervention_evidence:CellAdmissionInterventionEvidence (nullable);
+  owner_role:ApplicationRole;
+  /// The owner's transaction number (TransactionIdValue, codec:172).
+  owner_transaction_id:ulong = null (nullable);
+  program_cycle_evidence:CellAdmissionProgramCycleEvidence (nullable);
+  request_key:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  scope:CellAdmissionScope (required);
+  program_node_evidence:CellAdmissionProgramNodeEvidence (omittable);
+}
+
+/// ClaimValue (cell_admission_command_codec.cpp:494); consumers
+/// manyforge_program_engine/src/cycle_owner.cpp:735 (claim, claim_generation),
+/// DecodeCellAdmissionClaim (codec:592).
+table CellAdmissionClaim {
+  /// int64 text above 2^53.
+  accepted_at_ns:long;   // int64 on every link (OD-470 (bb): one width)
+  acquired_admission_generation:ulong;
+  claim_generation:ulong;
+  intent:CellAdmissionClaimIntent (required);
+}
+
+/// The release settlement (cell_admission_command_codec.cpp:512).
+table CellAdmissionSettlement {
+  evidence_digest:string (required);
+  settlement_kind:CellAdmissionSettlementKind;
+}
+
+/// publish_program_bbkeys: ProgramBlackboardResponse
+/// (execution_host_surface.cpp:878-938). Consumer
+/// manyforge_program_engine/src/value_publication.cpp:190-215.
+table PublishProgramBbkeysReply {
+  status:BlackboardAckStatus;
+  program_binding_id:string (required, capacity: "identity");  // OD-505 (72) A: the engine reserves the reply's latch; identity
+  active_publication_generation:ulong;
+  cycle_generation:ulong;
+  program_run_id:ulong = null (nullable);
+  source_epoch:string (required, capacity: "identity");  // OD-505 (72) A: identity
+  /// uint64 decimal text; non-null iff status is accepted.
+  accepted_sequence:string (nullable, capacity: 20);  // a uint64 in decimal: at most 20 bytes
+}
+
+/// set_mock_io_run_paused: MockRunPauseResponse (execution_host_surface.cpp:940).
+/// Fixture manyforge_behavior/tests/fixtures/mock_simulation/run_pause.ack.example.json.
+table SetMockIoRunPausedReply {
+  program_binding_id:string (required);
+  claim_generation:ulong;
+  program_run_id:ulong;
+  /// uint64 decimal text.
+  run_revision:string (required);
+  paused:bool;
+  held_node_instance_ids:[string] (required);
+}
+
+/// start_mock_io_node_simulation: MockNodeSimulationResponse
+/// (execution_host_surface.cpp:1044-1074). Consumer
+/// execution_host_engine_elements.cpp:1126 (status), fixture start.ack.example.json.
+table StartMockIoNodeSimulationReply {
+  status:MockSimulationStartStatus;
+  program_binding_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  claim_generation:ulong;
+  program_run_id:ulong;
+  node_instance_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  node_attempt_id:ulong;
+  /// uint64 decimal text.
+  node_start_index:string (required, capacity: 20);  // 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  /// int64 decimal text (std::to_string, always text).
+  started_at_ns:string (required, capacity: 20);  // 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  signals:[MockSimulationSignalAck] (required, capacity: "runtime:io_signals");  // one per script signal, distinct (node_actions.cpp:207-218)
+}
+
+/// start_program_selection: ExecuteProgramCommand
+/// (execution_host_surface.cpp:3753-3774).
+table StartProgramSelectionReply {
+  scope:ProgramExecutionScope (required);
+}
+
+/// release_program_selection: ExecuteProgramCommand
+/// (execution_host_surface.cpp:3753-3774).
+table ReleaseProgramSelectionReply {
+  scope:ProgramExecutionScope (required);
+}
+
+/// check_program_node_motion_attention: ExecuteProgramCommand
+/// (execution_host_surface.cpp:3775-3788).
+table CheckProgramNodeMotionAttentionReply {}
+
+/// set_rule_active: RuleEffectResponse (execution_host_surface_engine.cpp:88-108).
+table SetRuleActiveReply {}
+
+/// reset_rule_activation: RuleEffectResponse (execution_host_surface_engine.cpp:88-108).
+table ResetRuleActivationReply {}
+
+/// clear_outside_change: RuleEffectResponse (execution_host_surface_engine.cpp:88-108).
+table ClearOutsideChangeReply {}
+
+/// set_io_output: WriteOutputs -> IoOutputWriteResponseValue
+/// (execution_host_surface.cpp:3117-3179, execution_host_responses.cpp:1005).
+table SetIoOutputReply {
+  result:IoOutputWriteResult (required);
+}
+
+/// set_io_outputs: the same producer (execution_host_surface.cpp:3181). NOTE:
+/// its JSON reply names `"command":"set_io_output"` (execution_host_responses.cpp:1016),
+/// not set_io_outputs (see notes).
+table SetIoOutputsReply {
+  result:IoOutputWriteResult (required);
+}
+
+/// cell_admission_acquire: CellAdmissionResponseValue (claim). Consumers
+/// manyforge_headless_api/cell_admission.py:303-319, program engine
+/// cycle_owner.cpp:735; fixture l1/cell_admission_acquire_claim.json.
+table CellAdmissionAcquireReply {
+  claim:CellAdmissionClaim (required);
+}
+
+/// cell_admission_release: CellAdmissionResponseValue (authoring_admission).
+/// Fixture l1/cell_admission_release.json.
+table CellAdmissionReleaseReply {
+  authoring_admission:AuthoringAdmission (required);
+}
+
+/// Request attribution (execution_host_commands.cpp:363; the engine's
+/// internal one event_loop.cpp:53-65).
+table RequestAttribution {
+  assurance:AttributionAssurance;
+  principal_id:string (nullable);
+  transport:AttributionTransport;
+}
+
+/// {request_key, source_label} (engine node_actions.cpp:3128).
+table RequestContext {
+  request_key:string (required);
+  source_label:string (required);
+}
+
+/// {program_run_id, node} (IoWatchRegistrationValue responses.cpp:2071-2081).
+table IoWatchScope {
+  program_run_id:ulong;
+  node:NodeAddress (required);
+}
+
+table IoWatchCondition {
+  kind:IoWatchConditionKind;
+  expected_value:bool;
+}
+
+/// Today's register_io_watch `request` (strict decoder
+/// execution_host_commands.cpp:1549-1573, 9 members).
+table IoWatchRequest {
+  schema_version:IoWatchRequestSchema;
+  program_binding_id:string (required);
+  claim_generation:ulong;
+  program_run_id:ulong;
+  node_instance_id:string (required);
+  node_attempt_id:ulong;
+  signal:SignalReference (required);
+  condition:IoWatchCondition (required);
+  trigger:WatchTrigger;
+}
+
+// =========================================================================
+// Types several interfaces share (OD-470 (i), (p)): moved unchanged from
+// l2.fbs, l1_values.fbs and the L2 document notes (l2_documents.fbs, merged
+// into l2.fbs and here). "N§" cites worktrees/L2-DOCUMENTS-042.md (field
+// tables, capacity decisions N§8).
+// =========================================================================
+
+// --- typed Program values (from l1_values.fbs; OD-470 (i)) ----------------
+
+
+/// The value a Wait for value compares the key with (OD-470 (i)): one of the
+/// typed Program value kinds (manyforge_program_engine/include/
+/// manyforge_program_engine/program_values.hpp:130 ValueKind) that a
+/// comparison accepts: bool, int64, float64 and text (string keys);
+/// text lists and structured values are not compared (node_actions.cpp:215-216).
+table BoolValue { value:bool; }
+table Int64Value { value:long; }
+table Float64Value { value:double; }
+table TextValue {
+  /// kMaximumValueTextBytes (program_values.hpp:116), the largest text value.
+  value:string (required, capacity: 1048576);
+}
+union ComparisonValue {
+  bool_value:BoolValue, int64_value:Int64Value, float64_value:Float64Value, text_value:TextValue
+}
+
+// --- from l2.fbs -----------------------------------------------------------
+
+/// Collision shapes shared by the scene codec and the Program scene
+/// (logical_scene_codec_internal.cpp Shape 173-255).
+table SphereShape { sphere_radius_m:double; }
+table CylinderShape {
+  cylinder_height_m:double;
+  cylinder_radius_m:double;
+}
+
+/// The prepared Scenario origin (deployment prepared_activation_input.cpp:
+/// 380-410; kind is always "scenario").
+enum PreparedOriginKind : ubyte { scenario }
+table PreparedOrigin {
+  kind:PreparedOriginKind;
+  project_path:string (required);
+  scenario_id:string (required);
+  source_document_digest:string (required);
+}
+
+enum AssistantMode : ubyte { required, optional, forbidden }
+/// The selection's four owner roles (applied_program_projection.cpp:497-503)
+/// and `program_runner`, which the engine adds to the run capture
+/// (run_starter.cpp:2651-2679 in 0.4.1; P2's `owner_identities`).
+enum OwnerIdentityRole : ubyte { headless_projection, logical_scene, manager, scene_runtime, program_runner }
+table OwnerIdentity {
+  application_start_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  role:OwnerIdentityRole;
+}
+
+enum UnresolvedReason : ubyte {
+  component_missing, component_incompatible, target_missing, target_incompatible, capability_unavailable
+}
+table UnresolvedTargetRef {
+  command_target_id:string (required);
+  component_id:string (required);
+}
+table UnresolvedTarget {
+  detail:string (required);
+  reason:UnresolvedReason;
+  target:UnresolvedTargetRef (required);
+}
+/// Program non-executable outcome (deployment program_binding_outcome.cpp:
+/// 45-71 encode, 154-185 decode; bounds program_binding_outcome.hpp:42-45).
+table NonExecutableOutcome {
+  affected_execution_groups:[string] (required);
+  affected_nodes:[string] (required);
+  api_version:string (required);
+  graph_revision:string (required);
+  program_revision:string (required);
+  retained_bundle_id:string (required);
+  unresolved_targets:[UnresolvedTarget] (required);
+}
+
+enum SceneInitialization : ubyte { preserve, initialize }
+
+enum SimulatorKind : ubyte { none, isaac }
+/// runtime_snapshot.cpp:74-93 (closed v1 row).
+table ComponentSimulatorDependency {
+  controllable_component_id:string (required);
+  simulator:SimulatorKind;
+}
+
+table PackageEnvironment {
+  catalog_digest:string (required);
+  catalog_id:string (required);
+  content_version:string (required);
+  environment_digest:string (required);
+}
+
+// --- Program and binding (from the L2 documents) ---------------------------
+
+/// Node timing (catalog.py:324-330 TIMING_VALUES): a Program node's `timing`
+/// and a catalog entry's `execution.timing`.
+enum NodeTiming : ubyte { stop_here, blocking, in_flow, decide_ahead, confirm_at_blend }
+
+/// core::ProgramOperatorStopPolicy (core program_contract.hpp, spec 420 §7);
+/// one type for the Program node and the binding's node policy
+/// (core::ProgramNodePolicyDTO is shared by both, program_contract.hpp:212-224).
+enum OperatorStopPolicy : ubyte { inherit, hold, continue_ (json: "continue") }
+enum InterventionStopScope : ubyte { all, own_groups }
+
+/// recovery_policy (program_contract.cpp:396-422; binding
+/// program_binding.cpp:829-847). `intervention_stop_scope` is written only as
+/// own_groups (omitted == all).
+table NodeRecoveryPolicy {
+  allow_intervention:bool;
+  /// 0..kMaxProgramRecoveryRetries (core program_contract.hpp:184); 0 = Unlimited.
+  max_retries:ubyte;
+  intervention_stop_scope:InterventionStopScope = null (omittable);
+}
+
+/// A stored pose's frame (catalog pose_frame_ref; program.py:2686-2736),
+/// json_tag "kind". Arm tables reused from shared.fbs.
+union PoseFrameRef {
+  cell_frame:CellFrameReference,
+  target_frame:ComponentFrameReference,
+  scene_resource:SceneResourceReference
+}
+/// `{xyzw:[4]}` or `{rpy_deg:[3]}`, exactly one (program.py:2555-2572).
+table PoseOrientation {
+  xyzw:[double] (omittable, capacity: 4);
+  rpy_deg:[double] (omittable, capacity: 3);
+}
+/// The Program's stored_pose (catalog node_catalog.yaml:211-249). Not
+/// shared.fbs Pose (that one is `{orientation:{w,x,y,z}, position_m:{x_m..}}`).
+table StoredPose {
+  frame_ref:PoseFrameRef (required);
+  position_m:[double] (required, capacity: 3);
+  orientation:PoseOrientation (required);
+}
+
+/// Declared Program value types, _PROGRAM_PARAMETER_TYPES (program.py:2226-2243).
+enum ProgramValueType : ubyte {
+  bool_ (json: "bool"), int64, float64, string_ (json: "string"), scene_resource,
+  string_list, stored_pose, tcp_entry, cartesian_path, coordinate_position,
+  model_response, pick_planning_result, scene_selection_context,
+  scene_selection_result
+}
+table TextListValue {
+  /// _MAX_PROGRAM_DECLARATIONS (program.py:97), the list bound of the validator.
+  value:[string] (required, capacity: 100000);
+}
+/// An authored Program value (a parameter's `default`, a key's `initial`):
+/// the 8 authorable types (program.py:2803-2871; engine IsAuthoredType
+/// program_values.cpp:120-124). `string` and `scene_resource` are both text
+/// (text_value; the declared type says which). Written `json_bare`: the arm
+/// by the JSON kind; where a sibling declared type exists, a field names it
+/// with `json_discriminator` and the arm whose `json` equals that type is
+/// taken when kinds collide (an integral float64, G1). Arm tables
+/// BoolValue..TextValue: the Wait-for-value tables (above). Runtime-only
+/// kinds (records, paths, results) are added when L1/L3 values are typed (N§2.6).
+union ProgramValue {
+  bool_value:BoolValue (json: "bool"), int64_value:Int64Value (json: "int64"),
+  float64_value:Float64Value (json: "float64"), text_value:TextValue (json: "string"),
+  text_list_value:TextListValue (json: "string_list"),
+  stored_pose_value:StoredPose (json: "stored_pose"), tcp_entry_value:TcpEntryReference (json: "tcp_entry")
+}
+
+enum BlackboardAccess : ubyte { read, write, read_write }     // program.py:2244
+
+/// core::ProgramNodePolicyDTO (shared with the Program, program_contract.hpp:212-224).
+table ProgramNodePolicy {
+  instance_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  operator_stop_policy:OperatorStopPolicy;
+  recovery_policy:NodeRecoveryPolicy (required);
+}
+
+// --- Manager status sub-tables: manyforge.manager_source.v2 (BuildManagerSourcePayload
+//     owner_publication.cpp:697-840; the payload itself and ManagerActive are
+//     manager_source.fbs's; L2 carries L2ManagerStatus, l2.fbs). Capacities:
+//     component_manager runtime_observation.hpp:15-20, manager_apply_journal.hpp:41-62.
+
+table NamedApplyTransaction { apply_generation:ulong; apply_id:ulong; }
+table BootstrapTransaction { bootstrap_generation:ulong; bootstrap_id:string (required); }
+/// owner_publication.cpp:97-123, json_tag "kind".
+union PublicationTransaction { named_apply:NamedApplyTransaction, bootstrap:BootstrapTransaction }
+/// owner_publication.cpp:126-138.
+table ActivePublication {
+  durable_public_pointer_content_digest:string (required);
+  projection_revision:ProjectionRevision (required);
+  publication_generation:ulong;
+  transaction:PublicationTransaction (required);
+}
+
+enum RuntimeCandidateDisposition : ubyte { added, retained_exact }               // runtime_convergence.cpp:190-192
+enum RuntimeLifecycleControl : ubyte { manager_managed, externally_managed }     // core runtime_profile.hpp:20-23
+enum ProcessPresence : ubyte { unknown, absent, present }
+enum RuntimeSourcePhase : ubyte { starting, serving, stopping, stopped, faulted }
+enum RuntimeSourceHealth : ubyte { healthy, degraded, faulted }
+enum CommandSurfaceState : ubyte { closed_no_active_effect, open, unavailable }
+enum RuntimeConvergenceState : ubyte { converged, nonconverged, lost, recovering }  // runtime_observation.cpp:1604-1613
+
+/// owner_publication.cpp:140-181.
+table RuntimePlanRow {
+  candidate_disposition:RuntimeCandidateDisposition;
+  configuration_identity:string (required);
+  dependency_runtime_unit_ids:[string] (required, capacity: 32);   // kMaximumDependencies
+  lifecycle_control:RuntimeLifecycleControl;
+  product_contract_id:string (required);
+  product_contract_revision:string (required);
+  product_id:string (required);
+  product_identity:string (required);
+  required_runtime_role_ids:[string] (required, capacity: 256);    // kMaximumRuntimeRoles
+  runtime_profile_id:string (required);
+  runtime_profile_revision:string (required);
+  selected_runtime_contract_offer_digest:string (required);
+  runtime_unit_id:string (required);
+  status_endpoint_contract_id:string (required);
+  status_endpoint_contract_revision:string (required);
+  status_endpoint_role_id:string (required);
+  status_transport:string (required);
+}
+table RuntimeDependencyEpoch {
+  runtime_unit_id:string (key, required);
+  runtime_epoch:string (required);
+}
+/// owner_publication.cpp:183-262.
+table RuntimeObservation {
+  command_surface_state:CommandSurfaceState = null (nullable);
+  converged:bool;
+  critical_progress_sequence:ulong = null (nullable);
+  dependency_runtime_epochs:[RuntimeDependencyEpoch] (required, json_map, capacity: 32);  // kMaximumDependencies
+  derived_state:RuntimeConvergenceState;
+  lifecycle_control:RuntimeLifecycleControl;
+  observed_configuration_identity:string (required);
+  observed_product_identity:string (required);
+  process_observation_sequence:ulong = null (nullable);
+  process_observer_instance_id:string (required);
+  process_presence:ProcessPresence;
+  ready_runtime_role_ids:[string] (required, capacity: 256);   // kMaximumRuntimeRoles
+  reason_codes:[string] (required, capacity: 64);              // kMaximumManagerReasonCodes
+  runtime_epoch:string (required);
+  runtime_unit_id:string (required);
+  source_health:RuntimeSourceHealth = null (nullable);
+  source_phase:RuntimeSourcePhase = null (nullable);
+  source_reason_codes:[string] (required, capacity: 32);       // kMaximumSourceReasonCodes
+  source_report_sequence:ulong = null (nullable);
+  observed_runtime_contract_offer_digest:string (nullable);
+  report_age_ns:ulong = null (omittable);
+  dropped_host_notice_lines:ulong = null (omittable);          // with _bytes: both or neither
+  dropped_host_notice_bytes:ulong = null (omittable);
+}
+table ManagerRuntime {
+  converged:bool;
+  desired_units:[RuntimePlanRow] (required, capacity: 64);      // kMaximumRuntimeUnits
+  observed_units:[RuntimeObservation] (required, capacity: 64); // kMaximumRuntimeUnits
+}
+
+enum ApplyPhase : ubyte {                                       // owner_publication.cpp:278-311
+  intent_persisted, scope_persisted, fence_acquire_pending, fence_held,
+  runtime_convergence_pending, runtime_staged_ready, private_materialized,
+  active_bundle_published, fence_release_pending, fence_released, terminal
+}
+enum ApplyFenceState : ubyte {                                  // owner_publication.cpp:315-326
+  not_requested, scope_persisted, acquire_pending, held, release_pending, released
+}
+enum ApplyTerminalState : ubyte { succeeded, failed, unknown_effect }     // apply_completion.cpp:74-80
+enum ApplyUnavailableReason : ubyte { kernel_owner_unavailable, full_stack_restart_required }  // source_contract.hpp:22-23
+table ApplyFenceScope {
+  controllable_component_ids:[string] (required, capacity: 128);  // kMaximumManagerApplyFenceComponents
+}
+/// owner_publication.cpp:313-357.
+table ApplyFence {
+  acceptance_digest:string (nullable);
+  configuration_fence_generation:ulong = null (nullable);
+  configuration_fence_id:string (nullable);
+  fence_attempt_digest:string (nullable);
+  scope:ApplyFenceScope (nullable);
+  state:ApplyFenceState;
+}
+table ApplyRequest { request_key:string (required); source_label:string (required); }
+table NoProgramOutcome {}
+table BoundProgramOutcome { program_binding_id:string (required); }
+table NonExecutableProgramOutcome { outcome:NonExecutableOutcome (required); }
+/// prepared_activation_input.cpp:481-506, json_tag "kind".
+union PreparedProgramOutcome {
+  no_program:NoProgramOutcome, bound:BoundProgramOutcome, non_executable:NonExecutableProgramOutcome
+}
+table PreparedSceneMesh {
+  byte_size:ulong;
+  content_digest:string (required);
+  resource_uri:string (required);
+}
+/// The Apply's preparation receipt (prepared_activation_input.v8 without
+/// activation_payload; closed 12 members, manager_daemon.cpp:860-941, 945-955).
+table PreparedActivationReceipt {
+  assistant_mode:AssistantMode;
+  captured_input_digest:string (required);
+  deployment_revision:string (required);
+  graph_revision:string (required);
+  node_environment_digest:string (required);
+  origin:PreparedOrigin (required);
+  prepared_activation_id:string (required);
+  program_outcome:PreparedProgramOutcome (required);
+  program_revision:string (nullable);        // null iff no_program
+  retained_bundle_id:string (required);
+  scene_meshes:[PreparedSceneMesh] (required);   // capacity: decision N§8 (4096 is tool-local, prepare_activation.cpp:311)
+  schema_version:string (required);
+}
+/// owner_publication.cpp:363-417.
+table ApplyRecord {
+  apply_generation:ulong;
+  apply_id:ulong;
+  candidate_graph_revision:string (required);
+  candidate_retained_bundle_id:string (required);
+  committed:bool;
+  expected_active_projection_revision:ProjectionRevision (required);
+  fence:ApplyFence (required);
+  incomplete:bool;
+  intent_digest:string (required);
+  phase:ApplyPhase;
+  prepared_activation:PreparedActivationReceipt (nullable);
+  scene_initialization:SceneInitialization;
+  request:ApplyRequest (required);
+  terminal_state:ApplyTerminalState = null (nullable);
+}
+table ManagerApply {
+  mutation_available:bool;
+  records:[ApplyRecord] (required);   // capacity: decision N§8 ("at most three", OD-256, is a comment)
+  unavailable_reason_code:ApplyUnavailableReason = null (nullable);
+}
+
+// --- cell-graph sub-tables: manyforge.cell_graph.v2 (graph_value
+//     cell_graph_codec.cpp:1295-1307; core::CellGraphDTO cell_graph.hpp:313-325).
+//     The full CellGraph and RuntimeUnit are manager_source.fbs's; L2's
+//     reduced L2CellGraph is l2.fbs's (OD-470 (y)) -------------------------
+
+/// core::PlacementPoseDTO (placement_pose.hpp:13-14).
+table PlacementPose {
+  position_m:[double] (required, capacity: 3);
+  orientation_xyzw:[double] (required, capacity: 4);
+}
+table ModelCustomTcp {
+  frame_role_id:string (required);
+  parent_link_name:string (required);
+  pose_in_parent_link:PlacementPose (required);
+  contact_body_role_ids:[string] (omittable);    // non-empty only; capacity: decision N§8
+}
+/// cell_graph_codec.cpp:1054-1084.
+table ModelInstance {
+  model_instance_id:string (required);
+  model_asset_id:string (required);
+  model_revision:string (required);
+  root_pose_in_cell:PlacementPose (omittable);
+  custom_tcps:[ModelCustomTcp] (omittable);      // non-empty only; capacity: decision N§8
+}
+table ModelRoleBinding { model_role_id:string (required); model_instance_id:string (required); }
+table ComponentDefaultTcp { command_target_id:string (required); frame_role_id:string (required); }
+/// cell_graph_codec.cpp:1086-1111.
+table ControllableComponent {
+  controllable_component_id:string (required);
+  component_type_id:string (required);
+  component_type_revision:string (required);
+  model_role_bindings:[ModelRoleBinding] (required);   // capacity: decision N§8
+  runtime_unit_ids:[string] (required, capacity: 64);  // kMaximumRuntimeUnits
+  root_pose_in_cell:PlacementPose (omittable);
+  default_tcp:ComponentDefaultTcp (omittable);
+}
+enum ContainmentGranularity : ubyte { resource, controller_set, control_domain }
+enum ControlDomainKind : ubyte { provider }
+table ProviderControlDomain {
+  controllable_component_id:string (required);
+  provider_runtime_unit_id:string (required);
+  provider_instance_id:string (required);
+  provider_manifest_id:string (required);
+  provider_manifest_revision:string (required);
+  lifecycle_plan_catalog_digest:string (required);
+  signal_configuration_digest:string (required);
+  signal_names:[string] (required);                    // capacity: decision N§8
+  lifecycle_command_timeout_ns:long;
+}
+/// cell_graph_codec.cpp:1113-1159. Two forms and no tag on the controller
+/// form: controller (controller_topology_id + topology_revision) or provider
+/// (kind "provider" + provider); the producer sets exactly one (DTO variant,
+/// cell_graph.hpp:205-247).
+table ControlDomain {
+  control_domain_id:string (required);
+  control_domain_revision:string (required);
+  runtime_unit_ids:[string] (required, capacity: 64);  // kMaximumRuntimeUnits
+  control_coordinator_endpoint_role:string (required);
+  containment_granularity:ContainmentGranularity;
+  controller_topology_id:string (omittable);
+  topology_revision:string (omittable);
+  kind:ControlDomainKind = null (omittable);
+  provider:ProviderControlDomain (omittable);
+}
+table ResourceBinding { resource_role_id:string (required); resource_id:string (required); }
+table RouteEndpointProjection {
+  control_route_id:string (required);
+  command_endpoint_role_ids:[string] (required);       // capacity: decision N§8
+  state_endpoint_role_ids:[string] (required);         // capacity: decision N§8
+}
+enum StateAuthorityClass : ubyte { measured, commanded, predicted }
+enum RuntimeScaleAcknowledgement : ubyte { applied_state }
+table RuntimeScaleRouteQualification {
+  control_route_id:string (required);
+  scaling_domain_id:string (required);
+  command_endpoint_role_id:string (required);
+  applied_state_endpoint_role_id:string (required);
+  acknowledgement_kind:RuntimeScaleAcknowledgement;
+  maximum_slew_per_second:double;
+  freshness_budget_ns:long;
+}
+/// cell_graph_codec.cpp:1161-1229.
+table ControlBinding {
+  control_binding_id:string (required);
+  control_binding_revision:string (required);
+  controllable_component_id:string (required);
+  command_target_id:string (required);
+  capability_id:string (required);
+  capability_definition_revision:string (required);
+  control_domain_id:string (required);
+  resource_bindings:[ResourceBinding] (required);                 // capacity: decision N§8
+  control_interface_contract_id:string (required);
+  control_interface_revision:string (required);
+  controller_topology_id:string (required);
+  topology_revision:string (required);
+  legal_control_route_ids:[string] (required);                    // capacity: decision N§8
+  route_endpoint_projections:[RouteEndpointProjection] (required);  // capacity: decision N§8
+  provider_instance_id:string (required);
+  provider_runtime_unit_id:string (required);
+  provider_manifest_id:string (required);
+  provider_manifest_revision:string (required);
+  state_authority_id:string (required);
+  state_authority_class:StateAuthorityClass;
+  stop_evidence_policy_id:string (required);
+  stop_evidence_policy_revision:string (required);
+  containment_granularity:ContainmentGranularity;
+  runtime_scale_route_qualifications:[RuntimeScaleRouteQualification] (omittable);  // non-empty only; capacity: decision N§8
+}
+table AttachmentEndpoint {
+  controllable_component_id:string (required);
+  attachment_interface_id:string (required);
+}
+table CollisionExclusion { child_link:string (required); parent_link:string (required); }
+/// cell_graph_codec.cpp:1238-1263.
+table ComponentAttachment {
+  component_attachment_id:string (required);
+  component_attachment_revision:string (required);
+  parent:AttachmentEndpoint (required);
+  child:AttachmentEndpoint (required);
+  child_interface_pose_in_parent_interface:PlacementPose (required);
+  primary:bool = null (omittable);                     // written only when true
+  collision_exclusions:[CollisionExclusion] (omittable);  // non-empty only; capacity: decision N§8
+}
+
+// --- types node parameters reuse (node_parameters.fbs includes only this
+//     file; moved unchanged from execution_command.fbs, l1_values.fbs, l3.fbs,
+//     l2.fbs) ---------------------------------------------------------------
+
+enum PickSearchStrategy : ubyte { first_feasible, best_cost }
+
+/// Consumer ECH:797 (exact 4; each exactly three numbers).
+table PickOffsetEnvelope {
+  // capacity 3: DecodeTriple, ECH:791-792 (exactly three numbers), here and below.
+  position_min_m:[double] (required, capacity: 3);
+  position_max_m:[double] (required, capacity: 3);
+  orientation_rpy_min_deg:[double] (required, capacity: 3);
+  orientation_rpy_max_deg:[double] (required, capacity: 3);
+}
+
+/// Wait for value's comparison (engine node_actions.cpp:430-436).
+enum ComparisonOperator : ubyte {
+  eq (json: "=="), ne (json: "!="), lt (json: "<"), le (json: "<="),
+  gt (json: ">"), ge (json: ">=")
+}
+
+/// The engine writes play | pause only (node_actions.cpp:4025-4029); the
+/// host also accepts playing/paused/stop/stopped, any case
+/// (simulation_requests.cpp:177-196).
+enum SimulationStateRequest : ubyte { play, pause }
+
+enum ImageTransport : ubyte { http_url, inline_data_url }
+
+/// Scene shape (catalog `shape`, node_catalog.yaml:736-810), json_tag "type".
+/// Sphere/cylinder are shared.fbs's; box and mesh differ
+/// (arrays, no digest), so they are new.
+table ProgramBoxShape { box_dimensions_m:[double] (required, capacity: 3); }
+table ProgramMeshShape {
+  mesh_resource_uri:string (required);
+  mesh_scale:[double] (omittable, capacity: 3);
+}
+union ProgramShape {
+  box:ProgramBoxShape, sphere:SphereShape, cylinder:CylinderShape, mesh:ProgramMeshShape
+}
+
+enum PneumaticInputKind : ubyte { open, closed, pressure, workpiece_grasped }  // program_binding.cpp:542
+
+// --- enums shared by the generated schemas (node_parameters.fbs,
+//     runtime_configuration.fbs) and the hand-written ones: one owner each,
+//     reused by the generators through their ENUMS maps (asserted identical) --
+
+/// actuation_kind of a gripper target (closed schema
+/// manyforge.value_schema.runtime.ros2_control_execution.v1.yaml:665-676;
+/// core::GripperActuationKind, manyforge_core types/gripper.hpp:18-21; the
+/// typed Configuration keeps it as text, execution_runtime_contract.hpp:86).
+enum GripperActuationKind : ubyte { position_commanded, pneumatic }
+/// output_mode of a gripper target (same YAML :677-688; core::GripperOutputMode,
+/// gripper.hpp:25-28; ros2_control_execution_runtime_contract.hpp:235).
+enum GripperOutputMode : ubyte { commanded, none }
+/// The frame kind of an observed or configured pose (SRP:240-250; closed
+/// schema manyforge.value_schema.runtime.ros2_control_execution.v1.yaml pose
+/// sources).
+enum ObservedPoseFrameKind : ubyte { cell_frame }
+/// A signal Stop's mode: node_catalog.yaml (move_until_signal, probe_search
+/// stop_mode) and the runtime configuration's default_fault_stop_profiles[].stop_mode.
+enum SignalStopMode : ubyte { spring_back_hold, soft_on_path, hard_deceleration, spring_back_fast }
+
+/// A Program's value_capacity setting (OD-470 (c); engine
+/// captured_program.cpp:312-341): the Program document's member (l2.fbs) and
+/// the P1 candidate_value_capacity read (p1.fbs, OD-470 (ap)).
+table ValueCapacitySetting {
+  text_bytes:ulong = null (omittable);   // 64..1048576 (program_values.hpp:117-118)
+  list_items:ulong = null (omittable);   // 1..65536 (program_values.hpp:119-120)
+}
+
+// --- moved from execution_reply.fbs: the operation journal
+//     (operation_journal.fbs, generated) reuses them, and execution_reply.fbs
+//     includes that file (OD-470 (bh) 117: OperationEvent.payload) ---------
+
+/// io_global_rule_state_token, core/types/io_rule_state.hpp:100.
+enum GlobalRuleStateKind : ubyte { inactive, clear, tripped, unknown }
+
+/// IoSourceCursorValue execution_host_responses.cpp:2010.
+table IoSourceCursor {
+  catalog_generation:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  source_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  record_sequence:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+}
+
+/// GlobalRuleStateValue execution_host_responses.cpp:2113.
+table RuleTriggeringAcquisition {
+  source_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  source_epoch:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  source_sequence:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  source_cursor:IoSourceCursor (required);
+}
+
+// --- I/O rule outcome rows (OperationParticipant.io_rule_outcomes; OD-498 (a)
+//     G3-4). One definition: History's journal rows reference them
+//     (data/history_shapes_runtime.yaml `journal_operation_participant`), so
+//     the members, their order and JSON names are those History stores
+//     (core io_rule_outcome_codec.cpp, IRO = that file). Every id is an
+//     identity (OD-491 (160), OD-487 item 27); every decimal text at most 20
+//     bytes (as IoMatchedSample.source_sequence). -----------------------------
+
+/// io_rule_outcome.arbitration_disposition.
+enum IoRuleOutcomeArbitrationDisposition : ubyte { active, queued, suppressed_by_active_mask, superseded }
+
+/// io_rule_source_loss.kind.
+enum IoRuleSourceLossKind : ubyte { continuity_loss, missing, stale, invalid, unavailable }
+
+/// io_rule_registration.scope.kind.
+enum IoRuleRegistrationScopeKind : ubyte { operation }
+
+/// io_signal_sample.validity.
+enum IoSignalSampleValidity : ubyte { valid, invalid, unavailable }
+
+/// io_rule_source_loss.source_loss.reason.
+enum IoRuleSourceLossSourceLossReason : ubyte { sequence_gap, disconnected, incarnation_changed, ingress_overflow, ingress_loss, sender_declared_lost }
+
+/// io_rule_outcome.evidence.state.
+enum IoRuleOutcomeEvidenceState : ubyte { armed, retired }
+
+/// io_rule_trip.blackboard.values[].value_type.
+enum IoRuleTripBlackboardValuesItemValueType : ubyte { v_bool (json: "bool"), int64, float64, v_string (json: "string") }
+
+/// io_rule_outcome.terminal_cause.
+enum IoRuleOutcomeTerminalCause : ubyte { signal_trip, no_signal_trip, stopped, failed, interrupted_fault }
+
+/// io_blackboard_scope.
+table IoBlackboardScope {
+  active_publication_generation:long;
+  claim_generation:long = null (nullable);
+  cycle_generation:long;
+  program_binding_id:string (required, capacity: "identity");
+  program_run_id:long = null (nullable);
+}
+
+/// io_rule_source_loss.blackboard.
+table IoRuleSourceLossBlackboard {
+  last_accepted_message_sequence:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  scope:IoBlackboardScope (required);
+  source_epoch:string (required, capacity: "identity");
+  source_id:string (required, capacity: "identity");
+  unavailable_key:string (nullable, capacity: "identity");
+}
+
+/// io_rule_registration.scope.
+table IoRuleRegistrationScope {
+  command_target_id:string (required, capacity: "identity");
+  controllable_component_id:string (required, capacity: "identity");
+  controller_goal_id:ControllerGoalId (required);
+  kind:IoRuleRegistrationScopeKind;
+  motion_interrupt_scope_id:string (required, capacity: "identity");
+  operation_id:long;
+  operation_revision:long;
+  participant_id:OperationParticipantId (required);
+  /// decimal text > 0
+  preparation_id:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  prepared_contract_digest:string (required, capacity: "identity");
+}
+
+/// io_rule_registration.
+table IoRuleRegistration {
+  /// decimal text, may be 0 (IRO:64-67)
+  catalog_generation:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  policy_id:string (required, capacity: "identity");
+  /// decimal text > 0
+  registration_id:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  scope:IoRuleRegistrationScope (required);
+}
+
+/// io_signal_sample.
+table IoSignalSample {
+  controllable_component_id:string (required, capacity: "identity");
+  error:ErrorCodeReason (nullable);  // OD-511 (a)
+  /// decimal text
+  received_at_ns:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  signal_name:string (required, capacity: "identity");
+  source_epoch:string (required, capacity: "identity");
+  source_id:string (required, capacity: "identity");
+  /// decimal text > 0
+  source_sequence:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  validity:IoSignalSampleValidity;
+  /// present exactly when valid (IRO:209-210)
+  value:bool = null (nullable);
+}
+
+/// io_rule_source_loss.source_loss.ingress_barrier.
+table IoRuleSourceLossSourceLossIngressBarrier {
+  after_ingress_source_sequence:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  coalesced:bool;
+  disconnected:bool;
+  first_received_at_ns:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  host_ingress_rejected:bool;
+  last_received_at_ns:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  middleware_message_lost:bool;
+  middleware_reported_lost_messages:string (nullable, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  sequence_exhausted:bool;
+  source_epoch:string (required, capacity: "identity");
+  source_id:string (required, capacity: "identity");
+}
+
+/// io_rule_source_loss.source_loss.
+table IoRuleSourceLossSourceLoss {
+  error:ErrorCodeReason (nullable);  // OD-511 (a)
+  first_lost_source_sequence:string (nullable, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  /// IRO:369-385
+  ingress_barrier:IoRuleSourceLossSourceLossIngressBarrier (nullable);
+  last_accepted_source_sequence:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  last_lost_source_sequence:string (nullable, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  /// IRO:405-418
+  reason:IoRuleSourceLossSourceLossReason;
+}
+
+/// io_rule_source_loss.
+table IoRuleSourceLoss {
+  /// IRO:353-367, 571-577
+  blackboard:IoRuleSourceLossBlackboard (omittable);
+  cursor:IoSourceCursor (required);
+  evaluated_at_ns:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  /// IRO:456-473
+  kind:IoRuleSourceLossKind;
+  registration:IoRuleRegistration (required);
+  sample:IoSignalSample (nullable);
+  source_epoch:string (required, capacity: "identity");
+  source_id:string (required, capacity: "identity");
+  /// IRO:420-435
+  source_loss:IoRuleSourceLossSourceLoss (nullable);
+}
+
+/// A blackboard value's decimal int64 text (IRO:281-284).
+table IoRuleBlackboardDecimal {
+  value:string (required, capacity: 20);  // a signed 64-bit integer as decimal text: at most 20 bytes
+}
+
+/// A blackboard value's text: a Program value text (C16: the Program value
+/// text bound, ValueCapacitySetting.text_bytes).
+table IoRuleBlackboardText {
+  value:string (required, capacity: "runtime:program_value_text_bytes");
+}
+
+/// io_rule_trip.blackboard.values[].value.
+union IoRuleTripBlackboardValuesItemValue {
+  v_bool:BoolValue (json: "bool"),
+  int64:IoRuleBlackboardDecimal (json: "int64"),
+  float64:Float64Value (json: "float64"),
+  v_string:IoRuleBlackboardText (json: "string")
+}
+
+/// io_rule_trip.blackboard.values[].
+table IoRuleTripBlackboardValuesItem {
+  name:string (required, capacity: "identity");
+  /// JSON type varies with value_type: STOPPED below
+  value_value:IoRuleTripBlackboardValuesItemValue (json: "value", json_bare, json_discriminator: "value_type", required);
+  value_type:IoRuleTripBlackboardValuesItemValueType;
+}
+
+/// io_rule_trip.blackboard.
+table IoRuleTripBlackboard {
+  /// decimal text > 0
+  message_sequence:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  /// decimal text
+  received_at_ns:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  scope:IoBlackboardScope (required);
+  source_epoch:string (required, capacity: "identity");
+  source_id:string (required, capacity: "identity");
+  values:[IoRuleTripBlackboardValuesItem] (required, capacity: "runtime:rule_read_keys");  // the Program keys one rule's condition reads
+}
+
+/// io_rule_trip.
+table IoRuleTrip {
+  /// IRO:324-351, 537-549
+  blackboard:IoRuleTripBlackboard (omittable);
+  /// decimal text always (IRO:94-97 time -> count)
+  evaluated_at_ns:string (required, capacity: 20);  // a 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  matched_samples:[IoSignalSample] (required, capacity: "runtime:rule_inputs");  // one per signal input of the rule (core io_signal_subsystem.cpp:474-488)
+  registration:IoRuleRegistration (required);
+  /// IRO:136-140; execution_reply.fbs:394
+  source_cursors:[IoSourceCursor] (required, capacity: "runtime:rule_inputs");  // one per required source (core io_signal_subsystem.cpp:493-494)
+  /// IRO:527-530
+  triggering_acquisition:RuleTriggeringAcquisition (nullable);
+}
+
+/// io_rule_outcome.evidence.
+table IoRuleOutcomeEvidence {
+  /// IRO:114-129; OD-511 (a): code and reason only
+  evaluation_error:ErrorCodeReason (nullable);
+  source_losses:[IoRuleSourceLoss] (required, capacity: "runtime:rule_inputs");  // at most one per required source (core io_signal_subsystem.cpp:1320-1321)
+  state:IoRuleOutcomeEvidenceState;
+  trip:IoRuleTrip (nullable);
+}
+
+/// io_rule_outcome.
+table IoRuleOutcome {
+  /// IRO:609-621, 671-672
+  arbitration_disposition:IoRuleOutcomeArbitrationDisposition = null (omittable);
+  /// OD-511 (a): code and reason; a copy of the participant's error keeps
+  /// only these (the whole error is `terminal_error` / `terminal_fact.error`).
+  error:ErrorCodeReason (nullable);
+  /// IRO:660-664
+  evidence:IoRuleOutcomeEvidence (required);
+  registration:IoRuleRegistration (required);
+  stop_event_id:long = null (nullable);
+  /// IRO:622-626 (pending possible)
+  stop_result:StopEventResult = null (nullable);
+  /// IRO:627-642
+  terminal_cause:IoRuleOutcomeTerminalCause = null (nullable);
+}
+
+/// AcceptedValue, execution_host_responses.cpp:628 (submit `accepted`).
+/// Consumer: execution_host_engine_elements.cpp:707 (operation_id).
+table OperationAccepted {
+  accepted_at_ns:long;   // int64 on every link (OD-470 (bb): one width)
+  operation_id:ulong;
+  operation_revision:ulong;
+  participant_assignments:[ParticipantAssignment] (required);
+  replay_status:RequestReplayStatus;
+  request_key:string (required);
+}

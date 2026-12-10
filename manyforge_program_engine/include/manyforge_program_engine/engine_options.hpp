@@ -9,7 +9,7 @@
 // | --application-start-id (Manager adds)  | kept, required                             |
 // | --execution-run-root                   | kept, required (L1)                        |
 // | --program-socket-root                  | --manager-run-root (the same directory: P1, P2, P4 and L2) |
-// | --cycle-journal-path                   | kept, required                             |
+// | --cycle-journal-path                   | dropped: no cycle journal (OD-498 (b))     |
 // | --manager-liveness-socket, --cell-id   | kept, given together (P3)                  |
 // | --persistent-key-register-directory    | kept                                       |
 // | --headless-url, --headless-timeout-s   | dropped: the run-start reads come from the Manager on L2 (O13, O21) |
@@ -41,7 +41,6 @@ struct EngineOptions {
   /// The Manager run root: L2 (`manager-engine.sock`) and the engine's own
   /// sockets P1, P2 and P4 (contract §1).
   std::filesystem::path manager_run_root;
-  std::filesystem::path cycle_journal_path;
   /// P3, with the cell it reports; both or neither.
   std::optional<std::filesystem::path> manager_liveness_socket;
   std::optional<std::string> cell_id;

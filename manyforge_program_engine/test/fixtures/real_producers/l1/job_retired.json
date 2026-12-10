@@ -1,1 +1,1 @@
-{"api_version":"manyforge.engine_link.v1","fact":"job","seq":24,"subject":{"request_id":11},"type":"fact","value":{"state":"done"}}
+{"api_version":"manyforge.engine_link.v1","edge_count":0,"edges":[],"fact":"job","subject":{"request_id":11},"type":"fact","value":{"state":"done"}}

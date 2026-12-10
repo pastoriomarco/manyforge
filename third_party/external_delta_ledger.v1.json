@@ -355,6 +355,24 @@
         "sha256": "12e2e0baacf7fa6291e6058a7cd0e680d9b7c1e29df791ac2695e3cb9517b9d7"
       },
       "role": "exact header-only K-D tree source of RoboPlan 0.8 RRT (>=2.0.1 required), linked privately; replaces RoboPlan's configure-time fetch"
+    },
+    {
+      "id": "flatbuffers_25_12_19_dependency",
+      "identity": {
+        "commit": "7e163021e59cca4f8e1e35a7c828b5c6b7915953",
+        "source_content_sha256": "1d0af8902d07e2ac4e4a53eddf444cb1b38e7e5550c77208ca024e0105d4dd03",
+        "build_content_sha256": "1d0af8902d07e2ac4e4a53eddf444cb1b38e7e5550c77208ca024e0105d4dd03",
+        "git_archive_sha256": "0b129a2f8c649c19600ef943ac8a2b9be13ab7c91a19645046b6896e1177a997",
+        "tree": "972544cfb52f07e3be930ddfae630e54968ba380",
+        "version": "25.12.19"
+      },
+      "source_url": "https://github.com/google/flatbuffers.git",
+      "license": {
+        "path": "LICENSE",
+        "spdx": "Apache-2.0",
+        "sha256": "cfc7749b96f63bd31c3c42b5c471bf756814053e847c10f3eb003417bc523d30"
+      },
+      "role": "the link schemas' format (OD-470): flatc at build time only (readers and verifiers of manyforge_link_schema), header-only runtime; installed under /opt/manyforge/flatbuffers-25.12.19"
     }
   ],
   "planning_capability_responsibility": [

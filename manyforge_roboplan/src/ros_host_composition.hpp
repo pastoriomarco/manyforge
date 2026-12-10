@@ -7,6 +7,7 @@
 
 #include "execution_host_config.hpp"
 #include "execution_host_device_line_stalls.hpp"
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include "host_component_runtime.hpp"
 #include <manyforge_roboplan/program_reset_position.hpp>
 #include <stop_token>
@@ -40,6 +41,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <mutex>
 #include <shared_mutex>
 #include <thread>
 #include <utility>
@@ -334,6 +336,64 @@ struct InstalledRetainedTransportMembership final {
   std::vector<Entry> entries;
 };
 
+/// The composition's lock (std::shared_mutex's interface). Every exclusive
+/// hold (an Apply's install, its failure paths, a transport recovery's
+/// commit, a driver restart's swap) ends with a mark of every engine-fact
+/// kind, on success and failure alike (the release is the guard's): a fact
+/// read the facts publisher held while the composition was busy is read again
+/// and answered at that wake (OD-470 (bg), C11). An exclusive hold counts in
+/// the thread's lock depth (core::KernelLockDepth), as the Apply lock below
+/// does, so the mark is posted only once the thread holds neither lock (no
+/// post under a ManyForge lock). Shared holds post nothing and are not
+/// counted.
+class CompositionMutex final {
+ public:
+  void lock() {
+    mutex_.lock();
+    core::KernelLockDepth::Entered();
+  }
+  [[nodiscard]] bool try_lock() {
+    if (!mutex_.try_lock()) return false;
+    core::KernelLockDepth::Entered();
+    return true;
+  }
+  void unlock() {
+    core::PostExecutionFactMarks(core::kFactMarkAll);  // Kept until depth 0.
+    mutex_.unlock();
+    core::KernelLockDepth::Left();
+  }
+  void lock_shared() { mutex_.lock_shared(); }
+  [[nodiscard]] bool try_lock_shared() { return mutex_.try_lock_shared(); }
+  void unlock_shared() { mutex_.unlock_shared(); }
+
+ private:
+  std::shared_mutex mutex_;
+};
+
+/// The host's Apply lock (`managed_composition_mutex`, outside the
+/// composition's): a std::mutex counted in the thread's lock depth, so a mark
+/// raised while it is held (the composition's exclusive release above) is
+/// posted only after it is released too.
+class ManagedCompositionMutex final {
+ public:
+  void lock() {
+    mutex_.lock();
+    core::KernelLockDepth::Entered();
+  }
+  [[nodiscard]] bool try_lock() {
+    if (!mutex_.try_lock()) return false;
+    core::KernelLockDepth::Entered();
+    return true;
+  }
+  void unlock() {
+    mutex_.unlock();
+    core::KernelLockDepth::Left();
+  }
+
+ private:
+  std::mutex mutex_;
+};
+
 struct ExecutionCompositionAccess final {
  private:
   // Declared first so action workers and their permits are destroyed before
@@ -389,7 +449,7 @@ struct ExecutionCompositionAccess final {
   // replaces the list together with the composition.
   std::shared_ptr<core::CellModelStateHandle> cell_model_state{
       std::make_shared<core::CellModelStateHandle>()};
-  mutable std::shared_mutex mutex;
+  mutable CompositionMutex mutex;
   Composition *current{};
   // Mutually exclusive with current, changed under this SAME mutex. No
   // physical owner/engine/controllable component is invented for logic alone.
@@ -417,6 +477,10 @@ struct ExecutionCompositionAccess final {
   // the command surface's router, read by the component runtime's
   // shared-transport fault hook without a lock.
   std::shared_ptr<DeviceLineStalls> engine_line_stalls{std::make_shared<DeviceLineStalls>()};
+  // V-H1a: set once by the command surface when an execution socket's accept
+  // fails (RecordAcceptFault); every component's fault hook reports it, read
+  // lock-free. Latched: only the host's restart clears it.
+  std::atomic<std::shared_ptr<const core::Fault>> command_accept_fault{};
 
   // Publish the installed transport membership while the existing Apply
   // mutation pin is held, before component state is refreshed. The callback
@@ -431,7 +495,11 @@ struct ExecutionCompositionAccess final {
 
   std::function<core::Result<ProgramResetPositionCapability>(Composition&)>
       reset_robot_position_capability;
-  std::function<core::Result<void>(Composition&, const ProgramResetPositionRequest&, std::stop_token)>
+  // Admits a position reset under the composition lock. The effect it
+  // returns holds what it moves and runs with that lock released (it waits
+  // on ROS, OD-523).
+  using ResetRobotPositionEffect = std::function<core::Result<void>(std::stop_token)>;
+  std::function<core::Result<ResetRobotPositionEffect>(Composition&, const ProgramResetPositionRequest&)>
       reset_robot_position;
 
   // Runs slow verified source preparation before a frame's final shared pin.
@@ -520,8 +588,25 @@ RetainedTransportMembershipOf(const Composition &cell);
     const std::shared_ptr<const InstalledAdapterTransportMembership> &adapter,
     const std::shared_ptr<const InstalledRetainedTransportMembership> &retained);
 
-// Admit all affected members first, then reset in order and return the first refusal.
-[[nodiscard]] core::Result<void> ResetCompositionActiveTcps(
-    Composition &composition, ExecutionCompositionAccess &access);
+// A reset of the Active TCP of every arm of a composition, admitted whole
+// under the composition lock: it holds each member's handle and transport
+// permit, so it runs with that lock released (its tool-offset sends wait on
+// ROS, OD-523) and never touches the composition again.
+class AdmittedActiveTcpReset final {
+public:
+  // Admits every affected member first and returns the first refusal (no
+  // member reset then).
+  [[nodiscard]] static core::Result<AdmittedActiveTcpReset> Admit(
+      const Composition &composition, ExecutionCompositionAccess &access);
+  // Resets the members in order and returns the first refusal.
+  [[nodiscard]] core::Result<void> Run() const;
+
+private:
+  struct Member final {
+    std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle;
+    std::shared_ptr<void> permit;  // none: the handle admits itself
+  };
+  std::vector<Member> members_;
+};
 
 } // namespace manyforge::roboplan_backend::host_detail

@@ -1143,7 +1143,7 @@ struct StopStaticFacts final {
   return static_cast<std::size_t>(std::distance(plan.stage_commands.begin(), found));
 }
 
-[[nodiscard]] inline Result<std::optional<PreparedParticipantStopPlanDTO>> make_runtime_fault_stop_plan(
+[[nodiscard]] inline Result<std::optional<VerifiedParticipantStopPlan>> make_runtime_fault_stop_plan(
     const RuntimeParticipantStopReadiness& readiness,
     const std::optional<MotionInterruptStopProfileDTO>& profile,
     const RuntimeParticipantBindingDTO& binding,
@@ -1153,7 +1153,7 @@ struct StopStaticFacts final {
     const ProgramRevision& program_revision, const ProgramBindingId& program_binding_id,
     const std::optional<ProgramRunNumber>& program_run_id) {
   if (!profile.has_value()) {
-    return Result<std::optional<PreparedParticipantStopPlanDTO>>::Ok(std::nullopt);
+    return Result<std::optional<VerifiedParticipantStopPlan>>::Ok(std::nullopt);
   }
   PreparedParticipantStopPlanContextDTO context{
       operation_id,     operation_revision, participant_id,
@@ -1163,36 +1163,15 @@ struct StopStaticFacts final {
   auto prepared = MakePreparedParticipantStopPlan(readiness.value().resolved_stop_base_plan,
                                                   std::move(context),
                                                   binding.resources, retained_default_stop_limits);
-  if (!prepared.ok()) {
-    return Result<std::optional<PreparedParticipantStopPlanDTO>>::Err(prepared.error());
-  }
-  return Result<std::optional<PreparedParticipantStopPlanDTO>>::Ok(std::move(prepared.value()));
-}
-
-/// OD-235: the engine takes the Stop plans it is handed as they are. A
-/// take-over hands over a preparation retained since its admission, not one
-/// built in this call, so its plans are verified against their referents here
-/// before the hand-over, with the result the engine gave before.
-[[nodiscard]] inline Result<void> verify_retained_preparation_stop_plans(
-    const ResolvedPreparedMotionExecutionRequestDTO& request) {
-  // A missing ordinary plan is refused by the engine (`ordinary_stop_plan_missing`).
-  if (!request.ordinary_stop_plan) return Result<void>::Ok();
-  const auto& base = request.stop_readiness.value().resolved_stop_base_plan;
-  const auto& resources = request.binding.value().resources;
-  auto ordinary = VerifyPreparedParticipantStopPlan(base, *request.ordinary_stop_plan, resources,
-                                                    request.retained_default_stop_limits,
-                                                    request.stop_node_category);
-  if (!ordinary.ok() || !request.fault_stop_plan) return ordinary;
-  return VerifyPreparedParticipantStopPlan(base, *request.fault_stop_plan, resources,
-                                           request.retained_default_stop_limits,
-                                           request.stop_node_category);
+  if (!prepared.ok())
+    return Result<std::optional<VerifiedParticipantStopPlan>>::Err(std::move(prepared.error()));
+  return Result<std::optional<VerifiedParticipantStopPlan>>::Ok(std::move(prepared.value()));
 }
 
 [[nodiscard]] inline bool prepared_fault_stop_plan_matches(
-    const std::optional<PreparedParticipantStopPlanDTO>& product,
-    const std::shared_ptr<const PreparedParticipantStopPlanDTO>& authority) {
-  return authority ? product == std::optional<PreparedParticipantStopPlanDTO>{*authority}
-                   : !product.has_value();
+    const std::optional<VerifiedParticipantStopPlan>& product,
+    const std::optional<VerifiedParticipantStopPlan>& authority) {
+  return product == authority;
 }
 
 [[nodiscard]] inline Result<PreparedMotionDiagnosticsDTO> prepared_motion_diagnostics(
@@ -1217,11 +1196,9 @@ struct StopStaticFacts final {
 [[nodiscard]] inline Result<PreparedOperationParticipantDTO> build_prepared_capability_command_participant(
     const OperationIntentDTO& intent, const CapabilityCommandIntentDTO& command,
     const RuntimeParticipantBinding& sealed_binding,
-    const RuntimeParticipantStopReadiness& readiness,
-    std::span<const HardStopResourceLimitDTO> retained_default_stop_limits,
-    const MotionInterruptNodeCategory stop_node_category, const OperationNumber& operation_id,
+    const RuntimeParticipantStopReadiness& readiness, const OperationNumber& operation_id,
     const OperationRevision operation_revision, const OperationParticipantId& participant_id,
-    const PreparedParticipantStopPlanDTO& ordinary_stop_plan) {
+    const VerifiedParticipantStopPlan& ordinary_stop_plan) {
   const auto& binding = sealed_binding.value();
   const auto& control = *binding.control_path;
   auto validated_options = command.caller_options;
@@ -1299,8 +1276,7 @@ struct StopStaticFacts final {
       ordinary_stop_plan,
       std::move(payload),
       std::nullopt};
-  return MakePreparedOperationParticipant(std::move(candidate), sealed_binding, readiness,
-                                          retained_default_stop_limits, stop_node_category);
+  return MakePreparedOperationParticipant(std::move(candidate), sealed_binding, readiness);
 }
 
 /// Public operation state for a participant's working phase. Participants
@@ -1529,6 +1505,20 @@ inline std::optional<RuleSourceOrder> rule_source_order(const IoRuleEvidenceDTO&
         if (cursor == evidence.trip->source_cursors.end()) return std::nullopt;
         consider({publication.source_id, publication.incarnation, publication.source_sequence,
                   cursor->record_sequence});
+      }
+      // A rule-state input's cursor (OD-515 (A1)) is the only one with
+      // neither a matched sample nor the Program-values source; it orders by
+      // the rule's state sequence (epoch: the catalog generation, as its
+      // source-loss row).
+      for (const auto& cursor : evidence.trip->source_cursors) {
+        if ((evidence.trip->blackboard && cursor.source_id == evidence.trip->blackboard->source_id) ||
+            std::any_of(evidence.trip->matched_samples.begin(),
+                        evidence.trip->matched_samples.end(), [&](const auto& sample) {
+                          return sample.publication.source_id == cursor.source_id;
+                        }))
+          continue;
+        consider({cursor.source_id, IoSourceIncarnation(std::to_string(cursor.catalog_generation)),
+                  cursor.record_sequence, cursor.record_sequence});
       }
     }
   }
@@ -1922,9 +1912,9 @@ struct ActiveOperationParticipant final {
   std::vector<HardStopResourceLimitDTO> retained_default_stop_limits;
   MotionInterruptNodeCategory stop_node_category{MotionInterruptNodeCategory::kGeneric};
   std::optional<MotionInterruptStopProfileDTO> default_operator_stop_profile;
-  std::shared_ptr<const PreparedParticipantStopPlanDTO> ordinary_stop_plan;
+  VerifiedParticipantStopPlan ordinary_stop_plan;
   std::optional<MotionInterruptStopProfileDTO> default_fault_stop_profile;
-  std::shared_ptr<const PreparedParticipantStopPlanDTO> fault_stop_plan;
+  std::optional<VerifiedParticipantStopPlan> fault_stop_plan;
   std::optional<PreparedOperationParticipantDTO> prepared_participant;
   IResolvedParticipantExecutionEngine* engine{};
   IResolvedPreparedParticipantExecutionEngine* prepared_motion_engine{};
@@ -1943,6 +1933,24 @@ struct ActiveOperationParticipant final {
   bool reconciliation_in_flight{};
   bool prepare_in_flight{};
   bool prepared_advance_in_flight{};
+  /// OD-499 (57) F11, the conditional "reconcile owed" bit: a caller skipped
+  /// this participant because of one of the reconcile pass's own claims
+  /// (`reconciliation_in_flight`, `prepared_advance_in_flight`) and leaves
+  /// the work to a later pass. The clear of the last such claim consumes it
+  /// and raises the change signal only then; an unconditional raise at the
+  /// pass's own clears would wake the next pass every time (E7).
+  bool reconcile_owed{};
+  /// Set where a skipper bails because of this participant's claims.
+  void owe_reconcile() noexcept {
+    if (reconciliation_in_flight || prepared_advance_in_flight) reconcile_owed = true;
+  }
+  /// At every clear of one of those claims: raises the (Kernel-lock
+  /// deferred) change signal when a skipper waited on the last one.
+  void settle_reconcile_owed() noexcept {
+    if (!reconciliation_in_flight && !prepared_advance_in_flight &&
+        std::exchange(reconcile_owed, false))
+      NotifyExecutionEventChange();
+  }
   bool prepared_dispatch_released{};
   /// OD-450: this participant's completion cleanup (the subordinate's
   /// `acknowledge_completed`) was accepted; a retried settlement of the
@@ -2172,8 +2180,27 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
   // work. Stop has its own authoritative linearization and bypasses this gate.
   std::shared_ptr<std::mutex> commit_mutex{std::make_shared<std::mutex>()};
   bool ordinary_commit_in_flight{};
+  /// OD-499 (57) F11: a caller met the held commit gate and leaves its work
+  /// (a pending speed step, a manual settlement) to a later reconcile pass;
+  /// the gate's release raises the change signal only then. Under the state
+  /// lock. A gate already released when the skipper records it (its claim
+  /// cleared) is raised at once.
+  bool reconcile_owed_at_commit_release{};
+  void owe_reconcile_at_commit_release() noexcept {
+    if (ordinary_commit_in_flight)
+      reconcile_owed_at_commit_release = true;
+    else
+      NotifyExecutionEventChange();
+  }
   bool recovery_effect_in_flight{};
   bool pre_dispatch_cancellation_in_flight{};
+  /// OD-499 (57) F11: a take-over advance met this operation's held
+  /// `takeover_advance_in_flight` and leaves its step to a later reconcile
+  /// pass; the claim's clear raises the change signal only then.
+  bool reconcile_owed_at_takeover_advance{};
+  void settle_takeover_advance_owed() noexcept {
+    if (std::exchange(reconcile_owed_at_takeover_advance, false)) NotifyExecutionEventChange();
+  }
   std::uint64_t last_capture_order{};
   std::shared_ptr<const ResolvedManualProgramHandover> manual_handover{};
   // Manual Robot Control identity, fixed at admission from the binding's
@@ -2501,11 +2528,12 @@ inline void fill_participant_stop_observations(
     observation.mode = stop.mode;
     observation.attribution_class = stop.attribution.attribution_class;
     if (stop.plan != nullptr) {
-      observation.plan_digest = stop.plan->participant_stop_invocation_plan_digest;
+      const auto& plan = **stop.plan;
+      observation.plan_digest = plan.participant_stop_invocation_plan_digest;
       if (stop.containing_stage != kNoStopStage &&
-          stop.containing_stage < stop.plan->stage_commands.size())
+          stop.containing_stage < plan.stage_commands.size())
         observation.containing_stage_id =
-            stop.plan->stage_commands[stop.containing_stage].resolved_stage.stop_escalation_stage_id;
+            plan.stage_commands[stop.containing_stage].resolved_stage.stop_escalation_stage_id;
     }
     if (stop.containing_stage != kNoStopStage) observation.containing_stage_index = stop.containing_stage;
     observation.escalated = stop.escalated;
@@ -2793,7 +2821,7 @@ struct ResourceAddressedExecutionKernel::GlobalInterruptStopParticipant final {
   std::uint64_t preparation_id;
   ContentDigest prepared_contract_digest;
   ControllerGoalId controller_goal_id;
-  PreparedParticipantStopPlanDTO plan;
+  VerifiedParticipantStopPlan plan;
   IoRulePreparedStopEntryDTO stop_entry;
 };
 
@@ -2897,7 +2925,7 @@ inline constexpr std::uint64_t kMaximumKernelJsonInteger = 9'007'199'254'740'991
     const ActiveOperationParticipant& item, const OperationNumber& operation_id,
     const ControllerGoalId& controller_goal_id, const std::size_t stage_index,
     const RemainingStopBudgetDTO& budget) {
-  const auto& plan = *item.stop.plan;
+  const auto& plan = **item.stop.plan;
   const auto& binding = item.binding.value();
   const auto& path = *binding.control_path;
   const auto& selected = plan.stage_commands[stage_index].resolved_stage;
@@ -2974,12 +3002,10 @@ inline constexpr std::uint64_t kMaximumKernelJsonInteger = 9'007'199'254'740'991
                                             selected.containment_granularity,
                                             path.stop_evidence_policy_id,
                                             path.stop_evidence_policy_revision,
-                                            plan,
-                                            stage_index,
-                                            ContentDigest("pending")};
-  return MakeResolvedParticipantStopStage(
-      std::move(candidate), budget, item.stop_readiness->value().resolved_stop_base_plan,
-      item.binding, item.retained_default_stop_limits, item.stop_node_category, item.resources);
+                                            item.stop.plan->shared(),
+                                            stage_index};
+  return MakeResolvedParticipantStopStage(std::move(candidate), budget, *item.stop_readiness,
+                                          item.binding, item.resources);
 }
 
 }  // namespace resource_addressed_kernel_detail
@@ -3029,9 +3055,9 @@ struct ResourceAddressedExecutionKernel::StagedGlobalIoRuleCatalog final {
   std::shared_ptr<const IoRuleWaitingForProgramCatalogDTO> waiting_for_program{};
 };
 
-/// The journal writer queue: 4,096 places, plus 194 that only Stop rows use.
+/// The journal writer queue: 4,096 places, plus kJournalQueueStopReserve
+/// (journal_record.hpp) that only Stop rows use.
 inline constexpr std::size_t kJournalQueueCapacity = 4096U;
-inline constexpr std::size_t kJournalQueueStopReserve = 194U;
 
 /// The one journal writer: an ordinary thread that takes the posted records
 /// in action order and writes them. It only writes (OD-149).
@@ -3154,7 +3180,8 @@ class ResourceAddressedExecutionKernel::JournalWriter final {
 };
 
 // A pending speed step is not handed on here: the host's next reconcile pass
-// runs it (OD-149).
+// runs it (OD-149); a step that met this held gate owed that pass, and the
+// release raises the change signal for it (OD-499 (57) F11).
 inline void ResourceAddressedExecutionKernel::OperationCommitGuard::release() noexcept {
   if (!lock_.owns_lock()) return;
   try {
@@ -3162,6 +3189,9 @@ inline void ResourceAddressedExecutionKernel::OperationCommitGuard::release() no
     auto* operation = owner_.find_active_operation_locked(id_);
     if (claimed_ && operation != nullptr && operation->commit_mutex == mutex_) {
       operation->ordinary_commit_in_flight = false;
+      // OD-499 (57) F11: deferred past this thread's Kernel locks.
+      if (std::exchange(operation->reconcile_owed_at_commit_release, false))
+        NotifyExecutionEventChange();
       // A cleanup callback may have completed while the gate was held across
       // an engine status call. Retire only after the gate is released.
       owner_.settle_completed_control_locked(id_);
@@ -3260,7 +3290,7 @@ struct ResourceAddressedExecutionKernel::PreviewSession final : IAddressedMotion
   PreviewSession(ResourceAddressedExecutionKernel& owner, RuntimeParticipantBinding primary_binding,
                  RuntimeParticipantPolicySelection primary_participant_policy,
                  IResolvedParticipantExecutionEngine& primary_engine, IMotionPreview& motion,
-                 std::unique_lock<KernelMutex<std::mutex>> submission_lock)
+                 std::unique_lock<KernelOwingMutex> submission_lock)
       : owner_(owner),
         primary_binding_(std::move(primary_binding)),
         primary_participant_policy_(std::move(primary_participant_policy)),
@@ -3392,7 +3422,7 @@ struct ResourceAddressedExecutionKernel::PreviewSession final : IAddressedMotion
   std::optional<PreviewTcpCapture> preview_tcp_capture_{};
   // This is intentionally retained for the complete multi-leg candidate
   // transaction. The independent control path never takes this mutex.
-  std::unique_lock<KernelMutex<std::mutex>> submission_lock_;
+  std::unique_lock<KernelOwingMutex> submission_lock_;
   std::uint64_t next_preview_id_{1U};
 };
 

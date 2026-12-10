@@ -199,6 +199,9 @@ class ExecutionPortParticipant final : public IExecutionBackend {
   PrepareParticipantResultDTO Prepare(const PreparedOperationParticipantDTO& participant,
                                       std::uint64_t execution_id) override;
   Result<void> RetirePreparedExecution(std::uint64_t execution_id) override;
+  void WaitUntilQuiescent(std::stop_token stop) override;
+  void WakeWaiters() noexcept override;
+  [[nodiscard]] WakeGeneration ReadWakeGeneration() const noexcept override;
   Result<PreparedMotionReplacementSourceDTO> CaptureReplacementSource(
       std::uint64_t execution_id, std::uint64_t execution_generation, const ControllerGoalId& goal,
       const ContentDigest& digest) const override;
@@ -302,14 +305,16 @@ class ExecutionPortParticipant final : public IExecutionBackend {
   void ObserveSample(Execution& execution, const ExecutionControllerSampleDTO& sample,
                      double original_cursor_s, TimePoint now, bool publish_progress = true);
   [[nodiscard]] bool WaitForCompletion(const std::shared_ptr<Execution>& execution,
-                                       std::int64_t timeout_ns);
+                                       const ExecutionWait& wait);
   /// Records one timing window; returns the controller period when it is
   /// beyond the lane margin.
   std::optional<double> ObserveTiming(IExecutionPort& port, ExecutionBindingEpoch epoch);
   void RecordRecognition(Execution& execution);
-  /// Speed ramp: publish one value now and schedule the next tick while
-  /// the ramp runs. Caller holds `scale_mutex_`.
+  /// Speed ramp: schedule the next tick one controller period ahead (or at
+  /// `due`) while the ramp runs. Caller holds `scale_mutex_`.
   void ScheduleRampTickLocked();
+  void ScheduleRampTickAtLocked(TimePoint due);
+  [[nodiscard]] Duration RampPeriodNs() const;
   void RampTick(std::uint64_t ramp_generation);
   /// The Stop-stage helper's speed freeze.
   std::optional<double> FreezeSpeedFactor(IExecutionPort& port,

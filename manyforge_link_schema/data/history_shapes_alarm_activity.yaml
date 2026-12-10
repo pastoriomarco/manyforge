@@ -1,0 +1,539 @@
+# Closed History payload shapes: operator-alarm details/correlations and the
+# activity-record facts (OD-470 (bh) 117), from the 0.4.1 producers
+# (worktrees/e2e-fix-1203). Abbreviations: HAC = manyforge_headless/src/
+# headless_api_core.cpp, OAR = manyforge_headless/src/operator_alarm_reducer.cpp,
+# OAO = manyforge_headless/src/operator_alarm_owner.cpp, EHR = manyforge_roboplan/
+# src/execution_host_responses.cpp, AH = manyforge_headless_api/activity_history.py,
+# MTH = manyforge_headless_api/motion_trace_history.py, SVC = manyforge_headless_api/
+# service.py, HHR = manyforge_headless/src/history_records.cpp.
+#
+# Rules that apply to every alarm_details / alarm_correlations shape:
+# - The stored lifecycle row carries the RECORD's details/correlations
+#   (OAR:276-300, 708-732): activation stores the update's object (OAR:551-553);
+#   a repeat or a return MERGES the update into the record (MergeObject
+#   OAR:238-262, used at OAR:483-487, 582-586): an empty update keeps the
+#   record's, otherwise the union with the update's values winning. So a
+#   member only a clear update names is `omittable` (absent on activated rows).
+#   MergeObject falls back to the bare incoming object if the union exceeds
+#   32 KiB / 4096 keys (OAR:257-260); no producer below gets near that bound,
+#   so that fallback is not modelled (see hand-back).
+# - alarm_condition_rejected (HAC:3797-3822) carries the UPDATE's correlations
+#   (not merged) and no details. It is written only from
+#   SubmitOperationConditionLocked (HAC:3753-3833) for the five operation
+#   definitions (runtime_collision x3, execution_fault, program.operation_failure),
+#   on scope refusals (OAO:575-586). Clears are submitted only for admitted
+#   conditions (HAC:3337-3355, 3433-3445, 3519-3533; Program clears with no
+#   point are never submitted, HAC:1162-1163), so a refused update is an
+#   activation (verified: a clear is refused only when its point is missing,
+#   OAO:575-576; a point is evicted only for capacity and only when it has no
+#   record or is returned_acknowledged, OAO:428-446, so an admitted, not yet
+#   returned point always exists; HAC sends one clear per admission and then
+#   drops it, HAC:3346, 3356, 3443, 3532); its key set is the activation's, covered by the per-definition
+#   correlation shape below with the same presence.
+# - Integers written by Headless's Number() are safe-range JSON integers
+#   (HAC:406-410, OAR:94-103); pass-through counters from the Kernel are
+#   static_cast<double> JSON integers (EHR). `unsigned` = nonnegative integer.
+schema_version: manyforge.history_closed_shapes.v1
+shapes:
+
+  # ======================================================================
+  # alarm_details.<definition_id>
+  # ======================================================================
+
+  alarm_details.manyforge.motion.runtime_collision:
+    producers: ["HAC:3474-3488 (activation)", "HAC:3436-3442 (reset clear)", "HAC:3348-3355 (retired clear)"]
+    members:
+      reason:
+        type: string
+        presence: required
+        enum: [runtime_collision_fault, operation_reset_accepted, operation_not_faulted]
+        note: "HAC:3479 activation writes the monitor Stop's reason (closed per definition by HAC:3456-3458 IsRuntimeMonitorReason HAC:3223-3231 + alarm choice HAC:3459-3464); a clear overwrites it with HAC:3406-3411 operation_reset_accepted or HAC:3337-3338 operation_not_faulted"
+      source_label:
+        type: string
+        presence: required
+        note: "HAC:3480 from the monitor Stop, always text (EHR:1186)"
+      stop_event_id:
+        type: unsigned
+        presence: nullable
+        note: "HAC:3481 the table entry's stop_event_id (EHR:1201, StopEventIdValue EHR:801-804)"
+      state:
+        type: string
+        presence: omittable
+        enum: [queued, resolving, planning, validating, prepared, dispatching, executing, stopping, completed, stopped, failed, interrupted, intervention_required, cancelled_pre_dispatch]
+        note: "only after a reset-accepted return (observed_details HAC:3406-3411); StateName EHR:593-624"
+
+  alarm_details.manyforge.motion.runtime_monitor_observation_lost:
+    producers: ["HAC:3474-3488", "HAC:3436-3442", "HAC:3348-3355"]
+    members:
+      reason:
+        type: string
+        presence: required
+        enum: [runtime_monitor_observation_lost, operation_reset_accepted, operation_not_faulted]
+        note: "as runtime_collision; activation reason kRuntimeMonitorObservationLost (error_catalog.generated.hpp:3407, HAC:3459-3461)"
+      source_label: {type: string, presence: required, note: "HAC:3480"}
+      stop_event_id: {type: unsigned, presence: nullable, note: "HAC:3481"}
+      state:
+        type: string
+        presence: omittable
+        enum: [queued, resolving, planning, validating, prepared, dispatching, executing, stopping, completed, stopped, failed, interrupted, intervention_required, cancelled_pre_dispatch]
+        note: "reset-accepted return only, HAC:3406-3411"
+
+  alarm_details.manyforge.motion.runtime_monitor_checks_stopped:
+    producers: ["HAC:3474-3488", "HAC:3436-3442", "HAC:3348-3355"]
+    members:
+      reason:
+        type: string
+        presence: required
+        enum: [runtime_monitor_checks_stopped, operation_reset_accepted, operation_not_faulted]
+        note: "activation reason kRuntimeMonitorChecksStopped (error_catalog.generated.hpp:3406, HAC:3462-3463)"
+      source_label: {type: string, presence: required, note: "HAC:3480"}
+      stop_event_id: {type: unsigned, presence: nullable, note: "HAC:3481"}
+      state:
+        type: string
+        presence: omittable
+        enum: [queued, resolving, planning, validating, prepared, dispatching, executing, stopping, completed, stopped, failed, interrupted, intervention_required, cancelled_pre_dispatch]
+        note: "reset-accepted return only, HAC:3406-3411"
+
+  alarm_details.manyforge.motion.execution_fault:
+    producers: ["HAC:3508-3518 (activation)", "HAC:3526-3531 (reset/normal clear)", "HAC:3337-3345 (retired clear)"]
+    members:
+      operation_revision:
+        type: unsigned
+        presence: required
+        note: "HAC:3512 Number(revision)"
+      state:
+        type: string
+        presence: required
+        enum: [queued, resolving, planning, validating, prepared, dispatching, executing, stopping, completed, stopped, failed, interrupted, intervention_required, cancelled_pre_dispatch]
+        note: "activation: a fault state (HAC:549-552, 3505-3506); a reset/normal clear overwrites it with the entry's state (HAC:3406-3411), any StateName (EHR:593-624) when a Reset is accepted"
+      terminal_error:
+        type: object
+        presence: nullable
+        note: "TableTerminalError HAC:3269-3285; null when the entry has none"
+        members:
+          code: {type: string, presence: required, note: "HAC:3283 from EHR:1229"}
+          details:
+            type: object
+            presence: required
+            note: "HAC:3278-3281"
+            members:
+              reason: {type: string, presence: omittable, note: "HAC:3279-3280 only when the error's reason is text (EHR:1232 OptionalText)"}
+          message: {type: string, presence: required, note: "HAC:3277-3285; '…' appended when message_truncated"}
+      reason:
+        type: string
+        presence: omittable
+        enum: [operation_reset_accepted, operation_normal_terminal, operation_not_faulted]
+        note: "clear updates only: HAC:3528-3529, HAC:3337-3338"
+
+  alarm_details.manyforge.program.operation_failure:
+    producers: ["HAC:1055-1059"]
+    members:
+      failure:
+        type: object
+        presence: required
+        note: "the Runner's failure object, validated to exactly these 2 members (HAC:994-997, 1009-1010)"
+        members:
+          code: {type: string, presence: required, note: "HAC:1009"}
+          message: {type: string, presence: required, note: "HAC:1010, may be empty"}
+      node_attempt_id: {type: unsigned, presence: required, note: "HAC:1058-1059 Number(attempt)"}
+      node_instance_id: {type: string, presence: required, note: "HAC:1057"}
+
+  alarm_details.manyforge.scene.pose_apply_fault:
+    producers: []
+    members: {}
+    note: "No raiser in the 0.4.1 tree (grep of the definition id finds only the catalog, operator-alarm-catalog.v1.yaml:152); no row can exist. Closed empty."
+
+  alarm_details.manyforge.runtime.scene_initialization_fault:
+    producers: ["HAC:3142-3157"]
+    members:
+      error: {type: string, presence: nullable, note: "HAC:3143 from scene_runtime_state_owner.cpp:790 OptionalString"}
+      initialization_generation: {type: unsigned, presence: required, note: "HAC:3144-3145 from scene_runtime_state_owner.cpp:791 Number"}
+      initialization_token: {type: string, presence: nullable, note: "HAC:3146 from scene_runtime_state_owner.cpp:792"}
+      reason: {type: string, presence: required, note: "HAC:3147 from scene_runtime_state_owner.cpp:794, may be empty"}
+      scene_runtime_state:
+        type: string
+        presence: required
+        enum: [open, closed, resetting, seeding, replaying, failed, retired]
+        note: "HAC:3148; ToString scene_runtime_state_owner.cpp:217-236 (activation = failed, HAC:3141)"
+
+  alarm_details.manyforge.runtime.provider_unavailable:
+    producers: ["HAC:3100-3115"]
+    members:
+      projection_content_digest: {type: string, presence: required, note: "HAC:3101-3102 (runtime_snapshot.cpp:785)"}
+      projection_generation: {type: unsigned, presence: required, note: "HAC:3103-3104"}
+      reasons:
+        type: array
+        presence: required
+        items: {type: string}
+        note: "HAC:3105 (runtime_snapshot.cpp:740-747)"
+      unavailable_sections:
+        type: array
+        presence: required
+        items: {type: string}
+        note: "HAC:3106"
+
+  alarm_details.manyforge.runtime.alarm_scope_unavailable:
+    producers: ["HAC:3734-3744"]
+    members:
+      refused_condition_count: {type: unsigned, presence: required, note: "HAC:3735-3736"}
+      refused_conditions:
+        type: array
+        presence: required
+        note: "HAC:3696-3716, at most 24 KiB"
+        items:
+          type: object
+          members:
+            definition_id:
+              type: string
+              presence: required
+              enum: [manyforge.motion.runtime_collision, manyforge.motion.runtime_monitor_observation_lost, manyforge.motion.runtime_monitor_checks_stopped, manyforge.motion.execution_fault, manyforge.program.operation_failure]
+              note: "HAC:3699; only operation conditions are retained as refused (HAC:3780-3786)"
+            subject:
+              type: object
+              presence: required
+              note: "HAC:3700-3707"
+              members:
+                resource_ids: {type: array, presence: required, items: {type: string}}
+                subject_id: {type: string, presence: required}
+                subject_kind: {type: string, presence: required, enum: [operation, program_operation], note: "HAC:3431, HAC:1054"}
+            tracking_id: {type: string, presence: required, note: "HAC:3708"}
+      refused_conditions_truncated: {type: bool, presence: required, note: "HAC:3738"}
+
+  alarm_details.manyforge.runtime.history_missing_records:
+    producers: ["HAC:3929-3933"]
+    members: {}
+    note: "always {} (HAC:3932)"
+
+  alarm_details.manyforge.runtime.previous_session_unclean:
+    producers: ["HAC:1652-1672"]
+    members:
+      previous_session:
+        type: object
+        presence: required
+        ref: [ManagerHistoryPreviousSessionV3Payload, ManagerHistoryPreviousSessionV4Payload]
+        note: "HAC:1653 the whole report, validated by PreviousSessionReportEvent HAC:245-331 (v2/v3: 11 members, v4: 15). Two shapes, discriminated by its schema_version: see hand-back open question 1"
+      failure_time:
+        type: string
+        presence: nullable
+        note: >-
+          HAC:1655 always null today. NO CONTRACT defines it: the catalog entry
+          (operator-alarm-catalog.v1.yaml:294-318), OBSERVABILITY.md and manyforge_specs
+          (spec 530:189, rationalization.v1.yaml:791-805) name no details members; the only
+          reader is a Composer test fixture that omits it (HeadlessRuntimeSurfaces.test.ts:463).
+          PROPOSED string = wall-time text, as the same report's wall times
+          (ManagerHistoryPreviousSessionV4Payload started_at_wall / reported_at_wall,
+          manager_history_reports.fbs:84-85, string), paired with failure_time_status
+          'unavailable' when null.
+      failure_time_status: {type: string, presence: required, enum: [unavailable], note: "HAC:1656 constant"}
+      failure:
+        type: object
+        presence: omittable
+        note: "HAC:1659-1661 only when PreviousSessionEndMessage (HAC:208-243) names an ending"
+        members:
+          message: {type: string, presence: required}
+
+  alarm_details.manyforge.runtime.program_runner_loss:
+    producers: ["HAC:1342-1359 (activation)", "HAC:1322-1326 (clear, {} keeps the record's)"]
+    members:
+      application_start_id: {type: string, presence: required, note: "HAC:1291; cell_admission_command_codec.cpp:570-571"}
+      established_cycle:
+        type: object
+        presence: required
+        note: "closed by HAC:1302-1310; cell_admission_command_codec.cpp:576-582"
+        members:
+          accepted_reset: {type: object, presence: nullable, ref: AcceptedProgramReset, note: "always null: Headless requires null (HAC:1306-1309), codec writes null (codec:582). Contract: the established cycle is the Runner's cycle status, ProgramCycleStatusDTO (cell_admission.hpp:341, 273-279: optional<AcceptedProgramResetDTO>); public schema ProgramResetCycleStatusRequest.accepted_reset = ProgramResetAcceptedResetRequest | null (docs/reference/MCP_RUNTIME_CONTRACT.md:947-958, 847-890); shared.fbs:645 AcceptedProgramReset same 5 members"}
+          cycle_claim_generation: {type: unsigned, presence: required, note: "HAC:1305 RequiredCounter; codec:580"}
+          cycle_generation: {type: unsigned, presence: required, note: "HAC:1304; codec:577"}
+          program_run_id: {type: unsigned, presence: required, note: "HAC:1303; codec:579"}
+          state: {type: string, presence: required, enum: [starting, running, stopping], note: "HAC:1306-1308"}
+          terminal_or_settlement_reference: {type: string, presence: nullable, note: "always null: Headless requires null (HAC:1307-1309), codec writes null (codec:581). Contract: ProgramCycleStatusDTO optional<ContentDigest> (cell_admission.hpp:278); MCP_RUNTIME_CONTRACT.md:1004-1015 string pattern ^sha256:[0-9a-f]{64}$ | null; shared.fbs:660 ProgramCycleStatus.terminal_or_settlement_reference string (nullable)"}
+      failure_predicate:
+        type: string
+        presence: required
+        enum: [program_runner_liveness_probe, program_runner_liveness_renewal, program_runner_reconciliation_renewal, program_runner_fault]
+        note: "HAC:1292-1297"
+      fault_code: {type: string, presence: required, note: "HAC:1300 text (codec:574 is optional but Headless requires text)"}
+      message: {type: string, presence: required, note: "HAC:1301-1303"}
+
+  alarm_details.manyforge.runtime.operation_journal_write_fault:
+    producers: ["HAC:1342-1359 (activation)", "HAC:1322-1326 (clear)"]
+    members:
+      error:
+        type: object
+        presence: required
+        note: "HAC:1250-1257 closed {code, message, details:{}}; EHR:1868 ErrorValue"
+        members:
+          code: {type: string, presence: required}
+          details: {type: object, presence: required, members: {}, note: "HAC:1255-1257 must be empty"}
+          message: {type: string, presence: required, note: "may be empty, <= 1024 B"}
+      operation_revision: {type: unsigned, presence: nullable, note: "HAC:1265-1266; EHR:1871-1873"}
+      program_run_id: {type: unsigned, presence: nullable, note: "HAC:1258-1260; EHR:1876 RunValue"}
+      request_key: {type: string, presence: nullable, note: "HAC:1261-1263; EHR:1874-1875"}
+    note: "operation_id, execution_scope, write_kind go to correlations, queue_full is dropped (HAC:1345-1353)"
+
+  alarm_details.manyforge.runtime.disk_cannot_keep_records:
+    producers: ["HAC:1579-1581 from manyforge_headless_api/disk_check.py:249-262 (activation)", "disk_check.py clear {} (HAC:1551-1554 size 0)"]
+    members:
+      cause: {type: string, presence: required, enum: [below_floor, queue_full], note: "HAC:1557-1559"}
+      failure:
+        type: object
+        presence: required
+        note: "HAC:1572-1575 exactly {message}"
+        members:
+          message: {type: string, presence: required}
+      floor_bytes: {type: unsigned, presence: required, note: "HAC:1562"}
+      free_bytes: {type: unsigned, presence: nullable, note: "HAC:1561; disk_check.py:241 passes None when unknown"}
+      margin_bytes: {type: unsigned, presence: required, note: "HAC:1563"}
+      path: {type: string, presence: required, note: "HAC:1560"}
+      writer: {type: string, presence: nullable, enum: [operation_journal, event_history], note: "HAC:1564-1570: text for queue_full, null for below_floor"}
+
+  alarm_details.manyforge.runtime.kernel_internal_fault:
+    producers: ["HAC:1342-1359"]
+    members:
+      later_count: {type: unsigned, presence: required, note: "HAC:1275; EHR:1898-1899"}
+      reason_code: {type: string, presence: required, note: "HAC:1274; EHR:1897"}
+    note: "never cleared (HAC:1318-1321)"
+
+  alarm_details.manyforge.runtime.component_fault:
+    producers: ["HAC:1472-1490 (activation)", "HAC:1447-1455 (return: {reason})"]
+    members:
+      clearable: {type: bool, presence: required, note: "HAC:1473"}
+      concerns:
+        type: array
+        presence: omittable
+        items: {type: string}
+        note: "HAC:1482-1484, 1435-1443 (non-empty when present)"
+      failure:
+        type: object
+        presence: required
+        note: "HAC:1474-1478"
+        members:
+          code:
+            type: string
+            presence: required
+            enum: [fault_protective_stop, fault_safeguard_stop, fault_limit_violation, fault_self_collision, fault_motion_invalid, fault_drive, fault_communication, fault_external_control, fault_stream_stale, fault_process_exited, fault_vendor, component_owner_stalled, fault_ros_transport_failed]
+            note: "HAC:1426-1428 parse_fault_code; manyforge_core/src/component_state.cpp:58-72"
+          message: {type: string, presence: required, note: "HAC:1429, may be empty"}
+      operator_action:
+        type: string
+        presence: required
+        enum: [enable, recover, none]
+        note: "HAC:1433-1436; component_state.cpp:74-78"
+      reason: {type: string, presence: omittable, enum: [fault_ended], note: "return update only, merged (HAC:1452-1453, OAR:483-484)"}
+      vendor_code: {type: string, presence: omittable, note: "HAC:1437-1441, 1482-1484"}
+      vendor_text: {type: string, presence: omittable, note: "HAC:1437-1441, 1482-1484"}
+
+  alarm_details.scene.carried_object_lost:
+    producers: ["HAC:3180-3194 (activation and immediate return, same details)"]
+    members:
+      code: {type: string, presence: required, enum: [scene.carried_object_lost], note: "HAC:3181; scene_runtime_state_owner.cpp:807-808 kCarriedObjectLostRow.code (carried_object_lost.hpp:23-24)"}
+      event_id: {type: string, presence: required, note: "HAC:3182"}
+      full_text: {type: string, presence: required, note: "HAC:3183"}
+      signal_error: {type: string, presence: omittable, note: "HAC:3185-3186; only on a failed publication (scene_runtime_state_owner.cpp:823-829)"}
+
+  alarm_details.operator_alarms_acknowledged:
+    producers: ["OAO:881-904"]
+    note: "the acknowledge-all fact (definition_id null)"
+    members:
+      expected_generation: {type: unsigned, presence: required, note: "OAO:898-899"}
+      member_count: {type: unsigned, presence: required, note: "OAO:900-901"}
+      members:
+        type: array
+        presence: required
+        note: "MembershipArray OAO:154-161, MembershipValue OAO:144-151"
+        items:
+          type: object
+          members:
+            activation_id: {type: string, presence: required}
+            condition_id: {type: string, presence: required}
+            record_revision: {type: unsigned, presence: required}
+      membership_digest: {type: string, presence: required, note: "OAO:879-880, 903"}
+
+  # ======================================================================
+  # alarm_correlations.<definition_id> — the key set is NOT closed across
+  # definitions, so one shape per definition. Each serves the lifecycle row
+  # and (for the five operation definitions) the rejection row.
+  # ======================================================================
+
+  alarm_correlations.manyforge.motion.runtime_collision:
+    producers: ["HAC:3483-3487 (activation)", "HAC:3412-3421 via HAC:3441 (reset clear)", "HAC:3350-3352 (retired clear)", "rejection HAC:3807"]
+    members: &runtime_monitor_correlations
+      operation_id: {type: unsigned, presence: required, note: "HAC:3484"}
+      program_run_id: {type: unsigned, presence: nullable, note: "HAC:3485 the entry's program_run_id (EHR:1239 RunValue); activation needs a complete entry (HAC:3455)"}
+      request_key: {type: string, presence: nullable, note: "HAC:3486 text at activation (and in a rejection); a reset-accepted return merges null (HAC:3441, 3419)"}
+      program_binding_id: {type: string, presence: omittable, note: "only merged by a reset-accepted return of a complete entry (HAC:3415-3417; EHR:1238)"}
+
+  alarm_correlations.manyforge.motion.runtime_monitor_observation_lost:
+    producers: ["HAC:3483-3487", "HAC:3441", "HAC:3350-3352", "rejection HAC:3807"]
+    members: *runtime_monitor_correlations
+
+  alarm_correlations.manyforge.motion.runtime_monitor_checks_stopped:
+    producers: ["HAC:3483-3487", "HAC:3441", "HAC:3350-3352", "rejection HAC:3807"]
+    members: *runtime_monitor_correlations
+
+  alarm_correlations.manyforge.motion.execution_fault:
+    producers: ["HAC:3412-3421 via HAC:3516 (activation, complete entry)", "HAC:3530 (clear)", "HAC:3343-3344 (retired clear)", "rejection HAC:3807"]
+    members:
+      operation_id: {type: unsigned, presence: required, note: "HAC:3413-3414"}
+      program_binding_id: {type: string, presence: required, note: "HAC:3415-3416; activation only with a complete entry (HAC:3508)"}
+      program_run_id: {type: unsigned, presence: nullable, note: "HAC:3417; EHR:1239"}
+      request_key: {type: string, presence: nullable, note: "HAC:3516 always null today. NO CONTRACT for this definition: the spec row motion_execution_fault_condition lists correlation_fields program_run_id, operation_id, participant_id, latch_id, stop_id, incident_id, error_code and NOT request_key (manyforge_specs docs/spec/artifacts/operator-alarm-rationalization.v1.yaml:542-549; code/spec divergence). PROPOSED string (32 lowercase hex): the same correlations() helper (HAC:3412-3420) writes it for the runtime-monitor rows, whose spec lists request_key (rationalization.v1.yaml:506-510) and whose producer requires IsRequestKeyText (HAC:3465-3467, 428-434)"}
+
+  alarm_correlations.manyforge.program.operation_failure:
+    producers: ["HAC:1060-1068, 1116-1120", "rejection HAC:3807"]
+    members:
+      condition_control_revision: {type: unsigned, presence: required, note: "HAC:1116-1120"}
+      operation_id: {type: unsigned, presence: required, note: "HAC:1062"}
+      operation_revision: {type: unsigned, presence: required, note: "HAC:1063-1064"}
+      operator_facing_run_revision: {type: unsigned, presence: required, note: "HAC:1065-1066"}
+      program_run_id: {type: unsigned, presence: required, note: "HAC:1061"}
+
+  alarm_correlations.manyforge.scene.pose_apply_fault:
+    producers: []
+    members: {}
+    note: "no raiser (see alarm_details.manyforge.scene.pose_apply_fault)"
+
+  alarm_correlations.manyforge.runtime.scene_initialization_fault:
+    producers: ["HAC:3150-3153"]
+    members: &configuration_correlations
+      graph_revision: {type: string, presence: nullable, note: "runtime root active_graph_revision, OptionalString (runtime_snapshot.cpp:782)"}
+      retained_bundle_id: {type: string, presence: nullable, note: "runtime root active_retained_bundle_id (runtime_snapshot.cpp:783)"}
+
+  alarm_correlations.manyforge.runtime.provider_unavailable:
+    producers: ["HAC:3108-3112"]
+    members: *configuration_correlations
+
+  alarm_correlations.scene.carried_object_lost:
+    producers: ["HAC:3189-3191 (the scene adapter's correlations HAC:3150-3153)"]
+    members: *configuration_correlations
+
+  alarm_correlations.manyforge.runtime.alarm_scope_unavailable:
+    producers: ["HAC:3722-3733 (activation)", "HAC:3741-3744 (return: {} keeps the record's)"]
+    members:
+      active_configuration:
+        type: object
+        presence: nullable
+        note: "HAC:3724-3732; null before the first alarm registry identity"
+        members:
+          graph_revision: {type: string, presence: required}
+          retained_bundle_id: {type: string, presence: required}
+
+  alarm_correlations.manyforge.runtime.history_missing_records:
+    producers: ["HAC:3933"]
+    members: {}
+
+  alarm_correlations.manyforge.runtime.previous_session_unclean:
+    producers: ["HAC:1664-1666"]
+    members:
+      incident_id: {type: string, presence: required, note: "'workbench.previous-session.' + session_id (HAC:1613)"}
+
+  alarm_correlations.manyforge.runtime.program_runner_loss:
+    producers: ["HAC:1342-1359"]
+    members: {}
+    note: "only operation_journal_write_fault keys go to correlations (HAC:1348-1351)"
+
+  alarm_correlations.manyforge.runtime.operation_journal_write_fault:
+    producers: ["HAC:1342-1359"]
+    members:
+      execution_scope:
+        type: object
+        presence: nullable
+        note: "HAC:1267-1271; EHR:1877-1881"
+        members:
+          node_attempt_id: {type: unsigned, presence: required}
+          node_instance_id: {type: string, presence: required}
+      operation_id: {type: unsigned, presence: nullable, note: "HAC:1258-1260; EHR:1869-1870"}
+      write_kind: {type: string, presence: required, note: "HAC:1247; EHR:1867 (open text, <= 64 B)"}
+
+  alarm_correlations.manyforge.runtime.disk_cannot_keep_records:
+    producers: ["HAC:1581"]
+    members: {}
+
+  alarm_correlations.manyforge.runtime.kernel_internal_fault:
+    producers: ["HAC:1342-1359"]
+    members: {}
+
+  alarm_correlations.manyforge.runtime.component_fault:
+    producers: ["HAC:1452-1454, 1487"]
+    members: {}
+
+  alarm_correlations.operator_alarms_acknowledged:
+    producers: ["OAO:896"]
+    members: {}
+
+  # ======================================================================
+  # Activity record facts (stored after _scalar_facts AH:307-315: None-valued
+  # facts dropped -> omittable; str bounded to 2048 B (AH:100, 103-104);
+  # int/float/bool kept; RFC 8785 writes int and float alike as a number).
+  # HHR:652-689 allows string/number/bool/null values only.
+  # ======================================================================
+
+  activity_command:
+    producers: ["AH:536-562 CommandHistory.control_command (callers app.py:786, 790, control_session.py:657)", "app.py:1040-1050 refused Stop route", "SVC:2930-2948 persistent value write", "SVC:3099-3103 via 3128-3131, 3156-3159 acknowledge refusals", "AH:494-497 adds repeat_count"]
+    note: "One shape covering all four producer shapes: every member but repeat_count is omittable (absent from the producers that do not name it, or None-dropped). 16 members, the HHR:665 bound."
+    members:
+      repeat_count: {type: unsigned, presence: required, note: "AH:494-497; HHR:682-684"}
+      command_kind:
+        type: string
+        presence: omittable
+        enum: [program_run, program_motion_start, program_motion_stop, program_motion_resume, program_reset, program_resume_halt, program_discard_halt, program_runtime_blackboard_write, program_manual_result_stage, program_manual_handover, operation_start, operation_stop, operation_reset, stop_all, halt, execution_recovery, runtime_scale]
+        note: "control_command only, AH:542; control_protocol.py:63-81"
+      disposition:
+        type: string
+        presence: omittable
+        enum: [received, rejected, joined, already_current, no_effect]
+        note: "control_command only, AH:543; control_protocol.py:82-88"
+      receipt_code: {type: string, presence: omittable, note: "control_command, AH:544-548 only for accepted/succeeded with a receipt"}
+      control_session_number: {type: unsigned, presence: omittable, note: "control_command, AH:549; control_protocol.py:174 nullable int 1..2^53-1"}
+      client_sequence: {type: string, presence: omittable, note: "control_command, AH:550; control_protocol.py:175"}
+      program_run_id: {type: unsigned, presence: omittable, note: "control_command AH:551 (_safe_integer AH:407-408) and persistent value SVC:2933 (ProgramRunNumber | None, models.py:918)"}
+      operation_id: {type: unsigned, presence: omittable, note: "control_command AH:552"}
+      scale: {type: number, presence: omittable, note: "control_command runtime_scale only, AH:553-555 (_finite_number AH:411-412, int or float)"}
+      recognized_route:
+        type: string
+        presence: omittable
+        enum: [/api/execution/stops, /api/execution/stop-all, /api/execution/halt]
+        note: "refused Stop route, app.py:1047; STOP_ROUTE_COMMANDS AH:84-88"
+      reason: {type: string, presence: omittable, note: "refused Stop route, app.py:1047 (request.state reason, default recognized_stop_payload_invalid app.py:1011-1015)"}
+      action: {type: string, presence: omittable, enum: [set, reset, clear], note: "persistent value, SVC:2931; app.py:1543-1561"}
+      key: {type: string, presence: omittable, note: "persistent value set/reset, SVC:2932 (None for clear -> dropped)"}
+      condition_id: {type: string, presence: omittable, note: "alarm_acknowledge refusal, SVC:3130"}
+      activation_id: {type: string, presence: omittable, note: "alarm_acknowledge refusal, SVC:3130; models.py:342"}
+      members: {type: unsigned, presence: omittable, note: "alarm_acknowledge_all refusal, SVC:3158 len(request.members)"}
+
+  activity_io_output:
+    producers: ["SVC:1386-1390 io_output_record AH:347-370"]
+    members:
+      value:
+        types: [bool, number]
+        presence: required
+        note: "bool OR number, by JSON kind (generator: json_bare union of BoolValue/Float64Value, byte-identical). Was STOPPED: SVC:1387 passes SetOutputRequest.value (models.py:3936 `bool | int | float`) unchanged through _scalar_facts; a digital output writes true/false, an analog one a number. One field cannot hold both types byte-identically (see hand-back)."
+      origin: {type: string, presence: required, enum: [manual], note: "SVC:1388 constant"}
+      duration_ms: {type: number, presence: required, note: "SVC:1389 float (ns / 1e6)"}
+
+  activity_records_lost:
+    producers: ["manyforge_headless_api/scene_change_history.py:36-52 (scene changes)", "HHR:1287-1301 RecordsLostActivityRecord (Program Runner, from manyforge_program_engine/src/records_writer.cpp:204-209)"]
+    note: "One shape covering both producers: the wall times only from the Runner producer."
+    members:
+      lost_count: {type: unsigned, presence: required, note: "scene_change_history.py:51 int count; HHR:1300 the Runner's count (records_writer.cpp:206 double); HHR:686-688"}
+      first_lost_wall: {type: string, presence: omittable, note: "HHR:1298 (records_writer.cpp:207 Wall text); absent from the scene-change producer"}
+      last_lost_wall: {type: string, presence: omittable, note: "HHR:1299 (records_writer.cpp:208); absent from the scene-change producer"}
+
+  activity_motion_trace:
+    producers: ["MTH:43-85 motion_trace_record (facts MTH:120-128 motion_trace_cause, request_count MTH:189-200, file facts MTH:233-243)"]
+    note: "One shape covering the failed (MTH:227-229) and succeeded (MTH:233-243) rows: file/bytes/status only on succeeded. MTH:58-62 drops None like _scalar_facts."
+    members:
+      cause: {type: string, presence: required, enum: [operation_failed, stop_escalated], note: "MTH:108-113; MOTION_TRACE_CAUSES MTH:29"}
+      operation_id: {type: unsigned, presence: required, note: "MTH:122 the journal state row's operation_id (EHR:1798 integer)"}
+      operation_revision: {type: unsigned, presence: required, note: "MTH:123 (EHR:1799-1800)"}
+      operation_state:
+        type: string
+        presence: required
+        enum: [completed, stopped, cancelled_pre_dispatch, failed, interrupted, intervention_required]
+        note: "MTH:124; only terminal states pass MTH:98-99 (_TERMINAL_STATES MTH:37-38)"
+      stop_event_id: {type: unsigned, presence: omittable, note: "MTH:125 participant stop's or the state's stop_event_id (EHR:1797 nullable) - None dropped"}
+      program_run_id: {type: unsigned, presence: omittable, note: "MTH:126 state.get (EHR:1803 RunValue, nullable) - None dropped"}
+      request_count: {type: unsigned, presence: required, note: "MTH:189-200 starts at 1, counts later requests"}
+      file: {type: string, presence: omittable, note: "succeeded only, MTH:239; trace-<64 hex>.json (execution.py:605-606)"}
+      bytes: {type: unsigned, presence: omittable, note: "succeeded only, MTH:240; 1..5 MiB (execution.py:607-608)"}
+      status: {type: string, presence: omittable, enum: [complete, partial], note: "succeeded only, MTH:241; execution.py:610-611"}

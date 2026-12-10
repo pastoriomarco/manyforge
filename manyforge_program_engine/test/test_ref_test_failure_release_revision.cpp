@@ -18,59 +18,47 @@ namespace {
 
 [[nodiscard]] CanonicalValue Policy(const std::string &node) {
   return CanonicalValue(Object{{"instance_id", Text(node)},
+                               {"operator_stop_policy", Text("inherit")},  // ProgramNodePolicy: every member
                                {"recovery_policy", CanonicalValue(Object{{"allow_intervention", CanonicalValue(true)},
                                                                         {"max_retries", IntegerValue(3)}})}});
 }
 
 struct PausedCycle {
   /// `two`: the rig's second hold (`b` after `a` in a Fallback).
-  explicit PausedCycle(const bool two = false) {
+  /// `resident`: the first failed operation stays with the Kernel (see
+  /// FailTheLeaf).
+  explicit PausedCycle(const bool two = false, const bool resident = false) {
     rig.starter.policy = RecoveryPolicy::kPauseForOperator;
     rig.starter.two_leaves = two;
     rig.starter.capture = {{"node_policies", CanonicalValue(CanonicalValue::Array{Policy("a"), Policy("b")})}};
     LeafScript script;
-    script.kind = LeafScript::Kind::kWaitRequest;
+    // OD-499 (63) R1: each leaf's motion is a complete robot_submit (its F4
+    // may follow its result), as a motion node's.
+    script.kind = LeafScript::Kind::kWaitSubmit;
     rig.engine.leaves.scripts["a"] = script;
     rig.engine.leaves.scripts["b"] = script;
     rig.Start();
-    FailTheLeaf();
+    FailTheLeaf(resident);
   }
   /// The host pushes the failed operation's facts (F4: an operation-failure
   /// row, as the runner's harness rows), then refuses the leaf's request:
   /// the failure pause.
-  void FailTheLeaf() {
-    const std::uint64_t request = rig.Last("test_command")->request_id;
-    Object participant{{"state", Text("failed")},
-                       {"resources", CanonicalValue(CanonicalValue::Array{Text("robot.arm")})},
-                       {"terminal_fact", CanonicalValue(Object{{"kind", Text("local_failure")},
-                                                               {"effect", Text("no_effect")}})}};
-    rig.engine.PostFact(std::string(el::kFactOperationAssessment),
-                        {{"request_id", IntegerValue(static_cast<std::int64_t>(request))}},
-                        {{"operation", CanonicalValue(Object{
-                                           {"state", Text("failed")},
-                                           {"operation_id", IntegerValue(static_cast<std::int64_t>(request))},
-                                           {"operation_revision", IntegerValue(1)},
-                                           {"participants", CanonicalValue(CanonicalValue::Array{
-                                                                CanonicalValue(std::move(participant))})}})},
-                         {"operation_id", IntegerValue(static_cast<std::int64_t>(request))},
-                         // The Kernel lets the failed, no-effect operation
-                         // close and knows it non-moving (Continue and Retry
-                         // are offered, as the runner's owner offers them).
-                         {"recovery_assessment", CanonicalValue(Object{{"recovery_class", Text("failed_validation")},
-                                                                       {"status", Text("action_required")},
-                                                                       {"eligible_close", CanonicalValue(true)},
-                                                                       {"acknowledged_non_moving", CanonicalValue(true)},
-                                                                       {"assessment_revision", IntegerValue(1)}})},
-                         {"recovery_participants", CanonicalValue(CanonicalValue::Array{})}});
-    rig.engine.Settle();
-    el::Result result;
-    result.seq = ++rig.engine.seq;
-    result.request_id = request;
-    result.outcome = el::LinkError{"planning_failed", "original failure", {}, "kernel"};
-    rig.engine.inbox.PostFrame(LinkId::kExecutionHost, result);
-    rig.engine.Settle();
+  /// OD-499 (63) R1: with `resident` the Kernel still holds the failed
+  /// operation, so Continue closes it (`apply_operation_recovery`) and Retry
+  /// waits for an acknowledge (run_owner.cpp:3740-3744); without it the
+  /// operation is retired and Retry is offered at once.
+  void FailTheLeaf(const bool resident = false) {
+    // The host refuses the request, then pushes its failed operation's F4
+    // (CycleRig::FailOperations: an F4 of an open request before its
+    // `accepted` breaks the link rules, event_loop.cpp Admit). The closed
+    // RecoveryAssessment has no `acknowledged_non_moving` (test input).
+    rig.FailOperations({rig.Last("submit")->request_id}, "planning_failed", resident);
   }
-  [[nodiscard]] std::uint64_t Revision() const { return rig.journal.cycle().execution_control_revision; }
+  /// The cycle's `execution_control_revision`, as the frame publishes it
+  /// (no cycle journal: OD-498 (b)).
+  [[nodiscard]] std::uint64_t Revision() const {
+    return static_cast<std::uint64_t>(Member(FrameOf(rig.owner), "execution_control_revision").as_number());
+  }
   [[nodiscard]] RunOwner &Run() { return *rig.owner.run_owner(); }
   void Apply(const std::uint64_t reply, const std::string &action, const std::string &key,
              const std::uint64_t stale = 0U) {
@@ -114,7 +102,7 @@ TEST(FailureReleaseRevisionReference, ARefusedReleaseNeitherAdvancesNorClears) {
   const std::uint64_t before = cycle.Revision();
   cycle.Apply(2U, "continue_with_failure", "0123456789abcdef0123456789abcd03", 1U);
   ASSERT_FALSE(cycle.rig.replies.refused.empty());
-  EXPECT_EQ(cycle.rig.replies.refused.back().second.code, "cycle_recovery_offer_stale");
+  EXPECT_EQ(cycle.rig.replies.refused.back().second.code(), "cycle_recovery_offer_stale");
   EXPECT_EQ(cycle.Revision(), before);
   EXPECT_EQ(cycle.Run().Offers().size(), 1U);
   EXPECT_EQ(cycle.Run().state(), RunState::kInterventionRequired);
@@ -124,7 +112,7 @@ TEST(FailureReleaseRevisionReference, ARefusedReleaseNeitherAdvancesNorClears) {
 // of one hold, then Retry of the next, each advance the revision once; the
 // cycle stays running.
 TEST(FailureReleaseRevisionReference, ContinueThenRetryEachAdvanceOnce) {
-  PausedCycle cycle(true);
+  PausedCycle cycle(true, true);  // `a` resident: its Continue closes it (R1)
   ASSERT_EQ(cycle.Run().state(), RunState::kInterventionRequired);
   const std::uint64_t before = cycle.Revision();
   cycle.Apply(2U, "continue_with_failure", "0123456789abcdef0123456789abcd04");
@@ -145,6 +133,12 @@ TEST(FailureReleaseRevisionReference, ContinueThenRetryEachAdvanceOnce) {
 
 namespace manyforge::program_engine::test {
 namespace {
+
+/// The cycle's `execution_control_revision`, as the frame publishes it (no
+/// cycle journal: OD-498 (b)).
+[[nodiscard]] std::uint64_t ControlRevision(const CycleRig &rig) {
+  return static_cast<std::uint64_t>(Member(FrameOf(rig.owner), "execution_control_revision").as_number());
+}
 
 [[nodiscard]] std::vector<std::string> FailureRows(RunOwner &run) {
   std::vector<std::string> nodes;
@@ -174,19 +168,24 @@ TEST(FailureReleaseRevisionReference, ARealReleaseClearsTheExactOccurrenceAndKee
     rig.starter.absorb_a = true;
     rig.starter.capture = {{"node_policies", CanonicalValue(CanonicalValue::Array{Policy("a"), Policy("b")})}};
     LeafScript script;
-    script.kind = LeafScript::Kind::kWaitRequest;
+    // OD-499 (63) R1: each leaf's motion is a complete robot_submit (its F4
+    // may follow its result), as a motion node's.
+    script.kind = LeafScript::Kind::kWaitSubmit;
     rig.engine.leaves.scripts["a"] = script;
     rig.engine.leaves.scripts["b"] = script;
     rig.Start();
-    const auto commands = rig.Sent("test_command");
+    const auto commands = rig.Sent("submit");
     ASSERT_EQ(commands.size(), 2U) << action;
-    rig.FailOperations({commands[0]->request_id, commands[1]->request_id});
+    // OD-499 (63) R1: a Continue closes a resident operation; a Retry needs a
+    // retired one (run_owner.cpp:3740-3744).
+    rig.FailOperations({commands[0]->request_id, commands[1]->request_id}, "planning_failed",
+                       action == "continue_with_failure");
     ASSERT_NE(rig.owner.run_owner(), nullptr) << action;
     RunOwner &run = *rig.owner.run_owner();
     ASSERT_EQ(run.state(), RunState::kInterventionRequired) << action;
     EXPECT_EQ(run.Offers().size(), 2U) << action;
     EXPECT_EQ(FailureRows(run), (std::vector<std::string>{"a", "b"})) << action;
-    const std::uint64_t before = rig.journal.cycle().execution_control_revision;
+    const std::uint64_t before = ControlRevision(rig);
     const auto offers = run.Offers();
     const auto a = std::find_if(offers.begin(), offers.end(),
                                 [](const RecoveryOffer &offer) { return offer.node_instance_id == "a"; });
@@ -199,10 +198,10 @@ TEST(FailureReleaseRevisionReference, ARealReleaseClearsTheExactOccurrenceAndKee
               {"action_id", Text(action)}},
              "0123456789abcdef0123456789abcd21");
     if (action == "continue_with_failure") {
-      EXPECT_EQ(rig.journal.cycle().execution_control_revision, before);
+      EXPECT_EQ(ControlRevision(rig), before);
       rig.AnswerHost("apply_operation_recovery", {{"result", CanonicalValue(Object{{"accepted", CanonicalValue(true)}})}});
     }
-    EXPECT_EQ(rig.journal.cycle().execution_control_revision, before + 1U) << action;
+    EXPECT_EQ(ControlRevision(rig), before + 1U) << action;
     EXPECT_EQ(FailureRows(run), (std::vector<std::string>{"b"})) << action;
     EXPECT_EQ(run.state(), RunState::kInterventionRequired) << action;
   }
@@ -227,7 +226,7 @@ TEST(FailureReleaseRevisionReference, ARealReleaseClearsTheExactOccurrenceAndKee
 TEST(FailureReleaseKeyOd457, RetryContinueAndManualResultNameTheirOperatorKey) {
   for (const std::string action : {"retry_runtime_step", "continue_with_failure", "manual_result"}) {
     SCOPED_TRACE(action);
-    PausedCycle cycle(true);
+    PausedCycle cycle(true, action == "continue_with_failure");  // R1: as ContinueThenRetry
     EXPECT_TRUE(FailureReleases(cycle.rig).empty());
     const RecoveryOffer offer = cycle.Run().Offers().at(0);
     const std::string key = "0123456789abcdef0123456789abcd91";

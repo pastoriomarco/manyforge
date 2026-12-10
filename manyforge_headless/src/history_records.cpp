@@ -9,6 +9,8 @@
 #include "manyforge_headless/operator_alarm_owner.hpp"
 
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_link_schema/p4_generated.h>
+#include <manyforge_link_schema/schema_json.hpp>
 #include <manyforge_core/types/application_identity.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 
@@ -88,7 +90,6 @@ namespace {
 /// A P4 record History cannot read is lost and counted with this code.
 constexpr const char *kRecordInvalid = "program_records_frame_invalid";
 /// The engine's bounds (history_records.hpp of manyforge_program_engine).
-constexpr std::size_t kMaximumProgramRecordBytes = 255U * 1024U;
 constexpr std::size_t kNodeCountsPerRecord = 512U;
 constexpr std::size_t kFlightRecorderAttempts = 200U;
 constexpr std::size_t kFlightRecorderMessageBytes = 256U;
@@ -237,11 +238,25 @@ std::string TriggerWords(const std::string &kind) {
                                    : "cell latch";
 }
 
-CanonicalValue Payload(const CanonicalValue &record, const std::string &start, std::string message) {
-  auto payload = record.as_object();
-  payload.emplace_back("clock_owner", CanonicalValue("program_runner:" + start));
-  payload.emplace_back("message", CanonicalValue(std::move(message)));
-  return CanonicalValue(std::move(payload));
+/// M13: an event payload (a record and the members History adds), encoded
+/// once; its bytes are what History's one record ceiling
+/// (kMaximumHistorianPayloadBytes, OD-510 (4)) bounds.
+struct EncodedPayload {
+  CanonicalValue value;
+  std::string json;
+};
+
+EncodedPayload EncodePayload(const CanonicalValue &record, Object added) {
+  auto members = record.as_object();
+  for (auto &[name, value] : added) members.emplace_back(std::move(name), std::move(value));
+  EncodedPayload payload{CanonicalValue(std::move(members)), {}};
+  payload.json = content_identity::canonical_json(payload.value);
+  return payload;
+}
+
+EncodedPayload Payload(const CanonicalValue &record, const std::string &start, std::string message) {
+  return EncodePayload(record, Object{{"clock_owner", CanonicalValue("program_runner:" + start)},
+                                      {"message", CanonicalValue(std::move(message))}});
 }
 
 std::string StartOf(const CanonicalValue &record) {
@@ -270,8 +285,6 @@ HistorianEvent ProgramNodeCountsEvent(const CanonicalValue &record) {
   Require(part >= 1 && part <= parts, kRecordInvalid, "the counts' part is out of range");
   const auto counts = CheckCounts(record, kNodeCountsPerRecord, parts == 1);
   Require(counts.nodes >= 1U, kRecordInvalid, "a count record lists no node");
-  Require(content_identity::canonical_json(record).size() <= kMaximumProgramRecordBytes,
-          kRecordInvalid, "Program node counts exceed their byte bound");
   // Times of day as recorded; the GUI shows each row's time locally.
   std::string message = "Program run " + std::to_string(run) + " \xC2\xB7 instant nodes \xC2\xB7 " +
                         CountsText(counts) + " \xC2\xB7 " + TimeOfDay(counts.from_wall) + " to " +
@@ -280,8 +293,12 @@ HistorianEvent ProgramNodeCountsEvent(const CanonicalValue &record) {
   if (*reason == "flight_recorder") message += " \xC2\xB7 at flight-recorder save";
   if (parts > 1)
     message += " \xC2\xB7 part " + std::to_string(part) + " of " + std::to_string(parts);
+  // M13: the payload is encoded once; History's record ceiling bounds it.
+  auto payload = Payload(record, start, std::move(message));
+  Require(payload.json.size() <= kMaximumHistorianPayloadBytes,
+          kRecordInvalid, "Program node counts exceed their byte bound");
   return MakeHistorianEvent("manyforge.program_runner", "program_node_counts", "INFO", counts.to_ns,
-                            counts.to_wall, Payload(record, start, std::move(message)));
+                            counts.to_wall, std::move(payload.value), std::move(payload.json));
 }
 
 HistorianEvent ProgramFlightRecorderEvent(const CanonicalValue &record) {
@@ -325,8 +342,11 @@ HistorianEvent ProgramFlightRecorderEvent(const CanonicalValue &record) {
   for (const auto &attempt : attempts.as_array()) {
     Exact(attempt, {"program_run_id", "node_instance_id", "node_id", "node_attempt_id",
                     "started_at_wall", "finished_at_ns", "finished_at_wall", "duration_ms", "outcome",
-                    "error", "scene_operation", "scene_resource_id", "caused_by", "ended_by", "triggers"},
+                    "error", "scene_operation", "scene_resource_id", "caused_by", "ended_by", "assessment"},
           "a flight-recorder attempt");
+    // OD-505 (71): the deciding F4 is in the attempt's own batch entry only.
+    Require(At(attempt, "assessment").is_null(), kRecordInvalid,
+            "a flight-recorder attempt carries an assessment");
     Require(Whole(At(attempt, "program_run_id"), false, "an attempt's run number") == run,
             kRecordInvalid, "a flight-recorder attempt belongs to another run");
     if (const auto &error = At(attempt, "error"); error.is_object())
@@ -348,8 +368,6 @@ HistorianEvent ProgramFlightRecorderEvent(const CanonicalValue &record) {
   Exact(counts_body, {"window", "totals", "parts"}, "the flight recorder's counts");
   const auto counts = CheckCounts(counts_body, 0U, true);
   const auto parts = Whole(At(counts_body, "parts"), false, "the flight recorder's count parts");
-  Require(content_identity::canonical_json(record).size() <= kMaximumProgramRecordBytes,
-          kRecordInvalid, "the Program flight recorder exceeds its byte bound");
   std::string message = "Program run " + std::to_string(run) + " \xC2\xB7 flight recorder at " +
                         TriggerWords(*kind) + " \xC2\xB7 " +
                         std::to_string(attempts.as_array().size()) + " attempts";
@@ -360,8 +378,11 @@ HistorianEvent ProgramFlightRecorderEvent(const CanonicalValue &record) {
   if (parts > 0) message += " \xC2\xB7 instant nodes " + TotalsText(counts);
   // A Stop is no error: WARN, and a failure capture opens on it
   // (sqlite_event_history_store.cpp IsFailureTrigger).
+  auto payload = Payload(record, start, std::move(message));
+  Require(payload.json.size() <= kMaximumHistorianPayloadBytes,
+          kRecordInvalid, "the Program flight recorder exceeds its byte bound");
   return MakeHistorianEvent("manyforge.program_runner", "program_flight_recorder", "WARN", at_ns, at_wall,
-                            Payload(record, start, std::move(message)));
+                            std::move(payload.value), std::move(payload.json));
 }
 HistorianEvent ActivityRecordEvent(CanonicalValue record,
                                    const std::string &application_start_id,
@@ -426,10 +447,15 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
   // A typed error: code and message, optionally the vendor's code and text.
   const auto error_value = [&](const CanonicalValue &error) {
     if (std::holds_alternative<std::nullptr_t>(error.storage())) return false;
-    Require(error.is_object() && error.as_object().size() <= 5U, code,
+    Require(error.is_object() && error.as_object().size() <= 7U, code,
             "activity record error is invalid");
     bool has_code = false;
     for (const auto &[name, value] : error.as_object()) {
+      if (name == "truncated") {
+        // OD-498 (e): the mark of a cut text (only ever true).
+        Require(value == CanonicalValue(true), code, "activity record error mark is invalid");
+        continue;
+      }
       if (name == "details") {
         // Structured details (bounded by the producer and the record bound).
         Require(value.is_object(), code, "activity record error details are invalid");
@@ -438,9 +464,12 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
       const auto *member = std::get_if<std::string>(&value.storage());
       Require(member != nullptr &&
                   (name == "code" || name == "message" ||
-                   name == "vendor_code" || name == "vendor_text"),
+                   name == "vendor_code" || name == "vendor_text" ||
+                   name == "history_event_id"),
               code, "activity record error field is invalid");
-      bounded(*member, name == "code" ? 256U : 2048U);
+      // OD-501 (3): `history_event_id` names the record keeping the whole
+      // text of a cut refusal (an event id, at most an identity).
+      bounded(*member, name == "code" || name == "history_event_id" ? 256U : 2048U);
       has_code = has_code || name == "code";
     }
     Require(has_code, code, "activity record error has no code");
@@ -578,9 +607,12 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
                       "started_at_wall", "finished_at_ns", "finished_at_wall",
                       "duration_ms", "scene_operation", "scene_resource_id",
                       // v3: the node whose failure stopped this one (exactly
-                      // when stopped_by_earlier_failure), how a motion
-                      // ended and its trigger record.
-                      "caused_by", "ended_by", "triggers"});
+                      // when stopped_by_earlier_failure) and how a motion
+                      // ended.
+                      "caused_by", "ended_by",
+                      // OD-505 (71): the attempt's deciding F4, typed
+                      // (p4.fbs OperationAssessmentValue), or null.
+                      "assessment"});
       fact_number(attempt, "program_run_id", false);
       fact_number(attempt, "node_attempt_id", false);
       Require(optional_fact_text(attempt, "node_instance_id"), code,
@@ -612,6 +644,11 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
         Require(optional_fact_text(caused_by, "node_instance_id"), code,
                 "activity record node attempt cause is invalid");
         fact_number(caused_by, "node_attempt_id", false);
+      }
+      {
+        const auto &assessment = RequiredMember(attempt, "assessment");
+        Require(assessment.is_null() || assessment.is_object(), code,
+                "activity record node attempt assessment is invalid");
       }
       if (optional_fact_text(attempt, "ended_by")) {
         const auto ended_by = RequiredString(attempt, "ended_by");
@@ -799,8 +836,6 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
                         : records_lost ? false
                             : outcome != "succeeded" && outcome != "accepted"),
           code, "activity record error does not match its outcome");
-  Require(content_identity::canonical_json(record).size() <= 64U * 1024U, code,
-          "activity record exceeds its byte bound");
   // A failed node attempt is WARN, never ERROR: a failed condition node is
   // ordinary control flow, and ERROR would start a failure capture.
   // The command, output-write, run-event, lost-records and motion-trace
@@ -817,10 +852,13 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
       : outcome == "succeeded" || outcome == "accepted" ? "INFO"
       : outcome == "refused" || outcome == "interrupted" ? "WARN"
                                                          : "ERROR";
-  auto payload = record.as_object();
-  payload.emplace_back("clock_owner",
-                       CanonicalValue((attempt_end ? "program_runner:" : "headless:") +
-                                      application_start_id));
+  // M13: the payload is encoded once; History's one record ceiling bounds
+  // it, a node attempt's deciding F4 included (OD-510 (4)).
+  auto payload = EncodePayload(
+      record, Object{{"clock_owner", CanonicalValue((attempt_end ? "program_runner:" : "headless:") +
+                                                    application_start_id)}});
+  Require(payload.json.size() <= kMaximumHistorianPayloadBytes, code,
+          "activity record exceeds its byte bound");
 
   return MakeHistorianEvent(
       component_action ? subject
@@ -845,7 +883,7 @@ HistorianEvent ActivityRecordEvent(CanonicalValue record,
       severity,
       attempt_end ? attempt_end->first : now_ns,
       attempt_end ? attempt_end->second : now_wall,
-      CanonicalValue(std::move(payload)));
+      std::move(payload.value), std::move(payload.json));
 }
 
 ProgramModelAttempt ProgramModelAttemptEvent(CanonicalValue record) {
@@ -970,7 +1008,9 @@ ProgramModelAttempt ProgramModelAttemptEvent(CanonicalValue record) {
   const auto occurred_at_ns = content_identity::parse_nonnegative_int64(
       RequiredMember(record, "occurred_at_ns"));
   const auto occurred_at_wall = text("occurred_at_wall", 128U);
-  Require(error_message != nullptr && error_message->size() <= 4096U &&
+  // OD-506 (77) S2, OD-501 (3): the failure text has no bound of its own:
+  // the record keeps it whole up to History's record ceiling (below).
+  Require(error_message != nullptr &&
               content_identity::is_utf8_nfc(*error_message) &&
               model_version != nullptr && model_version->size() <= 4096U &&
               content_identity::is_utf8_nfc(*model_version),
@@ -1002,14 +1042,35 @@ ProgramModelAttempt ProgramModelAttemptEvent(CanonicalValue record) {
   Require(std::holds_alternative<std::nullptr_t>(usage.storage()) ||
               usage.is_object(),
           error_code, "Program model-attempt usage is invalid");
-  Require(content_identity::canonical_json(record).size() <=
-              kMaximumHistorianPayloadBytes,
+  // M13: the record is the payload, encoded once.
+  auto payload_json = content_identity::canonical_json(record);
+  // OD-506 (77) S2, OD-501 (3): the failure text (an exception's or a
+  // transport's free text) is kept whole up to History's record ceiling;
+  // past it, it is cut at a UTF-8 character boundary so the record fits.
+  // Each pass shortens it by the overshoot (its JSON form is at least as
+  // long as its bytes), so the loop ends within a few passes. The attempt's
+  // identity is its `model_attempt_id`, so a resent record cuts alike.
+  if (payload_json.size() > kMaximumHistorianPayloadBytes) {
+    std::string kept = *error_message;
+    while (payload_json.size() > kMaximumHistorianPayloadBytes && !kept.empty()) {
+      const std::size_t over = payload_json.size() - kMaximumHistorianPayloadBytes;
+      std::size_t end = kept.size() > over ? kept.size() - over : 0U;
+      while (end > 0U && (static_cast<unsigned char>(kept[end]) & 0xC0U) == 0x80U) --end;
+      kept.resize(end);
+      CanonicalValue::Object members;
+      for (const auto &[name, value] : record.as_object())
+        members.emplace_back(name, name == "error_message" ? CanonicalValue(kept) : value);
+      record = CanonicalValue(std::move(members));
+      payload_json = content_identity::canonical_json(record);
+    }
+  }
+  Require(payload_json.size() <= kMaximumHistorianPayloadBytes,
           error_code, "Program model-attempt record exceeds its byte bound");
 
   return ProgramModelAttempt{MakeHistorianEvent("manyforge.program", "program_model_attempt",
                                   outcome == "success" ? "INFO" : "WARN",
                                   static_cast<std::int64_t>(occurred_at_ns),
-                                  occurred_at_wall, std::move(record)),
+                                  occurred_at_wall, std::move(record), std::move(payload_json)),
                              model_attempt_id};
 }
 
@@ -1018,7 +1079,6 @@ namespace {
 // --- The record builders (were activity_history.py, program_run_history.py) --
 
 constexpr std::size_t kTextBytes = 2048U;
-constexpr std::size_t kFailureDetailsBytes = 2048U;  // MAX_FAILURE_DETAILS_BYTES
 constexpr std::size_t kMaximumEventFacts = 29U;
 constexpr std::size_t kFactTextBytes = 1024U;
 constexpr std::size_t kCallerTextBytes = 256U;
@@ -1083,21 +1143,36 @@ std::string Words(std::string identifier) {
 }
 
 /// `_error`: the typed error's code and texts, or null without a code.
+/// OD-498 (e), OD-491: a text cut here (History's 2 KiB text bound) or
+/// already cut by its producer (`truncated` of a P4 record error) is marked
+/// `truncated: true`; an uncut error is stored exactly as before. OD-501
+/// (3), OD-506 (77) S3: `history_event_id` (the record keeping the whole
+/// text of a cut refusal) is kept as it came.
 CanonicalValue Error(const CanonicalValue &error) {
   if (!error.is_object() || !Truthy(Get(error, "code"))) return CanonicalValue(nullptr);
   Object typed;
+  bool cut = Get(error, "truncated") == CanonicalValue(true);
+  if (Truthy(Get(error, "history_event_id")))
+    typed.emplace_back("history_event_id", Get(error, "history_event_id"));
   for (const auto name : {"code", "message", "vendor_code", "vendor_text"})
-    if (Truthy(Get(error, name))) typed.emplace_back(name, CanonicalValue(Bounded(Str(Get(error, name)))));
+    if (Truthy(Get(error, name))) {
+      auto text = Str(Get(error, name));
+      auto kept = Bounded(text);
+      cut = cut || kept.size() != text.size();
+      typed.emplace_back(name, CanonicalValue(std::move(kept)));
+    }
+  if (cut) typed.emplace_back("truncated", CanonicalValue(true));
   return CanonicalValue(std::move(typed));
 }
 
-/// `_typed_error`: with its details when they fit the failure-details bound.
+/// `_typed_error`: with its details, whole (OD-511 (c): the P4 error is the
+/// engine's LinkError, its details typed and bounded by the schema; no
+/// size-based drop, OD-491).
 CanonicalValue TypedError(const CanonicalValue &error) {
   auto typed = Error(error);
   if (typed.is_null()) return typed;
   const auto details = Get(error, "details");
-  if (details.is_object() && !details.as_object().empty() &&
-      content_identity::canonical_json(details).size() <= kFailureDetailsBytes) {
+  if (details.is_object() && !details.as_object().empty()) {
     auto members = typed.as_object();
     members.emplace_back("details", details);
     typed = CanonicalValue(std::move(members));
@@ -1181,7 +1256,7 @@ CanonicalValue NodeAttemptActivityRecord(const CanonicalValue &facts) {
   for (const auto name :
        {"program_run_id", "node_instance_id", "node_attempt_id", "started_at_wall",
         "finished_at_ns", "finished_at_wall", "duration_ms", "scene_operation",
-        "scene_resource_id", "caused_by", "ended_by", "triggers"})
+        "scene_resource_id", "caused_by", "ended_by", "assessment"})
     attempt.emplace_back(name, Get(facts, name));
   std::vector<std::string> parts{
       Line("Node " + Str(Get(facts, "node_instance_id")) + " (" +
@@ -1337,7 +1412,7 @@ CanonicalValue ProgramModelAttemptReceipt(const ProgramModelAttempt &attempt,
 }
 
 std::vector<HistorianEvent> ProgramRecordEvents(
-    const CanonicalValue &record, const std::string &application_start_id,
+    const link::P4RecordFrame &frame, const std::string &application_start_id,
     const std::int64_t now_ns, const std::string &now_wall,
     const std::function<void(const std::string &, const std::string &)> &failed) {
   std::vector<HistorianEvent> events;
@@ -1350,15 +1425,17 @@ std::vector<HistorianEvent> ProgramRecordEvents(
       failed("activity_record_invalid", error.what());
     }
   };
-  const auto schema = Str(Get(record, "schema_version"));
-  if (schema == kNodeAttemptBatchSchemaVersion) {
-    for (const auto *list : {Find(record, "attempts"), Find(record, "run_events")}) {
-      if (list == nullptr || !list->is_array()) {
-        failed("activity_record_invalid", "the node-attempt batch is not closed");
-        continue;
-      }
-      const bool attempts = list == Find(record, "attempts");
-      for (const auto &entry : list->as_array()) {
+  // Today's record JSON (its own `schema_version` included), written from
+  // the typed record by the canonical writer (OD-470 (be) 107).
+  static const int kFrameTable = link::schema_json::TableIndex("P4RecordFrame");
+  const auto written = link::schema_json::ToCanonicalValue(
+      reinterpret_cast<const flatbuffers::Table *>(&frame), kFrameTable);
+  const CanonicalValue &record = *written.find_object_member("record");
+  const auto kind = frame.record_type();
+  if (kind == link::P4Record::node_attempt_batch) {
+    for (const char *list : {"attempts", "run_events"}) {
+      const bool attempts = std::string_view(list) == "attempts";
+      for (const auto &entry : record.find_object_member(list)->as_array()) {
         try {
           attempt(attempts ? NodeAttemptActivityRecord(entry) : RunEventActivityRecord(entry));
         } catch (const std::exception &error) {
@@ -1371,18 +1448,14 @@ std::vector<HistorianEvent> ProgramRecordEvents(
       attempt(RecordsLostActivityRecord(*loss));
     return events;
   }
-  if (schema == kProgramResetOutcomeSchemaVersion) {
+  if (kind == link::P4Record::reset_outcome) {
     attempt(ProgramResetActivityRecord(record));
-    return events;
-  }
-  if (schema != kProgramNodeCountsSchemaVersion && schema != kProgramFlightRecorderSchemaVersion) {
-    failed(kRecordInvalid, "unknown P4 record format " + schema);
     return events;
   }
   try {
     // OD-455: the counts of instant nodes, a flight recorder.
-    events.push_back(schema == kProgramNodeCountsSchemaVersion ? ProgramNodeCountsEvent(record)
-                                                               : ProgramFlightRecorderEvent(record));
+    events.push_back(kind == link::P4Record::node_counts ? ProgramNodeCountsEvent(record)
+                                                         : ProgramFlightRecorderEvent(record));
   } catch (const core::TypedError &error) {
     failed(error.code(), error.what());
   } catch (const std::exception &error) {

@@ -844,7 +844,8 @@ struct InitialRosInstallationFixture final {
         [this](std::shared_ptr<core::IExecutionPort> port) {
           return std::make_shared<core::ExecutionPortParticipant>(
               motion, std::move(port), clock, scheduler,
-              [](core::TimePoint, const std::stop_token &) {},
+              core::StopStageWaiter{[] { return core::WakeGeneration{}; },
+        [](core::WakeGeneration, core::TimePoint, const std::stop_token &) {}, {}},
               core::ExecutionPortParticipantStateAuthority{
                   &publication, [] { return core::Result<void>::Ok(); }},
               test_participant_config());
@@ -1646,11 +1647,6 @@ TEST(RetainedRos2ControlBackendFactoryTest,
   EXPECT_EQ(membership->entries.front().handle, handle);
   EXPECT_EQ(membership->entries.front().grippers,
             (std::vector<std::shared_ptr<RetainedGripperRuntime>>{outer_runtime, inner_runtime}));
-  // The views of one component never have different transport handles.
-  auto split = view(handle, outer_runtime);
-  split->participant_compositions.push_back(
-      view(RetainedRos2ControlRuntimeHandle::Create(), inner_runtime));
-  EXPECT_ANY_THROW(static_cast<void>(host_detail::RetainedTransportMembershipOf(*split)));
 }
 
 } // namespace

@@ -1,4 +1,5 @@
 #include "owner_rig_support.hpp"
+#include "typed_values_support.hpp"
 
 #include "manyforge_program_engine/run_starter.hpp"
 #include "manyforge_program_engine/stop_outcome.hpp"
@@ -8,6 +9,63 @@ namespace {
 
 using Object = CanonicalValue::Object;
 
+/// The typed binding (l2.fbs ProgramBindingDocument) as JSON, every required
+/// member spelled out: id `binding`, the given signal bindings, nothing else.
+[[nodiscard]] CanonicalValue BindingDocument(CanonicalValue signal_bindings) {
+  const std::string digest = "sha256:" + std::string(64U, '0');
+  return Obj({{"api_version", Text("manyforge.program_binding.v4")},
+              {"program_revision", Text(digest)},
+              {"program_binding_id", Text("binding")},
+              {"retained_bundle_id", Text(digest)},
+              {"graph_revision", Text(digest)},
+              {"node_environment", Obj({{"catalog_digest", Text(digest)}, {"catalog_id", Text("catalog")},
+                                        {"content_version", Text("1")}, {"environment_digest", Text(digest)}})},
+              {"node_policies", Arr({})},
+              {"provenance", Obj({{"binding_compiler_contract_digest", Text(digest)},
+                                  {"resolved_output_records", Arr({})}, {"source_records", Arr({})}})},
+              {"component_bindings", Arr({})},
+              {"frame_bindings", Arr({})},
+              {"collision_body_bindings", Arr({})},
+              {"collision_rule_bodies", Arr({})},
+              {"signal_bindings", std::move(signal_bindings)},
+              {"target_bindings", Arr({})}});
+}
+
+/// An F4 `operation_assessment` frame (its value as the host sends it).
+[[nodiscard]] HeldEvent AssessmentFact(Object value) {
+  return FactFrameOf(LinkId::kExecutionHost, "operation_assessment", {{"request_id", Int(1)}},
+                     CompletedFactValue("operation_assessment", std::move(value)));
+}
+/// The host's `accepted` of the rig's request `request` (L1 link rule: a
+/// request's F4 follows its accepted, EventLoop::Admit), its value completed.
+void AcceptRequest(OwnerRig &rig, const std::uint64_t request) {
+  const SentRequest *sent = rig.engine.host.Find(request);
+  ASSERT_NE(sent, nullptr);
+  const std::string arm = AnswerArm(sent->arm);
+  Deliver(rig.engine.loop,
+          AcceptedOf(RequestRef{LinkId::kExecutionHost, request}, arm,
+                     completion::Completed(completion::ArmTable(LinkPrefix(LinkId::kExecutionHost) + "Accepted", arm),
+                                           {})));
+  rig.engine.Settle();
+}
+/// The result `value` of the rig's request `request`, completed to its arm's
+/// schema shape.
+[[nodiscard]] Object CompletedResultValue(OwnerRig &rig, const std::uint64_t request, Object value) {
+  const SentRequest *sent = rig.engine.host.Find(request);
+  if (sent == nullptr) {
+    ADD_FAILURE() << "no host request " << request;
+    return value;
+  }
+  return completion::Completed(
+      completion::ArmTable(LinkPrefix(LinkId::kExecutionHost) + "Result", AnswerArm(sent->arm)), std::move(value));
+}
+/// The frame's verified F4 row as the request's facts.
+[[nodiscard]] RequestFacts FactsOf(const HeldEvent &fact) {
+  RequestFacts facts;
+  facts.assessment = fact.frame().l1_fact()->fact_as_operation_assessment()->value();
+  return facts;
+}
+
 // KEEP-AS-REFERENCE test_production_ports.py::test_manual_recovery_request_sends_no_fresh_attempt_flag
 // An operator's addressed replan sends the existing action, with no
 // flag asking the native owner to start another motion attempt.
@@ -15,11 +73,12 @@ TEST(ProductionObservationReference, ManualReplanCarriesNoFreshAttemptFlag) {
   OwnerRig rig;
   const auto submit = rig.Submit("arm_move");
   const auto id = Int(static_cast<std::int64_t>(submit));
+  AcceptRequest(rig, submit);
   const auto participant = Obj({{"state", Text("stopped")}, {"resources", Arr({Text("arm")})},
-                                {"terminal_fact", Obj({{"kind", Text("stopped")},
+                                {"terminal_fact", Obj({{"kind", Text("preempted_by_addressed_stop")},
                                                        {"effect", Text("effect_settled")}})}});
-  rig.engine.PostFact(
-      std::string(el::kFactOperationAssessment), {{"request_id", id}},
+  PostFact(rig.engine,
+      "operation_assessment", {{"request_id", id}},
       {{"operation", Obj({{"state", Text("stopped")}, {"stop_event_id", Int(3)}, {"operation_id", id},
                           {"operation_revision", Int(2)}, {"participants", Arr({participant})}})},
        {"operation_id", id},
@@ -29,7 +88,7 @@ TEST(ProductionObservationReference, ManualReplanCarriesNoFreshAttemptFlag) {
                                     {"allowed_actions", Arr({Text("replan_from_stopped_state")})}})},
        {"recovery_participants", Arr({})}});
   rig.engine.Settle();
-  rig.Result(submit, {{"outcome", Text("interrupted")}});
+  rig.Result(submit, CompletedResultValue(rig, submit, {{"outcome", Text("interrupted")}}));
   const auto offers = rig.owner->Offers();
   ASSERT_EQ(offers.size(), 1U);
   rig.Command(1U, "apply_recovery_action",
@@ -44,7 +103,8 @@ TEST(ProductionObservationReference, ManualReplanCarriesNoFreshAttemptFlag) {
   const auto &request = Member(sent.front()->members, "request");
   EXPECT_EQ(*request.find_object_member("action"), Text("replan_from_stopped_state"));
   EXPECT_EQ(request.find_object_member("fresh_motion_attempt"), nullptr);
-  rig.Result(sent.front()->request_id, {{"result", Obj({{"accepted", Flag(true)}})}});
+  rig.Result(sent.front()->request_id,
+             CompletedResultValue(rig, sent.front()->request_id, {{"result", Obj({{"accepted", Flag(true)}})}}));
   ASSERT_TRUE(rig.progress.ended.contains(1U));
   EXPECT_FALSE(rig.progress.ended.at(1U).has_value());
   EXPECT_EQ(rig.Sent("apply_operation_recovery").size(), 1U);
@@ -59,13 +119,19 @@ TEST(ProductionObservationReference, ChangedOutsideReadsTheCapturedOutputWithRun
   const auto base = Obj({{"reference", Obj({{"component_id", Text("io.2")}, {"signal_name", Text("valve")}})},
                          {"value_type", Text("bool")},
                          {"direction", Text("output")},
-                         {"transition_capability", Text("sampled_only")}});
+                         {"transition_capability", Text("sampled_only")},
+                         {"runtime_unit_id", Text("unit")},
+                         {"signal_descriptor_digest", Text("digest")},
+                         {"target", Obj({{"component_id", Text("io.2")}, {"command_target_id", Text("io")}})}});
   for (const std::string scenario : {"available", "unavailable", "unbound"}) {
     SCOPED_TRACE(scenario);
+    flatbuffers::FlatBufferBuilder document;
+    document.Finish(flatbuffers::Offset<link::ProgramBindingDocument>(
+        link::json_view::FromJson(document, link::json_view::TableIndex("ProgramBindingDocument"),
+                                  BindingDocument(scenario == "unbound" ? Arr({}) : Arr({base})))
+            .o));
     auto captured = ProgramBindingView::Read(
-        Obj({{"program_binding_id", Text("binding")}, {"target_bindings", Arr({})},
-             {"signal_bindings", scenario == "unbound" ? Arr({}) : Arr({base})}}),
-        {}, 3U);
+        *flatbuffers::GetRoot<link::ProgramBindingDocument>(document.GetBufferPointer()), nullptr, 3U);
     ASSERT_TRUE(std::holds_alternative<std::unique_ptr<ProgramBindingView>>(captured));
     Rig rig({Key("output", "bool")});
     rig.services.binding = std::get<std::unique_ptr<ProgramBindingView>>(captured).get();
@@ -74,7 +140,7 @@ TEST(ProductionObservationReference, ChangedOutsideReadsTheCapturedOutputWithRun
     const auto enter = action->Enter(context);
     if (scenario == "unbound") {
       ASSERT_TRUE(enter.failed());
-      EXPECT_EQ(enter.failure()->code, "io_signal_unbound");
+      EXPECT_EQ(enter.failure()->code(), "io_signal_unbound");
       EXPECT_TRUE(context.sent.empty());
       continue;
     }
@@ -83,16 +149,16 @@ TEST(ProductionObservationReference, ChangedOutsideReadsTheCapturedOutputWithRun
     EXPECT_EQ(context.Last().command, "query_target");
     EXPECT_EQ(Member(Member(context.Last().members, "query").as_object(), "signal"), signal);
     if (scenario == "unavailable") {
-      const auto denied = action->Resume(context, RefusalOf(context.LastRef(), "io_signal_changed_outside_unavailable"));
+      const auto denied = JudgeAct(*action, context, RefusalOf(context.LastRef(), "io_signal_changed_outside_unavailable"));
       ASSERT_TRUE(denied.failed());
-      EXPECT_EQ(denied.failure()->code, "io_signal_changed_outside_unavailable");
+      EXPECT_EQ(denied.failure()->code(), "io_signal_changed_outside_unavailable");
     } else {
       const auto observation = Obj({{"schema_version", Text("manyforge.target_observation.v3")},
                                     {"program_binding_id", Text("binding")},
                                     {"kind", Text("io_signal")},
                                     {"signal", signal},
                                     {"value", Obj({{"quality", Text("fresh")}, {"value", Flag(true)}})}});
-      EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"target_observation", observation}}))
+      EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"target_observation", observation}}))
                       .succeeded());
       EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read("output")), Flag(true));
     }
@@ -104,7 +170,7 @@ TEST(ProductionObservationReference, ChangedOutsideReadsTheCapturedOutputWithRun
 // The held failure uses the operation's own terminal cause and evidence.
 TEST(ProductionObservationReference, FailedOperationCarriesItsExactFailureFacts) {
   const Object identity{{"operation_id", Int(101)}, {"operation_revision", Int(2)}};
-  const auto error = Obj({{"code", Text("planning_failed")}, {"message", Text("no path")}});
+  const auto error = Obj({{"code", Text("planning_failed")}, {"message", Text("no path")}, {"details", Obj({})}});
   const auto resources = Arr({Text("robot.arm"), Text("robot.arm.joints")});
   const auto fact = Obj({{"kind", Text("local_failure")}, {"effect", Text("no_effect")}});
   const auto participant = Obj({{"state", Text("failed")}, {"resources", resources},
@@ -115,18 +181,33 @@ TEST(ProductionObservationReference, FailedOperationCarriesItsExactFailureFacts)
   Object operation = identity;
   operation.emplace_back("state", Text("failed"));
   operation.emplace_back("participants", Arr({participant}));
-  const Object assessment{{"operation", Obj(operation)},
-                           {"recovery_assessment", Obj({{"recovery_class", Text("planning_failed")}})}};
+  const HeldEvent assessment = AssessmentFact(
+      {{"operation", Obj(operation)}, {"recovery_assessment", Obj({{"recovery_class", Text("none")}})}});
 
-  const auto snapshot = OperationSnapshotFromFacts(1U, &assessment, nullptr);
+  const RequestFacts facts = FactsOf(assessment);
+  const auto snapshot = OperationSnapshotFromFacts(1U, facts);
   ASSERT_TRUE(snapshot.has_value());
   EXPECT_EQ(snapshot->state, OperationState::kFailed);
-  ASSERT_TRUE(snapshot->operation_failure.has_value());
-  const auto &failure = *snapshot->operation_failure;
-  EXPECT_EQ(Member(failure, "operation"), Obj(identity));
-  EXPECT_EQ(Member(failure, "resource_ids"), resources);
-  EXPECT_EQ(Member(failure, "failure"), error);
-  EXPECT_EQ(Member(failure, "terminal_facts"), Arr({fact}));
+  // 0.5.0 (OD-470, typed facts): the snapshot views the operation and its
+  // cause; the operation failure's members are read from them.
+  ASSERT_TRUE(OperationFailureComplete(*snapshot));
+  ASSERT_NE(snapshot->operation, nullptr);
+  EXPECT_EQ(snapshot->operation->operation_id(), 101U);
+  EXPECT_EQ(snapshot->operation->operation_revision(), 2U);
+  CanonicalValue::Array resource_ids;
+  for (const auto *participant : *snapshot->operation->participants())
+    for (const auto *resource : *participant->resources())
+      resource_ids.push_back(Text(resource->str()));
+  EXPECT_EQ(CanonicalValue(resource_ids), resources);
+  ASSERT_NE(snapshot->cause, nullptr);
+  EXPECT_EQ(snapshot->cause->code()->string_view(), "planning_failed");
+  EXPECT_EQ(snapshot->cause->message()->string_view(), "no path");
+  CanonicalValue::Array terminal_facts;
+  ForEachTerminalFact(*snapshot->operation, [&](const TerminalFact terminal) {
+    terminal_facts.push_back(Obj({{"kind", Text(link::EnumNameParticipantExecutionFactKind(terminal.kind))},
+                                  {"effect", Text(link::EnumNameParticipantEffectKnowledge(terminal.effect))}}));
+  });
+  EXPECT_EQ(CanonicalValue(terminal_facts), Arr({fact}));
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_an_observed_operation_carries_its_exact_state_and_residency
@@ -135,8 +216,9 @@ TEST(ProductionObservationReference, StoppedOperationReportsBothResidencyValues)
   const auto operation = Obj({{"operation_id", Int(101)}, {"operation_revision", Int(2)},
                               {"state", Text("stopped")}});
   for (const bool resident : {true, false}) {
-    const Object assessment{{"operation", operation}, {"resident", Flag(resident)}};
-    const auto snapshot = OperationSnapshotFromFacts(1U, &assessment, nullptr);
+    const HeldEvent assessment = AssessmentFact({{"operation", operation}, {"resident", Flag(resident)}});
+    const RequestFacts facts = FactsOf(assessment);
+    const auto snapshot = OperationSnapshotFromFacts(1U, facts);
     ASSERT_TRUE(snapshot.has_value());
     EXPECT_EQ(snapshot->state, OperationState::kInterrupted);
     EXPECT_EQ(snapshot->resident, resident);
@@ -153,11 +235,11 @@ TEST(ProductionObservationReference, MotionWaitsForItsPushedResultWithoutReads) 
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const auto motion = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(motion, {{"operation_id", Int(101)}})).running());
+  ASSERT_TRUE(JudgeAct(*action, context, CompleteAcceptedOf(context, motion, {{"operation_id", Int(101)}})).running());
   const auto executing = Obj({{"operation_id", Int(101)}, {"operation_revision", Int(1)},
                               {"state", Text("executing")}});
   for (int update = 0; update < 3; ++update) {
-    EXPECT_TRUE(action->Resume(context, FactOf(motion, std::string(el::kFactOperationAssessment),
+    EXPECT_TRUE(JudgeAct(*action, context, CompleteFactOf(motion, "operation_assessment",
                                                 {{"operation", executing}, {"resident", Flag(true)}}))
                     .running());
     EXPECT_EQ(context.sent.size(), 1U);
@@ -165,7 +247,7 @@ TEST(ProductionObservationReference, MotionWaitsForItsPushedResultWithoutReads) 
   }
   const auto completed = Obj({{"operation_id", Int(101)}, {"operation_revision", Int(2)},
                               {"state", Text("completed")}});
-  EXPECT_TRUE(action->Resume(context, ResultOf(motion, {{"outcome", Text("succeeded")},
+  EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, motion, {{"outcome", Text("succeeded")},
                                                        {"operation", completed}})).succeeded());
   EXPECT_EQ(context.sent.size(), 1U);
   EXPECT_TRUE(rig.after.requests.empty());
@@ -181,15 +263,15 @@ TEST(ProductionObservationReference, HaltDoesNotCancelAnAlreadyCompletedMotion) 
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const auto motion = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(motion, {{"operation_id", Int(101)}})).running());
+  ASSERT_TRUE(JudgeAct(*action, context, CompleteAcceptedOf(context, motion, {{"operation_id", Int(101)}})).running());
   const auto operation = Obj({{"operation_id", Int(101)}, {"operation_revision", Int(2)},
                               {"state", Text("completed")}});
-  ASSERT_TRUE(action->Resume(context, FactOf(motion, std::string(el::kFactOperationAssessment),
+  ASSERT_TRUE(JudgeAct(*action, context, CompleteFactOf(motion, "operation_assessment",
                                               {{"operation", operation}, {"resident", Flag(true)}}))
                   .running());
   EXPECT_FALSE(action->End(context).ended());  // wait for its result
   EXPECT_EQ(context.sent.size(), 1U);
-  EXPECT_TRUE(action->Resume(context, ResultOf(motion, {{"outcome", Text("succeeded")}, {"operation", operation}}))
+  EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, motion, {{"outcome", Text("succeeded")}, {"operation", operation}}))
                   .succeeded());
 }
 

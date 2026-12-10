@@ -2,11 +2,11 @@
 
 #include <manyforge_content_identity/content_identity.hpp>
 
-#include <cmath>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
 #include <utility>
+#include <vector>
 
 namespace manyforge::roboplan_backend::detail {
 namespace cm = manyforge::component_manager::detail;
@@ -15,9 +15,7 @@ namespace core = manyforge::core;
 namespace {
 
 using Value = ci::CanonicalValue;
-constexpr double kMaximumSafeInteger = 9'007'199'254'740'991.0;
-constexpr std::size_t kMaximumPacketBytes =
-    core::kMaximumCellAdmissionJsonRequestBytes;
+constexpr std::uint64_t kMaximumSafeInteger = 9'007'199'254'740'991U;
 
 [[noreturn]] void Fail(std::string message) {
   throw std::invalid_argument(std::move(message));
@@ -26,129 +24,133 @@ void Require(bool condition, std::string message) {
   if (!condition)
     Fail(std::move(message));
 }
-const Value &Member(const Value &v, std::string_view name) {
-  Require(v.is_object(), "cell-admission DTO must be an object");
-  const auto *result = v.find_object_member(name);
-  Require(result != nullptr,
-          "cell-admission DTO has an unknown or missing field");
-  return *result;
-}
-void Exact(const Value &v, std::size_t size) {
-  Require(v.is_object() && v.as_object().size() == size,
-          "cell-admission DTO has an unknown or missing field");
-}
-std::string Text(const Value &v, std::string_view name,
+
+// The typed command bodies (OD-470 (b)): the caller verified the buffer, so
+// required members are present; the value rules below are today's.
+std::string Text(const flatbuffers::String &v,
                  std::size_t maximum = core::kMaximumCellAdmissionIdentityBytes) {
-  const auto &x = Member(v, name);
-  Require(x.is_string(), "cell-admission text field has the wrong type");
-  Require(x.as_string().size() <= maximum,
-          "cell-admission text field is oversized");
-  return x.as_string();
+  Require(v.size() <= maximum, "cell-admission text field is oversized");
+  return v.str();
 }
-core::RequestKey Key(const Value &v, std::string_view name) {
-  const auto key = core::ParseRequestKey(Text(v, name));
+core::RequestKey Key(const flatbuffers::String &v) {
+  const auto key = core::ParseRequestKey(Text(v));
   Require(key.has_value(), "cell-admission request key is not 32 hex characters");
   return *key;
 }
-bool Bool(const Value &v, std::string_view name) {
-  const auto &x = Member(v, name);
-  Require(x.is_bool(), "cell-admission boolean field has the wrong type");
-  return x.as_bool();
-}
-std::uint64_t Counter(const Value &v, std::string_view name,
-                      std::uint64_t minimum = 0U,
-                      std::uint64_t maximum =
-                          static_cast<std::uint64_t>(kMaximumSafeInteger)) {
-  const auto &x = Member(v, name);
-  Require(x.is_number(), "cell-admission counter has the wrong type");
-  const auto n = x.as_number();
-  Require(std::isfinite(n) && std::floor(n) == n && n >= minimum &&
-              n <= maximum && n <= kMaximumSafeInteger,
+std::uint64_t Counter(std::uint64_t n, std::uint64_t minimum = 0U,
+                      std::uint64_t maximum = kMaximumSafeInteger) {
+  Require(n >= minimum && n <= maximum && n <= kMaximumSafeInteger,
           "cell-admission counter is out of range");
-  return static_cast<std::uint64_t>(n);
+  return n;
 }
-const Value::Array &Array(const Value &v, std::string_view name) {
-  const auto &x = Member(v, name);
-  Require(x.is_array(), "cell-admission collection has the wrong type");
-  Require(x.as_array().size() <= core::kMaximumCellAdmissionClaims,
+void Collection(std::size_t size) {
+  Require(size <= core::kMaximumCellAdmissionClaims,
           "cell-admission collection is oversized");
-  return x.as_array();
 }
-template <class T> std::optional<T> Optional(const Value &v,
-                                             std::string_view name,
-                                             auto decode) {
-  const auto &x = Member(v, name);
-  if (x.is_null())
+// A nullable positive number (a generation or a run id).
+template <class T>
+std::optional<T> OptionalNumber(const flatbuffers::Optional<std::uint64_t> n,
+                                const char *out_of_range) {
+  if (!n.has_value())
     return std::nullopt;
-  return decode(x);
+  Require(*n >= 1U && *n <= kMaximumSafeInteger, out_of_range);
+  return T(*n);
 }
 
-core::CellAdmissionClaimKindDTO ClaimKind(std::string_view v) {
-  for (auto x : {core::CellAdmissionClaimKindDTO::kProgramCycle,
-                 core::CellAdmissionClaimKindDTO::kAuthoringMutation,
-                 core::CellAdmissionClaimKindDTO::kManagerApply,
-                 core::CellAdmissionClaimKindDTO::kAuthoredScene,
-                 core::CellAdmissionClaimKindDTO::kManualOperation,
-                 core::CellAdmissionClaimKindDTO::kInterventionOrRecovery,
-                 core::CellAdmissionClaimKindDTO::kProgramReset})
-    if (core::to_string(x) == v)
-      return x;
+core::CellAdmissionClaimKindDTO ClaimKind(link::CellAdmissionClaimKind v) {
+  switch (v) {
+  case link::CellAdmissionClaimKind::program_cycle:
+    return core::CellAdmissionClaimKindDTO::kProgramCycle;
+  case link::CellAdmissionClaimKind::program_reset:
+    return core::CellAdmissionClaimKindDTO::kProgramReset;
+  case link::CellAdmissionClaimKind::authoring_mutation:
+    return core::CellAdmissionClaimKindDTO::kAuthoringMutation;
+  case link::CellAdmissionClaimKind::manager_apply:
+    return core::CellAdmissionClaimKindDTO::kManagerApply;
+  case link::CellAdmissionClaimKind::authored_scene:
+    return core::CellAdmissionClaimKindDTO::kAuthoredScene;
+  case link::CellAdmissionClaimKind::manual_operation:
+    return core::CellAdmissionClaimKindDTO::kManualOperation;
+  case link::CellAdmissionClaimKind::intervention_or_recovery:
+    return core::CellAdmissionClaimKindDTO::kInterventionOrRecovery;
+  }
   Fail("unknown cell-admission claim_kind");
 }
-core::ApplicationRole OwnerRole(std::string_view v) {
-  for (auto x : {core::ApplicationRole::kProgramRunner,
-                 core::ApplicationRole::kAuthoringOwner,
-                 core::ApplicationRole::kManager,
-                 core::ApplicationRole::kAuthoredSceneOwner,
-                 core::ApplicationRole::kManualOperationOwner,
-                 core::ApplicationRole::
-                     kInterventionOrRecoveryOwner})
-    if (core::ApplicationRoleText(x) == v)
-      return x;
+// Only the six claim-owner roles; every other role is refused.
+core::ApplicationRole OwnerRole(link::ApplicationRole v) {
+  switch (v) {
+  case link::ApplicationRole::program_runner:
+    return core::ApplicationRole::kProgramRunner;
+  case link::ApplicationRole::authoring_owner:
+    return core::ApplicationRole::kAuthoringOwner;
+  case link::ApplicationRole::manager:
+    return core::ApplicationRole::kManager;
+  case link::ApplicationRole::authored_scene_owner:
+    return core::ApplicationRole::kAuthoredSceneOwner;
+  case link::ApplicationRole::manual_operation_owner:
+    return core::ApplicationRole::kManualOperationOwner;
+  case link::ApplicationRole::intervention_or_recovery_owner:
+    return core::ApplicationRole::kInterventionOrRecoveryOwner;
+  default:
+    break;
+  }
   Fail("unknown cell-admission owner_role");
 }
-core::ProgramCycleStateDTO CycleState(std::string_view v) {
-  for (auto x : {core::ProgramCycleStateDTO::kIdleAfterReset,
-                 core::ProgramCycleStateDTO::kStarting,
-                 core::ProgramCycleStateDTO::kRunning,
-                 core::ProgramCycleStateDTO::kStopping,
-                 core::ProgramCycleStateDTO::kTerminalAwaitingReset,
-                 core::ProgramCycleStateDTO::kInterventionOrRecovery,
-                 core::ProgramCycleStateDTO::kResetting,
-                 core::ProgramCycleStateDTO::kRecoveryRequired})
-    if (core::to_string(x) == v)
-      return x;
+core::ProgramCycleStateDTO CycleState(link::ProgramCycleState v) {
+  switch (v) {
+  case link::ProgramCycleState::idle_after_reset:
+    return core::ProgramCycleStateDTO::kIdleAfterReset;
+  case link::ProgramCycleState::starting:
+    return core::ProgramCycleStateDTO::kStarting;
+  case link::ProgramCycleState::running:
+    return core::ProgramCycleStateDTO::kRunning;
+  case link::ProgramCycleState::stopping:
+    return core::ProgramCycleStateDTO::kStopping;
+  case link::ProgramCycleState::terminal_awaiting_reset:
+    return core::ProgramCycleStateDTO::kTerminalAwaitingReset;
+  case link::ProgramCycleState::intervention_or_recovery:
+    return core::ProgramCycleStateDTO::kInterventionOrRecovery;
+  case link::ProgramCycleState::resetting:
+    return core::ProgramCycleStateDTO::kResetting;
+  case link::ProgramCycleState::recovery_required:
+    return core::ProgramCycleStateDTO::kRecoveryRequired;
+  }
   Fail("unknown cell-admission program-cycle state");
 }
-core::CellAdmissionSettlementKindDTO SettlementKind(std::string_view v) {
-  for (auto x : {core::CellAdmissionSettlementKindDTO::kOwnerCommit,
-                 core::CellAdmissionSettlementKindDTO::kProvenNoEffect,
-                 core::CellAdmissionSettlementKindDTO::kTerminalEffectsSettled,
-                 core::CellAdmissionSettlementKindDTO::kExplicitReset})
-    if (core::to_string(x) == v)
-      return x;
+core::CellAdmissionSettlementKindDTO
+SettlementKind(link::CellAdmissionSettlementKind v) {
+  switch (v) {
+  case link::CellAdmissionSettlementKind::owner_commit:
+    return core::CellAdmissionSettlementKindDTO::kOwnerCommit;
+  case link::CellAdmissionSettlementKind::proven_no_effect:
+    return core::CellAdmissionSettlementKindDTO::kProvenNoEffect;
+  case link::CellAdmissionSettlementKind::terminal_effects_settled:
+    return core::CellAdmissionSettlementKindDTO::kTerminalEffectsSettled;
+  case link::CellAdmissionSettlementKind::explicit_reset:
+    return core::CellAdmissionSettlementKindDTO::kExplicitReset;
+  }
   Fail("unknown cell-admission settlement_kind");
 }
 
-core::CellAdmissionScopeDTO Scope(const Value &v) {
-  Exact(v, 2U);
+core::CellAdmissionScopeDTO Scope(const link::CellAdmissionScope &v) {
   core::CellAdmissionScopeDTO result;
-  for (const auto &x : Array(v, "resources")) {
-    Require(x.is_string() &&
-                x.as_string().size() <=
-                    core::kMaximumCellAdmissionIdentityBytes,
+  const auto &resources = *v.resources();
+  Collection(resources.size());
+  result.resources.reserve(resources.size());
+  for (const auto *x : resources) {
+    Require(x->size() <= core::kMaximumCellAdmissionIdentityBytes,
             "cell-admission resource is invalid");
-    result.resources.emplace_back(x.as_string());
+    result.resources.emplace_back(x->str());
   }
-  for (const auto &x : Array(v, "configurations")) {
-    Exact(x, 3U);
+  const auto &configurations = *v.configurations();
+  Collection(configurations.size());
+  result.configurations.reserve(configurations.size());
+  for (const auto *x : configurations)
     result.configurations.push_back(
-        {core::ControlDomainId(Text(x, "control_domain_id")),
-         core::ActiveControlConfigurationId(
-             Text(x, "active_configuration_id")),
+        {core::ControlDomainId(Text(*x->control_domain_id())),
+         core::ActiveControlConfigurationId(Text(*x->active_configuration_id())),
          core::ActiveControlConfigurationGeneration(
-             Counter(x, "active_configuration_generation", 1U))});
-  }
+             Counter(x->active_configuration_generation(), 1U))});
   Require(result.resources.size() <= core::kMaximumCellAdmissionScopeEntries &&
               result.configurations.size() <=
                   core::kMaximumCellAdmissionScopeEntries,
@@ -157,197 +159,139 @@ core::CellAdmissionScopeDTO Scope(const Value &v) {
 }
 // An owner transaction number (or null) typed by the owner role.
 std::optional<core::CellAdmissionOwnerTransactionId>
-TransactionId(const Value &v, std::string_view name, core::ApplicationRole role) {
-  return Optional<core::CellAdmissionOwnerTransactionId>(v, name, [&](const Value &n) {
-    Require(n.is_number() && n.as_number() >= 1.0 &&
-                std::floor(n.as_number()) == n.as_number() &&
-                n.as_number() <= kMaximumSafeInteger,
-            "cell-admission transaction id is out of range");
-    const auto id = core::CellAdmissionOwnerTransactionIdFor(
-        role, static_cast<std::uint64_t>(n.as_number()));
-    Require(id.has_value(), "cell-admission owner role carries no transaction id");
-    return *id;
-  });
+TransactionId(const flatbuffers::Optional<std::uint64_t> n,
+              core::ApplicationRole role) {
+  if (!n.has_value())
+    return std::nullopt;
+  Require(*n >= 1U && *n <= kMaximumSafeInteger,
+          "cell-admission transaction id is out of range");
+  const auto id = core::CellAdmissionOwnerTransactionIdFor(role, *n);
+  Require(id.has_value(), "cell-admission owner role carries no transaction id");
+  return *id;
 }
 Value TransactionIdValue(const std::optional<core::CellAdmissionOwnerTransactionId> &v) {
   return v ? Value(static_cast<double>(core::CellAdmissionOwnerTransactionNumber(*v)))
            : Value(nullptr);
 }
-core::CellAdmissionClaimIntentDTO Intent(const Value &v) {
-  const bool program_node = v.is_object() && v.find_object_member("program_node_evidence") != nullptr;
-  Exact(v, program_node ? 9U : 8U);
-  const auto role = OwnerRole(Text(v, "owner_role"));
+core::CellAdmissionClaimIntentDTO Intent(const link::CellAdmissionClaimIntent &v) {
+  const auto role = OwnerRole(v.owner_role());
   core::CellAdmissionClaimIntentDTO result{
-      ClaimKind(Text(v, "claim_kind")),
+      ClaimKind(v.claim_kind()),
       role,
-      TransactionId(v, "owner_transaction_id", role),
-      Key(v, "request_key"),
-      core::AdmissionGeneration(Counter(v, "expected_admission_generation")),
-      Scope(Member(v, "scope")),
+      TransactionId(v.owner_transaction_id(), role),
+      Key(*v.request_key()),
+      core::AdmissionGeneration(Counter(v.expected_admission_generation())),
+      Scope(*v.scope()),
       std::nullopt,
       std::nullopt};
-  result.program_cycle_evidence =
-      Optional<core::ProgramCycleAdmissionEvidenceDTO>(
-          v, "program_cycle_evidence", [](const Value &x) {
-            Exact(x, 2U);
-            return core::ProgramCycleAdmissionEvidenceDTO{
-                core::ProgramRevision(Text(x, "draft_program_revision")),
-                core::ProgramRevision(Text(x, "applied_program_revision"))};
-          });
-  result.intervention_evidence =
-      Optional<core::CellAdmissionInterventionEvidenceDTO>(
-          v, "intervention_evidence", [](const Value &x) {
-            Exact(x, 4U);
-            const auto offering_role = OwnerRole(Text(x, "offering_owner_role"));
-            return core::CellAdmissionInterventionEvidenceDTO{
-                offering_role,
-                TransactionId(x, "offer_transaction_id", offering_role),
-                core::ContentDigest(Text(x, "offer_digest")),
-                Optional<core::CellAdmissionClaimGeneration>(
-                    x, "parent_program_cycle_claim_generation",
-                    [](const Value &n) {
-                      Require(n.is_number() && std::floor(n.as_number()) ==
-                                                   n.as_number() &&
-                                  n.as_number() >= 1.0 &&
-                                  n.as_number() <= kMaximumSafeInteger,
-                              "cell-admission claim generation is out of range");
-                      return core::CellAdmissionClaimGeneration(
-                          static_cast<std::uint64_t>(n.as_number()));
-                    })};
-          });
-  if (program_node) {
-    const auto& x = Member(v, "program_node_evidence");
-    Exact(x, 5U);
-    result.program_node_evidence = core::ProgramNodeAdmissionEvidenceDTO{
-        core::ProgramRunNumber(Counter(x, "program_run_id", 1U)),
-        core::CellAdmissionClaimGeneration(Counter(x, "parent_program_cycle_claim_generation", 1U)),
-        Text(x, "node_instance_id"),
-        core::NodeAttemptNumber(Counter(x, "node_attempt_id", 1U)), Text(x, "owner_api")};
+  if (const auto *x = v.program_cycle_evidence())
+    result.program_cycle_evidence = core::ProgramCycleAdmissionEvidenceDTO{
+        core::ProgramRevision(Text(*x->draft_program_revision())),
+        core::ProgramRevision(Text(*x->applied_program_revision()))};
+  if (const auto *x = v.intervention_evidence()) {
+    const auto offering_role = OwnerRole(x->offering_owner_role());
+    result.intervention_evidence = core::CellAdmissionInterventionEvidenceDTO{
+        offering_role,
+        TransactionId(x->offer_transaction_id(), offering_role),
+        core::ContentDigest(Text(*x->offer_digest())),
+        OptionalNumber<core::CellAdmissionClaimGeneration>(
+            x->parent_program_cycle_claim_generation(),
+            "cell-admission claim generation is out of range")};
   }
+  if (const auto *x = v.program_node_evidence())
+    result.program_node_evidence = core::ProgramNodeAdmissionEvidenceDTO{
+        core::ProgramRunNumber(Counter(x->program_run_id(), 1U)),
+        core::CellAdmissionClaimGeneration(
+            Counter(x->parent_program_cycle_claim_generation(), 1U)),
+        Text(*x->node_instance_id()),
+        core::NodeAttemptNumber(Counter(x->node_attempt_id(), 1U)),
+        Text(*x->owner_api())};
   Require(core::ValidateCellAdmissionClaimIntent(result).ok(),
           "cell-admission claim intent is invalid");
   return result;
 }
-core::CellAdmissionClaimDTO Claim(const Value &v) {
-  Exact(v, 4U);
+core::CellAdmissionClaimDTO Claim(const link::CellAdmissionClaim &v) {
   auto result = core::CellAdmissionClaimDTO{
-      Intent(Member(v, "intent")),
-      core::CellAdmissionClaimGeneration(Counter(v, "claim_generation", 1U)),
+      Intent(*v.intent()),
+      core::CellAdmissionClaimGeneration(Counter(v.claim_generation(), 1U)),
       core::AdmissionGeneration(
-          Counter(v, "acquired_admission_generation", 1U)),
-      ci::parse_nonnegative_int64(Member(v, "accepted_at_ns"))};
+          Counter(v.acquired_admission_generation(), 1U)),
+      v.accepted_at_ns()};
+  if (result.accepted_at_ns < 0)
+    throw ci::CanonicalValueError("exact nonnegative int64 scalar required");
   return result;
 }
-core::CellAdmissionClaimReleaseDTO Release(const Value &v) {
-  Exact(v, 6U);
-  const auto &settlement = Member(v, "settlement");
-  Exact(settlement, 2U);
-  const auto role = OwnerRole(Text(v, "owner_role"));
+core::CellAdmissionClaimReleaseDTO Release(const link::CellAdmissionClaimRelease &v) {
+  const auto &settlement = *v.settlement();
+  const auto role = OwnerRole(v.owner_role());
   core::CellAdmissionClaimReleaseDTO result{
       role,
-      TransactionId(v, "owner_transaction_id", role),
-      Key(v, "request_key"),
+      TransactionId(v.owner_transaction_id(), role),
+      Key(*v.request_key()),
       core::AdmissionGeneration(
-          Counter(v, "acquired_admission_generation", 1U)),
-      core::CellAdmissionClaimGeneration(
-          Counter(v, "claim_generation", 1U)),
-      {SettlementKind(Text(settlement, "settlement_kind")),
-       core::ContentDigest(Text(settlement, "evidence_digest"))}};
+          Counter(v.acquired_admission_generation(), 1U)),
+      core::CellAdmissionClaimGeneration(Counter(v.claim_generation(), 1U)),
+      {SettlementKind(settlement.settlement_kind()),
+       core::ContentDigest(Text(*settlement.evidence_digest()))}};
   Require(core::ValidateCellAdmissionClaimRelease(result).ok(),
           "cell-admission claim release is invalid");
   return result;
 }
-core::ProgramCycleStatusDTO CycleStatus(const Value &x) {
-  Exact(x, 6U);
+core::ProgramCycleStatusDTO CycleStatus(const link::ProgramCycleStatus &x) {
+  const auto *reference = x.terminal_or_settlement_reference();
+  const auto *reset = x.accepted_reset();
   return core::ProgramCycleStatusDTO{
-      Counter(x, "cycle_generation"),
-      CycleState(Text(x, "state")),
+      Counter(x.cycle_generation()),
+      CycleState(x.state()),
       // `starting` may name no run yet (contract 1.15.5).
-      Optional<core::ProgramRunNumber>(
-          x, "program_run_id", [](const Value &n) {
-            Require(n.is_number() && n.as_number() >= 1.0 &&
-                        std::floor(n.as_number()) == n.as_number() &&
-                        n.as_number() <= kMaximumSafeInteger,
-                    "program_run_id is out of range");
-            return core::ProgramRunNumber(static_cast<std::uint64_t>(n.as_number()));
-          }),
-      Optional<core::CellAdmissionClaimGeneration>(
-          x, "cycle_claim_generation", [](const Value &n) {
-            Require(n.is_number() && n.as_number() >= 1.0 &&
-                        std::floor(n.as_number()) == n.as_number() &&
-                        n.as_number() <= kMaximumSafeInteger,
-                    "cycle_claim_generation is out of range");
-            return core::CellAdmissionClaimGeneration(
-                static_cast<std::uint64_t>(n.as_number()));
-          }),
-      Optional<core::ContentDigest>(
-          x, "terminal_or_settlement_reference", [](const Value &n) {
-            Require(n.is_string(),
-                    "terminal_or_settlement_reference has wrong type");
-            return core::ContentDigest(n.as_string());
-          }),
-      Optional<core::AcceptedProgramResetDTO>(x, "accepted_reset", [](const Value& reset) {
-        Exact(reset, 5U);
-        return core::AcceptedProgramResetDTO{
-            Key(reset, "request_key"),
-            core::ContentDigest(Text(reset, "request_payload_digest")),
-            Bool(reset, "reload_initial_scene"), Bool(reset, "reset_robot_position"),
-            Optional<core::CellAdmissionClaimGeneration>(reset, "reset_claim_generation", [](const Value& value) {
-              Require(value.is_number() && value.as_number() >= 1.0 &&
-                          std::floor(value.as_number()) == value.as_number() &&
-                          value.as_number() <= kMaximumSafeInteger,
-                      "reset_claim_generation is out of range");
-              return core::CellAdmissionClaimGeneration(static_cast<std::uint64_t>(value.as_number()));
-            })};
-      })};
+      OptionalNumber<core::ProgramRunNumber>(x.program_run_id(),
+                                             "program_run_id is out of range"),
+      OptionalNumber<core::CellAdmissionClaimGeneration>(
+          x.cycle_claim_generation(), "cycle_claim_generation is out of range"),
+      reference != nullptr
+          ? std::optional<core::ContentDigest>(core::ContentDigest(reference->str()))
+          : std::nullopt,
+      reset != nullptr
+          ? std::optional<core::AcceptedProgramResetDTO>(core::AcceptedProgramResetDTO{
+                Key(*reset->request_key()),
+                core::ContentDigest(Text(*reset->request_payload_digest())),
+                reset->reload_initial_scene(), reset->reset_robot_position(),
+                OptionalNumber<core::CellAdmissionClaimGeneration>(
+                    reset->reset_claim_generation(),
+                    "reset_claim_generation is out of range")})
+          : std::nullopt};
 }
-core::CellAdmissionReadinessSnapshotDTO Readiness(const Value &v) {
-  const bool has_runner_loss = v.is_object() &&
-      v.find_object_member("program_runner_loss") != nullptr;
-  Exact(v, has_runner_loss ? 11U : 10U);
+std::uint32_t Count(std::uint64_t n) {
+  return static_cast<std::uint32_t>(
+      Counter(n, 0U, std::numeric_limits<std::uint32_t>::max()));
+}
+core::CellAdmissionReadinessSnapshotDTO
+Readiness(const link::CellAdmissionReadinessSnapshot &v) {
   core::CellAdmissionReadinessSnapshotDTO result;
-  result.program_cycle_status_current =
-      Bool(v, "program_cycle_status_current");
-  result.program_cycle_status = Optional<core::ProgramCycleStatusDTO>(
-      v, "program_cycle_status", CycleStatus);
-  if (has_runner_loss) {
-    result.program_runner_loss = Optional<core::ProgramRunnerContactLossDTO>(
-        v, "program_runner_loss", [](const Value &x) {
-          Exact(x, 4U);
-          const auto predicate = Text(x, "failure_predicate", 128U);
-          Require(predicate == "program_runner_liveness_probe" ||
-                      predicate == "program_runner_liveness_renewal" ||
-                      predicate == "program_runner_reconciliation_renewal" ||
-                      predicate == "program_runner_fault",
-                  "Program Runner loss predicate is unsupported");
-          return core::ProgramRunnerContactLossDTO{
-              CycleStatus(Member(x, "established_cycle")), predicate,
-              Text(x, "message", 1024U),
-              Member(x, "fault_code").is_null()
-                  ? std::nullopt
-                  : std::optional<std::string>(Text(x, "fault_code", 128U))};
-        });
+  result.program_cycle_status_current = v.program_cycle_status_current();
+  if (const auto *x = v.program_cycle_status())
+    result.program_cycle_status = CycleStatus(*x);
+  if (const auto *x = v.program_runner_loss()) {
+    const std::string_view predicate =
+        link::EnumNameProgramRunnerLossPredicate(x->failure_predicate());
+    Require(!predicate.empty(), "Program Runner loss predicate is unsupported");
+    result.program_runner_loss = core::ProgramRunnerContactLossDTO{
+        CycleStatus(*x->established_cycle()), std::string(predicate),
+        Text(*x->message(), 1024U),
+        x->fault_code() == nullptr
+            ? std::nullopt
+            : std::optional<std::string>(Text(*x->fault_code(), 128U))};
   }
   result.required_component_status_current =
-      Bool(v, "required_component_status_current");
-  result.required_component_total = static_cast<std::uint32_t>(
-      Counter(v, "required_component_total", 0U,
-              std::numeric_limits<std::uint32_t>::max()));
+      v.required_component_status_current();
+  result.required_component_total = Count(v.required_component_total());
   result.required_component_current_compatible_ready_converged =
-      static_cast<std::uint32_t>(Counter(
-          v, "required_component_current_compatible_ready_converged", 0U,
-          std::numeric_limits<std::uint32_t>::max()));
-  result.deployment_status_current = Bool(v, "deployment_status_current");
-  result.deployment_converged = Bool(v, "deployment_converged");
-  result.blocking_fault_count = static_cast<std::uint32_t>(
-      Counter(v, "blocking_fault_count", 0U,
-              std::numeric_limits<std::uint32_t>::max()));
-  result.unresolved_owner_count = static_cast<std::uint32_t>(
-      Counter(v, "unresolved_owner_count", 0U,
-              std::numeric_limits<std::uint32_t>::max()));
-  result.unsettled_effect_count = static_cast<std::uint32_t>(
-      Counter(v, "unsettled_effect_count", 0U,
-              std::numeric_limits<std::uint32_t>::max()));
+      Count(v.required_component_current_compatible_ready_converged());
+  result.deployment_status_current = v.deployment_status_current();
+  result.deployment_converged = v.deployment_converged();
+  result.blocking_fault_count = Count(v.blocking_fault_count());
+  result.unresolved_owner_count = Count(v.unresolved_owner_count());
+  result.unsettled_effect_count = Count(v.unsettled_effect_count());
   Require(result.required_component_current_compatible_ready_converged <=
               result.required_component_total &&
               (!result.program_cycle_status.has_value() ||
@@ -357,75 +301,57 @@ core::CellAdmissionReadinessSnapshotDTO Readiness(const Value &v) {
           "cell-admission readiness snapshot is invalid");
   return result;
 }
-core::CellAdmissionRecoveryReceiptQueryDTO RecoveryQuery(const Value &v) {
-  Exact(v, 3U);
+core::CellAdmissionRecoveryReceiptQueryDTO
+RecoveryQuery(const link::CellAdmissionRecoveryReceiptQuery &v) {
   auto result = core::CellAdmissionRecoveryReceiptQueryDTO{
-      Intent(Member(v, "intent")),
-      Optional<core::CellAdmissionClaimDTO>(
-          v, "expected_claim", [](const Value &x) { return Claim(x); }),
-      Optional<core::CellAdmissionClaimReleaseDTO>(
-          v, "expected_release", [](const Value &x) { return Release(x); })};
+      Intent(*v.intent()),
+      v.expected_claim() != nullptr
+          ? std::optional<core::CellAdmissionClaimDTO>(Claim(*v.expected_claim()))
+          : std::nullopt,
+      v.expected_release() != nullptr
+          ? std::optional<core::CellAdmissionClaimReleaseDTO>(
+                Release(*v.expected_release()))
+          : std::nullopt};
   Require(core::ValidateCellAdmissionRecoveryReceiptQuery(result).ok(),
           "cell-admission recovery receipt query is invalid");
   return result;
 }
 
 core::OperatorAlarmAttentionSnapshotDTO
-OperatorAlarmAttention(const Value &v) {
-  Exact(v, 8U);
-  Require(Text(v, "schema_version") == core::kOperatorAlarmAttentionSchemaVersion,
+OperatorAlarmAttention(const link::OperatorAlarmAttentionSnapshot &v) {
+  constexpr auto kText = core::kMaximumOperatorAlarmAttentionTextBytes;
+  Require(v.schema_version() == link::OperatorAlarmAttentionSchema::v4,
           "operator-alarm attention schema is unsupported");
   core::OperatorAlarmAttentionSnapshotDTO snapshot;
-  snapshot.active_configuration =
-      Optional<core::OperatorAlarmAttentionConfigurationDTO>(
-          v, "active_configuration", [](const Value &x) {
-            Exact(x, 2U);
-            return core::OperatorAlarmAttentionConfigurationDTO{
-                core::RetainedBundleId(
-                    Text(x, "retained_bundle_id",
-                         core::kMaximumOperatorAlarmAttentionTextBytes)),
-                core::GraphRevision(
-                    Text(x, "graph_revision",
-                         core::kMaximumOperatorAlarmAttentionTextBytes))};
-          });
-  snapshot.cell_id = core::CellId(
-      Text(v, "cell_id", core::kMaximumOperatorAlarmAttentionTextBytes));
-  snapshot.owner_host_boot_id = Text(
-      v, "owner_host_boot_id", core::kMaximumOperatorAlarmAttentionTextBytes);
-  snapshot.generation = Counter(v, "generation");
-  snapshot.reconciled = Bool(v, "reconciled");
+  if (const auto *x = v.active_configuration())
+    snapshot.active_configuration = core::OperatorAlarmAttentionConfigurationDTO{
+        core::RetainedBundleId(Text(*x->retained_bundle_id(), kText)),
+        core::GraphRevision(Text(*x->graph_revision(), kText))};
+  snapshot.cell_id = core::CellId(Text(*v.cell_id(), kText));
+  snapshot.owner_host_boot_id = Text(*v.owner_host_boot_id(), kText);
+  snapshot.generation = Counter(v.generation());
+  snapshot.reconciled = v.reconciled();
   // OD-215: the disk check's alarm is active (manual moves and a Reset's move
   // back are then refused too).
-  snapshot.disk_cannot_keep_records = Bool(v, "disk_cannot_keep_records");
-  const auto &members = Member(v, "members");
-  Require(members.is_array() &&
-              members.as_array().size() <=
-                  core::kMaximumOperatorAlarmAttentionMembers,
+  snapshot.disk_cannot_keep_records = v.disk_cannot_keep_records();
+  const auto &members = *v.members();
+  Require(members.size() <= core::kMaximumOperatorAlarmAttentionMembers,
           "operator-alarm attention membership is malformed or oversized");
-  for (const auto &row : members.as_array()) {
-    Exact(row, 4U);
+  snapshot.members.reserve(members.size());
+  for (const auto *row : members) {
     core::OperatorAlarmAttentionMemberDTO member;
-    member.condition_id =
-        Text(row, "condition_id", core::kMaximumOperatorAlarmAttentionTextBytes);
-    member.activation_id = Text(row, "activation_id",
-                                core::kMaximumOperatorAlarmAttentionTextBytes);
-    member.record_revision = Counter(row, "record_revision", 1U);
-    const auto &subject = Member(row, "subject");
-    Exact(subject, 3U);
-    member.subject_kind = Text(subject, "subject_kind",
-                               core::kMaximumOperatorAlarmAttentionTextBytes);
-    member.subject_id = Text(subject, "subject_id",
-                             core::kMaximumOperatorAlarmAttentionTextBytes);
-    const auto &resources = Member(subject, "resource_ids");
-    Require(resources.is_array() &&
-                resources.as_array().size() <=
-                    core::kMaximumOperatorAlarmSubjectResources,
+    member.condition_id = Text(*row->condition_id(), kText);
+    member.activation_id = Text(*row->activation_id(), kText);
+    member.record_revision = Counter(row->record_revision(), 1U);
+    const auto &subject = *row->subject();
+    member.subject_kind = Text(*subject.subject_kind(), kText);
+    member.subject_id = Text(*subject.subject_id(), kText);
+    const auto &resources = *subject.resource_ids();
+    Require(resources.size() <= core::kMaximumOperatorAlarmSubjectResources,
             "operator-alarm subject resources are malformed or oversized");
-    for (const auto &resource : resources.as_array()) {
-      Require(resource.is_string(),
-              "operator-alarm subject resource has the wrong type");
-      member.resource_ids.emplace_back(resource.as_string());
-    }
+    member.resource_ids.reserve(resources.size());
+    for (const auto *resource : resources)
+      member.resource_ids.emplace_back(resource->str());
     snapshot.members.push_back(std::move(member));
   }
   return snapshot;
@@ -583,59 +509,45 @@ Value ProgramRunnerLossValue(const core::ProgramRunnerContactLossDTO &loss,
   });
 }
 
-core::CellAdmissionClaimDTO DecodeCellAdmissionClaim(
-    const std::string_view bytes) {
-  Require(bytes.size() <= kMaximumPacketBytes,
-          "cell-admission claim JSON is oversized");
-  return Claim(ci::parse_canonical_json(bytes));
+core::CellAdmissionClaimDTO DecodeCellAdmissionClaim(const link::CellAdmissionClaim &claim) {
+  return Claim(claim);
 }
 
-std::optional<cm::KernelCellAdmissionRpcPacket>
-TryDecodeCellAdmissionCommand(std::string_view bytes) {
-  if (bytes.find("\"command\":\"cell_admission_") == std::string_view::npos)
-    return std::nullopt;
-  Require(!bytes.empty() && bytes.size() <= kMaximumPacketBytes,
-          "execution command packet is empty or oversized");
-  const auto root = ci::parse_canonical_json(
-      bytes, {.maximum_bytes = kMaximumPacketBytes,
-              .maximum_depth = ci::kMaximumCanonicalJsonDepth,
-              .maximum_nodes = ci::kMaximumCanonicalJsonNodes});
-  if (!root.is_object())
-    return std::nullopt;
-  const auto *command_value = root.find_object_member("command");
-  if (command_value == nullptr || !command_value->is_string() ||
-      !IsCommand(command_value->as_string()))
-    return std::nullopt;
-  Require(Text(root, "api_version") == kCellAdmissionCommandApiVersion,
-          "execution command API version is unsupported");
-  const auto command = command_value->as_string();
-  if (command == "cell_admission_get") {
-    Exact(root, 2U);
-    return cm::KernelCellAdmissionRpcPacket{command, std::monostate{}};
-  }
-  const auto &request = Member(root, "request");
-  if (command == "cell_admission_acquire") {
-    auto intent = Intent(request);
-    // A Program Reset claim carries the runner's current cycle status beside
-    // its intent (OD-139); no other claim kind carries it.
-    if (intent.claim_kind == core::CellAdmissionClaimKindDTO::kProgramReset) {
-      Exact(root, 4U);
-      return cm::KernelCellAdmissionRpcPacket{
-          command, cm::ProgramResetClaimAcquireRequest{
-                       std::move(intent), CycleStatus(Member(root, "program_cycle_status"))}};
-    }
-    Exact(root, 3U);
-    return cm::KernelCellAdmissionRpcPacket{command, std::move(intent)};
-  }
-  Exact(root, 3U);
-  if (command == "cell_admission_update_readiness")
-    return cm::KernelCellAdmissionRpcPacket{command, Readiness(request)};
-  if (command == "cell_admission_release")
-    return cm::KernelCellAdmissionRpcPacket{command, Release(request)};
-  if (command == "cell_admission_recovery_receipt")
-    return cm::KernelCellAdmissionRpcPacket{command, RecoveryQuery(request)};
-  return cm::KernelCellAdmissionRpcPacket{command,
-                                          OperatorAlarmAttention(request)};
+cm::KernelCellAdmissionRpcPacket
+DecodeCellAdmissionBody(const link::CellAdmissionGetCommand &) {
+  return {"cell_admission_get", std::monostate{}};
+}
+cm::KernelCellAdmissionRpcPacket
+DecodeCellAdmissionBody(const link::CellAdmissionAcquireCommand &command) {
+  auto intent = Intent(*command.request());
+  // A Program Reset claim carries the runner's current cycle status beside
+  // its intent (OD-139); no other claim kind carries it.
+  const auto *status = command.program_cycle_status();
+  const bool reset =
+      intent.claim_kind == core::CellAdmissionClaimKindDTO::kProgramReset;
+  Require(reset == (status != nullptr),
+          "cell-admission DTO has an unknown or missing field");
+  if (reset)
+    return {"cell_admission_acquire",
+            cm::ProgramResetClaimAcquireRequest{std::move(intent), CycleStatus(*status)}};
+  return {"cell_admission_acquire", std::move(intent)};
+}
+cm::KernelCellAdmissionRpcPacket
+DecodeCellAdmissionBody(const link::CellAdmissionUpdateReadinessCommand &command) {
+  return {"cell_admission_update_readiness", Readiness(*command.request())};
+}
+cm::KernelCellAdmissionRpcPacket
+DecodeCellAdmissionBody(const link::CellAdmissionReleaseCommand &command) {
+  return {"cell_admission_release", Release(*command.request())};
+}
+cm::KernelCellAdmissionRpcPacket
+DecodeCellAdmissionBody(const link::CellAdmissionRecoveryReceiptCommand &command) {
+  return {"cell_admission_recovery_receipt", RecoveryQuery(*command.request())};
+}
+cm::KernelCellAdmissionRpcPacket DecodeCellAdmissionBody(
+    const link::CellAdmissionPublishOperatorAlarmAttentionCommand &command) {
+  return {std::string(cm::kPublishOperatorAlarmAttentionCommand),
+          OperatorAlarmAttention(*command.request())};
 }
 
 Value CellAdmissionResponseValue(
@@ -671,6 +583,159 @@ Value CellAdmissionResponseValue(
         "authoring_admission",
         AdmissionValue(std::get<core::AuthoringAdmissionDTO>(response)));
   return Value(std::move(result));
+}
+
+namespace {
+
+using Fbb = flatbuffers::FlatBufferBuilder;
+template <class T> using Offset = flatbuffers::Offset<T>;
+
+// A core token as the schema enum of the same name (the JSON form wrote the
+// token; the schema's enum names are those tokens, values contiguous from 0).
+template <class E>
+E LinkEnum(const char *const *names, const std::string_view token, const char *what) {
+  for (std::size_t i = 0U; names[i] != nullptr; ++i)
+    if (token == names[i]) return static_cast<E>(i);
+  Fail(what);
+}
+link::ApplicationRole LinkRole(const core::ApplicationRole role) {
+  return LinkEnum<link::ApplicationRole>(link::EnumNamesApplicationRole(), core::ApplicationRoleText(role),
+                                         "cell-admission owner role has no schema name");
+}
+flatbuffers::Optional<std::uint64_t>
+TransactionNumber(const std::optional<core::CellAdmissionOwnerTransactionId> &v) {
+  return v ? flatbuffers::Optional<std::uint64_t>(core::CellAdmissionOwnerTransactionNumber(*v)) : flatbuffers::nullopt;
+}
+Offset<link::CellAdmissionScope> WriteScope(Fbb &fbb, const core::CellAdmissionScopeDTO &v) {
+  std::vector<Offset<link::ActiveConfigurationReference>> configurations;
+  configurations.reserve(v.configurations.size());
+  for (const auto &x : v.configurations) {
+    const auto id = fbb.CreateString(x.active_configuration_id.value());
+    const auto domain = fbb.CreateString(x.control_domain_id.value());
+    configurations.push_back(
+        link::CreateActiveConfigurationReference(fbb, x.active_configuration_generation.value(), id, domain));
+  }
+  const auto configuration_vector = fbb.CreateVector(configurations);
+  std::vector<Offset<flatbuffers::String>> resources;
+  resources.reserve(v.resources.size());
+  for (const auto &x : v.resources) resources.push_back(fbb.CreateString(x.value()));
+  const auto resource_vector = fbb.CreateVector(resources);
+  return link::CreateCellAdmissionScope(fbb, configuration_vector, resource_vector);
+}
+Offset<link::CellAdmissionClaimIntent> WriteIntent(Fbb &fbb, const core::CellAdmissionClaimIntentDTO &v) {
+  Offset<link::CellAdmissionInterventionEvidence> intervention;
+  if (v.intervention_evidence) {
+    const auto &x = *v.intervention_evidence;
+    const auto digest = fbb.CreateString(x.offer_digest.value());
+    intervention = link::CreateCellAdmissionInterventionEvidence(
+        fbb, digest, TransactionNumber(x.offer_transaction_id), LinkRole(x.offering_owner_role),
+        x.parent_program_cycle_claim_generation
+            ? flatbuffers::Optional<std::uint64_t>(x.parent_program_cycle_claim_generation->value())
+            : flatbuffers::nullopt);
+  }
+  Offset<link::CellAdmissionProgramCycleEvidence> cycle;
+  if (v.program_cycle_evidence) {
+    const auto applied = fbb.CreateString(v.program_cycle_evidence->applied_program_revision.value());
+    const auto draft = fbb.CreateString(v.program_cycle_evidence->draft_program_revision.value());
+    cycle = link::CreateCellAdmissionProgramCycleEvidence(fbb, applied, draft);
+  }
+  Offset<link::CellAdmissionProgramNodeEvidence> node;
+  if (v.program_node_evidence) {
+    const auto &x = *v.program_node_evidence;
+    const auto instance = fbb.CreateString(x.node_instance_id);
+    const auto api = fbb.CreateString(x.owner_api);
+    node = link::CreateCellAdmissionProgramNodeEvidence(fbb, x.program_run_id.value(),
+                                                        x.parent_program_cycle_claim_generation.value(), instance,
+                                                        x.node_attempt_id.value(), api);
+  }
+  const auto request_key = fbb.CreateString(core::RequestKeyText(v.request_key));
+  const auto scope = WriteScope(fbb, v.scope);
+  return link::CreateCellAdmissionClaimIntent(
+      fbb,
+      LinkEnum<link::CellAdmissionClaimKind>(link::EnumNamesCellAdmissionClaimKind(), core::to_string(v.claim_kind),
+                                             "cell-admission claim kind has no schema name"),
+      v.expected_admission_generation.value(), intervention, LinkRole(v.owner_role),
+      TransactionNumber(v.owner_transaction_id), cycle, request_key, scope, node);
+}
+Offset<link::CellAdmissionClaim> WriteClaim(Fbb &fbb, const core::CellAdmissionClaimDTO &v) {
+  const auto intent = WriteIntent(fbb, v.intent);
+  return link::CreateCellAdmissionClaim(fbb, v.accepted_at_ns, v.acquired_admission_generation.value(),
+                                        v.claim_generation.value(), intent);
+}
+Offset<link::CellAdmissionClaimRelease> WriteRelease(Fbb &fbb, const core::CellAdmissionClaimReleaseDTO &v) {
+  const auto request_key = fbb.CreateString(core::RequestKeyText(v.request_key));
+  const auto digest = fbb.CreateString(v.settlement.evidence_digest.value());
+  const auto settlement = link::CreateCellAdmissionSettlement(
+      fbb, digest,
+      LinkEnum<link::CellAdmissionSettlementKind>(link::EnumNamesCellAdmissionSettlementKind(),
+                                                  core::to_string(v.settlement.settlement_kind),
+                                                  "cell-admission settlement kind has no schema name"));
+  return link::CreateCellAdmissionClaimRelease(fbb, LinkRole(v.owner_role), TransactionNumber(v.owner_transaction_id),
+                                               request_key, v.acquired_admission_generation.value(),
+                                               v.claim_generation.value(), settlement);
+}
+Offset<link::CellAdmissionRecoveryReceipt> WriteRecoveryReceipt(Fbb &fbb,
+                                                               const core::CellAdmissionRecoveryReceiptDTO &v) {
+  Require(core::ValidateCellAdmissionRecoveryReceipt(v).ok(), "cell-admission recovery receipt is invalid");
+  std::vector<Offset<link::CellAdmissionClaim>> held;
+  held.reserve(v.held_claims.size());
+  for (const auto &claim : v.held_claims) held.push_back(WriteClaim(fbb, claim));
+  const auto held_vector = fbb.CreateVector(held);
+  const auto matched_claim = v.matched_claim ? WriteClaim(fbb, *v.matched_claim) : Offset<link::CellAdmissionClaim>();
+  const auto matched_release =
+      v.matched_release ? WriteRelease(fbb, *v.matched_release) : Offset<link::CellAdmissionClaimRelease>();
+  return link::CreateCellAdmissionRecoveryReceipt(
+      fbb, v.admission_generation.value(), held_vector, matched_claim, matched_release,
+      LinkEnum<link::CellAdmissionRecoveryReceiptStatus>(link::EnumNamesCellAdmissionRecoveryReceiptStatus(),
+                                                         core::to_string(v.status),
+                                                         "cell-admission recovery status has no schema name"));
+}
+
+} // namespace
+
+link::RefusedCommand CellAdmissionRefusedCommand(const std::string_view command) {
+  Require(IsCommand(command), "unknown cell-admission response command");
+  return LinkEnum<link::RefusedCommand>(link::EnumNamesRefusedCommand(), command,
+                                        "unknown cell-admission response command");
+}
+
+host_detail::ReplyOutcome CellAdmissionReply(Fbb &fbb, const std::string_view command,
+                                             const cm::KernelCellAdmissionRpcResponse &response,
+                                             const std::string_view producer) {
+  const auto refused = CellAdmissionRefusedCommand(command);
+  if (const auto *error = std::get_if<core::ErrorDTO>(&response)) {
+    host_detail::ReplyRefusal refusal;
+    refusal.error = *error;
+    refusal.producer = producer;
+    refusal.refused_command = refused;
+    return refusal;
+  }
+  if (const auto *claim = std::get_if<core::CellAdmissionClaimDTO>(&response))
+    return host_detail::Ok(link::Reply::cell_admission_acquire,
+                           link::CreateCellAdmissionAcquireReply(fbb, WriteClaim(fbb, *claim)));
+  if (const auto *receipt = std::get_if<core::CellAdmissionRecoveryReceiptDTO>(&response))
+    return host_detail::Ok(link::Reply::cell_admission_recovery_receipt,
+                           link::CreateCellAdmissionRecoveryReceiptReply(fbb, WriteRecoveryReceipt(fbb, *receipt)));
+  if (const auto *attention = std::get_if<core::OperatorAlarmAttentionAcceptedDTO>(&response))
+    return host_detail::Ok(
+        link::Reply::cell_admission_publish_operator_alarm_attention,
+        link::CreateCellAdmissionPublishOperatorAlarmAttentionReply(
+            fbb, link::CreateOperatorAlarmAttentionAccepted(fbb, attention->generation)));
+  const auto &admission = std::get<core::AuthoringAdmissionDTO>(response);
+  const auto value =
+      link::CreateAuthoringAdmission(fbb, admission.admission_generation.value(), admission.authoring_allowed);
+  switch (refused) {
+  case link::RefusedCommand::cell_admission_get:
+    return host_detail::Ok(link::Reply::cell_admission_get, link::CreateCellAdmissionGetReply(fbb, value));
+  case link::RefusedCommand::cell_admission_update_readiness:
+    return host_detail::Ok(link::Reply::cell_admission_update_readiness,
+                           link::CreateCellAdmissionUpdateReadinessReply(fbb, value));
+  case link::RefusedCommand::cell_admission_release:
+    return host_detail::Ok(link::Reply::cell_admission_release, link::CreateCellAdmissionReleaseReply(fbb, value));
+  default:
+    break;
+  }
+  Fail("cell-admission answer has the wrong value for its command");
 }
 
 } // namespace manyforge::roboplan_backend::detail

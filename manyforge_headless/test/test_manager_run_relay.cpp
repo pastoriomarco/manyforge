@@ -1,33 +1,44 @@
-// The Manager's run relay to the Program engine (S1.10, OD-416: M1 and M2),
-// over real sockets: a fake engine serves program-command.sock and
-// program-status.sock, Headless's side is the ProgramRunnerLink aimed at the
-// Manager's sockets. Ported from the start-run rows of
-// manyforge_headless_api/tests/test_app.py and the link rows of
-// test_program_runner_client.py.
+// The Manager's run relay to the Program engine (S1.10, OD-416: M1, M2;
+// OD-470 (w), (aw) N8, (bd) 95/96), over real sockets: a fake engine serves
+// program-command.sock and program-status.sock with the P1/P2 frames
+// (p1.fbs, p1_reply.fbs, p2.fbs), Headless's side is the ProgramRunnerLink
+// aimed at the Manager's sockets. The I-142 busy row is the 0.4.1
+// characterization, ported to the frames; the relay is one event loop
+// (OD-497 (21), amending OD-470 (z) W11's fixed workers).
 
 #include "manager_run_relay_internal.hpp"
 
-#include <manyforge_content_identity/canonical_value.hpp>
-#include <manyforge_deployment/artifact_codec.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/schema_json.hpp>
+#include <manyforge_private_stream/packet_framing.hpp>
 
 #include <gtest/gtest.h>
 
+#include <poll.h>
 #include <stdlib.h>
+#include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
-#include <atomic>
 #include <chrono>
+#include <cstring>
 #include <filesystem>
 #include <optional>
 #include <string>
 #include <thread>
+#include <vector>
 
 namespace manyforge::headless::detail {
 namespace {
 
 using namespace std::chrono_literals;
-using content_identity::CanonicalValue;
+using flatbuffers::FlatBufferBuilder;
+using flatbuffers::Offset;
+namespace catalog = link::catalog;
+
+constexpr std::string_view kEngineStart = "00112233445566aa";
+constexpr std::string_view kManagerStart = "aa66554433221100";
 
 class TemporaryRoot final {
  public:
@@ -49,137 +60,567 @@ class TemporaryRoot final {
   std::filesystem::path path_;
 };
 
-CanonicalValue Parse(const std::string &bytes) {
-  return deployment::parse_strict_json_model_yaml(bytes).root();
+[[nodiscard]] std::string Bytes(const FlatBufferBuilder &fbb) {
+  return std::string(reinterpret_cast<const char *>(fbb.GetBufferPointer()), fbb.GetSize());
 }
 
-std::string Request(const std::string &command) {
-  return "{\"api_version\":\"manyforge.program_command.v1\",\"command\":\"" +
-         command + "\",\"request\":{\"scale\":1.0}}";
+[[nodiscard]] Offset<link::Hello> Hello(FlatBufferBuilder &fbb, const link::Role role,
+                                        const std::string_view start, const std::uint32_t version) {
+  const auto text = fbb.CreateString(start);
+  link::HelloBuilder hello(fbb);
+  hello.add_role(role);
+  hello.add_application_start_id(text);
+  hello.add_schema_version(version);
+  return hello.Finish();
 }
+
+// --- Headless's frames ---------------------------------------------------------
+
+[[nodiscard]] std::string HeadlessHello() {
+  FlatBufferBuilder fbb;
+  const auto hello = Hello(fbb, link::Role::headless, kManagerStart, catalog::kP1RequestSchemaVersion);
+  fbb.Finish(link::CreateP1Request(fbb, link::P1RequestMessage::hello, hello.Union()),
+             link::P1RequestIdentifier());
+  return Bytes(fbb);
+}
+
+[[nodiscard]] std::string HeadlessStatusHello() {
+  FlatBufferBuilder fbb;
+  const auto hello = Hello(fbb, link::Role::headless, kManagerStart, catalog::kP2FrameSchemaVersion);
+  fbb.Finish(link::CreateP2Frame(fbb, link::P2Message::hello, hello.Union()), link::P2FrameIdentifier());
+  return Bytes(fbb);
+}
+
+/// An M1 request (no request_id).
+[[nodiscard]] std::string Request(const link::P1Command command, const std::uint64_t run = 1U) {
+  FlatBufferBuilder fbb;
+  Offset<void> body;
+  if (command == link::P1Command::read_run || command == link::P1Command::read_runtime_controls)
+    body = link::CreateP1RunRead(fbb, run).Union();
+  else if (command == link::P1Command::runs)
+    body = link::CreateP1RunsRead(fbb).Union();
+  else
+    body = link::CreateP1NoMembers(fbb).Union();
+  link::P1RequestFrameBuilder frame(fbb);
+  frame.add_request_type(command);
+  frame.add_request(body);
+  const auto built = frame.Finish();
+  fbb.Finish(link::CreateP1Request(fbb, link::P1RequestMessage::request, built.Union()),
+             link::P1RequestIdentifier());
+  return Bytes(fbb);
+}
+
+[[nodiscard]] const link::P1ReplyFrame &ReplyOf(const std::string &bytes) {
+  const link::P1Reply *root = VerifiedP1Reply(bytes);
+  EXPECT_NE(root, nullptr);
+  EXPECT_NE(root->message_as_reply(), nullptr);
+  return *root->message_as_reply();
+}
+
+/// A text member of a fallback error's details (error_details.fbs).
+[[nodiscard]] std::string DetailText(const link::LinkError &error, const std::string_view name) {
+  if (const auto *fallback = error.details_as_fallback())
+    if (const auto *members = fallback->rest_members())
+      if (const auto *member = members->LookupByKey(std::string(name).c_str()))
+        return member->value()->str();
+  return {};
+}
+
+// --- The fake engine ---------------------------------------------------------------
+
+[[nodiscard]] link::P2ProgramCycleT Cycle(const std::uint64_t generation) {
+  link::P2ProgramCycleT cycle;
+  cycle.cycle = std::make_unique<link::P2CycleScalarsT>();
+  cycle.cycle->cycle_generation = generation;
+  cycle.cycle->state = link::ProgramCycleState::idle_after_reset;
+  cycle.cycle->runner_commands = std::make_unique<link::P2RunnerCommandsT>();
+  cycle.cycle->reset_robot_position = std::make_unique<link::P2ResetPositionAvailabilityT>();
+  auto resume = std::make_unique<link::P2AllowedCommandT>();
+  resume->command_kind = link::P2AllowedCommandKind::program_resume_halt;
+  resume->semantic_target = std::make_unique<link::P2CommandTargetT>();
+  resume->allowed = true;
+  cycle.cycle->allowed_commands.push_back(std::move(resume));
+  return cycle;
+}
+
+/// Serves P1 and P2 as the engine does: one connection each, the Hellos,
+/// the snapshot, deltas and replies sent by the test.
+class FakeEngine final {
+ public:
+  explicit FakeEngine(const std::filesystem::path &root)
+      : command_(root, gateway::kProgramCommandSocketName),
+        status_(root, gateway::kProgramStatusSocketName) {}
+  ~FakeEngine() {
+    if (command_fd_ >= 0) ::close(command_fd_);
+    if (status_fd_ >= 0) ::close(status_fd_);
+  }
+  FakeEngine(const FakeEngine &) = delete;
+  FakeEngine &operator=(const FakeEngine &) = delete;
+
+  /// Accepts the Manager's connections, takes its Hellos, sends the
+  /// engine's and the snapshot (sequence 1).
+  void Open(const std::uint64_t generation) {
+    status_fd_ = AcceptOne(status_.fd());
+    command_fd_ = AcceptOne(command_.fd());
+    const auto p2_hello = Next(status_fd_);
+    const auto *greeting = VerifiedP2Frame(p2_hello);
+    ASSERT_NE(greeting, nullptr);
+    ASSERT_NE(greeting->message_as_hello(), nullptr);
+    EXPECT_EQ(greeting->message_as_hello()->role(), link::Role::manager);
+    const auto p1_hello = Next(command_fd_);
+    const auto *request = VerifiedP1Request(p1_hello);
+    ASSERT_NE(request, nullptr);
+    ASSERT_NE(request->message_as_hello(), nullptr);
+    EXPECT_EQ(request->message_as_hello()->role(), link::Role::manager);
+    {
+      FlatBufferBuilder fbb;
+      const auto hello = Hello(fbb, link::Role::program_runner, kEngineStart, catalog::kP2FrameSchemaVersion);
+      fbb.Finish(link::CreateP2Frame(fbb, link::P2Message::hello, hello.Union()), link::P2FrameIdentifier());
+      Send(status_fd_, Bytes(fbb));
+    }
+    {
+      const link::P2ProgramCycleT cycle = Cycle(generation);
+      FlatBufferBuilder fbb;
+      const auto packed = link::P2ProgramCycle::Pack(fbb, &cycle);
+      link::P2SnapshotBuilder snapshot(fbb);
+      snapshot.add_sequence(1U);
+      snapshot.add_schema_version(link::P2ControlStateSchema::v6);
+      snapshot.add_program_cycle(packed);
+      const auto built = snapshot.Finish();
+      fbb.Finish(link::CreateP2Frame(fbb, link::P2Message::snapshot, built.Union()), link::P2FrameIdentifier());
+      Send(status_fd_, Bytes(fbb));
+    }
+    FlatBufferBuilder fbb;
+    const auto hello = Hello(fbb, link::Role::program_runner, kEngineStart, catalog::kP1ReplySchemaVersion);
+    fbb.Finish(link::CreateP1Reply(fbb, link::P1ReplyMessage::hello, hello.Union()), link::P1ReplyIdentifier());
+    Send(command_fd_, Bytes(fbb));
+  }
+
+  /// A cycle-only delta; returns its bytes.
+  std::string SendDelta(const std::uint64_t sequence, const std::uint64_t generation) {
+    const link::P2ProgramCycleT cycle = Cycle(generation);
+    FlatBufferBuilder fbb;
+    const auto scalars = link::P2CycleScalars::Pack(fbb, cycle.cycle.get());
+    link::P2DeltaBuilder delta(fbb);
+    delta.add_sequence(sequence);
+    delta.add_event_class(link::P2EventClass::critical);
+    delta.add_cycle(scalars);
+    const auto built = delta.Finish();
+    fbb.Finish(link::CreateP2Frame(fbb, link::P2Message::delta, built.Union()), link::P2FrameIdentifier());
+    Send(status_fd_, Bytes(fbb));
+    return Bytes(fbb);
+  }
+
+  /// The next P1 request's bytes (bounded wait).
+  std::string NextRequest() { return Next(command_fd_); }
+  [[nodiscard]] bool RequestPending(const std::chrono::milliseconds bound) const {
+    pollfd ready{command_fd_, POLLIN, 0};
+    return ::poll(&ready, 1, static_cast<int>(bound.count())) > 0;
+  }
+
+  /// Refuses the request `id` names (ok false, `code`, `message`).
+  void Refuse(const link::P1RequestId &id, const std::string_view code, const std::uint64_t status_sequence,
+              std::string message = "refused") {
+    FlatBufferBuilder fbb;
+    const LinkError refusal = TextError(code, std::move(message), "program_runner");
+    const auto error = link::CreateLinkError(fbb, &refusal);
+    const auto request_id = link::CreateP1RequestId(fbb, id.slot(), id.generation());
+    link::P1ReplyFrameBuilder frame(fbb);
+    frame.add_request_id(request_id);
+    frame.add_status_sequence(status_sequence);
+    frame.add_ok(false);
+    frame.add_error(error);
+    const auto built = frame.Finish();
+    fbb.Finish(link::CreateP1Reply(fbb, link::P1ReplyMessage::reply, built.Union()), link::P1ReplyIdentifier());
+    Send(command_fd_, Bytes(fbb));
+  }
+
+  void CloseCommand() {
+    ::close(command_fd_);
+    command_fd_ = -1;
+  }
+
+ private:
+  static int AcceptOne(const int listener) {
+    pollfd ready{listener, POLLIN, 0};
+    EXPECT_GT(::poll(&ready, 1, 10000), 0) << "the Manager did not connect";
+    return ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+  }
+  static std::string Next(const int fd) {
+    std::string message;
+    bool over = false;
+    EXPECT_EQ(private_stream::ReadMessage(fd, -1, message, catalog::kP2FrameAnswerBytes, over,
+                                          private_stream::FramingClock::now() + 10s),
+              private_stream::PacketRead::kLast);
+    return message;
+  }
+  static void Send(const int fd, const std::string &bytes) {
+    EXPECT_EQ(private_stream::SendMessage(fd, -1, bytes, catalog::kP2FrameAnswerBytes,
+                                          private_stream::FramingClock::now() + 10s),
+              private_stream::MessageSent::kSent);
+  }
+
+  gateway::ProgramSocket command_;
+  gateway::ProgramSocket status_;
+  int command_fd_{-1};
+  int status_fd_{-1};
+};
 
 gateway::ProgramRunnerLink HeadlessLink(const std::filesystem::path &root) {
-  return gateway::ProgramRunnerLink(root, 2000ms, gateway::kManagerRunSocketName,
-                                    gateway::kManagerRunStatusSocketName);
+  return gateway::ProgramRunnerLink(root, 2000ms);
 }
 
-TEST(ManagerRunRelay, RelaysARequestAndItsReplyUnchanged) {
+// N8 / decision 95: a relayed request carries its slot and the slot's new
+// generation; the engine's reply comes back without request_id, its bytes
+// otherwise the engine's.
+TEST(ManagerRunRelay, RelaysARequestWithItsSlotAndItsReplyWithout) {
   const TemporaryRoot root;
-  gateway::ProgramCommandServer engine(root.path());
-  engine.Start();
-  ManagerRunRelay relay(root.path(), 2000ms,
-                        [](std::string_view, const gateway::ProgramRunnerLink &) {
-                          return std::optional<std::string>();
-                        });
+  FakeEngine engine(root.path());
+  ManagerRunRelay relay(root.path(), 2000ms, std::string(kManagerStart));
   relay.Start();
   const auto link = HeadlessLink(root.path());
-  std::string reply;
-  std::thread caller([&] { reply = link.Call(Request("cycle_status")); });
-  const auto request = engine.Next(10s);
-  ASSERT_TRUE(request.has_value());
-  // The bytes reach the engine as Headless sent them (floats stay floats).
-  EXPECT_EQ(request->bytes, Request("cycle_status"));
-  const std::string answer =
-      "{\"api_version\":\"manyforge.program_command_response.v2\",\"ok\":true,"
-      "\"value\":{\"scale\":1.0}}";
-  engine.Reply(request->token, answer);
+  gateway::ProgramRunnerLink::Exchange answer;
+  std::thread caller([&] {
+    answer = link.Call(HeadlessHello(), Request(link::P1Command::reconcile_persistent_values));
+  });
+  engine.Open(7U);
+  const std::string relayed = engine.NextRequest();
+  const auto *root_frame = VerifiedP1Request(relayed);
+  ASSERT_NE(root_frame, nullptr);
+  const auto *request = root_frame->message_as_request();
+  ASSERT_NE(request, nullptr);
+  ASSERT_NE(request->request_id(), nullptr);
+  EXPECT_LT(request->request_id()->slot(), kMaximumRelayedRequests);
+  EXPECT_EQ(request->request_id()->generation(), 1U);
+  EXPECT_EQ(request->request_type(), link::P1Command::reconcile_persistent_values);
+  engine.Refuse(*request->request_id(), "persistent_key_register_unavailable", 1U);
   caller.join();
-  EXPECT_EQ(reply, answer);
+  const auto *hello = VerifiedP1Reply(answer.hello);
+  ASSERT_NE(hello, nullptr);
+  ASSERT_NE(hello->message_as_hello(), nullptr);
+  EXPECT_EQ(hello->message_as_hello()->role(), link::Role::manager);
+  const auto &reply = ReplyOf(answer.reply);
+  EXPECT_EQ(reply.request_id(), nullptr);
+  EXPECT_FALSE(reply.ok());
+  EXPECT_EQ(reply.status_sequence(), 1U);
+  EXPECT_EQ(reply.error()->code()->str(), "persistent_key_register_unavailable");
   relay.Close();
-  engine.Close();
 }
 
-TEST(ManagerRunRelay, ARefusedRunStartNeverReachesTheEngine) {
+// OD-470 (w): the four status reads are answered from the P2 state; nothing
+// reaches P1.
+TEST(ManagerRunRelay, TheStatusReadsAreAnsweredFromTheStatus) {
   const TemporaryRoot root;
-  gateway::ProgramCommandServer engine(root.path());
-  engine.Start();
-  std::atomic<int> checked{0};
-  ManagerRunRelay relay(
-      root.path(), 2000ms,
-      [&](std::string_view request, const gateway::ProgramRunnerLink &) {
-        ++checked;
-        EXPECT_EQ(std::string(request), Request("start_run"));
-        return std::optional(ProgramCommandRefusal(
-            "program_run_applied_selection_stale",
-            "Applied Program changed before Run admission", {},
-            kRunStartRefusalProducer));
-      });
+  FakeEngine engine(root.path());
+  ManagerRunRelay relay(root.path(), 2000ms, std::string(kManagerStart));
   relay.Start();
-  const auto reply = Parse(HeadlessLink(root.path()).Call(Request("start_run")));
-  EXPECT_EQ(checked.load(), 1);
-  EXPECT_FALSE(reply.find_object_member("ok")->as_bool());
-  const auto &error = *reply.find_object_member("error");
-  EXPECT_EQ(error.find_object_member("code")->as_string(),
-            "program_run_applied_selection_stale");
-  EXPECT_EQ(error.find_object_member("producer")->as_string(), "manager");
-  EXPECT_FALSE(engine.Next(50ms).has_value());
+  const auto link = HeadlessLink(root.path());
+  gateway::ProgramRunnerLink::Exchange cycle;
+  std::thread caller([&] { cycle = link.Call(HeadlessHello(), Request(link::P1Command::cycle_status)); });
+  engine.Open(7U);
+  caller.join();
+  const auto &status = ReplyOf(cycle.reply);
+  ASSERT_TRUE(status.ok());
+  EXPECT_EQ(status.status_sequence(), 1U);
+  ASSERT_NE(status.value_as_program_cycle(), nullptr);
+  EXPECT_EQ(status.value_as_program_cycle()->cycle()->cycle_generation(), 7U);
+
+  const auto unknown = link.Call(HeadlessHello(), Request(link::P1Command::read_run, 3U));
+  const auto &refused = ReplyOf(unknown.reply);
+  EXPECT_FALSE(refused.ok());
+  EXPECT_EQ(refused.error()->code()->str(), "program_run_not_found");
+  EXPECT_EQ(refused.error()->message()->str(), "Program run 3 is not known");
+  EXPECT_EQ(refused.error()->producer()->str(), "program_runner");
+
+  const auto malformed = link.Call(HeadlessHello(), Request(link::P1Command::read_run, 0U));
+  EXPECT_EQ(ReplyOf(malformed.reply).error()->code()->str(), "program_engine_request_invalid");
+
+  const auto runs = link.Call(HeadlessHello(), Request(link::P1Command::runs));
+  const auto &index = ReplyOf(runs.reply);
+  ASSERT_NE(index.value_as_run_index(), nullptr);
+  EXPECT_EQ(index.value_as_run_index()->application_start_id()->str(), kEngineStart);
+  EXPECT_EQ(index.value_as_run_index()->runs()->size(), 0U);
+  EXPECT_FALSE(index.value_as_run_index()->truncated());
+
+  EXPECT_FALSE(engine.RequestPending(50ms));
+  // The run-readiness and Kernel facts of the same state.
+  const auto facts = relay.status().RunCycle();
+  ASSERT_TRUE(std::holds_alternative<RunCycleFacts>(facts));
+  EXPECT_EQ(std::get<RunCycleFacts>(facts).state, "idle_after_reset");
+  EXPECT_TRUE(std::get<RunCycleFacts>(facts).resume_halt_allowed);
+  const auto kernel = relay.status().KernelCycleStatus();
+  ASSERT_TRUE(kernel.has_value());
+  EXPECT_EQ(kernel->cycle_generation, 7U);
+  EXPECT_EQ(kernel->state, core::ProgramCycleStateDTO::kIdleAfterReset);
+  EXPECT_FALSE(kernel->program_run_id.has_value());
   relay.Close();
-  engine.Close();
+}
+
+// OD-515 (A3), p2.fbs P2CycleScalars: the P1 `cycle_status` answer leaves out
+// the Manager's own members; the held state (its M2 snapshot) keeps them.
+TEST(ManagerRunRelay, TheCycleStatusReadLeavesOutTheManagersOwnMembers) {
+  link::P2ProgramCycleT cycle = Cycle(7U);
+  cycle.cycle->claimed_program_run_id = 5U;
+  cycle.cycle->accepted_reset = std::make_unique<link::AcceptedProgramResetT>();
+  cycle.cycle->accepted_reset->request_key = "bc804447d8bab347227e7dc8013e393a";
+  cycle.cycle->accepted_reset->request_payload_digest = "sha256:" + std::string(64U, 'a');
+  FlatBufferBuilder fbb;
+  const auto packed = link::P2ProgramCycle::Pack(fbb, &cycle);
+  link::P2SnapshotBuilder snapshot(fbb);
+  snapshot.add_sequence(1U);
+  snapshot.add_schema_version(link::P2ControlStateSchema::v6);
+  snapshot.add_program_cycle(packed);
+  const auto built = snapshot.Finish();
+  fbb.Finish(link::CreateP2Frame(fbb, link::P2Message::snapshot, built.Union()), link::P2FrameIdentifier());
+  const std::string p2 = Bytes(fbb);
+  ProgramStatus status;
+  status.Opened(std::string(kEngineStart));
+  const link::P2Frame *frame = VerifiedP2Frame(p2);
+  ASSERT_NE(frame, nullptr);
+  ASSERT_TRUE(status.Apply(*frame));
+
+  const std::string read = Request(link::P1Command::cycle_status);
+  const std::string answer = status.Answer(*VerifiedP1Request(read)->message_as_request());
+  const auto *answered = ReplyOf(answer).value_as_program_cycle();
+  ASSERT_NE(answered, nullptr);
+  EXPECT_EQ(answered->cycle()->cycle_generation(), 7U);
+  EXPECT_EQ(answered->cycle()->accepted_reset(), nullptr);
+  EXPECT_FALSE(answered->cycle()->claimed_program_run_id().has_value());
+
+  const std::string held = status.Snapshot();
+  const auto *kept = VerifiedP2Frame(held)->message_as_snapshot()->program_cycle()->cycle();
+  EXPECT_EQ(kept->claimed_program_run_id(), std::optional<std::uint64_t>(5U));
+  ASSERT_NE(kept->accepted_reset(), nullptr);
+  EXPECT_EQ(kept->accepted_reset()->request_key()->str(), "bc804447d8bab347227e7dc8013e393a");
 }
 
 TEST(ManagerRunRelay, AnAbsentEngineIsUnavailableWithItsCause) {
   const TemporaryRoot root;
-  ManagerRunRelay relay(root.path(), 200ms,
-                        [](std::string_view, const gateway::ProgramRunnerLink &) {
-                          return std::optional<std::string>();
-                        });
+  ManagerRunRelay relay(root.path(), 200ms, std::string(kManagerStart));
   relay.Start();
-  const auto reply = Parse(HeadlessLink(root.path()).Call(Request("runs")));
-  const auto &error = *reply.find_object_member("error");
-  EXPECT_EQ(error.find_object_member("code")->as_string(),
-            "program_runner_unavailable");
-  EXPECT_EQ(error.find_object_member("producer")->as_string(), "program_runner");
-  EXPECT_EQ(error.find_object_member("details")
-                ->find_object_member("transport_error")
-                ->as_string(),
-            "connect_failed");
+  const auto answer = HeadlessLink(root.path()).Call(HeadlessHello(), Request(link::P1Command::runs));
+  const auto &reply = ReplyOf(answer.reply);
+  EXPECT_FALSE(reply.ok());
+  EXPECT_EQ(reply.error()->code()->str(), "program_runner_unavailable");
+  EXPECT_EQ(reply.error()->producer()->str(), "program_runner");
+  EXPECT_EQ(DetailText(*reply.error(), "transport_error"), "connect_failed");
+  // Wire equivalence: the error's JSON is 0.4.1's (error_details.fbs, the
+  // fallback arm's text member).
+  EXPECT_EQ(link::schema_json::CanonicalJsonOf(reply.error(), "LinkError"),
+            R"({"code":"program_runner_unavailable","details":{"transport_error":"connect_failed"},)"
+            R"("message":"independent Program runner is unavailable","producer":"program_runner"})");
+  const auto readiness = relay.status().RunCycle();
+  ASSERT_TRUE(std::holds_alternative<RunCycleUnknown>(readiness));
+  EXPECT_EQ(std::get<RunCycleUnknown>(readiness).code, "program_control_state_synchronizing");
   relay.Close();
 }
 
-TEST(ManagerRunStatusRelay, RelaysFramesWithTheirBytesAndClass) {
+// The engine's end answers every waiting request with the connection's loss
+// (OD-405: never reopened).
+TEST(ManagerRunRelay, TheEnginesEndAnswersTheWaitingRequest) {
   const TemporaryRoot root;
-  gateway::ProgramStatusPublisher engine(root.path());
-  engine.Start();
-  engine.Publish("{\"b\":1.0,\"a\":\"x\"}", true);
-  ManagerRunStatusRelay relay(root.path(), 2000ms);
+  FakeEngine engine(root.path());
+  ManagerRunRelay relay(root.path(), 2000ms, std::string(kManagerStart));
   relay.Start();
   const auto link = HeadlessLink(root.path());
-  auto subscription = link.SubscribeStatus();
-  // The first subscriber finds the state unread and asks for it: the relay
-  // subscribes to the engine and publishes its newest frame.
-  std::optional<std::string> frame;
-  for (int attempt = 0; attempt < 100 && !frame.has_value(); ++attempt) {
-    try {
-      frame = subscription->Next(100ms);
-    } catch (const gateway::GatewayError &) {
-      subscription = link.SubscribeStatus();
-    }
-  }
-  ASSERT_TRUE(frame.has_value());
-  const auto split = SplitStatusFrame(*frame);
-  ASSERT_TRUE(split.has_value());
-  EXPECT_EQ(split->program_cycle, "{\"b\":1.0,\"a\":\"x\"}");
-  EXPECT_TRUE(split->critical);
-  const auto newest = relay.Load();
-  ASSERT_NE(newest.program_cycle, nullptr);
-  EXPECT_EQ(*newest.program_cycle, "{\"b\":1.0,\"a\":\"x\"}");
-  subscription->Close();
+  gateway::ProgramRunnerLink::Exchange answer;
+  std::thread caller([&] {
+    answer = link.Call(HeadlessHello(), Request(link::P1Command::reconcile_persistent_values));
+  });
+  engine.Open(7U);
+  static_cast<void>(engine.NextRequest());
+  engine.CloseCommand();
+  caller.join();
+  const auto &reply = ReplyOf(answer.reply);
+  EXPECT_FALSE(reply.ok());
+  EXPECT_EQ(reply.error()->code()->str(), "program_runner_unavailable");
+  EXPECT_EQ(DetailText(*reply.error(), "transport_error"), "closed_without_reply");
+  const auto later = link.Call(HeadlessHello(), Request(link::P1Command::cycle_status));
+  EXPECT_EQ(ReplyOf(later.reply).error()->code()->str(), "program_runner_unavailable");
+  const auto readiness = relay.status().RunCycle();
+  ASSERT_TRUE(std::holds_alternative<RunCycleUnknown>(readiness));
+  EXPECT_EQ(std::get<RunCycleUnknown>(readiness).code, "program_control_source_unavailable");
   relay.Close();
-  engine.Close();
 }
 
-TEST(ManagerRunStatusRelay, SplitsOnlyFrames) {
-  EXPECT_FALSE(SplitStatusFrame("{\"api_version\":\"x\",\"type\":\"error\"}").has_value());
-  const std::string frame =
-      "{\"api_version\":\"" + std::string(gateway::kProgramStatusStreamApiVersion) +
-      "\",\"frame\":{\"event_class\":\"node_progress\",\"program_cycle\":"
-      "{\"schema_version\":\"inner\"},\"schema_version\":\"" +
-      std::string(gateway::kProgramControlStateSchema) +
-      "\",\"server_sequence\":\"12\"},\"type\":\"frame\"}";
-  const auto split = SplitStatusFrame(frame);
-  ASSERT_TRUE(split.has_value());
-  EXPECT_FALSE(split->critical);
-  EXPECT_EQ(split->program_cycle, "{\"schema_version\":\"inner\"}");
+// M2: the Manager's Hello, a snapshot of its state (P2's sequence), then the
+// engine's delta bytes unchanged.
+TEST(ManagerRunRelay, AStatusSubscriberGetsTheSnapshotThenTheDeltasUnchanged) {
+  const TemporaryRoot root;
+  FakeEngine engine(root.path());
+  ManagerRunRelay relay(root.path(), 2000ms, std::string(kManagerStart));
+  relay.Start();
+  const auto link = HeadlessLink(root.path());
+  const auto subscription = link.SubscribeStatus(HeadlessStatusHello());
+  engine.Open(7U);
+  const auto hello = subscription->Next(10s);
+  ASSERT_TRUE(hello.has_value());
+  ASSERT_NE(VerifiedP2Frame(*hello), nullptr);
+  EXPECT_EQ(VerifiedP2Frame(*hello)->message_as_hello()->role(), link::Role::manager);
+  const auto snapshot = subscription->Next(10s);
+  ASSERT_TRUE(snapshot.has_value());
+  const auto *frame = VerifiedP2Frame(*snapshot);
+  ASSERT_NE(frame, nullptr);
+  ASSERT_NE(frame->message_as_snapshot(), nullptr);
+  EXPECT_EQ(frame->message_as_snapshot()->sequence(), 1U);
+  EXPECT_EQ(frame->message_as_snapshot()->program_cycle()->cycle()->cycle_generation(), 7U);
+  const std::string delta = engine.SendDelta(2U, 8U);
+  EXPECT_EQ(subscription->Next(10s), std::optional<std::string>(delta));
+  const auto cycle = link.Call(HeadlessHello(), Request(link::P1Command::cycle_status));
+  const auto &reply = ReplyOf(cycle.reply);
+  EXPECT_EQ(reply.status_sequence(), 2U);
+  EXPECT_EQ(reply.value_as_program_cycle()->cycle()->cycle_generation(), 8U);
+  relay.Close();
+}
+
+std::size_t ThreadCount() {
+  std::size_t count = 0U;
+  for ([[maybe_unused]] const auto &entry : std::filesystem::directory_iterator("/proc/self/task"))
+    ++count;
+  return count;
+}
+
+// I-142 (characterization, 0.4.1): with kMaximumRelayedRequests requests in
+// their engine exchanges, one more is refused `execution_control_ingress_busy`
+// (producer program_runner) at once, and a freed slot relays again.
+TEST(ManagerRunRelay, OneRequestPastTheSlotsIsRefusedBusy) {
+  const TemporaryRoot root;
+  FakeEngine engine(root.path());
+  ManagerRunRelay relay(root.path(), 2000ms, std::string(kManagerStart));
+  relay.Start();
+  const auto link = HeadlessLink(root.path());
+  std::vector<std::thread> callers;
+  for (std::size_t index = 0U; index < kMaximumRelayedRequests; ++index)
+    callers.emplace_back([&] {
+      static_cast<void>(link.Call(HeadlessHello(), Request(link::P1Command::reconcile_persistent_values)));
+    });
+  engine.Open(7U);
+  std::vector<std::string> held;
+  while (held.size() < kMaximumRelayedRequests) held.push_back(engine.NextRequest());
+  const auto busy = link.Call(HeadlessHello(), Request(link::P1Command::reconcile_persistent_values));
+  const auto &refused = ReplyOf(busy.reply);
+  EXPECT_EQ(refused.error()->code()->str(), "execution_control_ingress_busy");
+  EXPECT_EQ(refused.error()->producer()->str(), "program_runner");
+  // Its own details shape, empty: 0.4.1's JSON.
+  EXPECT_EQ(refused.error()->details_type(), link::HistErrorDetails::execution_control_ingress_busy);
+  EXPECT_EQ(link::schema_json::CanonicalJsonOf(refused.error(), "LinkError"),
+            R"({"code":"execution_control_ingress_busy","details":{},)"
+            R"("message":"the Program runner's command intake is at its limit","producer":"program_runner"})");
+  EXPECT_FALSE(engine.RequestPending(50ms));
+  for (const auto &bytes : held)
+    engine.Refuse(*VerifiedP1Request(bytes)->message_as_request()->request_id(), "refused", 1U);
+  for (auto &caller : callers) caller.join();
+  gateway::ProgramRunnerLink::Exchange again;
+  std::thread caller([&] {
+    again = link.Call(HeadlessHello(), Request(link::P1Command::reconcile_persistent_values));
+  });
+  const std::string request = engine.NextRequest();
+  const auto &id = *VerifiedP1Request(request)->message_as_request()->request_id();
+  // The slot moves to its next generation.
+  EXPECT_EQ(id.generation(), 2U);
+  engine.Refuse(id, "refused", 1U);
+  caller.join();
+  EXPECT_EQ(ReplyOf(again.reply).error()->code()->str(), "refused");
+  relay.Close();
+}
+
+// OD-497 (21): the relay is one thread (its event loop), started at Start;
+// relaying requests starts no thread.
+TEST(ManagerRunRelay, TheRelayIsOneThreadAndRelayingStartsNone) {
+  const TemporaryRoot root;
+  FakeEngine engine(root.path());
+  ManagerRunRelay relay(root.path(), 2000ms, std::string(kManagerStart));
+  const auto unstarted = ThreadCount();
+  relay.Start();
+  EXPECT_EQ(ThreadCount(), unstarted + 1U);
+  const auto link = HeadlessLink(root.path());
+  std::thread first([&] { static_cast<void>(link.Call(HeadlessHello(), Request(link::P1Command::cycle_status))); });
+  engine.Open(7U);
+  first.join();
+  const auto before = ThreadCount();
+  std::thread engine_side([&] {
+    for (int index = 0; index < 100; ++index) {
+      const std::string request = engine.NextRequest();
+      engine.Refuse(*VerifiedP1Request(request)->message_as_request()->request_id(), "refused", 1U);
+    }
+  });
+  for (int index = 0; index < 100; ++index)
+    EXPECT_FALSE(
+        ReplyOf(link.Call(HeadlessHello(), Request(link::P1Command::reconcile_persistent_values)).reply).ok());
+  // Counted once the engine side's own thread ended (it may end before the
+  // last reply is read).
+  engine_side.join();
+  EXPECT_EQ(ThreadCount(), before);
+  relay.Close();
+}
+
+/// An M1 client that sends its Hello and request and then reads nothing.
+class SilentClient final {
+ public:
+  SilentClient(const std::filesystem::path &root, const std::string &request) {
+    fd_ = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    const auto path = (root / gateway::kManagerRunSocketName).string();
+    std::memcpy(address.sun_path, path.c_str(), path.size() + 1U);
+    EXPECT_EQ(::connect(fd_, reinterpret_cast<const sockaddr *>(&address), sizeof(address)), 0);
+    for (const auto &bytes : {HeadlessHello(), request})
+      EXPECT_EQ(private_stream::SendMessage(fd_, -1, bytes, catalog::kP1RequestRequestBytes,
+                                            private_stream::FramingClock::now() + 10s),
+                private_stream::MessageSent::kSent);
+  }
+  ~SilentClient() { ::close(fd_); }
+  SilentClient(const SilentClient &) = delete;
+  SilentClient &operator=(const SilentClient &) = delete;
+  /// Reads its whole answer now: the Hello, then the reply.
+  std::string ReadAnswer() const {
+    std::string hello;
+    std::string reply;
+    bool over = false;
+    EXPECT_EQ(private_stream::ReadMessage(fd_, -1, hello, catalog::kP1ReplyAnswerBytes, over,
+                                          private_stream::FramingClock::now() + 10s),
+              private_stream::PacketRead::kLast);
+    EXPECT_EQ(private_stream::ReadMessage(fd_, -1, reply, catalog::kP1ReplyAnswerBytes, over,
+                                          private_stream::FramingClock::now() + 10s),
+              private_stream::PacketRead::kLast);
+    return reply;
+  }
+
+ private:
+  int fd_{-1};
+};
+
+// OD-497 (21): answers are sent without waiting. An answer larger than the
+// client's socket buffer continues as the client reads; a client that does
+// not read holds only its own slot, and every other request is served.
+TEST(ManagerRunRelay, AClientThatDoesNotReadHoldsOnlyItsSlot) {
+  const TemporaryRoot root;
+  FakeEngine engine(root.path());
+  ManagerRunRelay relay(root.path(), 2000ms, std::string(kManagerStart));
+  relay.Start();
+  const SilentClient silent(root.path(), Request(link::P1Command::reconcile_persistent_values));
+  engine.Open(7U);
+  const std::string relayed = engine.NextRequest();
+  // Larger than the send buffer the kernel grants by default (2 x wmem_max).
+  const std::string large(4U * 1024U * 1024U, 'x');
+  engine.Refuse(*VerifiedP1Request(relayed)->message_as_request()->request_id(), "refused", 1U, large);
+  const auto link = HeadlessLink(root.path());
+  for (int index = 0; index < 3; ++index) {
+    const auto cycle = link.Call(HeadlessHello(), Request(link::P1Command::cycle_status));
+    EXPECT_TRUE(ReplyOf(cycle.reply).ok());
+  }
+  gateway::ProgramRunnerLink::Exchange relayed_answer;
+  std::thread caller([&] {
+    relayed_answer = link.Call(HeadlessHello(), Request(link::P1Command::reconcile_persistent_values));
+  });
+  const std::string second = engine.NextRequest();
+  engine.Refuse(*VerifiedP1Request(second)->message_as_request()->request_id(), "second", 1U);
+  caller.join();
+  EXPECT_EQ(ReplyOf(relayed_answer.reply).error()->code()->str(), "second");
+  // The silent client reads at last: its answer is whole.
+  const std::string reply = silent.ReadAnswer();
+  EXPECT_EQ(ReplyOf(reply).error()->message()->str(), large);
+  relay.Close();
 }
 
 }  // namespace

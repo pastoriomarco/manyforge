@@ -1,6 +1,7 @@
 #include <manyforge_core/testing/heap_resource_addressed_kernel.hpp>
 
 #include "../src/program_reset_position_observation.hpp"
+#include "resolved_stop_base_plan_fixture.hpp"
 #include <gtest/gtest.h>
 #include <manyforge_core/testing/request_key_fixture.hpp>
 
@@ -10,8 +11,6 @@
 #include <chrono>
 #include <condition_variable>
 #include <filesystem>
-#include <fstream>
-#include <iterator>
 #include <manyforge_core/resolved_stop_base_plan_codec.hpp>
 #include <manyforge_core/types/command_schema.hpp>
 #include <manyforge_core/types/manager_liveness.hpp>
@@ -2275,25 +2274,12 @@ void expect_same_gripper_alias_rows(
   }
 }
 
-// This is the existing Core golden-plan unit fixture, requalified for each
+// This is the existing Core reference base-plan unit fixture, requalified for each
 // exact alias through public content-addressing/domain/readiness verifiers.
 // It is not a physical controller readiness or live Deployment qualification.
 [[nodiscard]] ResolvedStopBasePlanDTO gripper_alias_stop_plan_for(
     const RuntimeParticipantBinding& participant, const IGripperCommandBackend& backend) {
-  const auto path =
-      std::filesystem::path(MANYFORGE_CORE_TEST_GOLDEN_DIR) /
-      "resolved_stop_base_plan.v1.json";
-  std::ifstream stream(path, std::ios::binary);
-  std::string bytes{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
-  if (bytes.ends_with('\n')) {
-    bytes.pop_back();
-  }
-  auto decoded = DecodeResolvedStopBasePlan(bytes);
-  if (!decoded.ok()) {
-    throw std::logic_error(decoded.error().message);
-  }
-
-  auto plan = std::move(decoded.value());
+  auto plan = stop_base_plan_fixture::GoldenResolvedStopBasePlan();
   const auto& binding = participant.value();
   const auto& control = *binding.control_path;
   plan.resolved_stop_base_plan_id = ResolvedStopBasePlanId("pending");

@@ -6,7 +6,6 @@ import {
   parseComponentStates,
   parseEffectiveValues,
   parseRecoveryPreflight,
-  parseRunReadiness,
   parseSetOutputResult,
   parseSignalSamples,
 } from './parsers/components';
@@ -22,7 +21,6 @@ import type {
   EffectiveValues,
   RecoveryConfirmation,
   RecoveryPreflight,
-  RunReadiness,
   SetOutputResult,
   SignalSample,
 } from '../types/components';
@@ -830,10 +828,6 @@ export const api = {
     setOutput: (signalId: string, value: boolean | number): Promise<SetOutputResult> =>
       requestJson(`/api/io/${encodeURIComponent(signalId)}/set`, parseSetOutputResult, undefined,
         { method: 'POST', body: JSON.stringify({ value }) }),
-  },
-  readiness: {
-    get: (signal?: AbortSignal): Promise<RunReadiness> =>
-      requestJson('/api/program/readiness', parseRunReadiness, signal),
   },
   /** The one server-side Apply path for Apply, Load and New. */
   cellApply: {

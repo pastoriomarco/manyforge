@@ -42,21 +42,25 @@ TEST(InterruptStateMirrorReference, ReservedInterruptStateKeysAreSystemWrittenAn
   EXPECT_EQ(std::get<ReadFailure>(unavailable).problem, ReadProblem::kNoValue);
 }
 
-// KEEP-AS-REFERENCE test_interrupt_state_mirror.py::test_mirror_changes_reach_the_published_key_stream:
-// the baseline shows the key absent; a rule-state change is published once
-// (an unchanged state sends nothing), and a null state is published as
-// absent.
-TEST(InterruptStateMirrorReference, MirrorChangesReachThePublishedKeyStream) {
+// CHANGED-BY OD-510 (9) test_interrupt_state_mirror.py::test_mirror_changes_reach_the_published_key_stream:
+// the rule state's own row is never published (the host reads its own rule
+// state); a published key computed from it shows the state absent in the
+// baseline (its formula has no value), a change is published once (an
+// unchanged state sends nothing), and a null state is published as absent.
+TEST(InterruptStateMirrorReference, MirrorChangesReachAPublishedKeyComputedFromThem) {
   const std::string key = InterruptStateKey("door");
   RecordingFaults faults;
   RecordingEvents events;
   RecordingFrames frames;
   ValuePublisher publisher(RunScope(), 1U, &faults);
-  auto store = OpenStore(Program({Key(key, "string", KeyAccess::kRead)}), &events, &frames);
-  ASSERT_FALSE(store->Subscribe({key}, publisher).has_value());
+  auto store = OpenStore(Program({Key(key, "string", KeyAccess::kRead),
+                                  Computed("door_inactive", "bool", "key.interrupt_state.door == \"inactive\"")}),
+                         &events, &frames);
+  ASSERT_FALSE(store->Subscribe({"door_inactive"}, publisher).has_value());
   ASSERT_EQ(frames.frames.size(), 1U);
   EXPECT_TRUE(frames.frames[0].baseline);
-  EXPECT_TRUE(Rows(frames.frames[0]).at(key).is_null());
+  EXPECT_EQ(Rows(frames.frames[0]).count(key), 0U);
+  EXPECT_TRUE(Rows(frames.frames[0]).at("door_inactive").is_null());
   std::vector<PublicationFrame> next;
   ASSERT_EQ(publisher.OnResult(frames.frames[0], Accepted(), next), FrameOutcome::kAccepted);
   bool declared = false;
@@ -66,8 +70,9 @@ TEST(InterruptStateMirrorReference, MirrorChangesReachThePublishedKeyStream) {
       store->WriteInterruptState("door", std::string("inactive"), declared)));
   ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInterruptState("door", std::nullopt, declared)));
   ASSERT_EQ(frames.frames.size(), 3U);
-  EXPECT_EQ(Rows(frames.frames[1]).at(key), Text("inactive"));
-  EXPECT_TRUE(Rows(frames.frames[2]).at(key).is_null());
+  EXPECT_EQ(Rows(frames.frames[1]), (std::map<std::string, CanonicalValue>{{"door_inactive", CanonicalValue(true)}}));
+  EXPECT_TRUE(Rows(frames.frames[2]).at("door_inactive").is_null());
+  EXPECT_EQ(Rows(frames.frames[2]).size(), 1U);
   EXPECT_TRUE(faults.faults.empty());
 }
 
@@ -87,8 +92,13 @@ TEST(InterruptStateMirrorReference, ATripInsideOneStateIntervalWakesTheWaitAndLe
   EXPECT_EQ(context.Last().command, "watch_value");
   EXPECT_EQ(Member(context.Last().element, "kind"), Text("rules"));
   EXPECT_EQ(Member(context.Last().members, "key"), Text(key));
-  // The trip was met and kept at the element; its match is pushed.
-  EXPECT_TRUE(action->Resume(context, FactOf(context.LastRef(), std::string(el::kFactWatchMatched))).succeeded());
+  // The trip was met and kept at the element; its match is pushed (the
+  // rule arm of WatchMatch, fixtures/real_producers/l1/watch_matched_rule_pending.json).
+  EXPECT_TRUE(JudgeAct(*action, context, FactOf(context.LastRef(), "watch_matched",
+                                         {{"matched", Obj({{"at_ns", Int(109)},
+                                                           {"rule_id", Text("door")},
+                                                           {"sequence", Int(12)},
+                                                           {"state", Text("tripped")}})}})).succeeded());
   EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read(key)), Text("clear"));
   EXPECT_EQ(context.sent.size(), 1U);
 }

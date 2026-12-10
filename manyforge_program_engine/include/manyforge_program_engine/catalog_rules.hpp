@@ -1,35 +1,40 @@
 #pragma once
 
-// The node catalog's parameter rules (S2.3; S2.2's NodeParameterRules): each
-// node kind's parameters with their required flags and defaults, and the
-// check of each resolved parameter against its catalog schema.
+// The node catalog as the engine reads it (OD-493): the build's own catalog
+// (deployment::build_node_catalog, the embedded node_catalog.yaml), read once
+// into one row per generated node kind (link::NodeParameters, C6: identity by
+// index). It is no longer carried on L2; the node environment carries only its
+// identity, which equals this build's (link::params::kCatalogId,
+// kContentVersion, kCatalogDigest; a mismatch is a mixed build).
 //
-// Runner map: manyforge_behavior/catalog_schema.py `validate_value` (types
-// string, float, int, bool, enum, array, object, key_value; `constraints`,
-// `length`, `min_items`, `max_items`, `properties`, `required`,
-// `additional_properties`, `required_when`, `allowed_when`, `exactly_one`,
-// `mutually_exclusive`, `nullable`, `schema_ref`) and the key-typed values
-// of orchestration_values.py's snapshot (`value_type_from_key`).
+// The node parameters themselves are typed (link::params, generated from the
+// same catalog): literals and catalog defaults are read from the L2 tables at
+// load (FromTable) and never checked again at run time (OD-493: no runtime
+// type checks for literals). What stays here is what typing cannot carry:
+// - each kind's execution fields (catalog v4 `execution`);
+// - the parameters' schemas, for the check of a SOURCED value against the
+//   catalog's constraints (CheckValue: catalog_schema.py `validate_value`,
+//   types string, float, int, bool, enum, array, object, key_value;
+//   `constraints`, `length`, `min_items`, `max_items`, `properties`,
+//   `required`, `additional_properties`, `required_when`, `allowed_when`,
+//   `exactly_one`, `mutually_exclusive`, `nullable`, `schema_ref`) and the
+//   key-typed narrowing (`value_type_from_key`);
+// - the parameters a node reads or writes keys by (`blackboard.reads`,
+//   `blackboard.writes`) and its required capabilities.
 //
-// The catalog is read from its JSON form (the YAML file's content as a
-// canonical value), format `manyforge.node_catalog.v4` only (spec 440 §4.6):
-// `execution.awaits_result`, `execution.timing {accepted, default}` and
-// `execution.later_motions_depend`; `runners.program_engine`.
-//
-// Not checked here, as in the runner's attempt resolver they are checked
-// elsewhere: the interrupt condition's structure (the `*_interrupt_condition`
-// types; the Kernel lowers it from the captured node, contract §3.1) and the
+// Not checked here, as in the runner's attempt resolver: the interrupt
+// condition's structure (the Kernel lowers it, contract §3.1) and the
 // identifier grammar of the reference semantic types (Program validation).
-// TODO(S2.7): port catalog_schema's `_REFERENCE_SEMANTIC_FIELDS` identifier
-// check if the captured Program can carry a sourced reference.
 //
 // Immutable after construction; used on the event loop; no lock.
 
-#include "manyforge_program_engine/attempt_inputs.hpp"
+#include "manyforge_program_engine/program_values.hpp"
 #include "manyforge_program_engine/types.hpp"
 
+#include <manyforge_link_schema/node_parameters_native.generated.hpp>
+
+#include <cstddef>
 #include <map>
-#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -37,6 +42,10 @@
 #include <vector>
 
 namespace manyforge::program_engine {
+
+class ValueStore;
+
+namespace params = link::params;
 
 /// The one node catalog format the engine reads.
 inline constexpr std::string_view kNodeCatalogApiVersion = "manyforge.node_catalog.v4";
@@ -54,6 +63,41 @@ struct NodeKindExecution {
   std::string later_motions_depend;
 };
 
+/// One `required_capabilities` row (catalog.py:1127-1139); parameters by
+/// their index in the kind (params::ParametersOf).
+struct CapabilityRequirement {
+  std::string capability_id;
+  std::string scope;
+  std::optional<std::size_t> target_parameter;
+  /// OD-432: each item of the list parameter names its target by this field.
+  std::string target_item_field;
+  std::optional<std::size_t> component_parameter;
+  /// `when {parameter, equals}`: the requirement applies when the
+  /// parameter's value equals `equals`.
+  std::optional<std::size_t> when_parameter;
+  CanonicalValue when_equals;
+  bool effectful{false};
+};
+
+/// One node kind of the catalog.
+struct NodeKindRules {
+  NodeKindExecution execution;
+  /// Parameter i's schema (`schema`, or `{schema_ref}`); null when the
+  /// catalog declares none.
+  std::vector<CanonicalValue> schemas;
+  /// Parameter i's value type comes from the key that parameter names
+  /// (`value_type_from_key`).
+  std::vector<std::optional<std::size_t>> type_from_key;
+  /// `blackboard.reads[*].key_parameter` / `writes`, in order, each once.
+  std::vector<std::size_t> read_parameters;
+  std::vector<std::size_t> write_parameters;
+  /// The read parameters whose rows say `missing_key: wait` (OD-499 (60)
+  /// P3): a key they name may still be empty at entry; the node waits for
+  /// it (logic.wait_for_value). Every other read row's key must have a value.
+  std::vector<std::size_t> waiting_read_parameters;
+  std::vector<CapabilityRequirement> capabilities;
+};
+
 /// OD-455: whether a node kind is instant, so that History counts its
 /// successful attempts (and, Q1 B, its failed ones) instead of giving each
 /// attempt a row. Instant: the attempt is engine-local and never waits on
@@ -62,40 +106,54 @@ struct NodeKindExecution {
 /// `orchestration.blackboard` with `execution.awaits_result: false`.
 [[nodiscard]] bool CountedInHistory(std::string_view owner_api, bool awaits_result) noexcept;
 
-class CatalogParameterRules final : public NodeParameterRules {
+class CatalogParameterRules final {
  public:
-  /// Reads `entries[*].parameters` and `schema_types`. A catalog the engine
-  /// cannot read is refused with `program_capture_resolution_failed`.
-  [[nodiscard]] static std::variant<std::shared_ptr<const CatalogParameterRules>,
-                                    TypedError>
-  FromCatalog(const CanonicalValue &catalog);
+  struct Problem {
+    /// The parameter value path the problem is at.
+    std::string path;
+    std::string message;
+    /// A captured-frame refusal (its own details in the node's failure).
+    std::optional<FrameRefusal> frame;
+  };
 
-  [[nodiscard]] const std::vector<CatalogParameter> *Parameters(
-      std::string_view node_id) const override;
-  [[nodiscard]] std::optional<Problem> Check(
-      std::string_view node_id, const CanonicalValue::Object &resolved,
-      const ValueStore &store) const override;
+  /// The build's own catalog, read on first use (the engine's start reads it
+  /// once: main). A build whose embedded catalog the engine cannot read is a
+  /// defect of that build, caught by the engine's tests.
+  [[nodiscard]] static const CatalogParameterRules &Build();
 
-  [[nodiscard]] const NodeKindExecution *Execution(std::string_view node_id) const;
+  /// Reads a catalog document (catalog v4 JSON form): every entry must be a
+  /// kind of this build's generated parameters with the same parameter
+  /// order. Refused `program_capture_resolution_failed`.
+  [[nodiscard]] static std::variant<CatalogParameterRules, TypedError> FromCatalog(const CanonicalValue &catalog);
+
+  /// Null for NONE.
+  [[nodiscard]] const NodeKindRules *Kind(link::NodeParameters kind) const noexcept;
+  [[nodiscard]] const NodeKindExecution *Execution(link::NodeParameters kind) const noexcept;
+
+  /// A schema with its `schema_ref`s followed (`#/schema_types/<name>`), or
+  /// null.
+  [[nodiscard]] const CanonicalValue *Resolve(const CanonicalValue &schema) const;
+  /// A named schema type, or null.
+  [[nodiscard]] const CanonicalValue *Type(std::string_view name) const;
 
   /// One value against one schema (`validate_value`); the first issue's
   /// path and message, or nullopt.
-  [[nodiscard]] std::optional<Problem> CheckValue(const CanonicalValue &schema,
-                                                  const CanonicalValue &value,
+  [[nodiscard]] std::optional<Problem> CheckValue(const CanonicalValue &schema, const CanonicalValue &value,
                                                   const std::string &path) const;
 
+  /// A sourced parameter (OD-493: only sourced values are checked at run
+  /// time): parameter `parameter` of `parameters` against its schema, then a
+  /// key-typed value against the declared type of the key its
+  /// `value_type_from_key` parameter names (orchestration_values.py, the end
+  /// of `snapshot`).
+  [[nodiscard]] std::optional<Problem> CheckParameter(const params::Parameters &parameters, std::size_t parameter,
+                                                      const ValueStore &store) const;
+
  private:
-  struct Kind {
-    std::vector<CatalogParameter> parameters;
-    /// Parameter id → its schema (`schema`, or `{schema_ref}`).
-    std::map<std::string, CanonicalValue, std::less<>> schemas;
-    NodeKindExecution execution;
-  };
-
   CatalogParameterRules() = default;
-  [[nodiscard]] const CanonicalValue *Resolve(const CanonicalValue &schema) const;
 
-  std::map<std::string, Kind, std::less<>> kinds_;
+  /// Index: link::NodeParameters (0 = NONE, empty).
+  std::vector<NodeKindRules> kinds_;
   std::map<std::string, CanonicalValue, std::less<>> schema_types_;
 };
 

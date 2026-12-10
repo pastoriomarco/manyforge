@@ -1,350 +1,353 @@
 #pragma once
 
-// The engine link `manyforge.engine_link.v1` (engine-receiver contract §1):
-// the envelope of the kept, ordered connections from the Program engine to
-// each process that owns elements. L1 goes to the execution host
-// (`execution-engine.sock`), L2 to the Manager (`manager-engine.sock`), L3 to
-// the model receiver (`model-receiver.sock`, slice S2.6).
+// The engine links (engine-receiver contract §1): the kept, ordered
+// connections from the Program engine to each process that owns elements.
+// L1 goes to the execution host (`execution-engine.sock`), L2 to the Manager
+// (`manager-engine.sock`), L3 to the model receiver (`model-receiver.sock`).
 // One link per engine process; every frame names its run (O2).
 //
-// Framing: RFC 8785 canonical JSON over same-user Unix SEQPACKET, with the
-// NUL-prefixed continuation packets of packet_framing.hpp.
+// Wire (OD-470 (b), C7): one FlatBuffers schema per link, the roots
+// `L1Frame` (manyforge_link_schema/schema/l1.fbs, "MFL1"), `L2Frame`
+// (l2_link.fbs, "MFL2") and `L3Frame` (l3_link.fbs, "MFL3"), over same-user
+// Unix SEQPACKET in the packets of packet_framing.hpp. Readers verify a
+// message with the generated verifier (the root's generated depth and table
+// options) and read it zero-copy; writers encode with the generated encoders
+// (link_schema encoder.hpp), one encoder per producing thread (OD-470 (ax)).
 //
-//   engine -> receiver  {"api_version","type":"request","request_id":<n>,
-//                        "program_run_id":<n>|null,
-//                        "node":{"node_attempt_id":<n>,"node_instance_id":<s>}|null,
-//                        "element":{"kind":<s>,...},"command":<s>,"members":{...}}
-//   receiver -> engine  {"api_version","seq":<n>,"type":"accepted","request_id":<n>,"value":{...}}
-//                       {"api_version","seq":<n>,"type":"result","request_id":<n>,"ok":true,"value":{...}}
-//                       {"api_version","seq":<n>,"type":"result","request_id":<n>,"ok":false,
-//                        "error":{"code","details":{...},"message","producer"}}
-//                       {"api_version","seq":<n>,"type":"fact","fact":<s>,"subject":{...},"value":{...}}
-//   first frame each way {"api_version","type":"hello","application_start_id":<A>,
-//                         "role":"program_runner"|"execution_host"|"manager"|"model_receiver"}
-//   either way, last    {"api_version","type":"error","error":{"code","details","message","producer"}}
+//   first frame each way  hello {role, application_start_id, schema_version,
+//                         owner_routes}
+//   engine -> receiver    request {request_id, program_run_id, node, element, body}
+//   receiver -> engine    accepted (L1 only), result {value | error}, fact (L1, L2)
+//   either way, last      error {error}
 //
-// `request_id`: engine-assigned, from 1, strictly increasing per connection,
-// never reused. `seq`: receiver-assigned, from 1, +1 per frame after the
-// hello. A gap, a duplicate, an unknown `request_id` or an envelope violation
-// is a defect: the side that sees it sends an error frame and closes. A
-// closed link is a component fault on the engine side (OD-405); nothing is
-// ever re-sent and there is no reconnect, heartbeat or dead-link timer
-// (OD-214, OD-240).
+// Link transport contract (model §8.1, OD-487): a link is one connection that
+// delivers whole messages in order, without loss or duplication, for its
+// whole life (SEQPACKET). Frames carry no transport sequence number and no
+// side runs a gap or duplicate check; the link's version is checked once, at
+// the hello. `request_id`: engine-assigned, from 1, strictly increasing per
+// connection, never reused. A frame that does not verify, an unknown
+// `request_id` or a frame the side never sends is a defect: the side that
+// sees it sends an error frame and closes (OD-470 (s): strict). A hello of
+// another schema version is refused `link_schema_version_mismatch` (OD-470
+// (j), (v)). A closed link is the link lost, a component fault on the engine
+// side (OD-405); nothing is re-sent and there is no reconnect, heartbeat or
+// dead-link timer during an application start (OD-214, OD-240).
 //
-// `command` and `members` are the execution command (v5, S1.7), Manager
-// command (S1.8) or model receiver command (S2.6) members, without
-// `api_version` and `command`. An answer's `value` is today's reply without
-// `api_version`, `ok` and `command`.
-//
-// This header holds the frame types, their codec and the sequence rules:
-// memory only, no lock, no I/O. The connections are in
-// engine_link_connection.hpp.
+// This header holds the profiles, the verify step, the hello rules, the
+// cold-path encoders (hello, error frame, refusal) and the request-id rule:
+// memory only, no lock, no I/O. The receiver end is in
+// engine_link_connection.hpp; the engine end is the event loop's
+// EngineLinkPort (manyforge_program_engine).
 
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_link_schema/encoder.hpp>
+#include <manyforge_link_schema/error_details_encode.generated.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <map>
 #include <optional>
 #include <span>
-#include <stdexcept>
 #include <string>
 #include <string_view>
-#include <variant>
-#include <vector>
+#include <utility>
 
 namespace manyforge::engine_link {
 
-using content_identity::CanonicalValue;
+/// A link peer's role in its hello (common.fbs `Role`).
+using Role = link::Role;
 
-inline constexpr std::string_view kEngineLinkApiVersion =
-    "manyforge.engine_link.v1";
 inline constexpr std::string_view kExecutionEngineSocketName =
     "execution-engine.sock";
 inline constexpr std::string_view kManagerEngineSocketName =
     "manager-engine.sock";
-
-/// Engine frames (the one-shot execution command bound,
-/// gateway_core.hpp kMaximumExecutionPacketBytes).
-inline constexpr std::size_t kMaximumEngineFrameBytes = 1024U * 1024U;
-/// Execution host frames (gateway_core.hpp kMaximumExecutionResponseBytes).
-inline constexpr std::size_t kMaximumHostFrameBytes = 4U * 1024U * 1024U;
-/// Manager frames (gateway_core.hpp kMaximumManagerMessageBytes, S1.10): the
-/// run-start reads carry the applied Program, so a Manager answer is bounded
-/// as P2's and P4's frames are (O24, 16 MiB, the canonical JSON ceiling) and
-/// sent as continuation packets like every message on the link.
-/// The largest artifact plus its envelope
-/// (content_identity::kMaximumArtifactMessageBytes, 16 MiB + 64 KiB).
-inline constexpr std::size_t kMaximumManagerFrameBytes =
-    content_identity::kMaximumArtifactMessageBytes;
 /// L3 (S2.6, OD-416 D1): the model receiver's socket, in the Manager run
 /// root beside the engine's own sockets.
 inline constexpr std::string_view kModelReceiverSocketName =
     "model-receiver.sock";
-/// Model receiver frames: today's model port reply (assistant_program_port.py)
-/// carries the output (up to 4 MiB of model text) and, under the audit
-/// policy, the prompt, the first prompt and the raw response (up to 4 MiB
-/// each) in its metadata, so its bound is the canonical JSON ceiling (O24,
-/// 16 MiB), in continuation packets.
-inline constexpr std::size_t kMaximumModelReceiverFrameBytes = 16U * 1024U * 1024U;
 
-inline constexpr std::uint64_t kMaximumSafeInteger = 9'007'199'254'740'991ULL;
+/// The three links, each with its own root.
+enum class Link : std::uint8_t { kL1, kL2, kL3 };
+
+/// Engine frames (the one-shot execution command bound,
+/// gateway_core.hpp kMaximumExecutionPacketBytes): every link's
+/// `request_bytes`.
+inline constexpr std::size_t kMaximumEngineFrameBytes = link::catalog::kL1FrameRequestBytes;
+static_assert(link::catalog::kL2FrameRequestBytes == kMaximumEngineFrameBytes &&
+              link::catalog::kL3FrameRequestBytes == kMaximumEngineFrameBytes);
+/// Execution host frames (gateway_core.hpp kMaximumExecutionResponseBytes).
+inline constexpr std::size_t kMaximumHostFrameBytes = link::catalog::kL1FrameAnswerBytes;
+/// Manager frames: the largest artifact plus its envelope
+/// (content_identity::kMaximumArtifactMessageBytes, 16 MiB + 64 KiB): the
+/// run-start reads carry the applied Program.
+inline constexpr std::size_t kMaximumManagerFrameBytes = link::catalog::kL2FrameAnswerBytes;
+static_assert(kMaximumManagerFrameBytes == content_identity::kMaximumArtifactMessageBytes);
+/// Model receiver frames: the model reply with its audit metadata (16 MiB).
+inline constexpr std::size_t kMaximumModelReceiverFrameBytes = link::catalog::kL3FrameAnswerBytes;
 
 /// The code of a hello whose application start is not this one's.
 inline constexpr std::string_view kStaleApplicationStartCode =
     "stale_application_start_id";
-
-enum class Role { kProgramRunner, kExecutionHost, kManager, kModelReceiver };
+/// The code of a hello of another schema version (OD-470 (v)).
+inline constexpr std::string_view kSchemaVersionMismatchCode =
+    "link_schema_version_mismatch";
 
 [[nodiscard]] std::string_view RoleName(Role role) noexcept;
+/// The link's root schema version (catalog::k<Root>SchemaVersion).
+[[nodiscard]] std::uint32_t SchemaVersion(Link which) noexcept;
 
 // ---------------------------------------------------------------------------
-// Frames.
+// Errors. A typed failure on the wire (error_details.fbs `LinkError`): a
+// refused request's result, or an error frame. Its `details` are closed by
+// its code (`HistErrorDetails`, decision 8): the code's own shape, else the
+// `fallback` arm (text members plus the typed forwarded ones). A sender
+// builds the generated input view (`LinkErrorIn`, views of its own storage,
+// encoded before the call returns); a reader reads the verified
+// `link::LinkError` zero-copy (ErrorOf, a result's `error()`).
 // ---------------------------------------------------------------------------
 
-struct Hello {
-  Role role{Role::kProgramRunner};
-  /// The application start `A`, in its 16-hex wire form.
-  std::string application_start_id;
-  friend bool operator==(const Hello &, const Hello &) = default;
-};
+using LinkErrorIn = link::LinkErrorIn;
 
-struct NodeAddress {
-  std::string node_instance_id;
-  std::uint64_t node_attempt_id{};
-  friend bool operator==(const NodeAddress &, const NodeAddress &) = default;
-};
-
-struct Request {
-  std::uint64_t request_id{};
-  /// Null for work outside a run.
-  std::optional<std::uint64_t> program_run_id;
-  /// Null for a request that is no node's own action.
-  std::optional<NodeAddress> node;
-  /// One element per request (E5); always carries a string `kind`.
-  CanonicalValue::Object element;
-  std::string command;
-  CanonicalValue::Object members;
-  friend bool operator==(const Request &, const Request &) = default;
-};
-
-/// A typed failure on the wire: a refused request's result, or an error
-/// frame.
-struct LinkError {
-  std::string code;
-  std::string message;
-  CanonicalValue::Object details;
-  std::string producer;
-  friend bool operator==(const LinkError &, const LinkError &) = default;
-};
-
-struct Accepted {
-  std::uint64_t seq{};
-  std::uint64_t request_id{};
-  CanonicalValue::Object value;
-  friend bool operator==(const Accepted &, const Accepted &) = default;
-};
-
-struct Result {
-  std::uint64_t seq{};
-  std::uint64_t request_id{};
-  /// The value (`ok:true`) or the typed refusal (`ok:false`).
-  std::variant<CanonicalValue::Object, LinkError> outcome;
-  [[nodiscard]] bool ok() const noexcept { return outcome.index() == 0U; }
-  friend bool operator==(const Result &, const Result &) = default;
-};
-
-struct Fact {
-  std::uint64_t seq{};
-  std::string fact;
-  CanonicalValue::Object subject;
-  CanonicalValue::Object value;
-  friend bool operator==(const Fact &, const Fact &) = default;
-};
-
-/// The last frame of a side that found a defect; it closes after it.
-struct ErrorFrame {
-  LinkError error;
-  friend bool operator==(const ErrorFrame &, const ErrorFrame &) = default;
-};
-
-using EngineFrame = std::variant<Hello, Request, ErrorFrame>;
-using ReceiverFrame = std::variant<Hello, Accepted, Result, Fact, ErrorFrame>;
-
-/// A frame that breaks the envelope: not canonical JSON, another version, a
-/// missing, extra or mistyped member, or a frame kind the side never sends.
-class EnvelopeViolation : public std::invalid_argument {
+/// A LinkError of a code with no details shape of its own: the `fallback`
+/// arm with `members` (its text members; none: `{}`). Holds the view's
+/// storage, so it is neither copied nor moved; use it where it is made.
+class PlainError final {
  public:
-  using std::invalid_argument::invalid_argument;
+  PlainError(const std::string_view code, const std::string_view message, const std::string_view producer,
+             const link::Seq<link::ExecutionErrorDetailEntryIn> members = {}) noexcept {
+    if (members.size != 0U) fallback_.rest_members = members;
+    error_.code = code;
+    error_.message = message;
+    error_.details = {link::HistErrorDetails::fallback, &fallback_};
+    error_.producer = producer;
+  }
+  PlainError(const PlainError &) = delete;
+  PlainError &operator=(const PlainError &) = delete;
+
+  [[nodiscard]] const LinkErrorIn &in() const noexcept { return error_; }
+
+ private:
+  link::HistErrorDetailsFallbackIn fallback_{};
+  LinkErrorIn error_{};
 };
 
 // ---------------------------------------------------------------------------
-// Codec. Encoding refuses a frame it cannot write with EnvelopeViolation (a
-// counter of 0 or above the safe-integer bound, an element without `kind`,
-// an empty command or fact); decoding refuses a frame above `maximum_bytes`
-// or not exactly the shape above.
+// Verify. A message is its root, verified with the root's generated options
+// (catalog::k<Root>VerifierMaxDepth, k<Root>VerifierMaxTables) and file
+// identifier. Allocates nothing.
 // ---------------------------------------------------------------------------
 
-[[nodiscard]] std::string EncodeFrame(const Hello &frame);
-[[nodiscard]] std::string EncodeFrame(const Request &frame);
-[[nodiscard]] std::string EncodeFrame(const Accepted &frame);
-[[nodiscard]] std::string EncodeFrame(const Result &frame);
-[[nodiscard]] std::string EncodeFrame(const Fact &frame);
-[[nodiscard]] std::string EncodeFrame(const ErrorFrame &frame);
-
-[[nodiscard]] EngineFrame DecodeEngineFrame(
-    std::string_view bytes, std::size_t maximum_bytes = kMaximumEngineFrameBytes);
-[[nodiscard]] ReceiverFrame DecodeReceiverFrame(std::string_view bytes,
-                                                std::size_t maximum_bytes);
-
-// ---------------------------------------------------------------------------
-// Sequence rules (contract §1). Memory only and not thread-safe: the
-// connection that owns one serializes its use.
-// ---------------------------------------------------------------------------
-
-enum class HelloCheck { kAccepted, kWrongRole, kOtherApplicationStart };
-
-/// The first frame's check, both sides: the peer has the `expected` role and
-/// this application start.
-[[nodiscard]] HelloCheck CheckHello(const Hello &hello, Role expected,
-                                    std::string_view application_start_id);
-
-/// A request the engine sent that has no result yet.
-struct OutstandingRequest {
-  std::uint64_t request_id{};
-  std::optional<std::uint64_t> program_run_id;
-  std::optional<NodeAddress> node;
-  /// An `accepted` arrived for it.
-  bool accepted{false};
-  friend bool operator==(const OutstandingRequest &,
-                         const OutstandingRequest &) = default;
-};
-
-// ---------------------------------------------------------------------------
-// Request scope (contract §3.2, OD-429): a run exists on L1 from its
-// `open_run` answer to its `close_run`. A cycle-scoped host request belongs
-// to the Program cycle (run start, Reset, between runs) and never names a run;
-// every other host request is the run's and is sent only while it is open.
-// ---------------------------------------------------------------------------
-
-[[nodiscard]] constexpr bool HostRequestIsCycleScoped(const std::string_view element_kind,
-                                                      const std::string_view command) noexcept {
-  if (element_kind == "run")
-    return command == "targets" || command == "cell_admission_acquire" ||
-           command == "cell_admission_release" || command == "reset_robot_position" ||
-           command == "reset_active_tcp";
-  return element_kind == "rules" && command == "reset_rule_activation";
+[[nodiscard]] bool Verify(Link which, std::span<const std::uint8_t> bytes) noexcept;
+[[nodiscard]] inline bool Verify(const Link which, const std::string_view bytes) noexcept {
+  return Verify(which, std::span<const std::uint8_t>(
+                          reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size()));
 }
 
+/// The hello a verified message carries, else null.
+[[nodiscard]] const link::Hello *HelloOf(Link which, std::string_view verified) noexcept;
+/// The error frame's error a verified message carries, else null.
+[[nodiscard]] const link::LinkError *ErrorOf(Link which, std::string_view verified) noexcept;
+
 // ---------------------------------------------------------------------------
-// Pushed facts (contract §4): the `fact` names. A fact that names a request
-// carries `request_id` in its subject (F14, F15 and a trigger's F16 also
-// `index`).
+// Hello (OD-470 (j), (v)).
 // ---------------------------------------------------------------------------
 
-inline constexpr std::string_view kFactWatchMatched = "watch_matched";                // F1
-inline constexpr std::string_view kFactFollowedChanged = "followed_changed";          // F2
-inline constexpr std::string_view kFactRunScope = "run_scope";                        // F3
-inline constexpr std::string_view kFactOperationAssessment = "operation_assessment";  // F4
-inline constexpr std::string_view kFactStopRecord = "stop_record";                    // F5
-inline constexpr std::string_view kFactRuleState = "rule_state";                      // F6
-inline constexpr std::string_view kFactSystemValue = "system_value";                  // F7
-inline constexpr std::string_view kFactCell = "cell";                                 // F8
-inline constexpr std::string_view kFactJob = "job";                                   // F9
-inline constexpr std::string_view kFactPreparationDiscarded = "preparation_discarded";  // F10
-inline constexpr std::string_view kFactBlendStatus = "blend_status";                  // F11
-inline constexpr std::string_view kFactCommit = "commit";                             // F12
-inline constexpr std::string_view kFactBlendNotPossible = "blend_not_possible";       // F13
-inline constexpr std::string_view kFactTriggerFired = "trigger_fired";                // F14
-inline constexpr std::string_view kFactTriggerResult = "trigger_result";              // F15
-inline constexpr std::string_view kFactLateFailure = "late_failure";                  // F16
-inline constexpr std::string_view kFactSceneRevision = "scene_revision";              // F17 (L2)
-inline constexpr std::string_view kFactGripperStatus = "gripper_status";              // F18 (OD-422)
-/// F19 (OD-415 NM-6): the Reset-position capability, subject `{}`.
-inline constexpr std::string_view kFactResetPositionCapability = "reset_position_capability";
-/// O20: a pending value-publication source is ready.
-inline constexpr std::string_view kFactValueSourceReady = "value_source_ready";
+enum class HelloCheck { kAccepted, kWrongRole, kOtherApplicationStart, kSchemaVersionMismatch };
 
-/// How ordering R1 binds a fact that names a request.
-enum class FactRequestRule {
-  /// Names no request.
-  kNone,
-  /// R1 as written: the request is outstanding and accepted (F1, F2, F9,
-  /// F11, F13, F14).
-  kWhileOpen,
-  /// The request was sent; the fact may follow its result: F4 (a hold's
-  /// or the Kernel's own settlement's assessment, OD-450), F10 (a
-  /// `prepare`'s preparation is discarded after its result), F15 (R6),
-  /// F16 (R5).
-  kAfterSent,
-};
+/// The first frame's check, both sides: the peer has the `expected` role,
+/// this application start and the link's schema version. The version is
+/// checked first: a peer of another schema is refused
+/// `kSchemaVersionMismatchCode` whatever else it says.
+[[nodiscard]] HelloCheck CheckHello(Link which, const link::Hello &hello, Role expected,
+                                    std::string_view application_start_id) noexcept;
 
-[[nodiscard]] FactRequestRule FactRequestRuleOf(std::string_view fact) noexcept;
+// ---------------------------------------------------------------------------
+// Cold-path encoders (link open, a defect, a refusal): each builds its own
+// message with a cold encoder bounded by the link's answer bound
+// (catalog::k<Root>AnswerBytes) and allocates; the normal frames (requests,
+// answers, facts) are encoded by their producers with the generated
+// encoders. A typed error at its schema maxima always fits that bound
+// (TypedErrorMaxWireBytes, checked below; OD-499 (50), C16). Nullopt: a
+// member of the LinkError passes its schema `capacity` (code or producer
+// over kIdentityBytes, message over kMessageBytes, a details value over its
+// own capacity): a defect of the error's producer, which cuts its text at
+// entry (OD-498 (e)); nothing to send, the caller answers its profile's
+// `frame_too_large_code` for that defect.
+// ---------------------------------------------------------------------------
 
-/// The full projection revision F17 carries (contract §4, OD-421 (2)): the
-/// members a `scene_commit` names as `expected_projection_revision`, as plain
-/// fields (this transport header takes no core type).
-struct ProjectionRevisionFields final {
-  std::string_view retained_bundle_id;
-  std::string_view graph_revision;
-  std::string_view scene_id;
-  std::string_view content_hash;
-  std::uint64_t revision_id = 0U;
-};
-
-/// One carried-object attachment of the scene at that revision: what a
-/// detach names (contract §4 F17; production_ports.py:6903-6945).
-struct SceneAttachmentFields final {
-  std::string_view carried_object_attachment_id;
-  std::string_view carried_object_attachment_revision;
-  std::string_view scene_resource_id;
-  std::string_view controllable_component_id;
-  std::string_view command_target_id;
-};
-
-/// F17's value (L2, the Manager's scene element; contract §4, R8): the scene
-/// revision now, the full projection revision it belongs to, and the scene's
-/// carried-object attachments at that revision, ordered by scene resource.
-/// State only: which revision a commit made is in that commit's result.
-/// Subject: {}.
-[[nodiscard]] CanonicalValue::Object SceneRevisionValue(
-    std::uint64_t scene_revision_id,
-    const ProjectionRevisionFields &projection_revision,
-    std::span<const SceneAttachmentFields> attachments);
-
-/// The engine side's rules for the receiver's frames after its hello: each
-/// `seq` is the previous one + 1, from 1; `accepted` names an outstanding
-/// request not yet accepted; `result` names an outstanding request and ends
-/// it; a fact that names a request keeps ordering R1 as `FactRequestRuleOf`
-/// says (a subject `request_id` that is not a safe integer is a violation).
-class ReceiverSequence {
- public:
-  /// Records a request handed to the link.
-  void Sent(const Request &request);
-  /// Nullopt when `frame` keeps the rules; else the violation, after which
-  /// the link closes (nothing is recorded).
-  [[nodiscard]] std::optional<std::string> Admit(const ReceiverFrame &frame);
-  /// Every outstanding request, in request-id order; none afterwards.
-  [[nodiscard]] std::vector<OutstandingRequest> TakeOutstanding();
-  [[nodiscard]] std::size_t outstanding() const noexcept {
-    return outstanding_.size();
+/// The link's answer bound (catalog::k<Root>AnswerBytes).
+[[nodiscard]] constexpr std::size_t AnswerBytes(const Link which) noexcept {
+  switch (which) {
+    case Link::kL1:
+      return link::catalog::kL1FrameAnswerBytes;
+    case Link::kL2:
+      return link::catalog::kL2FrameAnswerBytes;
+    case Link::kL3:
+      break;
   }
+  return link::catalog::kL3FrameAnswerBytes;
+}
 
- private:
-  std::uint64_t last_seq_{0U};
-  std::uint64_t last_sent_request_id_{0U};
-  std::map<std::uint64_t, OutstandingRequest> outstanding_;
+/// The most encoder bytes a refusal or an error frame of `which` needs, from
+/// the generated schema maxima (OD-499 (50), C16): the root and the larger of
+/// its result and error frames at their own encoding (catalog::kMinWireBytes:
+/// the table, its smallest required members), the LinkError at its maxima
+/// (catalog::LinkErrorMaxWireBytes: every string at its capacity, the largest
+/// details arm; its configuration-dependent arms through `capacities`), and
+/// Finish's overhead. An upper bound: the minimal members are counted twice.
+[[nodiscard]] constexpr std::size_t TypedErrorMaxWireBytes(
+    const Link which, const link::catalog::RuntimeCapacities &capacities) noexcept {
+  namespace cat = link::catalog;
+  std::size_t envelope = 0U;
+  switch (which) {
+    case Link::kL1:
+      envelope = cat::kMinWireBytesL1Frame + std::max(cat::kMinWireBytesL1ResultFrame, cat::kMinWireBytesErrorFrame);
+      break;
+    case Link::kL2:
+      envelope = cat::kMinWireBytesL2Frame + std::max(cat::kMinWireBytesL2ResultFrame, cat::kMinWireBytesErrorFrame);
+      break;
+    case Link::kL3:
+      envelope = cat::kMinWireBytesL3Frame + std::max(cat::kMinWireBytesL3ResultFrame, cat::kMinWireBytesErrorFrame);
+      break;
+  }
+  return envelope + cat::LinkErrorMaxWireBytes(capacities) + link::Encoder::kFinishOverhead;
+}
+
+// Every typed error with its configuration-independent members at their
+// schema maxima fits each link's answer bound (OD-499 (50)): only a producer
+// defect (a member over its capacity) is answered `frame_too_large_code`.
+static_assert(TypedErrorMaxWireBytes(Link::kL1, {}) <= AnswerBytes(Link::kL1));
+static_assert(TypedErrorMaxWireBytes(Link::kL2, {}) <= AnswerBytes(Link::kL2));
+static_assert(TypedErrorMaxWireBytes(Link::kL3, {}) <= AnswerBytes(Link::kL3));
+
+/// The first link on which a typed error at its schema maxima, with the
+/// configuration-dependent arms at `capacities`, passes the link's answer
+/// bound; nullopt when it fits every link. Checked where a run's
+/// RuntimeCapacities are built, at run open (OD-506 (83) L1, C16; the host's
+/// capacities from its `cell` fact, OD-510 (6)): a run whose capacities fail
+/// it is refused there, so a refusal of that run always encodes.
+[[nodiscard]] constexpr std::optional<Link> TypedErrorOverAnswerBound(
+    const link::catalog::RuntimeCapacities &capacities) noexcept {
+  for (const Link which : {Link::kL1, Link::kL2, Link::kL3})
+    if (TypedErrorMaxWireBytes(which, capacities) > AnswerBytes(which)) return which;
+  return std::nullopt;
+}
+
+/// A hello of `which`: `role`, this application start, the link's schema
+/// version and `owner_routes`: the engine's owner-route bound (its kOwnerRoutes;
+/// the receiver sizes its writer's frame slots from it, OD-470 (bp) 145),
+/// 0 from a receiver (common.fbs Hello).
+[[nodiscard]] std::string EncodeHello(Link which, Role role, std::string_view application_start_id,
+                                      std::uint32_t owner_routes);
+[[nodiscard]] std::optional<std::string> EncodeErrorFrame(Link which, const LinkErrorIn &error);
+/// A refused request's result (`error`, no `value`).
+[[nodiscard]] std::optional<std::string> EncodeRefusal(Link which, std::uint64_t request_id,
+                                                       const LinkErrorIn &error);
+
+// ---------------------------------------------------------------------------
+// Fact edges (OD-470 (bp), decision 145 A; WIRE-SWITCH-042.md §8b). A fact
+// kind's form is generated (catalog::FactFormOf): "latest" (the slot keeps the
+// latest frame), "queued" (each change is its own frame), "ordered" (the slot
+// keeps the latest frame plus the decisive states seen since its last
+// delivery, in first-seen order: `edges[0..edge_count)`), or "pending" (F4,
+// decision 157: each change its own frame until decided). An "ordered" fact is
+// encoded by its producer with catalog::FactEdgeCapacity placeholder entries
+// (every field written as ~0) and `edge_count = ~0u`; the link's writer fills
+// them in place (SetFactEdges).
+// ---------------------------------------------------------------------------
+
+/// One decisive state seen since the subject's last delivery: the source
+/// change it was first seen in (`row`, from 0), its member, element (a node
+/// index, the scope ordinal, else 0) and value.
+struct FactEdgeEntry {
+  std::uint32_t row{};
+  std::uint8_t member{};
+  std::uint32_t element{};
+  std::uint32_t value{};
+  friend bool operator==(const FactEdgeEntry &, const FactEdgeEntry &) = default;
 };
 
-/// The receiver side's rule for the engine's requests after its hello: request
-/// ids from 1, strictly increasing.
-class EngineSequence {
+/// The fact a fact frame of `which` carries (its union type as a number, and
+/// the fact table), else {0, null}. `frame` is its producer's own bytes.
+struct FactView {
+  std::uint8_t type{};
+  const void *fact{nullptr};
+};
+[[nodiscard]] FactView FactOf(Link which, std::string_view frame) noexcept;
+
+/// The generated form of a fact (catalog::FactFormOf).
+[[nodiscard]] link::catalog::FactForm FactFormOf(Link which, FactView fact) noexcept;
+
+/// Calls `emit(member, element, value)` for each deciding member of the fact,
+/// in member order (catalog::FactEdges); a scope member's element is
+/// catalog::kFactScopeElement.
+template <class Emit>
+void ForEachFactEdge(const Link which, const FactView fact, Emit &&emit) {
+  if (which == Link::kL1)
+    link::catalog::FactEdges(static_cast<link::L1Fact>(fact.type), fact.fact, emit);
+  else if (which == Link::kL2)
+    link::catalog::FactEdges(static_cast<link::L2Fact>(fact.type), fact.fact, emit);
+}
+
+/// Whether two facts of one kind name the same scope (catalog::FactScopeSame).
+[[nodiscard]] bool FactScopeSame(Link which, FactView first, FactView other) noexcept;
+
+/// Fills an "ordered" fact frame's placeholder entries with `entries` and sets
+/// `edge_count`, in place. False when `frame` is no fact frame, has fewer
+/// placeholders than `entries`, or its fields were not written as ~0: a
+/// defect of its producer.
+[[nodiscard]] bool SetFactEdges(Link which, std::string &frame, std::span<const FactEdgeEntry> entries) noexcept;
+
+/// One engine request a receiver read: verified as its link's root and a
+/// request (its id is not checked: the link keeps the order, OD-492 S4-B1,
+/// C22). It owns the message bytes as
+/// they were read (moved, never copied) and gives typed views into them,
+/// valid while it lives (moving it keeps them: the bytes stay where they are).
+class ReceivedRequest final {
  public:
-  [[nodiscard]] std::optional<std::string> Admit(const Request &request);
+  ReceivedRequest(Link which, std::string verified_bytes) noexcept
+      : link_(which), bytes_(std::move(verified_bytes)) {}
+
+  [[nodiscard]] Link link() const noexcept { return link_; }
+  [[nodiscard]] std::string_view bytes() const noexcept { return bytes_; }
+  [[nodiscard]] std::uint64_t request_id() const noexcept;
+  [[nodiscard]] std::optional<std::uint64_t> program_run_id() const noexcept;
+  /// The request frame of the link it came on; null on the other links.
+  [[nodiscard]] const link::L1RequestFrame *l1() const noexcept;
+  [[nodiscard]] const link::L2RequestFrame *l2() const noexcept;
+  [[nodiscard]] const link::L3RequestFrame *l3() const noexcept;
 
  private:
-  std::uint64_t last_request_id_{0U};
+  Link link_;
+  std::string bytes_;
 };
+
+/// The run-capacity notice a verified L2 or L3 message carries, else null
+/// (OD-470 (bo)): at a run's open (and close, `closed`) the engine tells the
+/// link the routes the run can hold outstanding on it; the receiver sizes
+/// its frame slots from it (EngineLinkReceiver), as the host does from L1
+/// `open_run` `route_capacity`. No answer, no request id.
+[[nodiscard]] const link::RunCapacityNotice *RunCapacityOf(Link which, std::string_view verified) noexcept;
+
+/// The request frame a verified message carries, else null.
+[[nodiscard]] const link::L1RequestFrame *L1RequestOf(std::string_view verified) noexcept;
+[[nodiscard]] const link::L2RequestFrame *L2RequestOf(std::string_view verified) noexcept;
+[[nodiscard]] const link::L3RequestFrame *L3RequestOf(std::string_view verified) noexcept;
+
+// ---------------------------------------------------------------------------
+// Request ids (contract §1). The receivers keep no request-id rule (OD-492
+// S4-B1, C22: the link keeps the order). The engine's side checks the request
+// a frame names against its routes (EventLoop::Admit, design N5: the routes
+// are the one outstanding-request record).
+// ---------------------------------------------------------------------------
+
+/// How ordering R1 binds a pushed fact that names a request (its subject's
+/// `request_id`): generated from each L1Fact value's schema attribute
+/// (link_catalog.generated.hpp; C7, one owner).
+using FactRequestRule = link::catalog::FactRequestRule;
+using link::catalog::FactRequestRuleOf;
+
 
 // ---------------------------------------------------------------------------
 // Link profiles: the bounds and typed codes of each connection. Codes are
@@ -354,6 +357,7 @@ class EngineSequence {
 
 /// The engine's side of one link.
 struct LinkProfile {
+  Link link;
   Role peer_role;
   std::string_view socket_name;
   std::size_t maximum_request_bytes;
@@ -365,7 +369,7 @@ struct LinkProfile {
   std::string_view request_invalid_code;
   /// A request over its bound (nothing sent; the link stays).
   std::string_view request_oversized_code;
-  /// A receiver frame that breaks the envelope or the sequence rules.
+  /// A receiver frame that does not verify or breaks the link rules.
   std::string_view frame_invalid_code;
   /// A receiver frame over its bound.
   std::string_view frame_oversized_code;
@@ -374,7 +378,8 @@ struct LinkProfile {
 };
 
 inline constexpr LinkProfile kExecutionHostLink{
-    Role::kExecutionHost,
+    Link::kL1,
+    Role::execution_host,
     kExecutionEngineSocketName,
     kMaximumEngineFrameBytes,
     kMaximumHostFrameBytes,
@@ -386,7 +391,8 @@ inline constexpr LinkProfile kExecutionHostLink{
     "program_runner"};
 
 inline constexpr LinkProfile kManagerLink{
-    Role::kManager,
+    Link::kL2,
+    Role::manager,
     kManagerEngineSocketName,
     kMaximumEngineFrameBytes,
     kMaximumManagerFrameBytes,
@@ -398,7 +404,8 @@ inline constexpr LinkProfile kManagerLink{
     "program_runner"};
 
 inline constexpr LinkProfile kModelReceiverLink{
-    Role::kModelReceiver,
+    Link::kL3,
+    Role::model_receiver,
     kModelReceiverSocketName,
     kMaximumEngineFrameBytes,
     kMaximumModelReceiverFrameBytes,
@@ -411,23 +418,28 @@ inline constexpr LinkProfile kModelReceiverLink{
 
 /// A receiver's side of its link.
 struct ReceiverProfile {
+  Link link;
   Role role;
   std::size_t maximum_engine_frame_bytes;
   std::size_t maximum_frame_bytes;
-  /// An engine frame that breaks the envelope or the sequence rules.
+  /// An engine frame that does not verify or breaks the link rules.
   std::string_view frame_invalid_code;
   /// An engine frame over its bound.
   std::string_view frame_oversized_code;
-  /// A result over `maximum_frame_bytes`: replaced by this refusal, as the
-  /// one-shot sockets replace an oversized reply; any other frame over it is
-  /// a defect that closes the link with this code.
+  /// A result over `maximum_frame_bytes`: its producer's encoder refuses it
+  /// (kOversized) and the producer answers this refusal instead, as the
+  /// one-shot sockets replace an oversized reply. A refusal itself always
+  /// fits (TypedErrorMaxWireBytes); EncodeReceiverRefusal answers this code
+  /// only for a refusal whose member passes its schema capacity, a defect of
+  /// its producer (OD-499 (50), C21).
   std::string_view frame_too_large_code;
   /// The producer of the error frames and refusals the link itself sends.
   std::string_view producer;
 };
 
 inline constexpr ReceiverProfile kExecutionHostReceiver{
-    Role::kExecutionHost,
+    Link::kL1,
+    Role::execution_host,
     kMaximumEngineFrameBytes,
     kMaximumHostFrameBytes,
     // The host's code for an empty, oversized or unreadable command.
@@ -437,7 +449,8 @@ inline constexpr ReceiverProfile kExecutionHostReceiver{
     "kernel"};
 
 inline constexpr ReceiverProfile kManagerReceiver{
-    Role::kManager,
+    Link::kL2,
+    Role::manager,
     kMaximumEngineFrameBytes,
     kMaximumManagerFrameBytes,
     // The Manager's refusal of a command that does not decode.
@@ -447,12 +460,23 @@ inline constexpr ReceiverProfile kManagerReceiver{
     "component_manager"};
 
 inline constexpr ReceiverProfile kModelReceiverReceiver{
-    Role::kModelReceiver,
+    Link::kL3,
+    Role::model_receiver,
     kMaximumEngineFrameBytes,
     kMaximumModelReceiverFrameBytes,
     "model_receiver_request_invalid",
     "model_receiver_request_oversized",
     "model_receiver_response_oversized",
     "model_receiver"};
+
+/// A refused request's result from a receiver of `profile` (a cold path):
+/// `error`, or, when a member of it passes its schema capacity (a defect of
+/// its producer, which cuts its text at entry, OD-498 (e)), the profile's
+/// `frame_too_large_code` (OD-499 (50), C21). Always a frame: a refusal at
+/// its schema maxima fits the link's bound (TypedErrorMaxWireBytes). The one
+/// fallback of every refusal a receiver sends (EngineLinkReceiver::SendRefusal
+/// and the execution host's ordered results, OD-506 (83) L3).
+[[nodiscard]] std::string EncodeReceiverRefusal(const ReceiverProfile &profile, std::uint64_t request_id,
+                                                const LinkErrorIn &error);
 
 }  // namespace manyforge::engine_link

@@ -1,1 +1,1 @@
-{"api_version":"manyforge.engine_link.v1","fact":"system_value","seq":8,"subject":{"kind":"grasp_lost","target":{"command_target_id":"gripper","component_id":"arm"}},"type":"fact","value":{"object":"part","sequence":"loss.fixture"}}
+{"api_version":"manyforge.engine_link.v1","edge_count":0,"edges":[],"fact":"system_value","subject":{"kind":"grasp_lost","target":{"command_target_id":"gripper","component_id":"arm"}},"type":"fact","value":{"object":"part","sequence":"loss.fixture"}}

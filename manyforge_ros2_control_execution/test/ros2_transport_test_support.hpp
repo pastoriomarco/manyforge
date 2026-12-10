@@ -24,7 +24,7 @@
 #include <manyforge_core/ports/iexecution_state_sink.hpp>
 #include <manyforge_core/time/fake_clock.hpp>
 #include <manyforge_core/time/manual_scheduler.hpp>
-#include <manyforge_ros2_control_execution/ros2_control_capability.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_ros2_control_execution/ros2_gripper_command_backend.hpp>
 #include <map>
 #include <memory>

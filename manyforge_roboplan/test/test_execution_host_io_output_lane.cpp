@@ -1,7 +1,11 @@
 // The execution host's output lane: `set_io_output` on a deferred lane of its
 // own, served by the real command surface over its ordinary socket. Also the
 // speed-scaling lane: a speed change never waits behind the composition lock
-// (OD-414).
+// (OD-414). The sockets carry typed ExecutionCommand / ExecutionReply frames
+// (OD-470 (b), (s)): each request is its frame, built from its JSON through
+// the schema's view, and each answer is read back as the verified reply's
+// JSON view.
+#include "execution_command_frames.hpp"
 #include "execution_host_commands.hpp"
 #include "execution_host_config.hpp"
 #include "execution_host_surface.hpp"
@@ -11,6 +15,7 @@
 #include <gtest/gtest.h>
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/testing/request_key_fixture.hpp>
+#include <manyforge_link_schema/execution_reply_generated.h>
 #include <manyforge_roboplan/execution_host_support.hpp>
 #include <manyforge_roboplan/io_output_writer.hpp>
 #include <manyforge_roboplan/retained_cell_runtime.hpp>
@@ -107,12 +112,14 @@ private:
 };
 
 /// One client connection of a host socket (the ordinary one unless named):
-/// one request, one answer.
+/// one request (its JSON, sent as its ExecutionCommand frame), one answer.
 class Client final {
 public:
-  Client(const std::filesystem::path &run_root, const std::string &request,
+  Client(const std::filesystem::path &run_root, const std::string &json,
          const std::string_view socket_file_name = kSocketFileName)
       : descriptor_(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0)) {
+    const auto frame = CommandFrameText(json);
+    const std::string request(reinterpret_cast<const char *>(frame.data()), frame.size());
     if (descriptor_ < 0)
       throw std::runtime_error("create test client socket");
     const timeval bound{static_cast<time_t>(kTestBound.count()), 0};
@@ -131,13 +138,20 @@ public:
   Client(const Client &) = delete;
   Client &operator=(const Client &) = delete;
 
-  /// The answer, or empty when the host closed the connection without one
-  /// (or the test bound passed).
+  /// The answer's JSON view (its ExecutionReply frame, verified), or empty
+  /// when the host closed the connection without one (or the test bound
+  /// passed).
   [[nodiscard]] std::string Answer() const {
     std::array<char, 65536> buffer{};
     const auto count = ::recv(descriptor_, buffer.data(), buffer.size(), 0);
-    return count > 0 ? std::string(buffer.data(), static_cast<std::size_t>(count))
-                     : std::string{};
+    if (count <= 0) return {};
+    flatbuffers::Verifier verifier(reinterpret_cast<const std::uint8_t *>(buffer.data()),
+                                   static_cast<std::size_t>(count));
+    if (!link::ExecutionReplyBufferHasIdentifier(buffer.data()) ||
+        !link::VerifyExecutionReplyBuffer(verifier))
+      throw std::runtime_error("the host's answer is not a verified ExecutionReply");
+    return link::json_view::MessageToJson(
+        "ExecutionReply", reinterpret_cast<const std::uint8_t *>(buffer.data()));
   }
 
 private:

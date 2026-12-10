@@ -58,14 +58,16 @@ void RegisterGatewayEvents(py::module_ &module) {
       });
 
   py::class_<ExecutionEvents>(module, "ExecutionEvents")
-      .def(py::init([](const std::string &execution_run_root) {
+      .def(py::init([](const std::string &execution_run_root,
+                       const std::string &application_start_id) {
              try {
-               return std::make_unique<ExecutionEvents>(execution_run_root);
+               return std::make_unique<ExecutionEvents>(execution_run_root,
+                                                        application_start_id);
              } catch (const GatewayError &error) {
                RaiseGatewayError(error);
              }
            }),
-           py::arg("execution_run_root"))
+           py::arg("execution_run_root"), py::arg("application_start_id"))
       .def("start", &ExecutionEvents::Start)
       .def("close",
            [](ExecutionEvents &self) {

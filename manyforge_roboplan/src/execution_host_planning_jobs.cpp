@@ -8,8 +8,6 @@
 
 namespace manyforge::roboplan_backend::host_detail {
 
-using content_identity::CanonicalValue;
-
 namespace {
 
 [[nodiscard]] bool Finished(const PlanningJobState state) noexcept {
@@ -47,36 +45,6 @@ std::string_view PlanningJobStateName(const PlanningJobState state) noexcept {
     return "cancelled";
   }
   return "failed";
-}
-
-CanonicalValue PlanningJobValue(const PlanningJobSnapshot &job) {
-  const bool done = job.state == PlanningJobState::kDone && job.outcome;
-  const bool failed = job.state == PlanningJobState::kFailed && job.outcome;
-  return CanonicalValue(CanonicalValue::Object{
-      {"error", failed ? *job.outcome : CanonicalValue(nullptr)},
-      {"job_id", CanonicalValue(job.job_id)},
-      {"kind", CanonicalValue(job.pick ? "pick" : "place")},
-      {"planning_result", done ? *job.outcome : CanonicalValue(nullptr)},
-      {"schema_version", CanonicalValue("manyforge.planning_job.v1")},
-      {"state", CanonicalValue(std::string(PlanningJobStateName(job.state)))},
-  });
-}
-
-CanonicalValue PlanningJobsStreamValue(const std::vector<PlanningJobStreamRow> &rows) {
-  CanonicalValue::Array jobs;
-  jobs.reserve(rows.size());
-  for (const auto &row : rows) {
-    jobs.emplace_back(CanonicalValue::Object{
-        {"job_id", CanonicalValue(row.job_id)},
-        {"kind", CanonicalValue(row.pick ? "pick" : "place")},
-        {"program_run_id",
-         row.program_run_id
-             ? CanonicalValue(static_cast<double>(row.program_run_id->value()))
-             : CanonicalValue(nullptr)},
-        {"state", CanonicalValue(std::string(PlanningJobStateName(row.state)))},
-    });
-  }
-  return CanonicalValue(std::move(jobs));
 }
 
 std::vector<PlanningJobStreamRow> PlanningJobTable::StreamRows() const {
@@ -156,9 +124,9 @@ PlanningJobTable::Begin(const std::uint64_t ticket) noexcept {
   return found->stop;
 }
 
-void PlanningJobTable::Finish(const std::uint64_t ticket, const bool succeeded,
-                              CanonicalValue outcome) {
-  auto shared = std::make_shared<const CanonicalValue>(std::move(outcome));
+void PlanningJobTable::Finish(const std::uint64_t ticket, PlanningJobOutcome outcome) {
+  const bool succeeded = outcome.index() == 0U;
+  auto shared = std::make_shared<const PlanningJobOutcome>(std::move(outcome));
   const NotifyStreamAfterUnlock notify;
   std::lock_guard lock(mutex_);
   const auto found = std::find_if(jobs_.begin(), jobs_.end(),

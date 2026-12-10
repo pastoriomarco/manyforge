@@ -5,11 +5,15 @@
 
 #include "engine_test_support.hpp"
 
+#include "manyforge_program_engine/applied_reads.hpp"
 #include "manyforge_program_engine/model_link.hpp"
 
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <manyforge_private_stream/engine_link.hpp>
+
+#include <optional>
 #include <stdexcept>
 #include <variant>
 
@@ -19,21 +23,49 @@ using namespace manyforge::program_engine;
 using namespace manyforge::program_engine::test;
 using Object = CanonicalValue::Object;
 
-Object Applied(const std::string &node_id) {
-  const CanonicalValue leaf(Object{{"node_id", CanonicalValue(node_id)}});
-  const CanonicalValue tree(Object{{"node_id", CanonicalValue("sequence")},
-                                   {"children", CanonicalValue(CanonicalValue::Array{leaf})}});
-  return {{"program", CanonicalValue(Object{{"tree", tree}})}};
-}
+/// The Applied Program's Program part as the engine reads it on L2 (its
+/// AppliedProgramArtifact): a Sequence over one `node_id` leaf.
+class Applied {
+ public:
+  explicit Applied(const std::string &node_id) {
+    const auto node = [](const std::string &id, const std::string &kind, CanonicalValue::Array children) {
+      return CanonicalValue(Object{{"children", CanonicalValue(std::move(children))},
+                                   {"instance_id", CanonicalValue(id)},
+                                   {"node_id", CanonicalValue(kind)},
+                                   {"parameters", CanonicalValue(Object{})}});
+    };
+    const std::string revision = "sha256:" + std::string(64U, 'd');
+    const CanonicalValue program(Object{
+        {"api_version", CanonicalValue("manyforge.program.v5")},
+        {"catalog", CanonicalValue(Object{{"api_version", CanonicalValue("manyforge.node_catalog.v4")},
+                                          {"content_version", CanonicalValue("5.2.0")}})},
+        {"program_profile", CanonicalValue("manyforge-cell-v1")},
+        {"program_revision", CanonicalValue(revision)},
+        {"tree", node("root", "sequence", {node("leaf", node_id, {})})}});
+    namespace jv = manyforge::link::json_view;
+    builder_.Finish(jv::FromJson(builder_, jv::TableIndex("AppliedProgramArtifact"),
+                                 CanonicalValue(Object{{"program", program},
+                                                       {"program_revision", CanonicalValue(revision)}})));
+    applied_.Keep(AppliedProgram::Part::kProgram,
+                  {reinterpret_cast<const char *>(builder_.GetBufferPointer()), builder_.GetSize()},
+                  flatbuffers::GetRoot<manyforge::link::AppliedProgramArtifact>(builder_.GetBufferPointer()));
+  }
+  operator const AppliedProgram &() const { return applied_; }  // NOLINT(google-explicit-constructor)
+  [[nodiscard]] const manyforge::link::ProgramDocument &program() const { return *applied_.program(); }
+
+ private:
+  flatbuffers::FlatBufferBuilder builder_;
+  AppliedProgram applied_;
+};
 
 TEST(ModelLink, OnlyAProgramWithAModelNodeConnects) {
-  EXPECT_TRUE(ProgramHasModelNodes(Applied("assistant.query_model")));
-  EXPECT_FALSE(ProgramHasModelNodes(Applied("motion.move_to_pose")));
+  EXPECT_TRUE(ProgramHasModelNodes(Applied("assistant.query_model").program()));
+  EXPECT_FALSE(ProgramHasModelNodes(Applied("motion.move_to_pose").program()));
   FakeClock clock;
-  CountingWaiter waiter;
-  EngineInbox inbox(clock, waiter);
+  RecordingLog log;
+  EventLoop loop(clock, log);
   int connects = 0;
-  ModelLinkPort port([&connects]() -> int { ++connects; return -1; }, "00000000000000c3", inbox);
+  ModelLinkPort port([&connects]() -> int { ++connects; return -1; }, "00000000000000c3", loop);
   EXPECT_FALSE(port.ConnectFor(Applied("motion.move_to_pose")).has_value());
   EXPECT_EQ(connects, 0);
   EXPECT_FALSE(port.connected());
@@ -41,33 +73,38 @@ TEST(ModelLink, OnlyAProgramWithAModelNodeConnects) {
 
 TEST(ModelLink, AnUnreachableReceiverRefusesThatRunStartTypedWithoutRetrying) {
   FakeClock clock;
-  CountingWaiter waiter;
-  EngineInbox inbox(clock, waiter);
+  RecordingLog log;
+  EventLoop loop(clock, log);
   int connects = 0;
   ModelLinkPort port(
       [&connects]() -> int {
         ++connects;
         throw std::runtime_error("no such socket");
       },
-      "00000000000000c3", inbox);
+      "00000000000000c3", loop);
   const auto refused = port.ConnectFor(Applied("assistant.query_model"));
   ASSERT_TRUE(refused.has_value());
-  EXPECT_EQ(refused->code, "model_receiver_unavailable");
+  EXPECT_EQ(refused->code(), "model_receiver_unavailable");
+  // Its own details shape names the socket (error_details.fbs).
+  ASSERT_EQ(refused->details_type(), manyforge::link::HistErrorDetails::model_receiver_unavailable);
+  EXPECT_EQ(refused->error().details_as_model_receiver_unavailable()->socket()->string_view(),
+            manyforge::engine_link::kModelReceiverSocketName);
   EXPECT_EQ(connects, 1);
   // A request with no link is refused as a lost connection, nothing sent.
-  const auto sent = port.Send(manyforge::engine_link::Request{});
-  ASSERT_TRUE(std::holds_alternative<manyforge::engine_link::LinkError>(sent));
-  EXPECT_EQ(std::get<manyforge::engine_link::LinkError>(sent).code, "model_receiver_connection_lost");
+  const auto sent = port.Send(OutgoingRequest{}, std::nullopt, nullptr);
+  ASSERT_TRUE(std::holds_alternative<TypedError>(sent));
+  EXPECT_EQ(std::get<TypedError>(sent).code(), "model_receiver_connection_lost");
+  EXPECT_EQ(std::get<TypedError>(sent).producer(), "program_runner");
 }
 
 TEST(ModelLink, TheFirstModelRunStartConnectsOnceAndTheLinkIsKept) {
   FakeClock clock;
-  CountingWaiter waiter;
-  EngineInbox inbox(clock, waiter);
+  RecordingLog log;
+  EventLoop loop(clock, log);
   int pair[2];
   ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair), 0);
   int connects = 0;
-  ModelLinkPort port([&]() -> int { ++connects; return pair[0]; }, "00000000000000c3", inbox);
+  ModelLinkPort port([&]() -> int { ++connects; return pair[0]; }, "00000000000000c3", loop);
   EXPECT_FALSE(port.ConnectFor(Applied("assistant.build_scene_selection")).has_value());
   EXPECT_FALSE(port.ConnectFor(Applied("assistant.query_model")).has_value());
   EXPECT_EQ(connects, 1);

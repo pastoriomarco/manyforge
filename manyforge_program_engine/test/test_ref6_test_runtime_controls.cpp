@@ -2,9 +2,11 @@
 // ported on the engine's run owner (run_owner.cpp) with owner_rig_support.hpp.
 
 #include "owner_rig_support.hpp"
+#include "typed_values_support.hpp"
 
 #include <algorithm>
 #include <cstdint>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -34,12 +36,103 @@ namespace {
   return out;
 }
 
+/// The host's `accepted` of the rig's request `request` (its arm's value
+/// completed to the schema): the operation's F4 follows it (EventLoop::Admit).
+void Accept(OwnerRig &rig, const std::uint64_t request) {
+  const SentRequest *sent = rig.engine.host.Find(request);
+  ASSERT_NE(sent, nullptr);
+  const std::string arm = AnswerArm(sent->arm);
+  Deliver(rig.engine.loop,
+          AcceptedOf(RequestRef{LinkId::kExecutionHost, request}, arm,
+                     completion::Completed(completion::ArmTable(LinkPrefix(LinkId::kExecutionHost) + "Accepted", arm),
+                                           {})));
+  rig.engine.Settle();
+}
+
+/// The result `value` of the rig's request `request`, completed to its arm's
+/// schema shape, delivered and settled.
+void Answer(OwnerRig &rig, const std::uint64_t request, Object value) {
+  const SentRequest *sent = rig.engine.host.Find(request);
+  ASSERT_NE(sent, nullptr);
+  rig.Result(request, completion::Completed(
+                          completion::ArmTable(LinkPrefix(LinkId::kExecutionHost) + "Result", AnswerArm(sent->arm)),
+                          std::move(value)));
+}
+
+/// The F4 of an operator-stopped operation as OwnerRig::Assessment posts it
+/// ("stopped", `ordinary_operator_stop`, Stop event 3, cleanup ended), the
+/// operation still bound (`resident`).
+void StopAssessment(OwnerRig &rig, const std::uint64_t request) {
+  const auto id = IntegerValue(static_cast<std::int64_t>(request));
+  PostFact(rig.engine, "operation_assessment", {{"request_id", id}},
+           {{"operation", Obj({{"state", Text("stopped")},
+                               {"stop_event_id", IntegerValue(3)},
+                               {"operation_id", id},
+                               {"operation_revision", IntegerValue(2)},
+                               {"participants", Arr({Obj({{"state", Text("stopped")},
+                                                         {"resources", Arr({Text("arm")})},
+                                                         {"terminal_fact",
+                                                          Obj({{"kind", Text("preempted_by_addressed_stop")},
+                                                               {"effect", Text("effect_settled")}})}})})}})},
+            {"operation_id", id},
+            {"recovery_assessment", Obj({{"recovery_class", Text("ordinary_operator_stop")},
+                                         {"status", Text("action_required")},
+                                         {"reason_code", Text("")},
+                                         {"stop_event_id", IntegerValue(3)},
+                                         {"assessment_revision", IntegerValue(2)},
+                                         {"control_command_epoch", IntegerValue(1)},
+                                         {"execution_id", IntegerValue(9)},
+                                         {"execution_state", Text("Stopped")},
+                                         {"allowed_actions", Arr({Text("replan_from_stopped_state")})}})},
+            {"recovery_participants", Arr({})},
+            {"resident", Flag(true)}});
+  rig.engine.Settle();
+}
+
+/// An operator Stop of `nodes`, settled (OwnerRig::OperatorStop with the
+/// submits accepted first and the results completed): F3 held+stopping, F4
+/// stopped (the operation still bound), the interrupted result, F3 settled.
+void OperatorStop(OwnerRig &rig, const std::set<std::string> &nodes, const std::uint64_t revision) {
+  for (const auto &node : nodes)
+    Accept(rig, rig.Submit(node));
+  rig.Scope(nodes, nodes, revision);
+  for (const auto &node : nodes)
+    StopAssessment(rig, rig.Submit(node));
+  for (const auto &node : nodes)
+    Answer(rig, rig.Submit(node), {{"outcome", Text("interrupted")}});
+  rig.Scope(nodes, {}, revision);
+}
+
+/// The operator's `acknowledge_and_continue` on the one current offer and the
+/// owner's accepted answer with `resulting` as its resulting assessment (the
+/// owner's acknowledgement of a non-moving operation: the Kernel's F4 has no
+/// `acknowledged_non_moving`, run_owner.cpp OnRecoveryResult).
+void Acknowledge(OwnerRig &rig, Object resulting) {
+  const auto offers = rig.owner->Offers();
+  ASSERT_EQ(offers.size(), 1U);
+  const std::size_t before = rig.Sent("apply_operation_recovery").size();
+  rig.Command(90U + before, "apply_recovery_action",
+              {{"request_key", Text("0123456789abcdef0123456789abcdef")},
+               {"source_label", Text("operator_ui")},
+               {"offer_id", Text(offers[0].offer_id)},
+               {"offer_revision", Int(static_cast<std::int64_t>(offers[0].offer_revision))},
+               {"action_id", Text("acknowledge_and_continue")},
+               {"reason", Text("operator acknowledges")}});
+  const auto sent = rig.Sent("apply_operation_recovery");
+  ASSERT_EQ(sent.size(), before + 1U);
+  Answer(rig, sent.back()->request_id,
+         {{"result", Obj({{"accepted", Flag(true)},
+                          {"action", Text("acknowledge_and_continue")},
+                          {"request_key", Text("0123456789abcdef0123456789abcdef")},
+                          {"resulting_assessment", CanonicalValue(std::move(resulting))}})}});
+}
+
 /// Posts F4 `operation_assessment` for an ordinary operator-Stop node.
 void PostStopAssessment(OwnerRig &rig, const std::uint64_t submit, const std::string &state,
                         Object recovery_assessment, const std::int64_t stop_event = 1) {
   const CanonicalValue id = Int(static_cast<std::int64_t>(submit));
-  rig.engine.PostFact(
-      std::string(el::kFactOperationAssessment), {{"request_id", id}},
+  PostFact(rig.engine,
+      "operation_assessment", {{"request_id", id}},
       {{"operation", Obj({{"state", Text(state)},
                           {"stop_event_id", Int(stop_event)},
                           {"operation_id", id},
@@ -48,10 +141,11 @@ void PostStopAssessment(OwnerRig &rig, const std::uint64_t submit, const std::st
                            Arr({Obj({{"state", Text(state)},
                                      {"resources", Arr({Text("arm")})},
                                      {"terminal_fact",
-                                      Obj({{"kind", Text("stopped")}, {"effect", Text("effect_settled")}})}})})}})},
+                                      Obj({{"kind", Text("preempted_by_addressed_stop")}, {"effect", Text("effect_settled")}})}})})}})},
        {"operation_id", id},
        {"recovery_assessment", CanonicalValue(std::move(recovery_assessment))},
-       {"recovery_participants", Arr({})}});
+       {"recovery_participants", Arr({})},
+       {"resident", Flag(true)}});
   rig.engine.Settle();
 }
 
@@ -63,6 +157,7 @@ TEST(RuntimeControlsRef6, RecentControlTraceRotatesWithoutALifetimeCommandCeilin
   LoopOwnerRequests requests(engine.loop);
   Progress progress;
   StateSink sink;
+  RunnerKeyMinter keys;
   engine.leaves.scripts["n"] = Fails();
 
   RunOwnerSetup setup;
@@ -74,7 +169,9 @@ TEST(RuntimeControlsRef6, RecentControlTraceRotatesWithoutALifetimeCommandCeilin
   leaf.motion = false;
   setup.leaves = {{"n", leaf}};
 
-  RunOwner owner(std::move(setup), requests, progress, sink);
+  RunOwner owner(std::move(setup), requests, keys, progress, sink);
+
+  owner.ReserveRows(RigCapacities());
   RunSetup run_setup;
   run_setup.program_run_id = 1U;
   run_setup.root = Leaf("n");
@@ -90,12 +187,9 @@ TEST(RuntimeControlsRef6, RecentControlTraceRotatesWithoutALifetimeCommandCeilin
   for (int i = 0; i < 5000; ++i) {
     const auto offers = owner.Offers();
     ASSERT_EQ(offers.size(), 1U) << i;
-    owner.Post(RunCommand{static_cast<std::uint64_t>(i + 1),
-                          "apply_recovery_action",
-                          {{"request_key", Text("0123456789abcdef0123456789abcdef")},
-                           {"offer_id", Text(offers[0].offer_id)},
-                           {"offer_revision", Int(static_cast<std::int64_t>(offers[0].offer_revision))},
-                           {"action_id", Text("retry_runtime_step")}}});
+    owner.Post(RunCommand{static_cast<std::uint64_t>(i + 1), RunCommandKind::kApplyRecoveryAction,
+                          RecoveryActionRequest{"0123456789abcdef0123456789abcdef", "", offers[0].offer_id,
+                                                offers[0].offer_revision, "retry_runtime_step", std::nullopt}});
     engine.Settle();
   }
 
@@ -123,22 +217,23 @@ TEST(RuntimeControlsRef6, RecentControlTraceRotatesWithoutALifetimeCommandCeilin
 TEST(RuntimeControlsRef6, OperatorStopRecoveryUsesOwnerFenceNotFailureRetryPolicy) {
   OwnerRig rig;  // default kFail: allow_intervention=false, max_retries=0
   const std::uint64_t submit = rig.Submit("arm_move");
+  Accept(rig, submit);
   rig.Scope({"arm_move"}, {"arm_move"}, 3U);
+  // The Kernel's assessment carries neither `acknowledged_non_moving` (the
+  // owner's recovery answer's) nor `operation_revision` (the F4 row's).
   PostStopAssessment(rig, submit, "stopped",
-                     {{"acknowledged_non_moving", Flag(true)},
-                      {"allowed_actions", Arr({Text("replan_from_stopped_state"), Text("reset_cycle")})},
+                     {{"allowed_actions", Arr({Text("replan_from_stopped_state"), Text("reset_cycle")})},
                       {"assessment_revision", Int(7)},
                       {"control_command_epoch", Int(8)},
                       {"evidence_refs", Arr({Text("event.1")})},
                       {"execution_id", Int(9)},
-                      {"operation_revision", Int(10)},
                       {"recovery_class", Text("ordinary_operator_stop")},
                       {"status", Text("retry_ready")},
                       {"backend_stop_confirmed", Flag(true)},
                       {"execution_state", Text("Stopped")},
                       {"retry_admissible", Flag(true)},
                       {"stop_event_id", Int(1)}});
-  rig.Result(submit, {{"outcome", Text("interrupted")}});
+  Answer(rig, submit, {{"outcome", Text("interrupted")}});
   rig.Scope({"arm_move"}, {}, 3U);
 
   const auto offers = rig.owner->Offers();
@@ -175,16 +270,16 @@ TEST(RuntimeControlsRef6, OperatorStopRecoveryUsesOwnerFenceNotFailureRetryPolic
 TEST(RuntimeControlsRef6, OperatorStopResetWaitsForProvenNonMovingState) {
   OwnerRig rig;
   const std::uint64_t submit = rig.Submit("arm_move");
+  Accept(rig, submit);
   rig.Scope({"arm_move"}, {"arm_move"}, 2U);
   PostStopAssessment(rig, submit, "stopped",
-                     {{"acknowledged_non_moving", Flag(false)},
-                      {"allowed_actions", Arr({Text("replan_from_stopped_state"), Text("reset_cycle")})},
+                     {{"allowed_actions", Arr({Text("replan_from_stopped_state"), Text("reset_cycle")})},
                       {"assessment_revision", Int(7)},
                       {"execution_state", Text("Stopped")},
                       {"recovery_class", Text("ordinary_operator_stop")},
                       {"status", Text("action_required")},
                       {"stop_event_id", Int(1)}});
-  rig.Result(submit, {{"outcome", Text("interrupted")}});
+  Answer(rig, submit, {{"outcome", Text("interrupted")}});
   rig.Scope({"arm_move"}, {}, 2U);
 
   const auto offers = rig.owner->Offers();
@@ -195,8 +290,7 @@ TEST(RuntimeControlsRef6, OperatorStopResetWaitsForProvenNonMovingState) {
   EXPECT_EQ(Member(*reset, "disabled_reason_code"), Text("operator_stop_not_physically_settled"));
 
   PostStopAssessment(rig, submit, "stopped",
-                     {{"acknowledged_non_moving", Flag(false)},
-                      {"allowed_actions", Arr({Text("replan_from_stopped_state"), Text("reset_cycle")})},
+                     {{"allowed_actions", Arr({Text("replan_from_stopped_state"), Text("reset_cycle")})},
                       {"assessment_revision", Int(8)},
                       {"backend_stop_confirmed", Flag(true)},
                       {"execution_state", Text("Stopped")},
@@ -222,7 +316,7 @@ TEST(RuntimeControlsRef6, OperatorStopResetWaitsForProvenNonMovingState) {
 // status="unavailable", no stale operator-Stop offer is projected.
 TEST(RuntimeControlsRef6, ReleasedOperatorStopProjectsNoStaleOffer) {
   OwnerRig rig;
-  rig.OperatorStop({"arm_move"}, 2U);
+  OperatorStop(rig, {"arm_move"}, 2U);
   ASSERT_EQ(rig.owner->Offers().size(), 1U);
   PostStopAssessment(rig, rig.Submit("arm_move"), "stopped",
                      {{"allowed_actions", Arr({})},
@@ -239,6 +333,7 @@ TEST(RuntimeControlsRef6, ReleasedOperatorStopProjectsNoStaleOffer) {
 TEST(RuntimeControlsRef6, OperatorStopResetRequiresTheOperationStopEvent) {
   OwnerRig rig;
   const std::uint64_t submit = rig.Submit("arm_move");
+  Accept(rig, submit);
   rig.Scope({"arm_move"}, {"arm_move"}, 2U);
   const auto post = [&](const std::int64_t stop_event_id, const bool confirmed) {
     PostStopAssessment(rig, submit, "stopped",
@@ -260,7 +355,7 @@ TEST(RuntimeControlsRef6, OperatorStopResetRequiresTheOperationStopEvent) {
   };
 
   post(4, false);  // Record the exact Stop before testing diminished Reset evidence.
-  rig.Result(submit, {{"outcome", Text("interrupted")}});
+  Answer(rig, submit, {{"outcome", Text("interrupted")}});
   rig.Scope({"arm_move"}, {}, 2U);
   post(0, true);
   EXPECT_FALSE(reset_enabled());
@@ -277,9 +372,10 @@ TEST(RuntimeControlsRef6, OwnerBackedRetryRequiresConfirmedNonMovingState) {
   {
     OwnerRig rig(RecoveryPolicy::kPauseForOperator);
     const std::uint64_t submit = rig.Submit("tool_move");
+    Accept(rig, submit);
     const CanonicalValue id = Int(static_cast<std::int64_t>(submit));
-    rig.engine.PostFact(
-        std::string(el::kFactOperationAssessment), {{"request_id", id}},
+    PostFact(rig.engine,
+        "operation_assessment", {{"request_id", id}},
         {{"operation", Obj({{"state", Text("failed")},
                             {"stop_event_id", Int(0)},
                             {"operation_id", id},
@@ -288,12 +384,13 @@ TEST(RuntimeControlsRef6, OwnerBackedRetryRequiresConfirmedNonMovingState) {
                              Arr({Obj({{"state", Text("failed")},
                                        {"resources", Arr({Text("arm")})},
                                        {"terminal_fact",
-                                        Obj({{"kind", Text("local_failure")}, {"effect", Text("known_no_effect")}})}})})}})},
+                                        Obj({{"kind", Text("local_failure")}, {"effect", Text("no_effect")}})}})})}})},
          {"operation_id", id},
          {"recovery_assessment", CanonicalValue()},
-         {"recovery_participants", Arr({})}});
+         {"recovery_participants", Arr({})},
+         {"resident", Flag(true)}});
     rig.engine.Settle();
-    rig.Result(submit, {{"outcome", Text("failed")},
+    Answer(rig, submit, {{"outcome", Text("failed")},
                         {"terminal_error", Obj({{"code", Text("planning_failed")},
                                                 {"message", Text("no path")},
                                                 {"details", Obj({})}})}});
@@ -331,10 +428,10 @@ TEST(RuntimeControlsRef6, OperatorQuestionOfferIsStableAndSharesTheOfferRevision
     RunOwnerSetup setup;
     setup.program_run_id = 1U;
     setup.cycle_generation = cycle_generation;
-    setup.recovery_fences = {{"program_generation", Int(11)},
-                             {"deployment_generation", Int(12)},
-                             {"scene_admission_epoch", Int(13)},
-                             {"pose_source_apply_generation", Int(14)}};
+    setup.recovery_fences = {.program_generation = 11U,
+                             .deployment_generation = 12U,
+                             .scene_admission_epoch = 13U,
+                             .pose_source_apply_generation = 14U};
     setup.capture = {
         {"program_binding_id", Text("sha256:" + std::string(64U, 'b'))},
         {"retained_bundle_id", Text("sha256:" + std::string(64U, 'a'))},
@@ -367,10 +464,33 @@ TEST(RuntimeControlsRef6, OperatorQuestionOfferIsStableAndSharesTheOfferRevision
   LoopOwnerRequests requests(engine.loop);
   Progress progress;
   StateSink sink;
-  RunOwner owner(make_setup(6U), requests, progress, sink);
+  RunnerKeyMinter keys;
+  RunOwner owner(make_setup(6U), requests, keys, progress, sink);
+  owner.ReserveRows(RigCapacities());
+  // OD-470 (m), C6: the owner finds a node's record by its index in the
+  // attached run's image, so the three nodes are waiting leaves of a run (no
+  // observer: the test reports their entries itself, as test_run_owner.cpp
+  // WaitValues does).
+  const auto open_run = [](Engine &on) -> EngineRun & {
+    std::vector<NodeSpec> leaves;
+    for (const char *id : {"ask_bin_full", "ask_tools", "move_1"}) {
+      on.leaves.scripts[id] = Waits(LeafScript::Kind::kWaitCommand);
+      leaves.push_back(Leaf(id));
+    }
+    return on.Open(1U, Parallel("root", "all", std::move(leaves)));
+  };
+  EngineRun &run = open_run(engine);
+  owner.Attach(run);
+  const auto attempt = [](const EngineRun &in, const std::string &node, const std::uint64_t number) {
+    NodeAttempt out{1U, node, number};
+    for (NodeIndex index = 0U; index < in.image().size(); ++index)
+      if (in.image().spec(index).node_instance_id == node)
+        out.node_index = index;
+    return out;
+  };
 
-  owner.OnLeafEntered(NodeAttempt{1U, "ask_bin_full", 41U});
-  owner.Open(NodeAttempt{1U, "ask_bin_full", 41U}, question_payload("Bin is full. Empty it, then choose."));
+  owner.OnLeafEntered(attempt(run, "ask_bin_full", 41U));
+  owner.Open(attempt(run, "ask_bin_full", 41U), question_payload("Bin is full. Empty it, then choose."));
   auto initial = owner.QuestionOffers();
   ASSERT_EQ(initial.size(), 1U);
   Object offer = initial[0];
@@ -399,26 +519,26 @@ TEST(RuntimeControlsRef6, OperatorQuestionOfferIsStableAndSharesTheOfferRevision
       value = Arr({});
   EXPECT_FALSE(Member(owner.QuestionOffers().at(0), "options").as_array().empty());
 
-  owner.Open(NodeAttempt{1U, "ask_bin_full", 41U}, question_payload("Bin is still full."));
+  owner.Open(attempt(run, "ask_bin_full", 41U), question_payload("Bin is still full."));
   const Object changed = owner.QuestionOffers().at(0);
   EXPECT_EQ(Member(changed, "offer_revision"), Int(2));
   EXPECT_NE(Member(changed, "offer_id"), Text(offer_id));
 
-  owner.OnLeafEntered(NodeAttempt{1U, "ask_bin_full", 42U});
-  owner.Open(NodeAttempt{1U, "ask_bin_full", 42U}, question_payload("Bin is still full."));
+  owner.OnLeafEntered(attempt(run, "ask_bin_full", 42U));
+  owner.Open(attempt(run, "ask_bin_full", 42U), question_payload("Bin is still full."));
   const Object retried = owner.QuestionOffers().at(0);
   EXPECT_EQ(Member(retried, "offer_revision"), Int(3));
   EXPECT_EQ(Member(retried, "node_attempt_id"), Int(42));
 
-  owner.OnLeafEntered(NodeAttempt{1U, "move_1", 1U});
-  const NodeFailure failure{"motion_intervention", "blocked", {}, "kernel"};
-  owner.OnLeafFinished(NodeAttempt{1U, "move_1", 1U}, LeafEnd::kFailed, false, &failure);
+  owner.OnLeafEntered(attempt(run, "move_1", 1U));
+  const NodeFailure failure = TypedError::Plain("motion_intervention", "blocked", "kernel");
+  owner.OnLeafFinished(attempt(run, "move_1", 1U), LeafEnd::kFailed, false, &failure);
   const auto recovery = owner.Offers();
   ASSERT_EQ(recovery.size(), 1U);
   EXPECT_EQ(recovery[0].offer_revision, 4U);
 
-  owner.OnLeafEntered(NodeAttempt{1U, "ask_tools", 10U});
-  owner.Open(NodeAttempt{1U, "ask_tools", 10U}, question_payload("Bin is still full."));
+  owner.OnLeafEntered(attempt(run, "ask_tools", 10U));
+  owner.Open(attempt(run, "ask_tools", 10U), question_payload("Bin is still full."));
   const auto both = owner.QuestionOffers();
   ASSERT_EQ(both.size(), 2U);
   const Object *first_kept = nullptr;
@@ -436,9 +556,12 @@ TEST(RuntimeControlsRef6, OperatorQuestionOfferIsStableAndSharesTheOfferRevision
   EXPECT_NE(Member(*other, "offer_id"), Text(offer_id));
   EXPECT_EQ(*first_kept, retried);
 
-  RunOwner fenced_owner(make_setup(7U), requests, progress, sink);
-  fenced_owner.OnLeafEntered(NodeAttempt{1U, "ask_bin_full", 42U});
-  fenced_owner.Open(NodeAttempt{1U, "ask_bin_full", 42U}, question_payload("Bin is still full."));
+  Engine fenced_engine;  // outlives its owner, as `engine` does
+  RunOwner fenced_owner(make_setup(7U), requests, keys, progress, sink);
+  EngineRun &fenced_run = open_run(fenced_engine);
+  fenced_owner.Attach(fenced_run);
+  fenced_owner.OnLeafEntered(attempt(fenced_run, "ask_bin_full", 42U));
+  fenced_owner.Open(attempt(fenced_run, "ask_bin_full", 42U), question_payload("Bin is still full."));
   const Object fenced = fenced_owner.QuestionOffers().at(0);
   EXPECT_NE(Member(fenced, "offer_id"), Member(retried, "offer_id"));
 }
@@ -510,7 +633,10 @@ TEST(RuntimeControlsRef6, EachAuditEventGoesToHistoryStampedAndTheRingIsUnchange
     EXPECT_EQ(Member(event, "event"), Member(entry, "kind")) << i;
     EXPECT_EQ(Member(event, "outcome"), Text("recorded")) << i;
     EXPECT_TRUE(Member(event, "error").is_null()) << i;
-    EXPECT_EQ(Member(event, "facts").as_object(), ObjectWithout(entry, "kind")) << i;
+    // History's stored form (the members in canonical order).
+    EXPECT_EQ(content_identity::canonical_json(Member(event, "facts")),
+              content_identity::canonical_json(CanonicalValue(ObjectWithout(entry, "kind"))))
+        << i;
     const Nanoseconds occurred = std::stoll(Member(event, "occurred_at_ns").as_string());
     EXPECT_GE(occurred, before_ns) << i;
     EXPECT_LE(occurred, after_ns) << i;
@@ -540,10 +666,21 @@ TEST(RuntimeControlsRef6, EachAuditEventGoesToHistoryStampedAndTheRingIsUnchange
 TEST(RuntimeControlsRef6, RecoveryOfferProjectsOwnerOriginAndIsStable) {
   OwnerRig rig(RecoveryPolicy::kPauseForOperator);
   const std::uint64_t submit = rig.Submit("tool_move");
+  Accept(rig, submit);
   const CanonicalValue id = Int(static_cast<std::int64_t>(submit));
+  // The owner's assessment; `non_moving`: as the owner answers the operator's
+  // acknowledge_and_continue (the Kernel's F4 has no acknowledged_non_moving).
+  const auto assessment = [](const bool non_moving, const std::string &status) {
+    return Obj({{"recovery_class", Text("none")},
+                {"status", Text(status)},
+                {"execution_state", Text("Failed")},
+                {"eligible_close", Flag(true)},
+                {"assessment_revision", Int(non_moving ? 5 : 4)},
+                {"allowed_actions", Arr({Text("acknowledge_and_continue")})}});
+  };
   auto post_assessment = [&](const bool non_moving, const std::string &status) {
-    rig.engine.PostFact(
-        std::string(el::kFactOperationAssessment), {{"request_id", id}},
+    PostFact(rig.engine,
+        "operation_assessment", {{"request_id", id}},
         {{"operation", Obj({{"state", Text("failed")},
                             {"stop_event_id", Int(0)},
                             {"operation_id", id},
@@ -552,22 +689,16 @@ TEST(RuntimeControlsRef6, RecoveryOfferProjectsOwnerOriginAndIsStable) {
                              Arr({Obj({{"state", Text("failed")},
                                        {"resources", Arr({Text("arm")})},
                                        {"terminal_fact",
-                                        Obj({{"kind", Text("local_failure")}, {"effect", Text("known_no_effect")}})}})})}})},
+                                        Obj({{"kind", Text("local_failure")}, {"effect", Text("no_effect")}})}})})}})},
          {"operation_id", id},
-         {"recovery_assessment",
-          Obj({{"recovery_class", Text("planning_failed")},
-               {"status", Text(status)},
-               {"execution_state", Text("Failed")},
-               {"eligible_close", Flag(true)},
-               {"acknowledged_non_moving", Flag(non_moving)},
-               {"assessment_revision", Int(non_moving ? 5 : 4)},
-               {"allowed_actions", Arr({Text("acknowledge_and_continue")})}})},
-         {"recovery_participants", Arr({})}});
+         {"recovery_assessment", assessment(non_moving, status)},
+         {"recovery_participants", Arr({})},
+         {"resident", Flag(true)}});
     rig.engine.Settle();
   };
 
   post_assessment(false, "action_required");
-  rig.Result(submit, {{"outcome", Text("failed")},
+  Answer(rig, submit, {{"outcome", Text("failed")},
                       {"terminal_error", Obj({{"code", Text("planning_failed")},
                                               {"message", Text("no path")},
                                               {"details", Obj({{"phase", Text("plan")}})}})}});
@@ -597,8 +728,9 @@ TEST(RuntimeControlsRef6, RecoveryOfferProjectsOwnerOriginAndIsStable) {
   EXPECT_EQ(repeated[0].offer_id, first[0].offer_id);
   EXPECT_EQ(repeated[0].offer_revision, first[0].offer_revision);
 
-  // Once acknowledged_non_moving becomes true, status is retry_ready and retry_runtime_step is enabled.
-  post_assessment(true, "retry_ready");
+  // Once acknowledged_non_moving becomes true (the owner's answer to the
+  // acknowledgement), status is retry_ready and retry_runtime_step is enabled.
+  Acknowledge(rig, assessment(true, "retry_ready").as_object());
   const auto ready = rig.owner->Offers();
   ASSERT_EQ(ready.size(), 1U);
   const Object *retry = ActionRow(ready[0].wire, "retry_runtime_step");
@@ -614,9 +746,10 @@ TEST(RuntimeControlsRef6, RecoveryOfferNamesOnlyAKernelOperationNumber) {
   auto offer_for = [](const CanonicalValue &task_id) -> Object {
     OwnerRig rig(RecoveryPolicy::kPauseForOperator);
     const std::uint64_t submit = rig.Submit("tool_move");
+    Accept(rig, submit);
     const CanonicalValue req = Int(static_cast<std::int64_t>(submit));
-    rig.engine.PostFact(
-        std::string(el::kFactOperationAssessment), {{"request_id", req}},
+    PostFact(rig.engine,
+        "operation_assessment", {{"request_id", req}},
         {{"operation", Obj({{"state", Text("failed")},
                             {"stop_event_id", Int(0)},
                             {"operation_id", task_id},
@@ -624,15 +757,15 @@ TEST(RuntimeControlsRef6, RecoveryOfferNamesOnlyAKernelOperationNumber) {
                             {"participants", Arr({})}})},
          {"operation_id", task_id},
          {"recovery_assessment",
-          Obj({{"recovery_class", Text("planning_failed")},
+          Obj({{"recovery_class", Text("none")},
                {"status", Text("action_required")},
                {"eligible_close", Flag(true)},
-               {"acknowledged_non_moving", Flag(false)},
                {"assessment_revision", Int(4)},
                {"allowed_actions", Arr({Text("acknowledge_and_continue")})}})},
-         {"recovery_participants", Arr({})}});
+         {"recovery_participants", Arr({})},
+         {"resident", Flag(true)}});
     rig.engine.Settle();
-    rig.Result(submit, {{"outcome", Text("failed")},
+    Answer(rig, submit, {{"outcome", Text("failed")},
                         {"terminal_error", Obj({{"code", Text("planning_failed")},
                                                 {"message", Text("no path")},
                                                 {"details", Obj({})}})}});
@@ -646,10 +779,18 @@ TEST(RuntimeControlsRef6, RecoveryOfferNamesOnlyAKernelOperationNumber) {
   };
 
   const Object numeric = offer_for(Int(5));
-  const Object textual = offer_for(Text("0123456789abcdef0123456789abcdef"));
   EXPECT_EQ(Member(numeric, "operation_id"), Int(5));
-  EXPECT_TRUE(Member(textual, "operation_id").is_null());
-  EXPECT_EQ(ObjectWithout(numeric, "operation_id"), ObjectWithout(textual, "operation_id"));
+  // OD-470 / C7 (S9 row R4): F4's `operation_id` is a uint64
+  // (l1_values.fbs OperationAssessmentValue, shared.fbs OperationState), so
+  // a non-numeric task id cannot reach the engine: the frame does not encode.
+  // The textual half (owner-backed with `operation_id: null`, equal
+  // non-volatile fields) has no input left to carry it.
+  EXPECT_ANY_THROW(static_cast<void>(FactFrameOf(
+      LinkId::kExecutionHost, "operation_assessment", {{"request_id", Int(1)}},
+      CompletedFactValue("operation_assessment",
+                         {{"operation", Obj({{"state", Text("failed")},
+                                             {"operation_id", Text("0123456789abcdef0123456789abcdef")}})},
+                          {"operation_id", Text("0123456789abcdef0123456789abcdef")}}))));
 }
 
 }  // namespace

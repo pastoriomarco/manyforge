@@ -1,0 +1,928 @@
+include "execution_reply.fbs";
+
+namespace manyforge.link;
+// L1 engine link (engine -> execution host): the element-own request
+// members, the accepted/result values that are not today's execution-command
+// reply, and the pushed facts (contract §4).
+//
+// Source tree read: worktrees/rebuild-042 (read only).
+//   catalog   manyforge_roboplan/src/execution_host_engine_elements.cpp:36-142
+//   elements  manyforge_roboplan/src/execution_host_engine_elements.cpp (Serve 631-713)
+//   port      manyforge_roboplan/src/execution_host_surface_engine.cpp
+//   values    manyforge_roboplan/src/execution_host_responses.cpp
+//   facts     manyforge_roboplan/src/execution_host_engine_facts.cpp
+//   engine    manyforge_program_engine/src/{node_actions,run_owner,cycle_owner,node_action_base,event_loop}.cpp
+//
+// Tables named `<Camel>Command` (execution_command.fbs) and `<Camel>Reply`
+// (execution_reply.fbs), and `PickPlacePlanningResult` (today's
+// plan_pick/plan_place reply's `planning_result`) are referenced, not defined here.
+
+// =========================================================================
+// Shared enums
+// =========================================================================
+
+/// StopEventStatusValue `state` (execution_host_responses.cpp:1346).
+enum StopRecordState : ubyte { pending, complete }
+
+/// core::RequestReplayStatusDTO (configuration_fence.hpp:81-94).
+enum ReplayStatus : ubyte {
+  accepted_new, replayed_exact, request_result_expired, request_id_conflict, request_ledger_full
+}
+
+/// core::io_global_rule_state_token (io_rule_state.hpp:100-112).
+enum RuleState : ubyte { inactive, clear, tripped, unknown }
+
+/// Pneumatic position (engine node_actions.cpp:3083; host elements.cpp:1281).
+enum PneumaticPosition : ubyte { open, close }
+
+// =========================================================================
+// Shared sub-types
+// =========================================================================
+
+/// {component_id}: F7 active_tcp subject target (responses.cpp:1065-1067).
+table ComponentReference {
+  component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+// --- operation state (EncodeOperationState, responses.cpp:1676-1846) ----
+
+// --- recovery assessment (RecoveryAssessmentValue, responses.cpp:1382-1452)
+
+enum RetryCause : ubyte { not_eligible, planning_no_effect, collision_stop_nominal }
+enum RetryEffect : ubyte { known_no_effect, effect_observed, effect_uncertain }
+
+// --- Stop status (StopEventStatusValue, responses.cpp:1318-1356) -----------
+
+table StopCoveredParticipant {
+  operation_id:ulong;
+  participant_ordinal:ulong;
+  started:bool;
+  done:bool;
+  phase:StopPhase;
+  containing_stage_index:ulong = null (nullable);
+  escalated:bool;
+  stop_path_collision:bool;
+  error_code:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+enum StopStatusSchema : ubyte {
+  v2 (json: "manyforge.execution_stop_status.v2")
+}
+
+/// A Stop record (F5's value, `stop_status` of a Stop's result).
+table StopStatus {
+  schema_version:StopStatusSchema;
+  event_id:ulong;
+  request_key:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  requested:StopKind;
+  applied:StopKind;
+  widen_reason:StopWidenReason;
+  state:StopRecordState;
+  result:StopEventResult;
+  covered:[StopCoveredParticipant] (required, capacity: "runtime:stop_participants");  // a record holds N_max covered entries (stop_state.hpp:268-270)
+  accepted_at_ns:long;   // int64 on every link (OD-470 (bb): one width)
+  completed_at_ns:ulong = null (nullable);
+}
+
+// --- run scope (ProgramExecutionScopeValue responses.cpp:793-841,
+//     ProgramRunHoldValue 843-866, AppendStopStreamFacts 868-874) -----------
+
+enum ProgramExecutionScopeSchema : ubyte {
+  v4 (json: "manyforge.program_execution_scope.v4")
+}
+
+/// The run scope (EngineRunScopeValue responses.cpp:918-923; F3's value and
+/// open_run's `run_scope`). Consumers: run_owner.cpp:1891 (OnRunScope),
+/// cycle_owner.cpp:784-790, 863.
+table RunScopeValue {
+  scope:ProgramExecutionScope (required);
+  program_run_hold:ProgramRunHold (nullable);
+  last_stop_event_id:ulong = null (nullable);
+  stop_progress_sequence:ulong;
+}
+
+// --- I/O watch (responses.cpp:1994-2099) -----------------------------------
+
+/// A met I/O watch (EngineIoWatchMatchValue responses.cpp:1114-1127: the
+/// `matched_sample` and `observation` of IoWatchResultValue, each null when
+/// the Kernel has none).
+table IoWatchMatch {
+  matched_sample:IoMatchedSample (nullable);
+  observation:IoSignalObservation (nullable);
+}
+
+/// EngineRuleWatchMatchValue (responses.cpp:1093-1100).
+table RuleWatchMatchState {
+  at_ns:ulong;
+  rule_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  sequence:ulong;
+  state:RuleState;
+}
+
+table RuleWatchMatch {
+  matched:RuleWatchMatchState (required);
+}
+
+/// A watch's met value: chosen by the watch's request (register_io_watch ->
+/// io, rules watch_value -> rule); no discriminator member on the wire.
+union WatchMatch { io:IoWatchMatch, rule:RuleWatchMatch }
+
+// MockSignalChange, MockSignalRow, MockIoNodeStart: shared.fbs (SubmitCommand
+// and QueryTargetCommand carry the script too, OD-498 (a) G1-1/G3-2).
+
+// =========================================================================
+// 1. Element-own request members (rows served by the element)
+// =========================================================================
+
+/// cancel {target_request_id} on every element (catalog rows robot, gripper,
+/// io, rules, values, planner, simulator). Producer: engine
+/// node_action_base.cpp:342-355, node_actions.cpp:418, 485. Consumer: host
+/// Cancel elements.cpp:871-970 (`attribution` read at 924/929/968; the engine
+/// never sends it: "cancel" is not in event_loop.cpp:24-46).
+table CancelMembers {
+  target_request_id:ulong;
+  attribution:RequestAttribution (omittable);
+}
+
+/// One `required_inputs` row (host ResolvePneumatic
+/// execution_host_surface_engine.cpp:944-955).
+table PneumaticRequiredInput {
+  input:string (required);
+  value:bool;
+}
+
+/// gripper_command (D22). Producer: engine node_actions.cpp:3079-3090.
+/// Consumer: host GripperCommand elements.cpp:1270-1290, ResolvePneumatic
+/// surface_engine.cpp:895-967, RecordLogicalPosition 1116-1119 (the
+/// `logical_operation` is today's `submit` command members).
+table GripperCommandMembers {
+  target:TargetReference (required);
+  position:PneumaticPosition;
+  remaining_dwell_s:double;
+  required_inputs:[PneumaticRequiredInput] (required);
+  logical_operation:SubmitCommand (required);
+}
+
+/// robot and gripper submit: today's command, plus the Mock lane's
+/// `mock_simulation` (BATCH-050-ROWS-2 C7, OD-499 (59)): an interrupt
+/// motion's input script on its first attempt (engine MotionAction::Submit,
+/// OD-498 (a) G3-2). Only this engine row carries it: the ordinary socket's
+/// SubmitCommand cannot. The element starts the script before the submit.
+table SubmitMembers {
+  submit:SubmitCommand (required, json_inline);
+  mock_simulation:MockIoNodeStart (omittable);  // OD-496 (18): signals runtime:io_signals
+}
+
+/// io query_target: today's read, plus the Mock lane's `mock_simulation`
+/// (C7): the read's input script (engine ReadInputAction, OD-498 (a) G1-1);
+/// the element starts it before the read and ends it once it is answered.
+table IoQueryTargetMembers {
+  read:QueryTargetCommand (required, json_inline);
+  mock_simulation:MockIoNodeStart (omittable);  // OD-496 (18): signals runtime:io_signals
+}
+
+/// register_io_watch: today's command members plus the Mock lane's
+/// `mock_simulation` (stripped by the element, elements.cpp:640-649, before
+/// host Run("register_io_watch") elements.cpp:1049). Producer: engine
+/// node_actions.cpp:869-895 (attribution added by event_loop.cpp:53).
+table RegisterIoWatchMembers {
+  attribution:RequestAttribution (required);
+  request:IoWatchRequest (required);
+  mock_simulation:MockIoNodeStart (omittable);
+}
+
+/// release_io_watch: {registration} or, before the acceptance was seen,
+/// {target_request_id}; `keep_mock_simulation` at a Halt's resume.
+/// Producer: engine node_actions.cpp:911, 926, 932, 967, 977, 984-989
+/// (attribution added by event_loop.cpp:53). Consumer: host ReleaseIoWatch
+/// elements.cpp:1066-1105 (today's command only when `registration` names no
+/// kept watch).
+table ReleaseIoWatchMembers {
+  attribution:RequestAttribution (required);
+  registration:IoWatchRegistration (omittable);
+  target_request_id:ulong = null (omittable);
+  keep_mock_simulation:bool = null (omittable);
+}
+
+
+table WatchValueCondition {
+  operator:ComparisonOperator;
+  value:ComparisonValue (required, json_bare);
+  tolerance:double = null (omittable);
+}
+
+/// rules watch_value on `interrupt_state.<rule>`, AS THE ENGINE SENDS IT
+/// (node_actions.cpp:430-436: {key, condition {operator, value, tolerance?},
+/// trigger}). DEFECT: the host reads `operator`, `value` and `tolerance` at
+/// the top level (elements.cpp:1206-1222), so every engine watch_value is
+/// refused `watch_value_condition_unsupported` (see notes (2)).
+/// 0.4.2 TARGET SHAPE (OD-467 (n), maintainer 2026-12-03): the comparison is
+/// nested under `condition`, like the I/O watch request and interrupt rules.
+/// 0.4.1 still sends it flat (contract §5.4 as released in 0.4.0); the 0.4.2
+/// rules element and contract §5.4 change to this table.
+table WatchValueMembers {
+  key:string (required);
+  condition:WatchValueCondition (required);
+  trigger:WatchTrigger;
+}
+
+/// simulation_reset {} (engine node_actions.cpp:4020-4023).
+table SimulationResetMembers {}
+
+
+table SimulationSetStateMembers {
+  state:SimulationStateRequest;
+}
+
+/// steps in [1, 1000000] (simulation_requests.cpp:198-206).
+table SimulationStepMembers {
+  steps:ulong;
+}
+
+/// The simulator pose (engine node_actions.cpp:4098-4108; host EntityState
+/// simulation_requests.cpp:116-160): orientation_xyzw XOR orientation_rpy_deg.
+table SimulatorPose {
+  frame_id:string (required);
+  // capacity: the decoder's lengths (manyforge_roboplan/src/
+  // execution_host_simulation_requests.cpp:130, 141, 95).
+  position_m:[double] (required, capacity: 3);
+  orientation_xyzw:[double] (omittable, capacity: 4);
+  orientation_rpy_deg:[double] (omittable, capacity: 3);
+}
+
+table SimulationSetEntityPoseMembers {
+  entity:string (required);
+  pose:SimulatorPose (required);
+}
+
+/// open_run: today's register_program_run_capture `capture` (exactly 7
+/// members, execution_host_commands.cpp:1672-1690). Producer: engine
+/// cycle_owner.cpp:771-778 with run_starter.cpp:2760-2763. Consumer: host
+/// OpenRun surface_engine.cpp:473-528.
+table OpenRunMembers {
+  schema_version:ProgramRunExecutionCaptureSchema;
+  claim_generation:ulong;
+  program_run_id:ulong;
+  program_revision:string (required);
+  program_binding_id:string (required);
+  retained_bundle_id:string (required);
+  graph_revision:string (required);
+  /// The run's route capacity, (2 + 1) x its leaves (event_loop
+  /// ReserveRoutes; OD-470 (bp) 145): the receiver adds 2 frame slots per
+  /// route at open_run and removes them at close_run.
+  route_capacity:uint;
+}
+
+/// close_run {program_run_id} (engine cycle_owner.cpp:1171-1172; the host
+/// uses the envelope's program_run_id, elements.cpp:999-1004).
+table CloseRunMembers {
+  program_run_id:ulong;
+}
+
+/// The runner's operation query (engine node_actions.cpp:3144-3147).
+table OperationQuery {
+  schema_version:ProgramOperationQuerySchema;
+  program_binding_id:string (required);
+  program_run_id:ulong;
+  target:TargetReference (required);
+}
+
+/// Today rows the element rebuilds (TodayTargetControl elements.cpp:210-277,
+/// Serve 635-643): robot/gripper `stop` with `query`. Producer: engine
+/// node_actions.cpp:3148-3152 (attribution added by event_loop.cpp:53,
+/// ignored by the host, which uses the internal one).
+table TargetStopMembers {
+  attribution:RequestAttribution (required);
+  query:OperationQuery (required);
+  request_context:RequestContext (required);
+  reason:string (required);
+}
+
+/// robot/gripper `reset` with `query` (engine node_actions.cpp:3153-3159).
+table TargetResetMembers {
+  attribution:RequestAttribution (required);
+  query:OperationQuery (required);
+  request_context:RequestContext (required);
+  reason:string (required);
+  execution_scope:NodeAddress (required);
+}
+
+/// robot/gripper `apply_operation_recovery` with `query` (engine
+/// node_actions.cpp:3163-3169; no attribution: not in event_loop.cpp:24-46).
+table TargetRecoveryMembers {
+  query:OperationQuery (required);
+  request_key:string (required);
+  action:RecoveryAction;
+  principal_id:string (required);
+  reason:string (required);
+}
+
+// =========================================================================
+// 2. Accepted and result values
+// =========================================================================
+
+/// The acceptance of a robot or servo-gripper submit (SubmitAccepted
+/// elements.cpp:284-291): today's `accepted` receipt (AcceptedValue
+/// responses.cpp:627-648) plus today's `active_tcp`, without
+/// `operations_change`; `mock_simulation` (the START's acknowledgement,
+/// Reply::AddToFirstAnswer routing.cpp:447-451) when the submit carried a
+/// script. Consumer: engine node_actions.cpp:2160-2163.
+table SubmitAccepted {
+  accepted_at_ns:long;   // int64 on every link (OD-470 (bb): one width)
+  operation_id:ulong;
+  operation_revision:ulong;
+  participant_assignments:[ParticipantAssignment] (required);
+  replay_status:ReplayStatus;
+  request_key:string (required);
+  active_tcp:[ActiveTcpRobot] (required);
+  mock_simulation:StartMockIoNodeSimulationReply (omittable);
+}
+
+/// EngineMotionEndValue `ended_by` (responses.cpp:940-975).
+enum MotionEndedBy : ubyte { target, condition, end_reached, rule_failed }
+
+/// MotionOutcome elements.cpp:404-412, plus `unknown` (surface_engine.cpp:308,
+/// 326; FinishOnPool elements.cpp:539) and FinishOnPool's grasp ends.
+/// OD-498 (a) G3-1: `held_before_admission`, `stopped_by_earlier_failure`
+/// and `refused_by_priority` restored as 0.4.2's engine read them (REF
+/// node_actions.cpp:1884-1931); no host producer yet
+/// (`stopped_by_earlier_failure` is phase 5, spec 400 §7.4.5).
+enum MotionOutcome : ubyte {
+  succeeded, interrupted, failed, preempted, superseded, unknown,
+  held_before_admission, stopped_by_earlier_failure, refused_by_priority
+}
+
+table PoseValue {
+  orientation:Quaternion (required);
+  position_m:PositionM (required);
+}
+
+/// OD-502 (67): one row per joint of the stopped participant's motion target
+/// (runtime:target_joints, the retained robot model's joints).
+table StopJointPositions {
+  captured_at_ns:ulong;
+  joint_names:[string] (required, capacity: "runtime:target_joints", string_capacity: "identity");
+  positions_rad:[double] (required, capacity: "runtime:target_joints");
+}
+
+/// D27 stop pose (StopPose surface_engine.cpp:356-409).
+table StopPose {
+  frame:string (required, capacity: "identity");
+  joint_positions:StopJointPositions (required);
+  tcp_pose:PoseValue (nullable);
+}
+
+/// A robot or servo-gripper submit's result: the motion's end
+/// (EngineMotionEndValue responses.cpp:936-998 via MotionEnd
+/// surface_engine.cpp:302-327; FinishOnPool elements.cpp:490-541 replaces
+/// `stop_state` by `stop_pose` and adds a servo Close's `grasp_confirmed`
+/// and `error`). The unknown ends carry only {error?, outcome}
+/// (surface_engine.cpp:307-309, 326; see notes (2) on `ended_by`).
+/// Consumers: engine node_actions.cpp:1887, 2750, 2796, 2832; run_owner.cpp:2590-2597.
+table SubmitResult {
+  ended_by:MotionEndedBy = null (nullable);
+  operation:OperationState (omittable);
+  outcome:MotionOutcome;
+  prepared_used:bool = null (omittable);
+  resident:bool = null (omittable);
+  state:OperationStateName = null (omittable);
+  // OD-502 (67): `triggers` deleted (always empty, no producer; it returns
+  // with its capacity when trigger results, S4.x, are built). The errors are
+  // the bounded ExecutionError (one error shape, C19).
+  terminal_error:ExecutionError (omittable);
+  stop_pose:StopPose (omittable);
+  grasp_confirmed:bool = null (omittable);
+  error:ExecutionError (omittable);
+  /// The node whose failure stopped this one: set exactly when `outcome` is
+  /// `stopped_by_earlier_failure`, else null (OD-498 (a) G3-1).
+  caused_by:NodeAddress (nullable);
+}
+
+/// cancel's own result (elements.cpp:879-970).
+enum CancelOutcome : ubyte { cancelling, already_ended }
+table CancelResult {
+  outcome:CancelOutcome;
+}
+
+/// The result a withdrawn request (never sent) gets on its own reply
+/// (elements.cpp:882-885: `{outcome: not_started}`), whatever its row.
+enum WithdrawnOutcome : ubyte { not_started }
+table WithdrawnResult {
+  outcome:WithdrawnOutcome;
+}
+
+/// The end of a Stop row (StopEnd surface_engine.cpp:411-424:
+/// EngineStopResultValue responses.cpp:1000-1003, or {error?, outcome:
+/// unknown}). Consumer: engine node_actions.cpp:3186.
+enum StopEndOutcome : ubyte { unknown }
+table StopResult {
+  contained:bool = null (omittable);
+  stop_status:StopStatus (omittable);
+  /// OD-505 (72) C: the bounded ExecutionError (one error shape, C19).
+  error:ExecutionError (omittable);
+  outcome:StopEndOutcome = null (omittable);
+}
+
+/// The end of an accepted Reset (EngineControlEndValue responses.cpp:726-753;
+/// ControlEnd surface_engine.cpp:426-435).
+enum ControlOutcome : ubyte { succeeded, failed, unknown }
+table ResetResult {
+  outcome:ControlOutcome;
+  resident:bool = null (omittable);
+  /// OD-505 (72) C: the bounded ExecutionError (one error shape, C19).
+  error:ExecutionError (omittable);
+}
+
+/// gripper_command's acceptance (elements.cpp:1299).
+table GripperCommandAccepted {
+  valves:ulong;
+}
+
+/// gripper_command's result (elements.cpp:1310-1491). `valves_written`
+/// is on every end; `inputs_confirmed` only with required inputs;
+/// `grasp_confirmed` only after the logical position (true/false, or null
+/// without a grasp policy: see notes (2)). Consumer: engine
+/// node_actions.cpp:3003, run_owner.cpp:2048, 3497-3520.
+enum GripperCommandOutcome : ubyte { succeeded, failed, interrupted, unknown }
+table GripperCommandResult {
+  position:PneumaticPosition;
+  valves_written:ulong;
+  inputs_confirmed:bool = null (omittable);
+  grasp_confirmed:bool = null (omittable);
+  error:ExecutionError (omittable);  // OD-502 (67): the bounded ExecutionError (C19)
+  outcome:GripperCommandOutcome;
+}
+
+/// register_io_watch's acceptance (elements.cpp:1065): the registration
+/// alone (today's reply's `result` is dropped), plus `mock_simulation` when
+/// the request carried a script. Consumer: engine node_actions.cpp:984-989.
+table RegisterIoWatchAccepted {
+  registration:IoWatchRegistration (required);
+  mock_simulation:StartMockIoNodeSimulationReply (omittable);
+}
+
+/// A watch's end (EndWatch elements.cpp:1169-1196): released_by, the met
+/// value's members when met.
+enum WatchReleasedBy : ubyte { cancel, close_run, release_io_watch }
+enum WatchOutcome : ubyte { matched, interrupted }
+
+table RegisterIoWatchResult {
+  released_by:WatchReleasedBy;
+  outcome:WatchOutcome;
+  matched_sample:IoMatchedSample (omittable);
+  observation:IoSignalObservation (omittable);
+}
+
+/// release_io_watch's result: {} (elements.cpp:1095, 1104) or today's
+/// release reply, which is also {} (execution_host_surface.cpp:1119-1122).
+table ReleaseIoWatchResult {}
+
+/// rules watch_value's acceptance (RegisterRuleWatch surface_engine.cpp:650).
+table WatchValueAccepted {
+  watch_id:ulong;
+}
+
+table WatchValueResult {
+  released_by:WatchReleasedBy;
+  outcome:WatchOutcome;
+  matched:RuleWatchMatchState (omittable);
+}
+
+enum PlanningJobSchema : ubyte { v1 (json: "manyforge.planning_job.v1") }
+
+/// plan_pick / plan_place acceptance and result {planning_job}
+/// (surface_engine.cpp:458, 463; elements.cpp:842-865).
+table PlanningJobAccepted {
+  planning_job:PlanningJob (required);
+}
+table PlanningJobResult {
+  planning_job:PlanningJob (required);
+}
+
+/// A simulator request's result (ServeSimulationRequest
+/// simulation_requests.cpp:208-262). Consumer: engine node_actions.cpp:3972-3979.
+enum SimulationOutcome : ubyte { succeeded, failed, interrupted }
+table SimulationResult {
+  outcome:SimulationOutcome;
+  /// OD-505 (72) C: the bounded ExecutionError (one error shape, C19).
+  terminal_error:ExecutionError (omittable);
+}
+
+/// open_run's result (EngineOpenRunValue responses.cpp:907-916): the run's
+/// starting scope when it is the claimed run. Consumer: engine
+/// cycle_owner.cpp:781-790.
+table OpenRunResult {
+  claim_generation:ulong;
+  program_run_id:ulong;
+  run_scope:RunScopeValue (omittable);
+}
+
+/// close_run's result {} (elements.cpp:1033).
+table CloseRunResult {}
+
+/// close_run's `accepted` {}: sent on arrival, before the run's line drains
+/// (execution_host_engine_routing.cpp `accepts_before_queue`, CloseRunAccepted()).
+table CloseRunAccepted {}
+
+/// io query_target's result: today's reply value plus `mock_simulation` when
+/// the read carried a script (engine node_actions.cpp:806-808; host
+/// ServeToday + Reply::AddToFirstAnswer). The element queries only
+/// `io_signal` (IoSignalResponseValue responses.cpp:885-905).
+enum IoTargetObservationKind : ubyte { io_signal }
+enum TargetObservationSchema : ubyte { v3 (json: "manyforge.target_observation.v3") }
+
+table IoQueryTargetResult {
+  target_observation:IoTargetObservation (required);
+  mock_simulation:StartMockIoNodeSimulationReply (omittable);
+}
+
+/// The L1 `accepted` value, one per served row that sends one.
+union L1Accepted {
+  robot_submit:SubmitAccepted,
+  robot_stop:StopReply,
+  robot_reset:ResetReply,
+  gripper_submit:SubmitAccepted,
+  gripper_reset:ResetReply,
+  gripper_gripper_command:GripperCommandAccepted,
+  gripper_stop:StopReply,
+  io_register_io_watch:RegisterIoWatchAccepted,
+  rules_watch_value:WatchValueAccepted,
+  planner_plan_pick:PlanningJobAccepted,
+  planner_plan_place:PlanningJobAccepted,
+  run_stop_program_run:StopProgramRunReply,
+  run_stop_program_selection:StopProgramSelectionReply,
+  run_reset:ResetReply,
+  cell_cell_stop:CellStopReply,
+  run_close_run:CloseRunAccepted
+}
+
+/// The L1 `result` value (ok:true), one per served row; refusals are
+/// LinkError. `withdrawn` is the result any not-yet-sent request gets when
+/// cancelled (elements.cpp:882-885).
+union L1Result {
+  robot_submit:SubmitResult,
+  robot_cancel:CancelResult,
+  robot_stop:StopResult,
+  robot_reset:ResetResult,
+  robot_apply_operation_recovery:ApplyOperationRecoveryReply,
+  gripper_submit:SubmitResult,
+  gripper_reset:ResetResult,
+  gripper_apply_operation_recovery:ApplyOperationRecoveryReply,
+  gripper_gripper_command:GripperCommandResult,
+  gripper_stop:StopResult,
+  gripper_cancel:CancelResult,
+  gripper_query_target:QueryTargetReply,
+  io_set_io_output:SetIoOutputReply,
+  io_set_io_outputs:SetIoOutputsReply,
+  io_query_target:IoQueryTargetResult,
+  io_register_io_watch:RegisterIoWatchResult,
+  io_release_io_watch:ReleaseIoWatchResult,
+  io_clear_outside_change:ClearOutsideChangeReply,
+  io_cancel:CancelResult,
+  rules_set_rule_active:SetRuleActiveReply,
+  rules_reset_rule_activation:ResetRuleActivationReply,
+  rules_watch_value:WatchValueResult,
+  rules_cancel:CancelResult,
+  values_publish_program_bbkeys:PublishProgramBbkeysReply,
+  values_cancel:CancelResult,
+  frames_query_target:QueryTargetReply,
+  planner_plan_pick:PlanningJobResult,
+  planner_plan_place:PlanningJobResult,
+  planner_release_planning_job:ReleasePlanningJobReply,
+  planner_cancel:CancelResult,
+  simulator_simulation_reset:SimulationResult,
+  simulator_simulation_set_state:SimulationResult,
+  simulator_simulation_step:SimulationResult,
+  simulator_simulation_set_entity_pose:SimulationResult,
+  simulator_cancel:CancelResult,
+  run_open_run:OpenRunResult,
+  run_close_run:CloseRunResult,
+  run_start_program_selection:StartProgramSelectionReply,
+  run_release_program_selection:ReleaseProgramSelectionReply,
+  run_read_manual_handover:ReadManualHandoverReply,
+  run_release_halt:ReleaseHaltReply,
+  run_stop_program_run:StopResult,
+  run_stop_program_selection:StopResult,
+  run_set_mock_io_run_paused:SetMockIoRunPausedReply,
+  run_check_program_node_motion_attention:CheckProgramNodeMotionAttentionReply,
+  run_reset:ResetResult,
+  run_cell_admission_acquire:CellAdmissionAcquireReply,
+  run_cell_admission_release:CellAdmissionReleaseReply,
+  run_reset_active_tcp:ResetActiveTcpReply,
+  run_targets:TargetsReply,
+  run_reset_robot_position:ResetRobotPositionReply,
+  cell_cell_stop:StopResult,
+  withdrawn:WithdrawnResult,
+  run_current_facts:CurrentFactsResult
+}
+
+// =========================================================================
+// 3. Pushed facts (contract §4) the host produces
+// =========================================================================
+
+/// Subject of a fact that names a request (RequestSubject facts.cpp:44-46).
+table RequestSubject {
+  request_id:ulong;
+}
+
+/// F1 watch_matched. Producer: facts.cpp:301-306, 447-451 (the WatchRead
+/// of a register_io_watch / rules watch_value). Consumer: engine
+/// node_actions.cpp:480, 917.
+table WatchMatchedFact {
+  subject:RequestSubject (required);
+  value:WatchMatch (required, json_tag: "");
+}
+
+/// F3 run_scope. Producer: facts.cpp:392-399. Consumer: run_owner.cpp:1891,
+/// cycle_owner.cpp:863, node_actions.cpp:3239.
+table RunScopeSubject {
+  program_run_id:ulong;
+}
+table RunScopeFact {
+  subject:RunScopeSubject (required);
+  value:RunScopeValue (required);
+}
+
+/// F4 operation_assessment (EngineOperationAssessmentValue
+/// responses.cpp:925-934, read execution_host_surface.cpp:3540-3593).
+/// Producer: facts.cpp:285-298, 401-418. Consumer: run_owner.cpp:1953-1975,
+/// node_actions.cpp:1960-2402.
+table OperationAssessmentValue {
+  operation:OperationState (required);
+  operation_id:ulong;
+  recovery_assessment:RecoveryAssessment (nullable);
+  recovery_participants:[RecoveryParticipant] (required, capacity: "runtime:participants");  // one per participant of the operation (execution_host_responses.cpp:1454)
+  resident:bool;
+}
+table OperationAssessmentFact {
+  subject:RequestSubject (required);
+  value:OperationAssessmentValue (required);
+}
+
+/// F6 rule_state (EngineRuleStateValue responses.cpp:1030-1037; a dropped
+/// rule's last row is {installed: false}, facts.cpp:420-434). Consumer:
+/// run_owner.cpp:1895, cycle_owner.cpp:982, 1921, 2585.
+table RuleStateSubject {
+  rule_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+table RuleStateValue {
+  at_ns:ulong = null (omittable);
+  /// F6 edge (145): changes only at an Apply.
+  installed:bool (edge_member: "1", edge_element: "none");
+  read_keys:[string] (omittable, capacity: "runtime:rule_read_keys", string_capacity: 268);  // the installed rule condition's keys, sorted and unique (io_rule_state.hpp:55-58); each program_values.cpp:522-529)
+  sequence:ulong = null (omittable);
+  /// F6 edge (145): cycle_owner.cpp:2133-2143, run_owner.cpp:320.
+  state:RuleState = null (omittable, edge_member: "0", edge_element: "none");
+}
+table RuleStateFact {
+  subject:RuleStateSubject (required);
+  value:RuleStateValue (required);
+}
+
+/// F7 system_value (EngineActiveTcpFact responses.cpp:1061-1068,
+/// EngineGraspLostFact 1070-1077; baseline execution_host_surface.cpp:3613-3651,
+/// changes surface_engine.cpp:181-191, 254-262). Producer facts.cpp:436-438,
+/// 263-267. Consumer: run_owner.cpp:1906-1950, cycle_owner.cpp:1944.
+table ActiveTcpSubject {
+  target:ComponentReference (required);
+}
+table GraspLostSubject {
+  target:TargetReference (required);
+}
+union SystemValueSubject { active_tcp:ActiveTcpSubject, grasp_lost:GraspLostSubject }
+
+table ActiveTcpValue {
+  entry:TcpEntryReference (nullable);
+  registration_generation:ulong;
+  sequence:ulong;
+}
+/// {object: scene resource id, sequence: the loss event id} (both strings).
+table GraspLostValue {
+  object:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  sequence:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+/// Chosen by the subject's `kind` (no discriminator in the value).
+union SystemValueValue { active_tcp:ActiveTcpValue, grasp_lost:GraspLostValue }
+
+table SystemValueFact {
+  subject:SystemValueSubject (required, json_tag: "kind");
+  value:SystemValueValue (required, json_tag: "");
+}
+
+/// F8 cell (EngineCellFactValue responses.cpp:1048-1059; read
+/// execution_host_surface.cpp:3486-3497 with ComponentModelFields 2912-2918
+/// and RuntimeFaultsValue responses.cpp:1861-1901). Consumer:
+/// cycle_owner.cpp:801, 1624, 1714-1720, 1780-1790, 1954; scene_preparation.cpp:110.
+table CellSubject {}
+
+table VendorError {
+  code:string (required);
+  message:string (required);
+  vendor_code:string (omittable);
+  vendor_text:string (omittable);
+}
+
+table ActionPhase {
+  component_id:string (required);
+  action:string (required);
+  outcome:string (required);
+  error:VendorError (omittable);
+}
+
+/// The cell fact value. NOTE: the real producer writes `runtime_faults` as
+/// the RuntimeFaults object; the fixtures cell_*.json carry `[]` (the
+/// generator passes an empty array, generate_l1_producer_fixtures.cpp:176):
+/// see notes (2).
+table CellValue {
+  admission_generation:ulong;
+  authoring_allowed:bool;
+  runtime_faults:RuntimeFaults (required);
+  cell_latch:CellLatch (required);
+  component_states:[ComponentState] (required, capacity: "runtime:components");  // one per Deployment component (ComponentStateValue, execution_host_surface.cpp:3486-3497)
+  /// ErrorValue(hold) {code, details, message} (execution_host_responses.cpp
+  /// RuleHoldsValue :2436-2440): the execution host's error (shared.fbs ExecutionError).
+  rule_holds:[ExecutionError] (required, capacity: "runtime:rules");  // one per installed global I/O rule (resource_addressed_kernel_global_io_rules.cpp:685-690)
+  /// As rule_holds; at most the one internal fault (resource_addressed_kernel_cell_latch.cpp:232-239).
+  execution_blocks:[ExecutionError] (required, capacity: 1);  // resource_addressed_kernel_cell_latch.cpp:232-239
+  /// OD-510 (6): the active publication these capacities were derived from
+  /// (as ExecutionIdentity.active_publication_generation; 0 with no physical
+  /// composition). A run start matches it to its `targets` reply: the fact
+  /// and the reply travel independently, and the claim does not prove the
+  /// fact current (its admission generation is evidence only).
+  publication_generation:ulong;
+  /// OD-510 (6), C16: the host's capacities of that publication, derived once
+  /// per Apply (shared.fbs HostRuntimeCapacities; all 0 with no physical
+  /// composition).
+  capacities:HostRuntimeCapacities (required);
+}
+table CellFact {
+  subject:CellSubject (required);
+  value:CellValue (required);
+}
+
+/// F18 gripper_status (GripperStatusFact responses.cpp:1129-1154; baseline
+/// facts.cpp:440-442, changes surface_engine.cpp:233-245). Consumer: engine
+/// node_actions.cpp:1070-1080 (GripperStatusFactKey, CommandState).
+table GripperStatusSubject {
+  command_target_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+/// F18 edges (145): `state` and `grasp_confirmed` per command scope, the
+/// scope being the 7 `edge_scope` members (node_actions.cpp:1286).
+table GripperStatusValue {
+  active_control_configuration_generation:ulong (edge_scope);
+  active_control_configuration_id:string (required, edge_scope, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  command_id:ulong (edge_scope);
+  generation:ulong (edge_scope);
+  grasp_confirmed:bool = null (nullable, edge_member: "1", edge_element: "scope");
+  revision:ulong;
+  source_epoch:string (required, edge_scope, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  source_id:string (required, edge_scope, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  source_revision:string (required, edge_scope, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  state:GripperCommandState (edge_member: "0", edge_element: "scope");
+}
+table GripperStatusFact {
+  subject:GripperStatusSubject (required);
+  value:GripperStatusValue (required);
+}
+
+/// F19 reset_position_capability (EngineResetPositionCapabilityValue
+/// responses.cpp:1039-1046; read execution_host_surface.cpp:3462-3484).
+/// Producer facts.cpp:369-370. Consumer: cycle_owner.cpp:23, 1952.
+table ResetPositionCapabilitySubject {}
+table DeploymentIdentity {
+  active_publication_generation:ulong;
+  application_start_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  graph_revision:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  retained_bundle_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+table ResetPositionCapabilityValue {
+  available:bool;
+  expected_deployment_identity:DeploymentIdentity (nullable);
+  reason:string (nullable, capacity: "text");  // OD-491 (160): short text
+}
+table ResetPositionCapabilityFact {
+  subject:ResetPositionCapabilitySubject (required);
+  value:ResetPositionCapabilityValue (required);
+}
+
+/// O20 value_source_ready (EngineValueSourceReadyValue responses.cpp:1157-1159;
+/// facts.cpp:453-459: the run-less source is subject null, value 0).
+/// Consumer: run_owner.cpp:1899, cycle_owner.cpp:1949.
+table ValueSourceReadySubject {
+  program_run_id:ulong = null (nullable);
+}
+table ValueSourceReadyValue {
+  program_run_id:ulong;
+}
+table ValueSourceReadyFact {
+  subject:ValueSourceReadySubject (required);
+  value:ValueSourceReadyValue (required);
+}
+
+/// F5 stop_record (StopEventStatusValue responses.cpp:1318-1356, read
+/// EngineFactStop execution_host_surface.cpp:3526-3535). Producer:
+/// execution_host_engine_facts.cpp:373-384 (by event id; a complete record is
+/// sent once more, then forgotten). The engine does not consume it today.
+table StopRecordSubject {
+  event_id:ulong;
+}
+table StopRecordFact {
+  subject:StopRecordSubject (required);
+  value:StopStatus (required);
+}
+
+/// F9 job (EnginePlanningJobFactValues responses.cpp:1102-1112: the job's
+/// `state` only). Producer: execution_host_engine_facts.cpp:309-316, 441-443
+/// (only jobs a request of the engine opened). The engine does not consume
+/// it today (it reads the plan_pick/plan_place result).
+table JobValue {
+  state:PlanningJobState;
+}
+table JobFact {
+  subject:RequestSubject (required);
+  value:JobValue (required);
+}
+
+/// The L1 fact (frame `fact` member = the union value name). F2 and F10-F16 are specified (contract §4) but not built (OD-491); F17 is L2's (l2.fbs).
+/// `fact_request_rule`: how ordering R1 binds a fact that names a request
+/// (its subject's `request_id`), the engine's admission rule
+/// (engine_link.hpp FactRequestRule, generated as
+/// catalog::FactRequestRuleOf): "while_open" (R1 as written: the request is
+/// outstanding and accepted: F1, F9), "after_sent" (the request was sent;
+/// the fact may follow its result: F4, a hold's or the Kernel's own
+/// settlement's assessment, OD-450) or "none" (names no request).
+union L1Fact {
+  watch_matched:WatchMatchedFact (fact_request_rule: "while_open", edge_form: "queued", edge_capacity: "1"),
+  run_scope:RunScopeFact (fact_request_rule: "none", edge_form: "ordered", edge_capacity: "4+3*nodes"),
+  operation_assessment:OperationAssessmentFact (fact_request_rule: "after_sent", edge_form: "pending", edge_capacity: "0"),
+  rule_state:RuleStateFact (fact_request_rule: "none", edge_form: "ordered", edge_capacity: "6"),
+  system_value:SystemValueFact (fact_request_rule: "none", edge_form: "latest", edge_capacity: "1"),
+  cell:CellFact (fact_request_rule: "none", edge_form: "latest", edge_capacity: "1"),
+  gripper_status:GripperStatusFact (fact_request_rule: "none", edge_form: "ordered", edge_capacity: "7"),
+  reset_position_capability:ResetPositionCapabilityFact (fact_request_rule: "none", edge_form: "latest", edge_capacity: "1"),
+  value_source_ready:ValueSourceReadyFact (fact_request_rule: "none", edge_form: "latest", edge_capacity: "1"),
+  stop_record:StopRecordFact (fact_request_rule: "none", edge_form: "queued", edge_capacity: "3"),
+  job:JobFact (fact_request_rule: "while_open", edge_form: "queued", edge_capacity: "3")
+}
+
+// =========================================================================
+// 4. run current_facts (OD-470 (bg) 111)
+// =========================================================================
+// The engine's read of the current value of the subjects it declared
+// (cycle_owner.cpp FollowSubjects, at every between-runs follow); the host
+// answers it in sequence with every other frame
+// (execution_host_engine_facts.hpp CurrentValues): the held facts of the
+// subjects' kinds are sent first as ordinary facts, then the result
+// {values: [{fact, subject, value | null}]}, null when the host holds no
+// value for the subject. One arm per fact the engine declares today
+// (system_value, gripper_status, rule_state); another held fact is a
+// compatible addition.
+
+/// system_value's subject as one table (a union arm is a table):
+/// {kind, target}.
+table SystemValueSubjectRow {
+  subject:SystemValueSubject (required, json_tag: "kind", json_inline);
+}
+union CurrentFactSubject {
+  system_value:SystemValueSubjectRow,
+  gripper_status:GripperStatusSubject,
+  rule_state:RuleStateSubject
+}
+/// {fact, subject}: `fact` names the arm (a member of the JSON only).
+table CurrentFactSubjectRow {
+  subject:CurrentFactSubject (required, json_tag: "", json_discriminator: "fact");
+}
+/// current_facts {subjects}.
+table CurrentFactsMembers {
+  subjects:[CurrentFactSubjectRow] (required);
+}
+
+/// {subject, value | null} of one fact (the fact's own subject and value
+/// tables; the value null when the host holds none).
+table SystemValueCurrent {
+  subject:SystemValueSubject (required, json_tag: "kind");
+  value:SystemValueValue (nullable, json_tag: "");
+}
+table GripperStatusCurrent {
+  subject:GripperStatusSubject (required);
+  value:GripperStatusValue (nullable);
+}
+table RuleStateCurrent {
+  subject:RuleStateSubject (required);
+  value:RuleStateValue (nullable);
+}
+union CurrentFactValue {
+  system_value:SystemValueCurrent,
+  gripper_status:GripperStatusCurrent,
+  rule_state:RuleStateCurrent
+}
+/// {fact, subject, value | null}.
+table CurrentFactValueRow {
+  current:CurrentFactValue (required, json_tag: "fact", json_inline);
+}
+/// current_facts' result {values}: one row per subject read, in its order.
+table CurrentFactsResult {
+  values:[CurrentFactValueRow] (required);
+}

@@ -13,6 +13,11 @@
 #include <utility>
 #include <vector>
 
+namespace manyforge::link {
+struct HostReady;
+struct HostStatus;
+}  // namespace manyforge::link
+
 namespace manyforge::component_manager {
 
 class ExecutionHostUnitAdmissionError final
@@ -62,17 +67,29 @@ public:
   [[nodiscard]] std::vector<std::string>
   launch_arguments(int inherited_channel_fd,
                    const manyforge::core::RuntimeEpoch &runtime_epoch) const;
-  [[nodiscard]] std::string expected_ready_packet(
-      const manyforge::core::RuntimeEpoch &runtime_epoch) const;
-  [[nodiscard]] std::string
-  expected_status_packet(const manyforge::core::RuntimeEpoch &runtime_epoch,
-                         std::uint64_t source_report_sequence) const;
+  /// Whether the host's answer to the Manager's Hello on its management
+  /// channel (host_management.fbs HostReady) names exactly this product at
+  /// `runtime_epoch`: its Hello (role execution_host, the epoch, this build's
+  /// schema version), unit, offer digest, product and configuration.
+  [[nodiscard]] bool ready_matches(const manyforge::core::RuntimeEpoch &runtime_epoch,
+                                   const manyforge::link::HostReady &ready) const;
 
-  /// Validates the exact existing status identity plus an optional ordered
-  /// canonical uint64 host-notice counter pair. Counters confer no readiness.
+  /// Validates the exact status identity (host_management.fbs HostStatus)
+  /// plus the optional host-notice counter pair. Counters confer no readiness.
   [[nodiscard]] RuntimeUnitSourceReport
-  parse_status_packet(const manyforge::core::RuntimeEpoch &runtime_epoch,
-                      std::string_view packet) const;
+  read_status(const manyforge::core::RuntimeEpoch &runtime_epoch,
+              const manyforge::link::HostStatus &status) const;
+
+  /// The report an exact status packet numbered `source_report_sequence`
+  /// yields, rebuilt from this admitted product (an Apply's evidence from
+  /// the ready handshake and Prepare replies, OD-470 (bh) 115, carries no
+  /// counters).
+  [[nodiscard]] RuntimeUnitSourceReport source_report(
+      const manyforge::core::RuntimeEpoch &runtime_epoch,
+      std::uint64_t source_report_sequence,
+      std::optional<std::uint64_t> dropped_host_notice_lines = std::nullopt,
+      std::optional<std::uint64_t> dropped_host_notice_bytes =
+          std::nullopt) const;
 
 private:
   ExecutionHostUnitAdmission(

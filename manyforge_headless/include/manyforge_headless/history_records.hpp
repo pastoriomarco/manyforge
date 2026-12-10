@@ -18,23 +18,27 @@
 #include <string_view>
 #include <vector>
 
+namespace manyforge::link {
+struct P4RecordFrame;
+}  // namespace manyforge::link
+
 namespace manyforge::headless {
 
-/// `manyforge.activity_event.v4` (contract §7): v2 plus the node attempt's
-/// `caused_by`, `ended_by` and `triggers` and the outcome
-/// `stopped_by_earlier_failure` (v3), and the outcome `not_started` with its
-/// cause as its error (v4, OD-440). Stored events keep their own version:
+/// `manyforge.activity_event.v5` (contract §7; OD-510 (5): one bump for all
+/// 0.5.0 row changes): v2 plus the node attempt's `caused_by` and `ended_by`
+/// and the outcome `stopped_by_earlier_failure` (v3), the outcome
+/// `not_started` with its cause as its error (v4, OD-440), and in v5 the
+/// node attempt's `assessment`, its deciding F4 typed or null (OD-505 (71)),
+/// without v3's `triggers` (OD-508). The whole payload stays within
+/// History's one record ceiling (kMaximumHistorianPayloadBytes, OD-510 (4)).
+/// Stored events keep their own version (v2-v4 rows read as recorded):
 /// History reads payloads as recorded and checks only what it writes.
 inline constexpr std::string_view kActivityEventSchemaVersion =
-    "manyforge.activity_event.v4";
-/// The P4 record kinds the historian takes (program_link.hpp P4).
-inline constexpr std::string_view kNodeAttemptBatchSchemaVersion =
-    "manyforge.program_node_attempt_batch.v4";
-inline constexpr std::string_view kProgramResetOutcomeSchemaVersion =
-    "manyforge.program_reset_outcome.v1";
+    "manyforge.activity_event.v5";
 /// OD-455: the counts of a run's instant nodes in one window, and the run's
 /// flight recorder (its last 200 attempts at a failure, Stop, Halt or
-/// alarm).
+/// alarm): the record JSON's own `schema_version` (p4.fbs P4Record json
+/// names), checked by their builders.
 inline constexpr std::string_view kProgramNodeCountsSchemaVersion =
     "manyforge.program_node_counts.v1";
 inline constexpr std::string_view kProgramFlightRecorderSchemaVersion =
@@ -43,7 +47,7 @@ inline constexpr std::string_view kProgramFlightRecorderSchemaVersion =
 inline constexpr std::string_view kProgramHistoryPublisher =
     "program_runner_history_publisher";
 
-/// One activity record (`activity_event.v4`) as its History event; the
+/// One activity record (`activity_event.v5`) as its History event; the
 /// event is stamped `now` unless the record carries its own end time.
 [[nodiscard]] HistorianEvent
 ActivityRecordEvent(content_identity::CanonicalValue record,
@@ -85,12 +89,17 @@ RecordsLostActivityRecord(const content_identity::CanonicalValue &loss);
 [[nodiscard]] content_identity::CanonicalValue
 ProgramResetActivityRecord(const content_identity::CanonicalValue &body);
 
-/// One record of P4 (a node-attempt batch, a Program Reset outcome, node
-/// counts or a flight recorder) as its History events, in order. An entry that cannot be
-/// made into an event is handed to `failed` (code, message), counted by the
-/// caller as a lost record; the others still are made.
+/// One verified P4 record (p4.fbs `P4RecordFrame`: a node-attempt batch, a
+/// Program Reset outcome, node counts or a flight recorder) as its History
+/// events, in order, chosen by its kind (the union type). The builders above
+/// read today's record JSON, written from the typed record by the schema's
+/// canonical writer (OD-470 (be) 107: the stored bytes stay identical). An
+/// entry that cannot be made into an event is handed to `failed` (code,
+/// message), counted by the caller as a lost record; the others still are
+/// made. Throws link::schema_json::SchemaJsonError when the record holds a
+/// value outside its schema (an enum or union value it does not declare).
 [[nodiscard]] std::vector<HistorianEvent> ProgramRecordEvents(
-    const content_identity::CanonicalValue &record,
+    const link::P4RecordFrame &record,
     const std::string &application_start_id, std::int64_t now_ns,
     const std::string &now_wall,
     const std::function<void(const std::string &, const std::string &)> &failed);

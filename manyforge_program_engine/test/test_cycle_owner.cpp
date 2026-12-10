@@ -1,13 +1,15 @@
 // S2.4: the cycle owner (account R1, R3, R16, R17; RP-05 to RP-08, RP-14;
-// OD-144 / G.11, OD-214 / G.1, NM-3, NM-7, JR-40) and the cycle journal
-// (OD-419). References: manyforge_program_runner/tests test_runtime.py
+// OD-144 / G.11, OD-214 / G.1, NM-3, NM-7, JR-40). References:
+// manyforge_program_runner/tests test_runtime.py
 // (`command_publication_does_not_duplicate_or_erase_an_observation_wake`,
 // the Reset phases and options, the busy and in-progress answers, key
-// replay), test_cycle_journal_writer.py (memory first, written behind).
-// No sleep: a fake clock; the journal's writer is held by a latch.
+// replay). No sleep: a fake clock. No cycle journal (OD-498 (b), OD-487
+// item 4): its writer and file cases are gone; the stored-value dedup is the
+// owner's memory (`persistent_key_request_replayed`).
 
 #include "cycle_rig_support.hpp"
 #include "real_producer_fixtures.hpp"
+#include "p1_request_support.hpp"
 
 #include "manyforge_program_engine/cycle_owner.hpp"
 #include "manyforge_program_engine/engine_liveness.hpp"
@@ -19,21 +21,17 @@
 
 #include <manyforge_content_identity/content_identity.hpp>
 
-#include <sqlite3.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <condition_variable>
+#include <array>
 #include <filesystem>
 #include <set>
-#include <future>
-#include <mutex>
-#include <thread>
 
 namespace manyforge::program_engine::test {
 namespace {
 
-// The rig (CycleRig, Replies, Frames, MemoryJournal, Starter, NoScene) is
+// The rig (CycleRig, Replies, Frames, Starter, NoScene) is
 // cycle_rig_support.hpp's.
 
 // R13 / G.1 (OD-214): accepted at once with its first step, then running.
@@ -48,13 +46,12 @@ TEST(CycleOwner, ARunStartIsAnsweredAtAcceptanceAndOpensTheRunAfterOpenRun) {
   EXPECT_TRUE(Member(FrameOf(rig.owner), "program_run_id").is_null());
   rig.AnswerSelection();
   EXPECT_EQ(rig.manager.sent.back().command, "node_environment");
-  rig.AnswerManager({{"read", Text("node_environment")}, {"value", CanonicalValue(Object{})}});
+  rig.AnswerManager(CycleRig::Environment());
   ASSERT_EQ(rig.manager.sent.back().command, "run_readiness");
   // The engine's own cycle facts (G2).
   const auto &cycle = Member(rig.manager.sent.back().members, "program_cycle").as_object();
   EXPECT_EQ(Member(cycle, "state"), Text("idle_after_reset"));
-  rig.AnswerManager({{"read", Text("run_readiness")},
-                     {"value", CanonicalValue(Object{{"can_execute", CanonicalValue(true)}})}});
+  rig.AnswerManager(CycleRig::Readiness(true));
   rig.AnswerHost("targets", CycleRig::Targets(true));
   EXPECT_EQ(rig.starter.reconciled, 1);
   ASSERT_NE(rig.Last("cell_admission_acquire"), nullptr);
@@ -84,13 +81,9 @@ TEST(CycleOwner, ARunStartNotReadyIsRefusedWithItsFirstReasonAndClaimsNothing) {
   CycleRig rig;
   rig.Post(1U, "start_run", CycleRig::StartMembers(), "k-start");
   rig.AnswerSelection();
-  rig.AnswerManager({{"read", Text("node_environment")}, {"value", CanonicalValue(Object{})}});
-  rig.AnswerManager(
-      {{"read", Text("run_readiness")},
-       {"value", CanonicalValue(Object{
-                     {"can_execute", CanonicalValue(false)},
-                     {"blocked_reasons", CanonicalValue(CanonicalValue::Array{CanonicalValue(Object{
-                                             {"code", Text("cell_latched")}, {"message", Text("latched")}})})}})}});
+  rig.AnswerManager(CycleRig::Environment());
+  rig.AnswerManager(CycleRig::Readiness(
+      false, {Obj({{"code", Text("cell_latched")}, {"message", Text("latched")}})}));
   EXPECT_EQ(rig.Last("cell_admission_acquire"), nullptr);
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   const Object frame = FrameOf(rig.owner);
@@ -104,9 +97,8 @@ TEST(CycleOwner, ARobotWithoutAnEndEffectorTcpRefusesTheStartBeforeTheClaim) {
   CycleRig rig;
   rig.Post(1U, "start_run", CycleRig::StartMembers(), "k-start");
   rig.AnswerSelection();
-  rig.AnswerManager({{"read", Text("node_environment")}, {"value", CanonicalValue(Object{})}});
-  rig.AnswerManager({{"read", Text("run_readiness")},
-                     {"value", CanonicalValue(Object{{"can_execute", CanonicalValue(true)}})}});
+  rig.AnswerManager(CycleRig::Environment());
+  rig.AnswerManager(CycleRig::Readiness(true));
   rig.AnswerHost("targets", CycleRig::Targets(false));
   EXPECT_EQ(rig.Last("cell_admission_acquire"), nullptr);
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
@@ -119,7 +111,7 @@ TEST(CycleOwner, ACommandMeetingAnotherInProgressIsRefusedAtOnce) {
   rig.Post(1U, "start_run", CycleRig::StartMembers(), "k-start");
   rig.Post(2U, "reset_cycle", {}, "k-reset");
   ASSERT_EQ(rig.replies.refused.size(), 1U);
-  EXPECT_EQ(rig.replies.refused[0].second.code, "execution_control_ingress_busy");
+  EXPECT_EQ(rig.replies.refused[0].second.code(), "execution_control_ingress_busy");
   rig.Post(3U, "start_run", CycleRig::StartMembers(), "k-start");
   ASSERT_EQ(rig.replies.accepted.size(), 2U);
   EXPECT_EQ(rig.replies.accepted[1].first, 3U);
@@ -131,10 +123,10 @@ TEST(CycleOwner, AResentKeyGetsItsRefusalBack) {
   CycleRig rig;
   rig.Post(1U, "resume_motion", {}, "k-1");
   ASSERT_EQ(rig.replies.refused.size(), 1U);
-  EXPECT_EQ(rig.replies.refused[0].second.code, "program_cycle_state_idle_after_reset");
+  EXPECT_EQ(rig.replies.refused[0].second.code(), "program_cycle_state_idle_after_reset");
   rig.Post(2U, "resume_motion", {}, "k-1");
   ASSERT_EQ(rig.replies.refused.size(), 2U);
-  EXPECT_EQ(rig.replies.refused[1].second.code, "program_cycle_state_idle_after_reset");
+  EXPECT_EQ(rig.replies.refused[1].second.code(), "program_cycle_state_idle_after_reset");
 }
 
 // JR-40: a Stop during `starting` is kept in memory and applied once open.
@@ -149,6 +141,41 @@ TEST(CycleOwner, AStopDuringStartingEndsTheRunOnceItIsOpen) {
   ASSERT_NE(rig.owner.run_owner(), nullptr);
   EXPECT_TRUE(RunStateTerminal(rig.owner.run_owner()->state()) ||
               rig.owner.run_owner()->state() == RunState::kStopping);
+}
+
+// OD-510 (6): the run reads the host's capacities from the `cell` fact of the
+// publication its `targets` reply names. A fact of an older publication (the
+// reply overtook the fact) makes the start wait for the fact, never refuse;
+// the fact of the reply's publication lets it claim.
+TEST(CycleOwner, AStartWaitsForTheCellFactOfItsTargetsPublication) {
+  CycleRig rig;
+  rig.PostFact("cell", {},
+               {{"admission_generation", IntegerValue(41)},
+                {"authoring_allowed", CanonicalValue(true)},
+                {"publication_generation", IntegerValue(CycleRig::kRigPublication - 1)}});
+  rig.StartToClaim();
+  EXPECT_EQ(rig.Last("cell_admission_acquire"), nullptr);
+  EXPECT_TRUE(rig.replies.refused.empty());
+  EXPECT_EQ(rig.engine.host.sent.back().command, "targets");  // nothing after the targets read
+  rig.Cell(true);  // the reply's publication
+  EXPECT_NE(rig.Last("cell_admission_acquire"), nullptr);
+}
+
+// OD-510 (6): a `cell` fact of a newer publication than the `targets` reply
+// names an Apply since the targets read: the start is refused before any
+// claim, as the post-claim Applied re-read refuses one.
+TEST(CycleOwner, ACellFactOfANewerPublicationRefusesTheStartBeforeTheClaim) {
+  CycleRig rig;
+  rig.PostFact("cell", {},
+               {{"admission_generation", IntegerValue(41)},
+                {"authoring_allowed", CanonicalValue(true)},
+                {"publication_generation", IntegerValue(CycleRig::kRigPublication + 1)}});
+  rig.StartToClaim();
+  EXPECT_EQ(rig.Last("cell_admission_acquire"), nullptr);
+  const Object frame = FrameOf(rig.owner);
+  const auto &ended = Member(Member(frame, "runner_commands").as_object(), "ended").as_array();
+  ASSERT_EQ(ended.size(), 1U);
+  EXPECT_EQ(Member(Member(ended[0].as_object(), "end").as_object(), "code"), Text("program_run_applied_selection_stale"));
 }
 
 // R1 / RP-14: the Reset's phases with its options, then idle_after_reset.
@@ -184,12 +211,12 @@ TEST(CycleOwner, APositionResetWithoutItsCapabilityIsRefusedBeforeAnyEffect) {
   rig.Post(2U, "reset_cycle", {{"reset_robot_position", CanonicalValue(true)}},
            "k-reset");
   ASSERT_FALSE(rig.replies.refused.empty());
-  EXPECT_EQ(rig.replies.refused.back().second.code, "program_cycle_reset_position_unavailable");
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "program_cycle_reset_position_unavailable");
   rig.Capability(false);
   rig.Post(3U, "reset_cycle", {{"reset_robot_position", CanonicalValue(true)}},
            "k-reset-2");
-  EXPECT_EQ(rig.replies.refused.back().second.code, "program_cycle_reset_position_unavailable");
-  EXPECT_EQ(rig.replies.refused.back().second.message, "program_reset_position_disk_full");
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "program_cycle_reset_position_unavailable");
+  EXPECT_EQ(rig.replies.refused.back().second.message(), "program_reset_position_disk_full");
   EXPECT_EQ(rig.engine.host.sent.size(), sent);
   EXPECT_EQ(rig.owner.state(), CycleState::kRunning);
 }
@@ -207,15 +234,17 @@ TEST(CycleOwner, TheStatusShowsTheResetPositionCapability) {
 // step names the Reset's authorization and F19's deployment identity.
 TEST(CycleOwner, APositionResetSendsItsAuthorizationAndTheDeploymentIdentity) {
   CycleRig rig;
-  const auto capability = std::get<el::Fact>(test_fixtures::LoadL1Frame("reset_position_capability_pending"));
-  rig.engine.PostFact(capability.fact, capability.subject, capability.value);
-  rig.engine.Settle();
+  // The real producer's F19 fact (its fact, subject and value; the
+  // fixture's transport members `coalesced`/`visited` are no frame members).
+  const Object capability = test_fixtures::LoadFixtureValue("l1", "reset_position_capability_pending").as_object();
+  rig.PostFact(Member(capability, "fact").as_string(), Member(capability, "subject").as_object(),
+               Member(capability, "value").as_object());
   rig.Start();
   rig.Post(2U, "reset_cycle", {{"reset_robot_position", CanonicalValue(true)}},
            "k-reset");
   rig.ProgramEnd();
   rig.AnswerHost("close_run", {});
-  const el::Request *position = rig.Last("reset_robot_position");
+  const SentRequest *position = rig.Last("reset_robot_position");
   ASSERT_NE(position, nullptr);
   EXPECT_EQ(Member(position->element, "kind"), Text("run"));
   const auto &authorization = Member(position->members, "authorization").as_object();
@@ -225,11 +254,14 @@ TEST(CycleOwner, APositionResetSendsItsAuthorizationAndTheDeploymentIdentity) {
   EXPECT_TRUE(Member(authorization, "reset_claim_generation").is_null());
   EXPECT_EQ(Member(Member(authorization, "program_cycle_status").as_object(), "state"), Text("resetting"));
   EXPECT_EQ(Member(position->members, "expected_deployment_identity"),
-            Member(capability.value, "expected_deployment_identity"));
+            Member(Member(capability, "value").as_object(), "expected_deployment_identity"));
+  const std::size_t manager_before = rig.manager.sent.size();
   rig.engine.Answer(position->request_id);
   rig.engine.Settle();
-  ASSERT_FALSE(rig.manager.sent.empty());
-  EXPECT_EQ(rig.manager.sent.back().command, "close_run");  // releasing
+  // Releasing (OD-470 W16, before: the Manager's no-op `close_run` came
+  // next): nothing on the Manager; the host's rule reset.
+  EXPECT_EQ(rig.manager.sent.size(), manager_before);
+  EXPECT_NE(rig.Last("reset_rule_activation"), nullptr);
 }
 
 // runtime.py 7700-7707 (`settling`: `self._host.reset_run`): a run's Reset
@@ -246,7 +278,7 @@ TEST(CycleOwner, ARunResetClosesTheRunOnTheHostBeforeItsSceneAndPositionEffects)
            "k-reset");
   const std::size_t manager_before = rig.manager.sent.size();
   rig.ProgramEnd();
-  const el::Request *close = rig.Last("close_run");
+  const SentRequest *close = rig.Last("close_run");
   ASSERT_NE(close, nullptr);  // settling: the run's terminal work retires first
   const std::uint64_t close_id = close->request_id;
   EXPECT_EQ(rig.manager.sent.size(), manager_before);  // no scene request yet
@@ -254,7 +286,7 @@ TEST(CycleOwner, ARunResetClosesTheRunOnTheHostBeforeItsSceneAndPositionEffects)
   EXPECT_EQ(rig.Last("reset_robot_position"), nullptr);
   rig.AnswerHost("close_run", {});
   rig.AnswerSceneReload();
-  const el::Request *position = rig.Last("reset_robot_position");
+  const SentRequest *position = rig.Last("reset_robot_position");
   ASSERT_NE(position, nullptr);
   EXPECT_LT(close_id, position->request_id);
   rig.AnswerHost("reset_robot_position", {});
@@ -274,15 +306,9 @@ TEST(CycleOwner, AResetAfterAFailedPositionStepDoesNotCloseTheRunAgain) {
   rig.Post(2U, "reset_cycle", {{"reset_robot_position", CanonicalValue(true)}}, "k-reset");
   rig.ProgramEnd();
   rig.AnswerHost("close_run", {});
-  const el::Request *position = rig.Last("reset_robot_position");
+  const SentRequest *position = rig.Last("reset_robot_position");
   ASSERT_NE(position, nullptr);
-  el::Result refused;
-  refused.seq = ++rig.engine.seq;
-  refused.request_id = position->request_id;
-  refused.outcome = el::LinkError{"position_refused", "refused", {{"effect_disposition", Text("known_no_effect")}},
-                                  "kernel"};
-  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, refused);
-  rig.engine.Settle();
+  rig.RefuseHost("reset_robot_position", "position_refused", {{"effect_disposition", Text("known_no_effect")}});
   ASSERT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
   rig.Post(3U, "reset_cycle", {{"reset_robot_position", CanonicalValue(true)}}, "k-reset-2");
   EXPECT_EQ(rig.Sent("close_run").size(), 1U);
@@ -325,7 +351,7 @@ TEST(CycleOwner, AnIdleReloadResetAcquiresTheProgramResetClaimAndAuthorizesTheSc
   ASSERT_EQ(rig.Last("cell_admission_acquire"), nullptr);
   ASSERT_EQ(rig.manager.sent.size(), 1U);
   rig.AnswerManager(CycleRig::Applied());
-  const el::Request *acquire = rig.Last("cell_admission_acquire");
+  const SentRequest *acquire = rig.Last("cell_admission_acquire");
   ASSERT_NE(acquire, nullptr);
   const Object intent = Member(acquire->members, "request").as_object();
   EXPECT_EQ(Member(intent, "claim_kind"), Text("program_reset"));
@@ -349,13 +375,10 @@ TEST(CycleOwner, AnIdleReloadResetAcquiresTheProgramResetClaimAndAuthorizesTheSc
   EXPECT_EQ(publication->program_cycle.find_object_member("accepted_reset"), nullptr);
   EXPECT_EQ(Member(Member(publication->kernel_cycle_status, "accepted_reset").as_object(), "reset_claim_generation"),
             IntegerValue(8));
-  SurfaceState state;
-  state.SetFrame(publication);
-  LoopProgress progress;
-  EngineLiveness liveness(LivenessIdentity{"cell", "program-runner", "0123456789abcdef"}, state, progress,
-                          rig.engine.log, true);
-  const CanonicalValue projected = liveness.ProjectCycle();
-  EXPECT_EQ(*projected.find_object_member("accepted_reset")->find_object_member("request_key"), Text(key));
+  // OD-470 (w): P3 no longer projects the cycle (the Manager serves the
+  // reads from P2); the projection's input is the publication's
+  // KernelCycleStatus, which names the accepted Reset's key.
+  EXPECT_EQ(Member(Member(publication->kernel_cycle_status, "accepted_reset").as_object(), "request_key"), Text(key));
 }
 
 TEST(CycleOwner, AnIdleResetClaimWhoseReceiptNamesAnotherIntentFails) {
@@ -385,7 +408,7 @@ TEST(CycleOwner, AScenePreparationOutsideIdleIsRefusedAuthoringNotReady) {
   rig.Start();
   rig.Post(2U, "prepare_applied_scene", {{"expected_applied_record_digest", Text("sha256:applied")}}, "k-scene");
   ASSERT_FALSE(rig.replies.refused.empty());
-  EXPECT_EQ(rig.replies.refused.back().second.code, "authoring_not_ready");
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "authoring_not_ready");
 }
 
 // RP-09: a closed authoring admission (F8 `authoring_allowed` false) refuses
@@ -395,7 +418,7 @@ TEST(CycleOwner, AScenePreparationWithTheAuthoringAdmissionClosedIsRefused) {
   rig.Cell(false);
   rig.Post(1U, "prepare_applied_scene", {{"expected_applied_record_digest", Text("sha256:applied")}}, "k-scene");
   ASSERT_FALSE(rig.replies.refused.empty());
-  EXPECT_EQ(rig.replies.refused.back().second.code, "authoring_not_ready");
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "authoring_not_ready");
   EXPECT_TRUE(rig.manager.sent.empty());
 }
 
@@ -406,23 +429,18 @@ TEST(CycleOwner, AFailedScenePreparationBlocksTheNextRun) {
   rig.Post(1U, "prepare_applied_scene", {{"expected_applied_record_digest", Text("sha256:applied")}}, "k-scene");
   ASSERT_EQ(rig.manager.sent.size(), 1U);
   EXPECT_EQ(rig.manager.sent.back().command, "applied_selection");
-  el::Result refused;
-  refused.seq = ++rig.engine.seq;
-  refused.request_id = rig.manager.sent.back().request_id;
-  refused.outcome = el::LinkError{"run_start_projection_unavailable", "no projection", {}, "manager"};
-  rig.engine.inbox.PostFrame(LinkId::kManager, refused);
-  rig.engine.Settle();
+  rig.RefuseManager("run_start_projection_unavailable", {}, "no projection");
   // runtime.py `prepare_applied_scene`: the reply stays at completion
   // (Headless reads the result), so the failure is the reply.
   EXPECT_TRUE(rig.replies.accepted.empty());
   ASSERT_EQ(rig.replies.refused.size(), 1U);
-  EXPECT_EQ(rig.replies.refused.back().second.code, "program_scene_preparation_failed");
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "program_scene_preparation_failed");
   const Object frame = FrameOf(rig.owner);
   const Object &cycle = frame;  // the frame is flat (control state v6)
   EXPECT_EQ(Member(Member(cycle, "failure").as_object(), "code"), Text("program_scene_preparation_failed"));
   rig.Post(2U, "start_run", CycleRig::StartMembers(), "k-start2");
   ASSERT_FALSE(rig.replies.refused.empty());
-  EXPECT_EQ(rig.replies.refused.back().second.code, "program_scene_preparation_failed");
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "program_scene_preparation_failed");
 }
 
 // RP-14 with `reload_initial_scene`: the Reset converges the Applied scene
@@ -496,7 +514,10 @@ TEST(StatusRateBound, ProgressAloneIsSentAtMostEveryFiftyMilliseconds) {
     return wait.is_object() ? Member(wait.as_object(), "value") : CanonicalValue();
   };
   const auto observe = [&](const std::int64_t value) {
-    owner.Observed(NodeAttempt{1U, "a", 1U}, {{"kind", Text("key")}, {"key", Text("count")}, {"value", IntegerValue(value)}});
+    // The leaf's image index (C6: the owner finds the record by it): `a`
+    // is the one-leaf tree's root, index 0.
+    owner.Observed(NodeAttempt{1U, "a", 1U, 0U},
+                   {{"kind", Text("key")}, {"key", Text("count")}, {"value", IntegerValue(value)}});
     rig.engine.Settle();  // the status is built when the loop goes idle
   };
   const std::size_t before = rig.frames.frames.size();
@@ -513,7 +534,7 @@ TEST(StatusRateBound, ProgressAloneIsSentAtMostEveryFiftyMilliseconds) {
   EXPECT_EQ(shown(CanonicalValue(rig.frames.frames.back())), IntegerValue(3));
   // A transition inside a window is sent at once and carries the progress.
   observe(4);
-  rig.engine.PostFact(std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(1)}},
+  rig.PostFact("run_scope", {{"program_run_id", IntegerValue(1)}},
                       {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(2)},
                                                        {"held_node_indices", CanonicalValue(CanonicalValue::Array{IntegerValue(0)})}})},
                        {"program_run_hold", CanonicalValue(Object{{"frozen", Text("none")}})}});
@@ -539,12 +560,17 @@ TEST(StatusRateBound, ARunEndingInsideTheWindowDuringAResetKeepsItsTerminalStatu
   rig.ProgramEnd();
   rig.AnswerReleases();
   ASSERT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
-  // read_run: the run's last status is its terminal one.
-  const auto status = rig.frames.surface.RunStatus(1U);
-  ASSERT_TRUE(status.has_value());
-  EXPECT_EQ(Member(status->as_object(), "state"), Text("stopped"));
+  // read_run (OD-470 (w): the Manager's, kept from the P2 stream): the
+  // run's last status sent is its terminal one.
+  const CanonicalValue *last_run = nullptr;
+  for (const auto &frame : rig.frames.frames)
+    if (const CanonicalValue &run = Member(frame, "run"); run.is_object())
+      last_run = &run;
+  ASSERT_NE(last_run, nullptr);
+  EXPECT_EQ(Member(last_run->as_object(), "state"), Text("stopped"));
   // cycle_status: the current frame, which no longer names the run.
-  EXPECT_TRUE(Member(rig.frames.surface.frame()->program_cycle.as_object(), "program_run_id").is_null());
+  ASSERT_NE(rig.frames.read, nullptr);
+  EXPECT_TRUE(Member(rig.frames.read->program_cycle.as_object(), "program_run_id").is_null());
   // The stream: the run's terminal frame was sent, then the idle cycle.
   bool terminal = false;
   for (std::size_t i = before; i < rig.frames.frames.size(); ++i) {
@@ -566,7 +592,7 @@ TEST(CycleOwner, AResetsStopIsSentBeforeTheStatusBuildAndTheReply) {
   const CycleFrame *const before_read = rig.frames.read.get();
   const std::size_t before_replies = rig.replies.accepted.size();
   bool sent = false;
-  rig.engine.host.on_send = [&](const el::Request &request) {
+  rig.engine.host.on_send = [&](const SentRequest &request) {
     if (request.command != "stop_program_run")
       return;
     sent = true;
@@ -593,13 +619,13 @@ TEST(CycleOwner, AFailurePausesStopIsSentBeforeTheStatusBuild) {
   ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
   const CycleFrame *const before_read = rig.frames.read.get();
   bool sent = false;
-  rig.engine.host.on_send = [&](const el::Request &request) {
+  rig.engine.host.on_send = [&](const SentRequest &request) {
     if (request.command != "stop_program_selection")
       return;
     sent = true;
     EXPECT_EQ(rig.frames.read.get(), before_read) << "the status was built before the pause's Stop was sent";
   };
-  rig.FailOperations({rig.Last("test_command")->request_id});
+  rig.FailOperations({rig.Last("clear_outside_change")->request_id});
   rig.engine.host.on_send = nullptr;
   EXPECT_TRUE(sent);
   EXPECT_NE(rig.frames.read.get(), before_read);
@@ -627,7 +653,7 @@ TEST(StatusRateBound, EveryRunRevisionChangeReachesThePublishedFrame) {
   // Two hold changes of the running run (a group's Stop, then its Run), the
   // second inside the first's window.
   const auto scope = [&rig](const std::int64_t hold_revision, CanonicalValue::Array held) {
-    rig.engine.PostFact(std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(1)}},
+    rig.PostFact("run_scope", {{"program_run_id", IntegerValue(1)}},
                         {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(hold_revision)},
                                                          {"held_node_indices", CanonicalValue(std::move(held))}})},
                          {"program_run_hold", CanonicalValue(Object{{"frozen", Text("none")}})}});
@@ -651,12 +677,60 @@ TEST(StatusRateBound, EveryRunRevisionChangeReachesThePublishedFrame) {
   write(2U, before, "40000000000000090000000000000002");
   ASSERT_FALSE(rig.replies.refused.empty());
   EXPECT_EQ(rig.replies.refused.back().first, 2U);
-  EXPECT_EQ(rig.replies.refused.back().second.code, "program_runtime_control_stale");
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "program_runtime_control_stale");
   EXPECT_FALSE(std::any_of(rig.replies.accepted.begin(), rig.replies.accepted.end(),
                            [](const auto &reply) { return reply.first == 2U; }));
   write(3U, IntegerValue(static_cast<std::int64_t>(revision)), "40000000000000090000000000000003");
   EXPECT_TRUE(std::any_of(rig.replies.accepted.begin(), rig.replies.accepted.end(),
                           [](const auto &reply) { return reply.first == 3U; }));
+}
+
+// F5 (coordinator ruling 2026-12-07): the run-revision fence of a manual
+// handover is the cycle owner's, before acceptance (the run owner applies
+// the command in the same turn and does not check it again). A handover
+// fenced on a revision that is not the run's is refused
+// `program_runtime_control_stale` as its row, and nothing is sent.
+TEST(CycleOwner, AManualHandoverOnAStaleRunRevisionIsRefusedBeforeAcceptance) {
+  CycleRig rig;
+  rig.Start();
+  ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
+  const std::uint64_t revision = rig.owner.run_owner()->revision();
+  const auto operation = Obj(
+      {{"request_context", Obj({{"request_key", Text("40000000000000090000000000000004")},
+                                {"source_label", Text("manyforge_behavior")}})},
+       {"program_revision", Text("sha256:program")},
+       {"program_binding_id", Text("binding")},
+       {"program_run_id", IntegerValue(1)},
+       {"expected_graph_revision", Text("sha256:graph")},
+       {"expected_retained_bundle_id", Text("bundle")},
+       {"expected_scene_revision", CanonicalValue()},
+       {"participants",
+        Arr({Obj({{"target", Obj({{"component_id", Text("tool")}, {"command_target_id", Text("main")}})},
+                  {"required_capability_id", Text("tcp.set")},
+                  {"action_span", CanonicalValue()},
+                  {"payload", Obj({{"kind", Text("set_tcp")}, {"tcp", Obj({{"kind", Text("current")}})}})}})})},
+       {"manual_handover", Obj({{"claim_generation", IntegerValue(5)},
+                                {"program_run_id", IntegerValue(1)},
+                                {"hold_revision", IntegerValue(4)}})}});
+  // As the GUI sends it, through P1 and the port's decoder (C13).
+  const CanonicalValue request(Object{
+      {"program_run_id", IntegerValue(1)},
+      {"body", Obj({{"request_key", Text("40000000000000090000000000000004")},
+                    {"source_label", Text("operator")},
+                    {"program_run_id", IntegerValue(1)},
+                    {"reason", Text("operator takes the tool")},
+                    {"expected_run_revision", IntegerValue(static_cast<std::int64_t>(revision + 1000U))},
+                    {"operation", operation}})}});
+  auto decoded = DecodeP1("prepare_manual_handover", request);
+  ASSERT_TRUE(std::holds_alternative<OperatorCommand>(decoded));
+  const std::size_t sent = rig.engine.host.sent.size();
+  rig.PostRaw(2U, std::get<OperatorCommand>(std::move(decoded)), "40000000000000090000000000000004");
+  ASSERT_FALSE(rig.replies.refused.empty());
+  EXPECT_EQ(rig.replies.refused.back().first, 2U);
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "program_runtime_control_stale");
+  EXPECT_FALSE(std::any_of(rig.replies.accepted.begin(), rig.replies.accepted.end(),
+                           [](const auto &reply) { return reply.first == 2U; }));
+  EXPECT_EQ(rig.engine.host.sent.size(), sent);
 }
 
 // OD-467 (1), (f): a command's reply is sent only once the read model (P1's
@@ -677,7 +751,7 @@ TEST(StatusRateBound, ACommandsReplyFollowsAPublishedFrameThatShowsItsRow) {
   rig.replies.on_accepted = [&rig, &checked](const std::uint64_t reply, const Object &row) {
     checked.push_back(reply);
     ASSERT_FALSE(rig.frames.frames.empty());
-    const auto read = rig.frames.surface.frame();
+    const auto read = rig.frames.read;  // the read model (OD-470 (w): the Manager's, from P2)
     ASSERT_NE(read, nullptr);
     const CanonicalValue &key = Member(row, "request_key");
     const std::vector<const Object *> frames{&rig.frames.frames.back(), &read->program_cycle.as_object()};
@@ -693,7 +767,7 @@ TEST(StatusRateBound, ACommandsReplyFollowsAPublishedFrameThatShowsItsRow) {
   };
   // A run change publishes at once and opens a window at this instant.
   const std::size_t before = rig.frames.frames.size();
-  rig.engine.PostFact(std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(1)}},
+  rig.PostFact("run_scope", {{"program_run_id", IntegerValue(1)}},
                       {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(2)},
                                                        {"held_node_indices", CanonicalValue(CanonicalValue::Array{})}})},
                        {"program_run_hold", CanonicalValue(Object{{"frozen", Text("none")}})}});
@@ -713,186 +787,11 @@ TEST(StatusRateBound, ACommandsReplyFollowsAPublishedFrameThatShowsItsRow) {
   EXPECT_EQ(checked, (std::vector<std::uint64_t>{2U, 3U}));
 }
 
-// OD-419 / R16 (cycle_journal_writer.py): memory first, one commit of
-// explicit rows per change, written behind; a stalled disk delays no change.
-class LatchedJournal final : public JournalFile {
- public:
-  bool Apply(const JournalCommit &commit) override {
-    std::unique_lock lock(mutex);
-    entered = true;
-    changed.notify_all();
-    changed.wait(lock, [this] { return released; });
-    commits.push_back(commit);
-    return true;
-  }
-  bool MarkRecordsLost() override { return true; }
-  std::mutex mutex;
-  std::condition_variable changed;
-  bool entered{false};
-  bool released{false};
-  std::vector<JournalCommit> commits;
-};
-
-[[nodiscard]] CycleRow RowIn(const std::string &state) {
-  CycleRow row;
-  row.state = state;
-  return row;
-}
-
-TEST(CycleJournalWriter, AStalledDiskDelaysNoChangeAndEveryCommitIsWrittenInOrder) {
-  Engine engine;
-  LatchedJournal file;
-  CycleJournal journal(file, engine.log);
-  journal.SetCycle(RowIn("starting"));
-  {
-    std::unique_lock lock(file.mutex);
-    file.changed.wait(lock, [&] { return file.entered; });  // the writer is stalled
-  }
-  for (int i = 0; i < 100; ++i)  // none of these waits for the disk
-    journal.SetCycle(RowIn(i % 2 == 0 ? "running" : "starting"));
-  {
-    const std::lock_guard lock(file.mutex);
-    file.released = true;
-  }
-  file.changed.notify_all();
-  journal.Close();
-  ASSERT_EQ(file.commits.size(), 101U);
-  for (std::size_t i = 1U; i < file.commits.size(); ++i)
-    EXPECT_LT(file.commits[i - 1U].sequence, file.commits[i].sequence);
-  EXPECT_EQ(file.commits.back().cycle->state, "starting");
-}
-
-TEST(CycleJournalWriter, AnUnchangedCycleRowPostsNothing) {
-  Engine engine;
-  MemoryJournal file;
-  CycleJournal journal(file, engine.log);
-  journal.SetCycle(RowIn("running"));
-  journal.SetCycle(RowIn("running"));
-  journal.Close();
-  EXPECT_EQ(file.commits.size(), 1U);
-}
-
-// More posts than the writer's hand-off holds: the test lets the writer
-// catch up every half queue, so no commit is dropped at a full hand-off,
-// however loaded the machine.
-void CatchUp(MemoryJournal &file, const std::size_t posted) {
-  if (posted % (kMaximumQueuedJournalCommits / 2U) != 0U)
-    return;
-  for (;;) {
-    {
-      const std::lock_guard lock(file.mutex);
-      if (file.commits.size() >= posted)
-        return;
-    }
-    std::this_thread::yield();
-  }
-}
-
-// The commit carries only its own rows: nothing on the loop copies a table.
-TEST(CycleJournalWriter, FinishedRunsAreBoundedOldestFirstAsRowEdits) {
-  Engine engine;
-  MemoryJournal file;
-  CycleJournal journal(file, engine.log);
-  for (RunId run = 1U; run <= kMaximumRetainedRuns + 1U; ++run) {
-    journal.SetRun(run, 1U, "{}", true);
-    CatchUp(file, run);
-  }
-  journal.Close();
-  EXPECT_EQ(journal.retained_runs(), kMaximumRetainedRuns);
-  const auto &last = file.commits.back();
-  ASSERT_EQ(last.edits.size(), 2U);
-  EXPECT_TRUE(std::holds_alternative<HistoryPut>(last.edits[0]));
-  ASSERT_TRUE(std::holds_alternative<HistoryDelete>(last.edits[1]));
-  EXPECT_EQ(std::get<HistoryDelete>(last.edits[1]).program_run_id, 1U);
-}
-
-TEST(CycleJournalWriter, CompletedPersistentRequestsAreTrimmedByPosition) {
-  Engine engine;
-  MemoryJournal file;
-  CycleJournal journal(file, engine.log);
-  for (std::size_t i = 0U; i <= kMaximumCompletedPersistentRequests; ++i) {
-    journal.AddPersistentRequest("key-" + std::to_string(i), "set");
-    CatchUp(file, i + 1U);
-  }
-  journal.Close();
-  EXPECT_EQ(journal.persistent_requests(), kMaximumCompletedPersistentRequests);
-  EXPECT_FALSE(journal.HasPersistentRequest("key-0"));
-  const auto &last = file.commits.back();
-  ASSERT_EQ(last.edits.size(), 2U);
-  EXPECT_EQ(std::get<PersistentTrim>(last.edits[1]).through_position, 1U);
-}
-
-// A failed transaction is counted once per episode with one log line and
-// the file's `records_lost` mark (cycle_journal_writer.py `_record_lost`).
-TEST(CycleJournalWriter, AFailedWriteMarksTheFileOnceAndLogsOneLine) {
-  Engine engine;
-  MemoryJournal file;
-  file.fail = true;
-  CycleJournal journal(file, engine.log);
-  journal.SetCycle(RowIn("running"));
-  journal.SetCycle(RowIn("starting"));
-  journal.Close();
-  EXPECT_EQ(file.marks, 1);
-}
-
-// The real file: schema v13, the columns the workbench classifier reads,
-// without R2's (RP-22b) columns.
-TEST(CycleJournalFile, TheFileIsSchemaV13WithoutTheDroppedColumns) {
-  const auto directory = std::filesystem::temp_directory_path() /
-                         ("engine-journal-" + std::to_string(::getpid()));
-  std::filesystem::create_directories(directory);
-  const auto path = directory / "program-cycle.sqlite3";
-  std::filesystem::remove(path);
-  {
-    auto created = SqliteJournalFile::Create(path, CycleRow{});
-    ASSERT_TRUE(std::holds_alternative<std::unique_ptr<SqliteJournalFile>>(created));
-    auto &file = *std::get<std::unique_ptr<SqliteJournalFile>>(created);
-    JournalCommit commit;
-    CycleRow row;
-    row.state = "running";
-    row.program_run_id = 7U;
-    commit.cycle = row;
-    commit.edits.emplace_back(InflightPut{"k-1", "start_run", "{}", 1U});
-    ASSERT_TRUE(file.Apply(commit));
-    // A second file of the same start is refused (one file per start).
-    EXPECT_TRUE(std::holds_alternative<TypedError>(SqliteJournalFile::Create(path, CycleRow{})));
-  }
-  sqlite3 *database = nullptr;
-  ASSERT_EQ(sqlite3_open_v2(path.c_str(), &database, SQLITE_OPEN_READONLY, nullptr), SQLITE_OK);
-  const auto scalar = [&](const char *sql) {
-    sqlite3_stmt *statement = nullptr;
-    std::string value;
-    if (sqlite3_prepare_v2(database, sql, -1, &statement, nullptr) == SQLITE_OK &&
-        sqlite3_step(statement) == SQLITE_ROW && sqlite3_column_text(statement, 0) != nullptr)
-      value = reinterpret_cast<const char *>(sqlite3_column_text(statement, 0));
-    sqlite3_finalize(statement);
-    return value;
-  };
-  EXPECT_EQ(scalar("SELECT schema_version FROM program_cycle_metadata"), "13");
-  EXPECT_EQ(scalar("SELECT state FROM program_cycle WHERE singleton=1"), "running");
-  EXPECT_EQ(scalar("SELECT program_run_id FROM program_cycle"), "7");
-  EXPECT_EQ(scalar("SELECT request_key FROM program_cycle_inflight_commands"), "k-1");
-  EXPECT_EQ(scalar("SELECT count(*) FROM pragma_table_info('program_cycle') WHERE name IN "
-                   "('reconciliation_required','acquisition_pending_json','release_intent_json',"
-                   "'reset_effect_claim_json')"),
-            "0");
-  sqlite3_close(database);
-  std::filesystem::remove_all(directory);
-}
-
 // ---------------------------------------------------------------------------
 // S2.5: History on P4, the cycle's claim and evidence, stored-value commands.
 // ---------------------------------------------------------------------------
 
-class Submitted final : public RecordSubmitter {
- public:
-  void SubmitAttempt(CanonicalValue attempt) noexcept override { attempts.push_back(std::move(attempt)); }
-  void SubmitRunEvent(CanonicalValue event) noexcept override { events.push_back(std::move(event)); }
-  void SubmitRecord(CanonicalValue record) noexcept override { records.push_back(std::move(record)); }
-  std::vector<CanonicalValue> attempts;
-  std::vector<CanonicalValue> events;
-  std::vector<CanonicalValue> records;
-};
+using Submitted = history_test::HistoryCapture;
 
 const CanonicalValue &Field(const CanonicalValue &value, const char *name) {
   static const CanonicalValue missing;
@@ -919,7 +818,7 @@ TEST(CycleHistory, ARunsStartItsAttemptsAndItsEndGoToHistory) {
   rig.ProgramEnd();  // the host ends the run; the waiting leaf is ended
   ASSERT_EQ(records.attempts.size(), 1U);
   EXPECT_EQ(Field(records.attempts[0], "node_instance_id"), Text("a"));
-  EXPECT_EQ(Field(records.attempts[0], "node_id"), Text("test.wait"));
+  EXPECT_EQ(Field(records.attempts[0], "node_id"), Text("motion.move_to_pose"));
   // OD-448: an attempt the run's end ended is interrupted, with its error.
   EXPECT_EQ(Field(records.attempts[0], "outcome"), Text("interrupted"));
   EXPECT_EQ(Field(Field(records.attempts[0], "error"), "code"), Text("program_node_interrupted"));
@@ -949,7 +848,7 @@ TEST(CycleHistory, TheLoopTurnsAtTheCountDeadline) {
   AttemptRecordFacts facts;
   facts.attempt = attempt;
   facts.node_id = "test.wait";
-  facts.outcome = "succeeded";
+  facts.outcome = link::P4AttemptOutcome::succeeded;
   rig.history->AttemptFinished(std::move(facts), true);
   const Nanoseconds due = rig.engine.clock.Now() + kNodeCountsPeriod;
   ASSERT_EQ(rig.history->Deadline(), std::optional(due));
@@ -975,8 +874,8 @@ TEST(CycleHistory, ACellLatchSavesTheRunsFlightRecorderOncePerRise) {
   rig.WithHistory();
   rig.Start();
   const auto latch = [&rig](const bool latched) {
-    rig.engine.PostFact(
-        std::string(el::kFactCell), {},
+    rig.PostFact(
+        "cell", {},
         {{"admission_generation", IntegerValue(41)},
          {"authoring_allowed", CanonicalValue(true)},
          {"cell_latch",
@@ -1056,15 +955,10 @@ TEST(CycleHistory, TheCycleFrameCarriesTheClaimAndTheTerminalEvidence) {
   EXPECT_EQ(Member(terminal, "state"), Text("terminal_awaiting_reset"));
   EXPECT_TRUE(content_identity::is_sha256_digest(
       Member(terminal, "terminal_or_settlement_reference").as_string()));
-  // P3 projects the KernelCycleStatus published with the frame.
-  SurfaceState state;
-  state.SetFrame(frame);
-  LoopProgress progress;
-  EngineLiveness liveness(LivenessIdentity{"cell", "program-runner", "0123456789abcdef"}, state, progress,
-                          rig.engine.log, true);
-  const CanonicalValue projected = liveness.ProjectCycle();
-  EXPECT_EQ(Field(projected, "cycle_claim_generation"), IntegerValue(5));
-  EXPECT_EQ(Field(projected, "terminal_or_settlement_reference"),
+  // The KernelCycleStatus published with the frame (OD-470 (w): the
+  // Manager projects it from P2; before: P3's ProjectCycle).
+  EXPECT_EQ(Member(frame->kernel_cycle_status, "cycle_claim_generation"), IntegerValue(5));
+  EXPECT_EQ(Member(frame->kernel_cycle_status, "terminal_or_settlement_reference"),
             Member(terminal, "terminal_or_settlement_reference"));
 }
 
@@ -1123,14 +1017,15 @@ TEST(CycleStatus, TheFrameRunAndRuntimeControlsCarryExactlyTheirConsumersMembers
   EXPECT_TRUE(Member(Member(start, "end").as_object(), "code").is_null());
 
   // manyforge_headless_api/service.py:2277-2300 (expected_fields) with
-  // :2339 (+ operation_failures; run_end optional, always sent).
+  // :2339 (+ operation_failures; run_end optional, always sent), and
+  // values_revision (W13, OD-470 (ao)).
   const Object &run = Member(running, "run").as_object();
   EXPECT_EQ(KeysOf(run),
             (std::set<std::string>{"active_operation_count", "capture", "details", "halt", "look_ahead", "message",
                                    "motion_marks", "node_running_since_utc_ns", "node_status_revision",
                                    "node_statuses", "node_wait_values", "operation_failures", "origin", "owner_id",
                                    "reason_code", "run_revision", "run_end", "schema_version", "state",
-                                   "tree_status"}));
+                                   "tree_status", "values_revision"}));
   EXPECT_EQ(Member(run, "schema_version"), Text("manyforge.program_run_status.v8"));
   EXPECT_EQ(Member(run, "look_ahead"), CanonicalValue(CanonicalValue::Array{}));
   EXPECT_EQ(Member(run, "motion_marks"), CanonicalValue(Object{}));
@@ -1181,8 +1076,8 @@ TEST(CycleStatus, TheFrameRunAndRuntimeControlsCarryExactlyTheirConsumersMembers
 
 class OneKeyApplied final : public AppliedValueSource {
  public:
-  std::variant<AppliedValues, TypedError> FromApplied(const Object &applied) override {
-    seen.push_back(applied);
+  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &applied) override {
+    seen.push_back(cycle_rig::AppliedJson(applied));
     ProgramValuesInput input;
     KeyDeclaration key;
     key.key = "count";
@@ -1203,13 +1098,32 @@ class OneKeyApplied final : public AppliedValueSource {
   std::vector<Object> seen;
 };
 
+/// OD-498 (b), OD-487 item 4 (before: the cycle journal's
+/// `HasPersistentRequest`): a completed stored-value request is the owner's
+/// memory. Once its row left the kept ended rows (R3: a resent key within
+/// them gets its row back), the resent key is refused
+/// `persistent_key_request_replayed`, and nothing is read or sent.
+void ExpectStoredRequestReplayed(CycleRig &rig, const std::uint64_t reply, const Object &edit,
+                                 const std::string &key) {
+  for (std::uint64_t i = 0U; i < kMaximumEndedCommandRows; ++i)
+    rig.Post(900U + i, "resume_motion", {}, "k-evict-" + std::to_string(i));
+  const std::size_t reads = rig.manager.sent.size();
+  const std::size_t host = rig.engine.host.sent.size();
+  rig.Post(reply, "set_persistent_value", edit, key);
+  ASSERT_FALSE(rig.replies.refused.empty());
+  EXPECT_EQ(rig.replies.refused.back().first, reply);
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "persistent_key_request_replayed");
+  EXPECT_EQ(rig.manager.sent.size(), reads);
+  EXPECT_EQ(rig.engine.host.sent.size(), host);
+}
+
 // runtime.py `_persistent_edit`: one row, accepted at once, applied once.
 TEST(CycleHistory, AStoredValueEditIsARowThatReadsTheAppliedProgramAndIsAppliedOnce) {
   CycleRig rig;
   // Without the register or the Applied Program's facts: refused, typed.
   rig.Post(1U, "set_persistent_value", {}, "k-none");
   ASSERT_EQ(rig.replies.refused.size(), 1U);
-  EXPECT_EQ(rig.replies.refused[0].second.code, "persistent_key_register_unavailable");
+  EXPECT_EQ(rig.replies.refused[0].second.code(), "persistent_key_register_unavailable");
 
   const auto directory = std::filesystem::temp_directory_path() /
                          ("program-engine-cycle-values-" + std::to_string(::getpid()));
@@ -1231,12 +1145,12 @@ TEST(CycleHistory, AStoredValueEditIsARowThatReadsTheAppliedProgramAndIsAppliedO
     rig.AnswerAppliedArtifacts();
     ASSERT_EQ(applied.seen.size(), 1U);
     EXPECT_EQ(stored->Values("/projects/cell").at("count").value, IntegerValue(4));
-    EXPECT_TRUE(rig.journal.HasPersistentRequest("k-set"));
     // A resent key gets its kept row; nothing is applied again.
     const std::size_t reads = rig.manager.sent.size();
     rig.Post(3U, "set_persistent_value", edit, "k-set");
     EXPECT_EQ(rig.replies.accepted.back().first, 3U);
     EXPECT_EQ(rig.manager.sent.size(), reads);
+    ExpectStoredRequestReplayed(rig, 4U, edit, "k-set");
     rig.owner.SetStoredValues(nullptr, nullptr);
   }
   std::filesystem::remove_all(directory);
@@ -1254,34 +1168,57 @@ TEST(CycleHistory, NodeAvailabilityReadsTheArtifactsByIdentityAndAnswersTheJoin)
                           {"scenario_id", Text("s")},
                           {"source", CanonicalValue(Object{{"record_digest", Text("sha256:applied")}})}};
   rig.Post(5U, "node_availability", {{"applied", CanonicalValue(identities)}});
+  // OD-499 (60) P1: the selection first; it names the request's identities.
+  ASSERT_EQ(rig.manager.sent.back().command, "applied_selection");
+  Object selection = CycleRig::Selection();
+  for (auto &[name, value] : selection)
+    if (name == "node_environment_digest")
+      value = Text("sha256:env");
+  rig.AnswerManager(CycleRig::Read("applied_selection", std::move(selection)));
   ASSERT_EQ(rig.manager.sent.back().command, "applied_program");
-  rig.AnswerManager({{"read", Text("applied_program")}, {"value", CanonicalValue(Object{{"program", Text("root")}})}});
+  // Each answer carries a mark the join's input is checked by (typed
+  // artifacts: before S9b the marks were the documents' JSON text).
+  rig.AnswerManager(CycleRig::ProgramArtifact(Obj({{"node_id", Text("sequence")}, {"instance_id", Text("root")},
+                                                   {"parameters", Obj({})}, {"children", Arr({})}})));
   ASSERT_EQ(rig.manager.sent.back().command, "applied_binding");
-  rig.AnswerManager({{"read", Text("applied_binding")},
-                     {"value", CanonicalValue(Object{{"program_binding", Text("binding-root")}})}});
-  ASSERT_EQ(rig.manager.sent.back().command, "retained_model_map");
-  rig.AnswerManager({{"read", Text("retained_model_map")}, {"value", CanonicalValue(Object{})}});
+  rig.AnswerManager(CycleRig::BindingArtifact());
+  ASSERT_EQ(rig.manager.sent.back().command, "program_frame_facts");
+  rig.AnswerManager(CycleRig::FrameFacts());
   ASSERT_EQ(rig.manager.sent.back().command, "node_environment");
-  rig.AnswerManager({{"read", Text("node_environment")}, {"value", CanonicalValue(Object{})}});
+  rig.AnswerManager(CycleRig::Environment("graph", "bundle", "sha256:env"));  // the identities' environment
   // The owner facts: the Manager graph (L2), then the host's targets (L1).
   ASSERT_EQ(rig.manager.sent.back().command, "manager_graph");
-  rig.AnswerManager({{"read", Text("manager_graph")}, {"value", CanonicalValue(Object{{"graph", Text("g")}})}});
-  rig.AnswerHost("targets", {{"identity", CanonicalValue(Object{{"graph_revision", Text("graph")}})}});
+  Object graph = CycleRig::ManagerGraph();
+  for (auto &[name, value] : graph)
+    if (name == "value") {
+      Object marked = value.as_object();
+      for (auto &[member, text] : marked)
+        if (member == "schema_version")
+          text = Text("manyforge.manager_graph.g");
+      value = Obj(std::move(marked));
+    }
+  rig.AnswerManager(graph);
+  rig.AnswerHost("targets", CycleRig::Targets(true));
   ASSERT_EQ(rig.replies.answered.size(), 1U);
-  EXPECT_EQ(Member(rig.starter.availability_applied, "manager_graph"), CanonicalValue(Object{{"graph", Text("g")}}));
+  EXPECT_EQ(Member(Member(rig.starter.availability_applied, "manager_graph").as_object(), "schema_version"),
+            Text("manyforge.manager_graph.g"));
   ASSERT_TRUE(rig.starter.availability_targets.has_value());
+  EXPECT_EQ(Member(Member(*rig.starter.availability_targets, "identity").as_object(), "graph_revision"),
+            Text("graph"));
   EXPECT_EQ(rig.replies.answered[0].first, 5U);
   const CanonicalValue &value = rig.replies.answered[0].second;
   EXPECT_EQ(Field(value, "schema_version"), Text("manyforge.program_node_availability.v2"));
   EXPECT_EQ(Field(Field(value, "source"), "program_binding_id"), Text("binding"));
   EXPECT_TRUE(content_identity::is_sha256_digest(Field(Field(value, "source"), "content_digest").as_string()));
-  EXPECT_EQ(Member(rig.starter.availability_applied, "program"), Text("root"));
-  EXPECT_EQ(Member(rig.starter.availability_applied, "program_binding"), Text("binding-root"));
+  const auto &program = Member(rig.starter.availability_applied, "program").as_object();
+  EXPECT_EQ(Member(Member(program, "tree").as_object(), "instance_id"), Text("root"));
+  EXPECT_EQ(Member(Member(rig.starter.availability_applied, "program_binding").as_object(), "program_binding_id"),
+            Text("binding"));
   // A read: no command row, so a command in progress does not make it busy.
   EXPECT_TRUE(rig.replies.refused.empty());
   rig.Post(6U, "node_availability", {{"applied", CanonicalValue(Object{})}});
   ASSERT_EQ(rig.replies.refused.size(), 1U);
-  EXPECT_EQ(rig.replies.refused[0].second.code, "program_engine_request_invalid");
+  EXPECT_EQ(rig.replies.refused[0].second.code(), "program_engine_request_invalid");
 }
 
 }  // namespace
@@ -1294,8 +1231,8 @@ namespace {
 // failed; it names its cause and that a Reset is needed.
 TEST(CycleOwner, AFailureAfterTheClaimIsAStartThatFailedAndNeedsAReset) {
   CycleRig rig;
-  rig.starter.build_refusal = TypedError{"program_run_admission_failed", "query_model has no retained assistant projection",
-                                         {}, {}};
+  rig.starter.build_refusal =
+      TypedError::Plain("program_run_admission_failed", "query_model has no retained assistant projection");
   rig.Start();
   EXPECT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
   const Object frame = FrameOf(rig.owner);
@@ -1305,19 +1242,260 @@ TEST(CycleOwner, AFailureAfterTheClaimIsAStartThatFailedAndNeedsAReset) {
   EXPECT_EQ(Member(details, "cause_code"), Text("program_run_admission_failed"));
   EXPECT_EQ(Member(details, "needs_reset"), CanonicalValue(true));
   EXPECT_EQ(Member(details, "claim_generation"), IntegerValue(5));
+  // OD-470 (bd) C-264 (before: no reference, so the Reset's evidence was
+  // null): 0.4.0's `proven_no_effect` settlement of the start is the
+  // cycle's terminal reference, the Reset's settlement evidence.
+  const std::string settlement = content_identity::sha256_digest(content_identity::canonical_json(CanonicalValue(
+      Object{{"schema_version", Text("manyforge.program_cycle_start_settlement.v2")},
+             {"kind", Text("proven_no_effect")},
+             // The claim as the host's receipt carries it (the schema's
+             // writer over the typed claim: every member, as ClaimJson).
+             {"claim", cycle_rig::JsonOf(OwnedTable::Complete("CellAdmissionClaim", Member(rig.StartClaim(), "claim"))
+                                              .as<link::CellAdmissionClaim>(),
+                                         "CellAdmissionClaim")},
+             {"program_run_id", IntegerValue(1)},
+             {"prepared_scene", CanonicalValue(Object{})}})));
+  EXPECT_EQ(Member(frame, "terminal_or_settlement_reference"), Text(settlement));
 }
+
+// A cause whose details already name a member the start adds: each member
+// once, the start's value (before: a duplicate member, so the frame could
+// not be encoded and the turn ended in the engine's internal error).
+TEST(CycleOwner, AStartedThenFailedCauseWithTheSameDetailNamesKeepsEachMemberOnce) {
+  CycleRig rig;
+  // The cause's details as the fallback arm's text members (typed errors,
+  // OD-491; before: JSON details).
+  const std::array<link::ExecutionErrorDetailEntryIn, 2> members{
+      link::ExecutionErrorDetailEntryIn{"cause_code", "other"},
+      link::ExecutionErrorDetailEntryIn{"program_run_id", "99"}};
+  rig.starter.build_refusal = TypedError::Plain("program_run_admission_failed", "no projection", {},
+                                                {members.data(), members.size()});
+  rig.Start();
+  const Object frame = FrameOf(rig.owner);  // canonical_json of it must not throw
+  EXPECT_NO_THROW(static_cast<void>(content_identity::canonical_json(CanonicalValue(frame))));
+  const auto &details = Member(Member(frame, "failure").as_object(), "details").as_object();
+  std::size_t runs = 0U;
+  for (const auto &[name, value] : details)
+    runs += name == "program_run_id" ? 1U : 0U;
+  EXPECT_EQ(runs, 1U);
+  EXPECT_EQ(Member(details, "program_run_id"), IntegerValue(1));
+  EXPECT_EQ(Member(details, "cause_code"), Text("program_run_admission_failed"));
+}
+
+/// The row's end shown in the frame (the newest ended row).
+[[nodiscard]] Object LastEnd(const CycleOwner &owner) {
+  const Object frame = FrameOf(owner);
+  const auto &ended = Member(Member(frame, "runner_commands").as_object(), "ended").as_array();
+  if (ended.empty()) {
+    ADD_FAILURE() << "no ended row";
+    return {};
+  }
+  return Member(ended.front().as_object(), "end").as_object();
+}
+
+// OD-470 (bd) C-081 (before: the start was refused with the cycle Idle and
+// the host's claim orphaned): a claim receipt that names another intent is
+// kept and ends the start terminal with the same code; the Reset releases it.
+TEST(CycleOwner, AMismatchedClaimReceiptEndsTheStartTerminalKeepingTheClaim) {
+  CycleRig rig;
+  rig.StartToClaim();
+  Object receipt = rig.StartClaim();
+  for (auto &[name, value] : receipt)
+    if (name == "claim")
+      value = CanonicalValue(Object{{"claim_generation", IntegerValue(5)},
+                                    {"acquired_admission_generation", IntegerValue(41)},
+                                    {"intent", [&rig] {  // another intent: another request key
+                                       Object other = rig.IntentSent().as_object();
+                                       PutMember(other, "request_key", Text("other-intent"));
+                                       return Obj(std::move(other));
+                                     }()}});
+  rig.AnswerHost("cell_admission_acquire", receipt);
+  EXPECT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
+  const Object frame = FrameOf(rig.owner);
+  EXPECT_EQ(Member(frame, "cycle_claim_generation"), IntegerValue(5));
+  EXPECT_EQ(Member(Member(frame, "failure").as_object(), "code"), Text("program_cycle_reconciliation_required"));
+  EXPECT_TRUE(Member(frame, "terminal_or_settlement_reference").is_string());
+  EXPECT_EQ(Member(LastEnd(rig.owner), "code"), Text("program_cycle_reconciliation_required"));
+}
+
+// OD-470 (ay): the node-availability join moved from the Manager's start
+// check into the run start, after the selection's checks, with its codes,
+// details and producer.
+TEST(CycleOwner, AStartWhoseSelectionIsNotTheActiveEnvironmentIsRefusedStale) {
+  CycleRig rig;
+  rig.Post(1U, "start_run", CycleRig::StartMembers(), "k-start");
+  rig.AnswerSelection();
+  rig.AnswerManager(CycleRig::Environment("graph-other"));
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  EXPECT_EQ(rig.manager.sent.back().command, "node_environment");  // nothing after it
+  const Object end = LastEnd(rig.owner);
+  EXPECT_EQ(Member(end, "code"), Text("program_node_availability_stale"));
+  EXPECT_EQ(Member(Member(end, "details").as_object(), "mismatched_fields"),
+            CanonicalValue(CanonicalValue::Array{Text("graph_revision")}));
+}
+
+// OD-498 (a) B-4: the stale availability's details are typed as 0.4.1's
+// (error_details.yaml program_node_availability_stale): the mismatched
+// fields, and the node environment digests {active, applied}.
+TEST(CycleOwner, AStaleAvailabilityNamesItsFieldsAndBothEnvironmentDigests) {
+  CycleRig rig;
+  rig.Post(1U, "start_run", CycleRig::StartMembers(), "k-start");
+  rig.AnswerSelection();
+  rig.AnswerManager(CycleRig::Environment("graph", "bundle-other", "sha256:active"));
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  const Object end = LastEnd(rig.owner);
+  EXPECT_EQ(Member(end, "code"), Text("program_node_availability_stale"));
+  const Object &details = Member(end, "details").as_object();
+  EXPECT_EQ(Member(details, "mismatched_fields"),
+            CanonicalValue(CanonicalValue::Array{Text("node_environment_digest"), Text("retained_bundle_id")}));
+  EXPECT_EQ(Member(details, "node_environment_digest"),
+            Obj({{"active", Text("sha256:active")}, {"applied", Text("sha256:environment")}}));
+}
+
+// OD-498 (a) B-3: a readiness refusal for a rule hold names every blocking
+// component, typed (error_details.yaml rule_holds), with the rule and scope.
+TEST(CycleOwner, ARuleHoldReadinessRefusalCarriesItsComponentIdsTyped) {
+  CycleRig rig;
+  rig.Post(1U, "start_run", CycleRig::StartMembers(), "k-start");
+  rig.AnswerSelection();
+  rig.AnswerManager(CycleRig::Environment());
+  rig.AnswerManager(CycleRig::Readiness(
+      false, {Obj({{"code", Text("rule_holds")},
+                   {"message", Text("door open")},
+                   {"rule_id", Text("door")},
+                   {"scope", Text("cell")},
+                   {"component_ids", Arr({Text("arm"), Text("gripper")})}})}));
+  EXPECT_EQ(rig.Last("cell_admission_acquire"), nullptr);
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  const Object end = LastEnd(rig.owner);
+  EXPECT_EQ(Member(end, "code"), Text("rule_holds"));
+  const Object &details = Member(end, "details").as_object();
+  EXPECT_EQ(Member(details, "component_ids"), Arr({Text("arm"), Text("gripper")}));
+  EXPECT_EQ(Member(details, "rule_id"), Text("door"));
+  EXPECT_EQ(Member(details, "scope"), Text("cell"));
+}
+
+TEST(CycleOwner, AStartWhoseInstalledPaletteIsNotTheActiveEnvironmentIsRefusedStale) {
+  CycleRig rig;
+  rig.Post(1U, "start_run", CycleRig::StartMembers(), "k-start");
+  rig.AnswerSelection();
+  Object environment = CycleRig::Environment();
+  for (auto &[name, value] : environment)
+    if (name == "value") {
+      Object active = value.as_object();
+      PutMember(active, "installed_environment_digest", Text("sha256:installed"));
+      value = CanonicalValue(std::move(active));
+    }
+  rig.AnswerManager(environment);
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
+  const Object end = LastEnd(rig.owner);
+  EXPECT_EQ(Member(end, "code"), Text("program_node_availability_stale"));
+}
+
+// OD-470 (ap): the candidate's capacity read is a read, not a row; with no
+// stored value beyond it (here: no register) its excess is null.
+TEST(CycleOwner, ACandidateCapacityReadIsAnsweredAtOnceWithoutARow) {
+  CycleRig rig;
+  rig.Post(7U, "candidate_value_capacity",
+           {{"value_capacity", CanonicalValue(Object{{"text_bytes", IntegerValue(64)}})},
+            {"persistent_keys", CanonicalValue(CanonicalValue::Array{Text("count")})}});
+  ASSERT_EQ(rig.replies.answered.size(), 1U);
+  EXPECT_EQ(rig.replies.answered[0].first, 7U);
+  EXPECT_EQ(rig.replies.answered[0].second, CanonicalValue(Object{{"excess", CanonicalValue()}}));
+  EXPECT_TRUE(Member(Member(FrameOf(rig.owner), "runner_commands").as_object(), "ended").as_array().empty());
+}
+
+/// Records the link faults the cycle owner latches.
+class LinkFaults final : public PublicationFaultLatch {
+ public:
+  std::optional<std::string> LatchPublicationFault(std::string) override { return std::nullopt; }
+  bool ClearPublicationFault(std::string_view) override { return false; }
+  void LatchLinkFault(const LinkId link, std::string) override { codes.emplace_back(LinkConnectionLostCode(link)); }
+  std::vector<std::string> codes;
+};
+
+// OD-470 (bd) (before: a lost link failed the runs and latched nothing): a
+// lost engine link latches the component fault with its connection-lost code.
+TEST(CycleOwner, ALostEngineLinkLatchesTheFaultWithItsConnectionLostCode) {
+  CycleRig rig;
+  LinkFaults faults;
+  rig.owner.SetFaultLatch(&faults);
+  engine_link::LinkClosed closed;
+  closed.code = "manager_connection_lost";
+  closed.cause = engine_link::CloseCause::kPeerClosed;
+  rig.engine.loop.LinkClosed(LinkId::kManager, closed);
+  EXPECT_EQ(faults.codes, (std::vector<std::string>{"manager_connection_lost"}));
+}
+
+/// F3 of run 1: a Program Stop (`program_end`), with the leaf `a` still
+/// stopping or not.
+void ProgramStopScope(CycleRig &rig, const bool stopping) {
+  const CanonicalValue none(CanonicalValue::Array{});
+  rig.PostFact("run_scope", {{"program_run_id", IntegerValue(1)}},
+                      {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(2)},
+                                                       {"held_node_indices", none},
+                                                       {"stopping_node_indices",
+                                                        stopping ? CanonicalValue(CanonicalValue::Array{IntegerValue(0)}) : none},
+                                                       {"faulted_node_indices", none},
+                                                       {"ready_node_indices", none}})},
+                       {"program_run_hold", CanonicalValue(Object{{"frozen", Text("program_end")}})}});
+  rig.engine.Settle();
+}
+
+// OD-470 (bi) (decision 125, E12): a Stop whose outcome the controller has
+// reported, then the link lost: the run stays `stopped` (before: failed
+// with the link's code); the fault is latched.
+TEST(CycleOwner, ALinkLostAfterTheStopsReportedOutcomeLeavesTheRunStopped) {
+  CycleRig rig;
+  rig.engine.leaves.scripts["a"] = Waits(LeafScript::Kind::kWaitRequest);
+  LinkFaults faults;
+  rig.owner.SetFaultLatch(&faults);
+  rig.Start();
+  ProgramStopScope(rig, false);
+  engine_link::LinkClosed closed;
+  closed.code = "execution_owner_connection_lost";
+  closed.cause = engine_link::CloseCause::kPeerClosed;
+  rig.engine.loop.LinkClosed(LinkId::kExecutionHost, closed);
+  ASSERT_NE(rig.owner.run_owner(), nullptr);
+  EXPECT_EQ(rig.owner.run_owner()->state(), RunState::kStopped);
+  EXPECT_EQ(faults.codes, (std::vector<std::string>{"execution_owner_connection_lost"}));
+}
+
+// OD-470 (bi): the link lost while the Stop's outcome is unknown (a node
+// still stopping): the run fails with the link's code (C-291); the fault is
+// latched.
+TEST(CycleOwner, ALinkLostWhileTheStopsOutcomeIsUnknownFailsTheRunWithTheLinkCode) {
+  CycleRig rig;
+  rig.engine.leaves.scripts["a"] = Waits(LeafScript::Kind::kWaitRequest);
+  LinkFaults faults;
+  rig.owner.SetFaultLatch(&faults);
+  rig.Start();
+  ProgramStopScope(rig, true);
+  engine_link::LinkClosed closed;
+  closed.code = "execution_owner_connection_lost";
+  closed.cause = engine_link::CloseCause::kPeerClosed;
+  rig.engine.loop.LinkClosed(LinkId::kExecutionHost, closed);
+  ASSERT_NE(rig.owner.run_owner(), nullptr);
+  EXPECT_EQ(rig.owner.run_owner()->state(), RunState::kFailed);
+  EXPECT_EQ(Member(rig.owner.run_owner()->StatusObject(), "reason_code"), Text("execution_owner_connection_lost"));
+  EXPECT_EQ(faults.codes, (std::vector<std::string>{"execution_owner_connection_lost"}));
+}
+
 
 // runtime.py 6201-6250: an offer's `reset_cycle` runs the ordinary Reset on
 // the action's row, keyed with the action key's nested-Reset part (3); the
 // cycle shows a Reset (`program_reset`) caused by that key.
 TEST(CycleOwner, AnOffersResetCycleRunsTheResetUnderTheActionsNestedKey) {
   CycleRig rig;
-  rig.engine.leaves.scripts["a"] = Waits(LeafScript::Kind::kWaitRequest);
+  // OD-499 (63) R1: the node's motion is a complete robot_submit (accepted,
+  // then its F4), as a motion node's.
+  rig.engine.leaves.scripts["a"] = Waits(LeafScript::Kind::kWaitSubmit);
   rig.Start();
-  const el::Request *sent = rig.Last("test_command");
+  const SentRequest *sent = rig.Last("submit");
   ASSERT_NE(sent, nullptr);
+  rig.engine.Accept(sent->request_id);
   const CanonicalValue none(CanonicalValue::Array{});
-  rig.engine.PostFact(std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(1)}},
+  rig.PostFact("run_scope", {{"program_run_id", IntegerValue(1)}},
                       {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(2)},
                                                        {"held_node_indices", CanonicalValue(CanonicalValue::Array{IntegerValue(0)})},
                                                        {"stopping_node_indices", none},
@@ -1327,10 +1505,12 @@ TEST(CycleOwner, AnOffersResetCycleRunsTheResetUnderTheActionsNestedKey) {
   const CanonicalValue id = IntegerValue(static_cast<std::int64_t>(sent->request_id));
   const Object participant{{"state", Text("stopped")},
                            {"resources", CanonicalValue(CanonicalValue::Array{Text("arm")})},
-                           {"terminal_fact", CanonicalValue(Object{{"kind", Text("stopped")},
+                           // ParticipantExecutionFactKind is closed: the
+                           // operator Stop's preemption (before: `stopped`).
+                           {"terminal_fact", CanonicalValue(Object{{"kind", Text("preempted_by_addressed_stop")},
                                                                    {"effect", Text("effect_settled")}})}};
-  rig.engine.PostFact(
-      std::string(el::kFactOperationAssessment), {{"request_id", id}},
+  rig.PostFact(
+      "operation_assessment", {{"request_id", id}},
       {{"operation", CanonicalValue(Object{{"state", Text("stopped")},
                                            {"stop_event_id", IntegerValue(3)},
                                            {"operation_id", id},
@@ -1385,27 +1565,26 @@ namespace manyforge::program_engine::test {
 namespace {
 
 // F6 (contract "the rule catalog at install"): the rules and their read keys
-// reach Describe as `applied.rule_catalog`; a rule's last row,
+// reach Describe as its rule catalog (before S9b: `applied.rule_catalog`); a rule's last row,
 // `installed: false`, removes it.
 TEST(CycleOwner, TheRuleCatalogFollowsF6AndADroppedRuleIsForgotten) {
   CycleRig rig;
-  rig.engine.PostFact(std::string(el::kFactRuleState), {{"rule_id", Text("door")}},
+  rig.PostFact("rule_state", {{"rule_id", Text("door")}},
                       {{"installed", CanonicalValue(true)},
                        {"read_keys", CanonicalValue(CanonicalValue::Array{Text("cell.door_open")})},
                        {"state", Text("clear")}});
-  rig.engine.PostFact(std::string(el::kFactRuleState), {{"rule_id", Text("curtain")}},
+  rig.PostFact("rule_state", {{"rule_id", Text("curtain")}},
                       {{"installed", CanonicalValue(true)},
                        {"read_keys", CanonicalValue(CanonicalValue::Array{})},
                        {"state", Text("clear")}});
-  rig.engine.PostFact(std::string(el::kFactRuleState), {{"rule_id", Text("curtain")}},
+  rig.PostFact("rule_state", {{"rule_id", Text("curtain")}},
                       {{"installed", CanonicalValue(false)}});
   rig.engine.Settle();
   rig.Start();
-  const auto &catalog = Member(rig.starter.described_applied, "rule_catalog").as_array();
+  const auto &catalog = rig.starter.described_rule_catalog;
   ASSERT_EQ(catalog.size(), 1U);
-  EXPECT_EQ(Member(catalog[0].as_object(), "rule_id"), Text("door"));
-  EXPECT_EQ(Member(catalog[0].as_object(), "read_keys"),
-            CanonicalValue(CanonicalValue::Array{Text("cell.door_open")}));
+  ASSERT_TRUE(catalog.contains("door"));
+  EXPECT_EQ(catalog.at("door"), (std::vector<std::string>{"cell.door_open"}));
 }
 
 }  // namespace
@@ -1427,22 +1606,11 @@ namespace {
                                      {"children", CanonicalValue(CanonicalValue::Array{})}})}});
 }
 
-[[nodiscard]] CanonicalValue SequenceCatalog() {
-  return CanonicalValue(Object{
-      {"api_version", Text("manyforge.node_catalog.v4")},
-      {"entries", CanonicalValue(CanonicalValue::Array{CanonicalValue(Object{
-                      {"id", Text("sequence")},
-                      {"parameters", CanonicalValue(CanonicalValue::Array{})},
-                      {"execution", CanonicalValue(Object{{"awaits_result", CanonicalValue(true)},
-                                                          {"cancellable", CanonicalValue(false)},
-                                                          {"owner_api", Text("orchestration.control_flow")}})}})})}});
-}
-
 [[nodiscard]] Object FrameAck() {
   return {{"accepted_sequence", Text("1")}, {"source_epoch", Text("epoch-1")}, {"status", Text("accepted")}};
 }
 
-[[nodiscard]] const Object &FrameRequest(const el::Request &request) {
+[[nodiscard]] const Object &FrameRequest(const SentRequest &request) {
   return Member(request.members, "request").as_object();
 }
 
@@ -1465,7 +1633,7 @@ TEST(CycleBetweenRuns, AnIdleEditsRowEndsOnceItsFrameIsAnsweredAndAPendingSource
     OneKeyApplied applied;
     rig.owner.SetStoredValues(stored.get(), &applied);
     // F6: a Deployment rule reads `count`.
-    rig.engine.PostFact(std::string(el::kFactRuleState), {{"rule_id", Text("door")}},
+    rig.PostFact("rule_state", {{"rule_id", Text("door")}},
                         {{"installed", CanonicalValue(true)},
                          {"read_keys", CanonicalValue(CanonicalValue::Array{Text("count")})}});
     rig.engine.Settle();
@@ -1473,7 +1641,7 @@ TEST(CycleBetweenRuns, AnIdleEditsRowEndsOnceItsFrameIsAnsweredAndAPendingSource
     rig.Post(1U, "reconcile_persistent_values", {});
     rig.AnswerAppliedArtifacts();
     ASSERT_EQ(rig.manager.sent.back().command, "applied_selection");
-    rig.AnswerBetweenRunsReads(SequenceProgram(), SequenceCatalog());
+    rig.AnswerBetweenRunsReads(SequenceProgram());
     // The reconciliation is the engine's own step: never a runner_commands
     // row (Headless's frame lists the operator commands only).
     {
@@ -1488,16 +1656,11 @@ TEST(CycleBetweenRuns, AnIdleEditsRowEndsOnceItsFrameIsAnsweredAndAPendingSource
     EXPECT_FALSE(frames[0]->program_run_id.has_value());
     EXPECT_TRUE(Member(FrameRequest(*frames[0]), "program_run_id").is_null());
     // O20: not ready yet; the host's ready fact for the run-less source.
-    el::Result not_ready;
-    not_ready.seq = ++rig.engine.seq;
-    not_ready.request_id = frames[0]->request_id;
-    not_ready.outcome = el::LinkError{"bb_source_not_ready", "the Apply is still installing", {}, "kernel"};
-    rig.engine.inbox.PostFrame(LinkId::kExecutionHost, not_ready);
-    rig.engine.Settle();
+    rig.RefuseHost("publish_program_bbkeys", "bb_source_not_ready", {}, "the Apply is still installing");
     ASSERT_NE(rig.owner.between_runs_source(), nullptr);
     ASSERT_NE(rig.owner.between_runs_source()->publisher(), nullptr);
     EXPECT_TRUE(rig.owner.between_runs_source()->publisher()->pending());
-    rig.engine.PostFact(std::string(el::kFactValueSourceReady), {{"program_run_id", CanonicalValue()}}, {});
+    rig.PostFact("value_source_ready", {{"program_run_id", CanonicalValue()}}, {});
     rig.engine.Settle();
     frames = rig.Sent("publish_program_bbkeys");
     ASSERT_EQ(frames.size(), 2U);
@@ -1522,13 +1685,67 @@ TEST(CycleBetweenRuns, AnIdleEditsRowEndsOnceItsFrameIsAnsweredAndAPendingSource
              "k-clear");
     ASSERT_FALSE(rig.replies.refused.empty());
     EXPECT_EQ(rig.replies.refused.back().first, 3U);
-    EXPECT_EQ(rig.replies.refused.back().second.code, "execution_control_ingress_busy");
+    EXPECT_EQ(rig.replies.refused.back().second.code(), "execution_control_ingress_busy");
     rig.AnswerHost("publish_program_bbkeys", FrameAck());
-    EXPECT_TRUE(rig.journal.HasPersistentRequest("k-set"));
     EXPECT_TRUE(Member(Member(FrameOf(rig.owner), "runner_commands").as_object(), "in_progress").is_null());
+    ExpectStoredRequestReplayed(rig, 4U, edit, "k-set");
     rig.owner.SetStoredValues(nullptr, nullptr);
   }
   std::filesystem::remove_all(directory);
+}
+
+// OD-470 (bg) 111: the engine declares its subjects at startup and at each
+// Apply notice, with or without the stored-values register (F16), from the
+// Applied Program read, then reads their current values once: a subject the
+// host pushed at its install, before the declaration, still gets its value;
+// a change after the snapshot is delivered. (B4: before the declaration the
+// pushed fact was not kept.) The host answers as the real one does
+// (EngineFactPublisher::CurrentValues): the held fact of each listed subject,
+// then the result {values: [{fact, subject, value | null}]}.
+TEST(CycleBetweenRuns, SubjectsDeclaredAtStartupGetTheirCurrentValuesThenTheirChanges) {
+  CycleRig rig;
+  const Object installed{{"installed", CanonicalValue(true)},
+                         {"read_keys", CanonicalValue(CanonicalValue::Array{Text("count")})},
+                         {"state", Text("clear")}};
+  // The host's install push, before any declaration: not kept (B4).
+  rig.PostFact("rule_state", {{"rule_id", Text("door")}}, installed);
+  rig.engine.Settle();
+  EXPECT_EQ(rig.engine.loop.LatestFact(RuleFact("door")), nullptr);
+  // Startup with no register: the Applied Program read, then the declaration.
+  rig.owner.EstablishBetweenRunsSource();
+  rig.AnswerAppliedArtifacts();
+  const SentRequest *read = rig.Last("current_facts");
+  ASSERT_NE(read, nullptr);
+  const Object door{{"fact", Text("rule_state")}, {"subject", CanonicalValue(Object{{"rule_id", Text("door")}})}};
+  const auto &subjects = Member(read->members, "subjects").as_array();
+  EXPECT_NE(std::find(subjects.begin(), subjects.end(), CanonicalValue(door)), subjects.end());
+  // The real host's answer: the held facts first, then the values.
+  CanonicalValue::Array values;
+  for (const auto &listed : subjects) {
+    Object row = listed.as_object();
+    const bool held = listed == CanonicalValue(door);
+    if (held)
+      rig.PostFact("rule_state", {{"rule_id", Text("door")}}, installed);
+    row.emplace_back("value", held ? CanonicalValue(installed) : CanonicalValue());
+    values.emplace_back(std::move(row));
+  }
+  rig.AnswerHost("current_facts", {{"values", CanonicalValue(std::move(values))}});
+  // The kept F6 value (typed), read through its JSON view.
+  const auto state_of = [&rig]() -> CanonicalValue {
+    const KeptFact *kept = rig.engine.loop.LatestFact(RuleFact("door"));
+    if (kept == nullptr || !kept->present())
+      return CanonicalValue();
+    return Member(cycle_rig::JsonOf(kept->as<link::RuleStateValue>(), "RuleStateValue").as_object(), "state");
+  };
+  EXPECT_EQ(state_of(), Text("clear"));
+  // A change after the snapshot.
+  Object tripped = installed;
+  for (auto &[name, value] : tripped)
+    if (name == "state")
+      value = Text("tripped");
+  rig.PostFact("rule_state", {{"rule_id", Text("door")}}, tripped);
+  rig.engine.Settle();
+  EXPECT_EQ(state_of(), Text("tripped"));
 }
 
 // OD-467 (h): building the status never changes state: a held node's
@@ -1541,7 +1758,7 @@ TEST(CycleOwner, BuildingTheFrameTwiceLeavesTheOfferRevisionEqual) {
   script.kind = LeafScript::Kind::kWaitRequest;
   rig.engine.leaves.scripts["a"] = script;
   rig.Start();
-  rig.FailOperations({rig.Last("test_command")->request_id});
+  rig.FailOperations({rig.Last("clear_outside_change")->request_id});
   ASSERT_EQ(rig.owner.state(), CycleState::kRunning);
   const auto offer_of = [](const Object &frame) {
     const CanonicalValue &offer = Member(frame, "recovery_offer");
@@ -1570,13 +1787,14 @@ TEST(CycleNodePreview, TheHeldAttemptsPreviewIsAnsweredAfterTheHostsIdentityWith
       {"node_policies",
        CanonicalValue(CanonicalValue::Array{CanonicalValue(Object{
            {"instance_id", Text("a")},
+           {"operator_stop_policy", Text("inherit")},  // ProgramNodePolicy: every member
            {"recovery_policy", CanonicalValue(Object{{"allow_intervention", CanonicalValue(true)},
                                                      {"max_retries", IntegerValue(3)}})}})})}};
   LeafScript script;
   script.kind = LeafScript::Kind::kWaitRequest;
   rig.engine.leaves.scripts["a"] = script;
   rig.Start();
-  rig.FailOperations({rig.Last("test_command")->request_id});
+  rig.FailOperations({rig.Last("clear_outside_change")->request_id});
   ASSERT_NE(rig.owner.run_owner(), nullptr);
   const auto offers = rig.owner.run_owner()->Offers();
   ASSERT_EQ(offers.size(), 1U);
@@ -1584,20 +1802,16 @@ TEST(CycleNodePreview, TheHeldAttemptsPreviewIsAnsweredAfterTheHostsIdentityWith
   const CycleState state = rig.owner.state();
   const std::string digest = "sha256:" + std::string(64U, 'a');
   const auto preview = [&](const std::uint64_t reply, const std::uint64_t attempt) {
-    OperatorCommand command;
-    command.reply_id = reply;
-    command.kind = "preview_node_correction";
-    command.request_key = "0123456789abcdef0123456789abcdef";
-    command.program_run_id = 1U;
-    command.members = {{"schema_version", Text("manyforge.program_node_correction_preview_request.v2")},
-                       {"request_key", Text("0123456789abcdef0123456789abcdef")},
-                       {"program_run_id", IntegerValue(1)},
-                       {"program_revision", Text(digest)},
-                       {"program_binding_id", Text(digest)},
-                       {"node_instance_id", Text("a")},
-                       {"node_attempt_id", IntegerValue(static_cast<std::int64_t>(attempt))},
-                       {"proposed_inputs", CanonicalValue(CanonicalValue::Array{})}};
-    rig.engine.inbox.PostOperatorCommand(std::move(command));
+    rig.engine.loop.OperatorCommandArrived(
+        TypedCommand(reply, "preview_node_correction",
+                     {{"request_key", Text("0123456789abcdef0123456789abcdef")},
+                      {"program_run_id", IntegerValue(1)},
+                      {"program_revision", Text(digest)},
+                      {"program_binding_id", Text(digest)},
+                      {"node_instance_id", Text("a")},
+                      {"node_attempt_id", IntegerValue(static_cast<std::int64_t>(attempt))},
+                      {"proposed_inputs", CanonicalValue(CanonicalValue::Array{})}},
+                     "0123456789abcdef0123456789abcdef", RunId{1U}));
     rig.engine.Settle();
   };
   const std::size_t sent = rig.engine.host.sent.size();
@@ -1619,7 +1833,7 @@ TEST(CycleNodePreview, TheHeldAttemptsPreviewIsAnsweredAfterTheHostsIdentityWith
   preview(8U, offers[0].node_attempt_id + 1U);
   ASSERT_FALSE(rig.replies.refused.empty());
   EXPECT_EQ(rig.replies.refused.back().first, 8U);
-  EXPECT_EQ(rig.replies.refused.back().second.code, "program_node_preview_attempt_stale");
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "program_node_preview_attempt_stale");
   EXPECT_FALSE(rig.starter.preview_calls.back().held);
   // A host serving another deployment: the preview is unavailable.
   preview(9U, offers[0].node_attempt_id);
@@ -1636,6 +1850,52 @@ TEST(CycleNodePreview, TheHeldAttemptsPreviewIsAnsweredAfterTheHostsIdentityWith
   EXPECT_EQ(rig.owner.run_owner()->Offers().size(), 1U);
   EXPECT_EQ(rig.owner.state(), state);
   EXPECT_EQ(rig.engine.host.sent.size(), sent + 2U);
+}
+
+// OD-497 (29b): one rule reset in flight. The run's end and the Reset each
+// ask for one; the Reset's waits for the run end's answer and is then sent
+// (never lost), so the host never holds two at once.
+TEST(CycleOwner, OneRuleResetInFlightAndTheNewerOneGoesAtItsAnswer_OD497_29b) {
+  CycleRig rig;
+  rig.Start();
+  rig.ProgramEnd();
+  ASSERT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
+  const CanonicalValue terminal = Member(rig.owner.Frame().kernel_cycle_status, "terminal_or_settlement_reference");
+  ASSERT_TRUE(terminal.is_string());
+  rig.Post(2U, "reset_cycle",
+           {{"request_key", Text("40000000000000020000000000000002")},
+            {"source_label", Text("operator_ui")},
+            {"program_run_id", IntegerValue(1)},
+            {"expected_cycle_generation", IntegerValue(1)},
+            {"expected_claim_generation", IntegerValue(5)},
+            {"terminal_reference", Text(terminal.as_string())},
+            {"settlement_evidence_digest", Text(terminal.as_string())}},
+           "40000000000000020000000000000002");
+  rig.AnswerHost("stop_program_run", {});
+  std::set<std::uint64_t> answered;
+  for (bool progress = true; progress;) {
+    progress = false;
+    std::size_t open = 0U;
+    for (const auto *reset : rig.Sent("reset_rule_activation"))
+      open += answered.contains(reset->request_id) ? 0U : 1U;
+    EXPECT_LE(open, 1U);
+    for (const auto &request : rig.engine.host.sent)
+      if ((request.command == "close_run" || request.command == "reset_rule_activation" ||
+           request.command == "cell_admission_release") &&
+          rig.released_answers.insert(request.request_id).second) {
+        if (request.command == "cell_admission_release") {
+          rig.AnswerReleaseAsHost(request);
+        } else {
+          answered.insert(request.request_id);
+          rig.engine.Answer(request.request_id);
+        }
+        rig.engine.Settle();
+        progress = true;
+        break;  // an answer may send more: the list is read again
+      }
+  }
+  EXPECT_EQ(rig.Sent("reset_rule_activation").size(), 2U);
+  EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
 }
 
 }  // namespace

@@ -195,31 +195,6 @@ bool soft_on_path_error_recommends_hard_stop(const ErrorDTO& error);
 Result<double> measure_soft_on_path_path_deviation(const TrajectoryDTO& accepted_trajectory,
                                                    const RobotStateDTO& observed_state);
 
-/// Configuration for re-aligning a soft-stop replacement trajectory to the
-/// compute+dispatch latency between the trip cursor snapshot and dispatch.
-struct DispatchLatencyShiftConfig {
-  /// Leading continuity-pin time (negative; seconds before dispatch "now").
-  double anchor_negative_time_s = -0.010;
-};
-
-/// Re-align a planned soft-stop replacement for the compute+dispatch latency
-/// between the trip cursor snapshot (when `planned` was computed) and dispatch.
-/// During that latency the controller's command advances along the path, so the
-/// lead-in's earliest points fall behind the live command frame. Subtracts
-/// `compute_latency_s` from every planned waypoint's `time_from_start`, drops
-/// those that become negative (consumed during the gap), and prepends a
-/// negative-time continuity pin sampled from `accepted_trajectory` at the
-/// advanced command cursor (`command_cursor_s + path_time_rate*compute_latency_s`)
-/// carrying the full command-frame `(q, qdot, qddot)` — so stock JTC's spline
-/// starts through the live command (no backward-pull bump). Returns `Err`
-/// (caller escalates to a hard stop) when `compute_latency_s >= lead_in_budget_s`
-/// (the latency consumed the command-continuation lead-in) or when every future
-/// waypoint was consumed.
-Result<TrajectoryDTO> shift_soft_stop_for_dispatch_latency(
-    const TrajectoryDTO& planned, double compute_latency_s, double lead_in_budget_s,
-    const TrajectoryDTO& accepted_trajectory, double command_cursor_s, double path_time_rate,
-    const DispatchLatencyShiftConfig& config = {});
-
 /// Result of the minimum-time on-path stop feasibility sweep.
 struct SoftOnPathMinStopTimeDTO {
   /// Fastest budget-respecting time to bring the path-rate to zero from the

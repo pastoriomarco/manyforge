@@ -2,13 +2,14 @@
 // ctest. In process, on the engine's own event loop with the execution host
 // link faked, it times one figure per scenario:
 //
-//   from  the pushed fact a waiting node waits for is posted to the engine's
-//         inbox (std::chrono::steady_clock, just before EngineInbox::PostFrame)
+//   from  the pushed fact a waiting node waits for is handed to the engine's
+//         loop (std::chrono::steady_clock, just before EventLoop::Arrive: the
+//         link port's read step, OD-470 (aw) N1)
 //   to    the request of the node after the wait is handed to the link
 //         (the same clock, first statement of RequestSender::Send)
 //
 // so it is the engine's own share of "edge to reaction" (E6) and of a motion
-// branch's reaction (D7, D19, D37): inbox, wake, the run's turns and the
+// branch's reaction (D7, D37; N6): arrival, judging, the run's steps and the
 // node steps up to the send. Transport, the execution host and the device
 // are not in it (the live suite, tests/latency, measures those end to end).
 //
@@ -44,7 +45,9 @@
 #include <fstream>
 #include <iostream>
 #include <string>
+#include <type_traits>
 #include <unistd.h>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -62,16 +65,19 @@ using Kind = LeafScript::Kind;
 // The link writer: stamps the hand-over, then records the request.
 class TimedSender final : public RequestSender {
  public:
-  std::variant<std::uint64_t, el::LinkError> Send(el::Request request) override {
+  std::variant<std::uint64_t, TypedError> Send(const OutgoingRequest &request, const std::optional<RunId> run,
+                                               const manyforge::link::NodeAddressIn *) override {
     const std::int64_t at = SteadyNs();
-    request.request_id = next++;
-    sent.push_back(Sent{at, request.request_id, request.program_run_id.value_or(0U)});
-    return request.request_id;
+    const auto &l1 = std::get<OutgoingRequest::L1>(request.frame);
+    sent.push_back(Sent{at, next, run.value_or(0U), manyforge::link::EnumNameL1Request(l1.body.type)});
+    return next++;
   }
+  void SendRunCapacity(RunId, std::uint32_t, bool) override {}
   struct Sent {
     std::int64_t at;
     std::uint64_t request_id;
     std::uint64_t run;
+    const char *arm;
   };
   std::uint64_t next{1U};
   std::vector<Sent> sent;
@@ -142,6 +148,11 @@ struct Scenario {
     engine.leaves.scripts[waiter] = script;
   }
   engine.leaves.scripts["m"] = Waits(Kind::kWaitRequest);
+  // N4: the subject the waits watch is declared before any run opens.
+  SubjectDeclaration subject;
+  subject.fact = manyforge::link::L1Fact::rule_state;
+  subject.first = "edge";
+  engine.Declare({subject});
   engine.Open(1, ReactingRun(scenario, options.bg_len));
   for (int run = 0; run < scenario.runs; ++run)
     engine.Open(static_cast<RunId>(run + 2),
@@ -155,9 +166,14 @@ struct Scenario {
   for (int i = 0; i < options.warmup + options.samples; ++i) {
     engine.clock.Advance(kDefaultMinimumBackgroundCycle);
     const std::size_t before = sender.sent.size();
+    // The fact's frame is built before the clock is read: the figure starts
+    // where the link port hands a read frame on (Admit, Arrive).
+    const HeldEvent fact = FactFrameOf(LinkId::kExecutionHost, "rule_state", {{"rule_id", CanonicalValue("edge")}},
+                                       {{"installed", CanonicalValue(true)},
+                                        {"sequence", CanonicalValue(static_cast<double>(i))},
+                                        {"state", CanonicalValue("tripped")}});
     const std::int64_t posted = SteadyNs();
-    engine.PostFact("rule_state", {{"rule_id", CanonicalValue("edge")}},
-                    {{"value", CanonicalValue(static_cast<double>(i))}});
+    Deliver(engine.loop, fact);
     while (sender.sent.size() == before)
       if (!engine.loop.Turn())
         Fail(scenario.figure, "the loop settled without the reacting request");
@@ -165,7 +181,7 @@ struct Scenario {
     if (reaction.run != 1U)
       Fail(scenario.figure, "a request of another run was sent");
     engine.Settle();
-    engine.Answer(reaction.request_id);
+    Deliver(engine.loop, ResultFrame(LinkId::kExecutionHost, reaction.request_id, reaction.arm));
     engine.Settle();
     if (sender.sent.size() != before + 1U)
       Fail(scenario.figure, "more than one request per fact");
@@ -222,9 +238,12 @@ int main(int argc, char **argv) {
       {"engine.background_and_runs", options.bg, options.runs, 0},
       {"engine.instant_chain_sibling", 0, 0, options.chain},
   };
+  std::vector<std::pair<std::string, std::vector<std::int64_t>>> measured;
+  for (const auto &scenario : scenarios)
+    measured.emplace_back(scenario.figure, Measure(scenario, options));
   std::string figures;
-  for (const auto &scenario : scenarios) {
-    std::vector<std::int64_t> samples = Measure(scenario, options);
+  for (auto &[figure, samples] : measured) {
+    const Scenario scenario{figure, 0, 0, 0};
     std::vector<std::int64_t> sorted = samples;
     std::sort(sorted.begin(), sorted.end());
     char line[256];

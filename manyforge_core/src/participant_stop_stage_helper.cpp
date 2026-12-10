@@ -66,7 +66,7 @@ ErrorDTO stage_error(const ErrorDTO& cause, std::string fallback_reason) {
 }
 
 const PreparedStopStageCommandDTO& selected_command(const ResolvedParticipantStopStageDTO& stage) {
-  return stage.participant_stop_plan.stage_commands[stage.stage_index];
+  return stage.participant_stop_plan->stage_commands[stage.stage_index];
 }
 
 std::vector<StopEvidenceItemDTO> unsatisfied_items(const PreparedStopStageCommandDTO& command,
@@ -96,7 +96,7 @@ ParticipantStopStageResultDTO failed_result(const ResolvedParticipantStopStageDT
                                        std::max<std::int64_t>(0, elapsed_ns),
                                        {},
                                        std::nullopt};
-  if (stage.stage_index < stage.participant_stop_plan.stage_commands.size()) {
+  if (stage.stage_index < stage.participant_stop_plan->stage_commands.size()) {
     result.evidence_items =
         unsatisfied_items(selected_command(stage), StopEvidenceItemStateDTO::kMissing, error);
   }
@@ -162,14 +162,18 @@ double joint_distance(const std::vector<double>& left, const std::vector<double>
 }
 
 /// Waits through `waiter` until `done()` holds, `deadline` passes or the stage
-/// is cancelled. Returns `done()`'s final value.
+/// is cancelled. Returns `done()`'s final value. `done` may set `check_at`, an
+/// earlier time at which its answer changes without a report (a sample going
+/// stale); the wait then ends there.
 template <typename Done>
 bool await(const IClock& clock, const StopStageWaiter& waiter, const std::stop_token& cancellation,
            TimePoint deadline, Done&& done) {
   while (true) {
-    if (done()) return true;
+    const auto seen = waiter.generation();
+    std::optional<TimePoint> check_at;
+    if (done(check_at)) return true;
     if (cancellation.stop_requested() || clock.now() >= deadline) return false;
-    waiter(deadline, cancellation);
+    waiter.wait_after(seen, check_at ? std::min(*check_at, deadline) : deadline, cancellation);
   }
 }
 
@@ -496,7 +500,7 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::TranslateStopStageImpl
                          stage_error(std::move(reason), std::move(message)),
                          clock_.now() - started);
   };
-  if (stage.stage_index >= stage.participant_stop_plan.stage_commands.size() ||
+  if (stage.stage_index >= stage.participant_stop_plan->stage_commands.size() ||
       budget.stop_event_id != stage.stop_event_id || budget.elapsed_since_stop_ns < 0 ||
       (budget.stop_ingress_age_ns &&
        (*budget.stop_ingress_age_ns < 0 || *budget.stop_ingress_age_ns > kMaximumStopDurationNs)) ||
@@ -550,8 +554,10 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::TranslateStopStageImpl
       target.provider_manifest_revision == goal->control_provider.provider_manifest_revision &&
       target.runtime_unit_id == goal->control_provider.runtime_unit_id &&
       target.provider_runtime_epoch == goal->control_provider.runtime_epoch &&
-      std::find(goal->stop_plans.begin(), goal->stop_plans.end(), stage.participant_stop_plan) !=
-          goal->stop_plans.end();
+      std::any_of(goal->stop_plans.begin(), goal->stop_plans.end(), [&](const auto& plan) {
+        return plan == stage.participant_stop_plan ||
+               (plan && stage.participant_stop_plan && *plan == *stage.participant_stop_plan);
+      });
   if (!exact_participant) {
     return refuse("resolved_stop_stage_dispatch_membership_mismatch",
                   "Stop stage differs from its dispatched goal");
@@ -602,13 +608,15 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::TranslateStopStageImpl
   return RunControlledStage(run);
 }
 
-std::optional<ErrorDTO> ParticipantStopStageHelper::StaleControllerState() const {
+std::optional<ErrorDTO> ParticipantStopStageHelper::StaleControllerState(
+    std::optional<TimePoint>& stale_at) const {
   if (config_.controller_state_max_age_ns <= 0) return std::nullopt;
   // The sample before `now` (see ExecutionPortParticipant::Evaluate).
   const auto sample = port_.ReadSample();
   const auto now = clock_.now();
   if (sample.has_value() && sample->local_receipt_stamp_ns <= now &&
       now - sample->local_receipt_stamp_ns <= config_.controller_state_max_age_ns) {
+    stale_at = sample->local_receipt_stamp_ns + config_.controller_state_max_age_ns + 1;
     return std::nullopt;
   }
   return stage_error(
@@ -622,9 +630,10 @@ std::optional<ErrorDTO> ParticipantStopStageHelper::StaleControllerState() const
 
 template <typename Done>
 bool ParticipantStopStageHelper::Await(Run& run, const TimePoint deadline, Done&& done) {
-  const bool ended = await(clock_, waiter_, run.cancellation, deadline, [&] {
+  const bool ended = await(clock_, waiter_, run.cancellation, deadline,
+                           [&](std::optional<TimePoint>& check_at) {
     if (run.stale_state_error.has_value()) return true;
-    if (auto stale = StaleControllerState()) {
+    if (auto stale = StaleControllerState(check_at)) {
       run.stale_state_error = std::move(stale);
       return true;
     }
@@ -837,11 +846,11 @@ ParticipantStopStageResultDTO ParticipantStopStageHelper::RunControlledStage(Run
   }
   std::string profile_id = "operator_soft_on_path";
   if (*command.parameter_source == StopStageParameterSourceDTO::kParticipantProfileMapping) {
-    if (!run.stage.participant_stop_plan.participant_stop_profile.has_value()) {
+    if (!run.stage.participant_stop_plan->participant_stop_profile.has_value()) {
       return Fail(run, stage_error("motion_controlled_stop_profile_missing",
                                    "Controlled Stop has no prepared participant profile"));
     }
-    profile_id = run.stage.participant_stop_plan.participant_stop_profile->profile_id;
+    profile_id = run.stage.participant_stop_plan->participant_stop_profile->profile_id;
   }
   auto decoded = map_motion_controlled_stop_contract_parameters_to_profile(
       *command.validated_contract_parameters, config_.resources, profile_id);

@@ -15,11 +15,6 @@ std::optional<ObservedStateEvidenceDTO> capture_observed_state_evidence(
     const ObservedRobotStatePublication* publication, std::int64_t now_ns,
     double at_rest_velocity_threshold_rad_s);
 
-void apply_observed_state_to_stop_certificate(const ObservedRobotStatePublication* publication,
-                                              std::int64_t observed_at_ns,
-                                              double at_rest_velocity_threshold_rad_s,
-                                              KernelStopCertificateDTO& certificate);
-
 /// Deterministic store of definitive stop certificates. NOT thread-safe:
 /// the owner guards it with a leaf
 /// mutex. Semantics:
@@ -57,22 +52,6 @@ class RecoveryCertificateStore {
 
   std::uint64_t next_revision_ = 0;
   std::optional<KernelStopCertificateDTO> authoritative_[kOwnerKindCount];
-};
-
-/// Coherent execution-to-generation binding for one stop-owner kind. NOT
-/// thread-safe: the kernel guards it with its dedicated identity leaf mutex.
-/// The global counter never regresses, while `generation_for_execution`
-/// prevents a newer execution from accidentally consuming an older stop fact.
-class StopOwnerIdentityTracker {
- public:
-  std::uint64_t begin(std::uint64_t execution_id);
-  std::uint64_t ensure(std::uint64_t execution_id);
-  [[nodiscard]] std::uint64_t generation_for_execution(std::uint64_t execution_id) const;
-
- private:
-  std::uint64_t generation_counter_ = 0;
-  std::uint64_t selected_generation_ = 0;
-  std::uint64_t selected_execution_id_ = 0;
 };
 
 /// Participant-local recovery evidence for one addressed Stop: the Kernel's

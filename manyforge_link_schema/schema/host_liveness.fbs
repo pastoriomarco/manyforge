@@ -1,0 +1,266 @@
+// The Manager <-> execution host liveness channel (OD-470 (aa): the Manager's
+// hand-written child-process links move to the schema): the inherited
+// socketpair the host sees as fd 4 (kChildLivenessChannelFd,
+// manyforge_component_manager/src/retained_execution_host_unit_adapter.cpp:93;
+// installed :793-814, SOCK_SEQPACKET), kept for the host's lifetime. One
+// request, one reply, in order; no time limit (OD-270).
+//
+// What it carries today (ros_managed_runtime_host.cpp:9506-9680, the host's
+// `mf_mgr_liveness` lane; the Manager's KernelLivenessLaneCall and
+// RenewManagerLiveness, retained_execution_host_unit_adapter.cpp:3296-3315):
+// - the Manager-liveness renewal, text
+//   `manyforge.manager-liveness.request.v3 ...` (>= 28 tokens) answered by
+//   `manyforge.manager-liveness.response.v3 ...` (14 tokens) or
+//   `manyforge.manager-liveness.rejected.v1 <reason>`
+//   (manager_liveness_rpc_internal.cpp:117-330);
+// - two MFCA3 cell-admission commands, and only these two (the host refuses
+//   any other command on this channel, ros_managed_runtime_host.cpp:9638-9640):
+//   `cell_admission_update_readiness` and `cell_admission_publish_liveness`
+//   (kernel_cell_admission_rpc_internal.cpp; codec, I-321).
+// The shutdown-progress protocol (I-324) is NOT on this channel: today it runs
+// on fd 3 after `shutdown-accepted` (adapter ReadShutdownProgress
+// retained_execution_host_unit_adapter.cpp:2203-2232 sends on
+// child.management; the host serves it from this lane's poll set on
+// config.manager_channel_fd, ros_managed_runtime_host.cpp:9512-9516, 9538-9569).
+// It is therefore in host_management.fbs (one root per channel).
+//
+// Shapes shared with host_management.fbs (which includes this file): the
+// active publication receipt and the liveness observation.
+include "execution_reply.fbs";
+include "error_details.fbs";
+
+namespace manyforge.link;
+
+// =========================================================================
+// Shared with host_management.fbs
+// =========================================================================
+
+/// ActiveBundlePublicationReceiptDTO (manyforge_core/types/active_bundle_publication.hpp:74-77,
+/// its request :38-45) as the liveness text writes it
+/// (EncodeManagerLivenessRpcRequest manager_liveness_rpc_internal.cpp:142-174,
+/// tokens 1-12) and the MFNK packet writes it (kernel_apply_fence_rpc_internal.cpp:1104-1126).
+/// The request's candidate bundle and graph are not carried: they are the
+/// projection revision's own (manager_liveness_rpc_internal.cpp:158).
+/// Producer: the Manager's current publication; consumer: the host, which
+/// keeps it in memory (manager_liveness_transport.hpp:37-38).
+table HostActivePublicationReceipt {
+  /// publication_generation (token 1), durable_public_pointer_content_digest
+  /// (token 2), transaction (tokens 3-5: `apply <apply_id> <apply_generation>`
+  /// or `bootstrap <bootstrap_id> <bootstrap_generation>`), projection_revision
+  /// (tokens 6-10: bundle, graph, scene id, scene revision id, content hash).
+  publication:ActivePublication (required);
+  /// Token 11, `-` when absent.
+  expected_previous_publication_generation:ulong = null (nullable);
+  /// Token 12.
+  private_materialization_content_digest:string (required);
+}
+
+/// ManagerLivenessStateDTO (manyforge_core/types/manager_liveness.hpp:18);
+/// today its number in token 9 of the response (manager_liveness_rpc_internal.cpp:247, 270-274).
+enum HostLivenessState : ubyte { current, unreconciled }
+
+/// ManagerLivenessStatusDTO: the response's tokens 1-11
+/// (EncodeManagerLivenessRpcResponse manager_liveness_rpc_internal.cpp:236-255;
+/// DecodeManagerLivenessRpcResponse :259-291). Producer: the host's
+/// ManagerLivenessReceiver (ros_managed_runtime_host.cpp:9490-9497); consumer:
+/// the Manager's liveness owner.
+table HostLivenessStatus {
+  cell_id:string (required);
+  receiver_runtime_unit_id:string (required);
+  receiver_runtime_epoch:string (required);
+  manager_runtime_unit_id:string (required);
+  runtime_policy_id:string (required);
+  runtime_policy_revision:string (required);
+  last_accepted_heartbeat_sequence:ulong;
+  receiver_status_sequence:ulong;
+  state:HostLivenessState;
+  /// Token 10, `0`/`1`.
+  command_fenced:bool;
+  /// Token 11, a content digest or `-` when absent.
+  fault_or_effect_reference:string (nullable);
+}
+
+/// ManagerLivenessObservationDTO: the 14-token response (tokens 12-13 the
+/// bundle and the required-set digest). In a renewal's reply the bundle and
+/// digest are those of the set the host installed into its Kernel guard
+/// (OD-499 (46)): the Manager sends the full set when the digest differs. Also the body of MFCA3
+/// `cell_admission_publish_liveness`, which today embeds the response text as
+/// one string (kernel_cell_admission_rpc_internal.cpp:598, 638).
+table HostLivenessObservation {
+  status:HostLivenessStatus (required);
+  active_bundle_id:string (required);
+  required_runtime_set_digest:string (required);
+}
+
+// =========================================================================
+// The renewal (Manager -> host)
+// =========================================================================
+
+/// RequiredManagerLivenessReceiverDTO: one 4-token group after the count
+/// (manager_liveness_rpc_internal.cpp:177-182, 200-208).
+table HostLivenessReceiver {
+  runtime_unit_id:string (required);
+  runtime_epoch:string (required);
+  runtime_policy_id:string (required);
+  runtime_policy_revision:string (required);
+}
+
+/// Which receiver rows a renewal carries (OD-499 (46), C8 snapshot then
+/// deltas): `full_set` = every row of the required set (at link start and
+/// whenever the host's last reported `required_runtime_set_digest` differs
+/// from the Manager's); `own_row` = only the receiving host's own row, the
+/// whole set being the one the host installed, named by the digest.
+enum HostLivenessRequiredRows : ubyte { full_set, own_row }
+
+/// ManagerLivenessRequiredSetDTO (tokens 13-16 and the receiver list).
+table HostLivenessRequiredSet {
+  cell_id:string (required);
+  active_bundle_id:string (required);
+  required_runtime_set_digest:string (required);
+  manager_runtime_unit_id:string (required);
+  /// Token 23 is today's count; at least one row. No capacity (OD-470 (be)
+  /// 108): 0.4.1's 4096 (kMaximumManagerLivenessReceivers
+  /// manyforge_core/types/manager_liveness.hpp:14, checked
+  /// manager_liveness.cpp:102, manager_liveness_rpc_internal.cpp:196-205,
+  /// retained_execution_host_unit_adapter.cpp:1983) bounds a set the Manager
+  /// derives from the Deployment's runtime units; the root byte bound bounds
+  /// memory and no receiver keeps it in a fixed table.
+  required_receivers:[HostLivenessReceiver] (required);
+  /// What `required_receivers` holds (HostLivenessRequiredRows).
+  required_rows:HostLivenessRequiredRows;
+}
+
+/// ManagerLivenessPolicyDTO (tokens 18-20; manyforge_core/types/manager_liveness.hpp:22-25).
+table HostLivenessPolicy {
+  runtime_policy_id:string (required);
+  runtime_policy_revision:string (required);
+  /// int64, canonical signed text today (Signed, :55-64); > 0 (manager_liveness.cpp:38).
+  heartbeat_period_ns:long;
+}
+
+/// ManagerLivenessTransportRequestDTO (manager_liveness_transport.hpp:35-43),
+/// `manager_liveness_renewal` (kExchangeKinds retained_execution_host_unit_adapter.cpp:576).
+/// The heartbeat's cell, manager unit and policy, and the reconciliation
+/// acknowledgement's cell, unit, bundle and set digest are not carried twice:
+/// the decoder rebuilds them from the required set and the policy
+/// (manager_liveness_rpc_internal.cpp:225-235) and RequireCoherent checks the
+/// encoder's copies agree (:70-110).
+/// Producer: the Manager's liveness renewal (EncodeManagerLivenessRpcRequest
+/// :117-187); consumer: the host's handle_manager_liveness (ros_managed_runtime_host.cpp:9400-9497).
+table HostLivenessRenewalRequest {
+  /// Token 17.
+  receiver_runtime_unit_id:string (required);
+  active_publication:HostActivePublicationReceipt (required);
+  required_set:HostLivenessRequiredSet (required);
+  policy:HostLivenessPolicy (required);
+  /// Token 21 (ManagerHeartbeatDTO.heartbeat_sequence).
+  heartbeat_sequence:ulong;
+  /// Token 22: ManagerLivenessReconciliationAck.reconciliation_evidence_digest,
+  /// `-` when absent.
+  reconciliation_evidence_digest:string (nullable);
+}
+
+/// The reasons the host writes in `manyforge.manager-liveness.rejected.v1`
+/// (EncodeManagerLivenessRpcRejection callers: ros_managed_runtime_host.cpp:9406-9407,
+/// 9434-9435 superseded_active_publication; :9593-9594 runtime_shutting_down;
+/// :9600 packet_refused). The Manager's decoder throws ManagerLivenessRpcRejection
+/// with the reason (manager_liveness_rpc_internal.cpp:262-264).
+enum HostLivenessRejectionReason : ubyte {
+  packet_refused,
+  runtime_shutting_down,
+  superseded_active_publication
+}
+
+/// `manyforge.manager-liveness.rejected.v1 <reason>`: the answer to any
+/// request on this channel the host refuses before serving it (a foreign or
+/// malformed packet, an MFCA3 command other than the two, the host shutting
+/// down, a superseded publication).
+table HostLivenessRejection {
+  reason:HostLivenessRejectionReason;
+}
+
+// =========================================================================
+// The channel
+// =========================================================================
+
+/// `cell_admission_publish_liveness` answers nothing but success
+/// (std::monostate, response tag 4, kernel_cell_admission_rpc_internal.cpp:707-708).
+table HostLivenessPublished {}
+
+/// Manager -> host. Union values named as the adapter's exchange kinds
+/// (retained_execution_host_unit_adapter.cpp:567-576).
+union HostLivenessRequest (reply_union: "HostLivenessResult") {
+  manager_liveness_renewal:HostLivenessRenewalRequest,
+  /// MFCA3 `cell_admission_update_readiness` (Readiness
+  /// kernel_cell_admission_rpc_internal.cpp:355-410); producer the Manager's
+  /// UpdateCellAdmissionReadiness (retained_execution_host_unit_adapter.cpp:3296-3303).
+  cell_admission_update_readiness:CellAdmissionReadinessSnapshot,
+  /// MFCA3 `cell_admission_publish_liveness`; producer Publish (:3306-3315).
+  cell_admission_publish_liveness:HostLivenessObservation
+}
+
+/// Host -> Manager: the answered request's result (the union value names the
+/// request it answers).
+union HostLivenessResult {
+  manager_liveness_renewal:HostLivenessObservation,
+  /// MFCA3 response tag 0 (kernel_cell_admission_rpc_internal.cpp:709-712).
+  cell_admission_update_readiness:AuthoringAdmission,
+  cell_admission_publish_liveness:HostLivenessPublished
+}
+
+table HostLivenessRequestFrame {
+  body:HostLivenessRequest (required, json_tag: "");
+}
+
+table HostLivenessReplyFrame {
+  body:HostLivenessResult (required, json_tag: "");
+}
+
+/// The commands an MFCA3 refusal on this channel names (today's response
+/// packet echoes the command, kernel_cell_admission_rpc_internal.cpp:703, and
+/// the Manager refuses a foreign echo, retained_execution_host_unit_adapter.cpp:2113-2115).
+enum HostLivenessAdmissionCommand : ubyte {
+  cell_admission_update_readiness,
+  cell_admission_publish_liveness
+}
+
+/// An MFCA3 command the Kernel refused (response tag 2: ErrorDTO {code,
+/// message, details}, kernel_cell_admission_rpc_internal.cpp:723-734; codes
+/// the Kernel's own, or `cell_admission_request_failed` when dispatch threw,
+/// ros_managed_runtime_host.cpp:9661-9666).
+table HostLivenessAdmissionRefusal {
+  command:HostLivenessAdmissionCommand;
+  error:ExecutionError (required);
+}
+
+/// The first frame each way is a Hello (OD-470 (j); role manager from the
+/// Manager, execution_host from the host; application_start_id the host's
+/// runtime epoch). Today this channel has no greeting (the lane serves the
+/// first packet, ros_managed_runtime_host.cpp:9506-9580): see the hand-back.
+union HostLivenessMessage {
+  hello:Hello,
+  request:HostLivenessRequestFrame,
+  reply:HostLivenessReplyFrame,
+  refusal:HostLivenessAdmissionRefusal,
+  rejected:HostLivenessRejection,
+  error:ErrorFrame
+}
+
+/// request_bytes, answer_bytes: the channel's one packet bound and socket
+/// buffer, kMaximumManagedRuntimeRpcPacketBytes = kMaximumCellAdmissionPrivateBinaryBytes
+/// = 256 KiB (manyforge_component_manager/include/manyforge_component_manager/kernel_cell_admission_rpc_internal.hpp:9-10,
+/// manyforge_core/include/manyforge_core/types/cell_admission.hpp:20-21;
+/// kMaximumControlPacketBytes retained_execution_host_unit_adapter.cpp:102-103).
+/// The liveness text's own bound, 16 KiB (kMaximumManagerLivenessRpcPacketBytes
+/// manager_liveness_rpc_internal.hpp:24), applies today to the renewal, its
+/// response and the rejection only: see the hand-back.
+/// path "cold": the renewal carries no deadline; the receiver holds no timer
+/// and a report never expires (manyforge_core/include/manyforge_core/manager_liveness_receiver.hpp:30-31);
+/// no Stop, cancel or feedback travels here.
+table HostLivenessFrame (schema_version: "1", json_api_version: "",
+                         request_bytes: "262144", answer_bytes: "262144", path: "cold") {
+  message:HostLivenessMessage (required, json_tag: "");
+}
+
+root_type HostLivenessFrame;
+file_identifier "MFHL";

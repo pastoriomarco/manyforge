@@ -17,6 +17,7 @@
 #include <manyforge_core/component_stream_health.hpp>
 #include <manyforge_core/configured_robot_measured_state.hpp>
 #include <manyforge_core/execution_port_participant.hpp>
+#include <manyforge_core/generation_wake.hpp>
 #include <manyforge_core/types/component_lifecycle.hpp>
 #include <manyforge_core/types/component_state.hpp>
 #include <manyforge_core/types/tcp_entry.hpp>
@@ -34,17 +35,17 @@
 #include <sensor_msgs/msg/joint_state.hpp>
 
 namespace manyforge::ros2_control_execution {
+class GraphEventObserver;
 class SelectedRosEndpointFacts;
 }
 
 namespace manyforge::roboplan_backend {
 
 namespace host_detail {
-struct Composition;
-struct ExecutionCompositionAccess;
-core::Result<void> ResetCompositionActiveTcps(Composition &, ExecutionCompositionAccess &);
+class AdmittedActiveTcpReset;
 }
 
+class ControllerSampleConsumer;
 class RetainedPlannerSceneProjection;
 struct DisplayJointSource;
 struct RetainedPreparedRobotMeasuredSources;
@@ -139,23 +140,6 @@ using MockResetPositionStepDeadline = std::chrono::steady_clock::time_point;
 /// absolute deadline; no new overall Reset budget or timer is introduced.
 using MockResetPositionPhaseCallback = std::function<core::Result<void>(
     const MockResetPositionTransition &, MockResetPositionStepDeadline)>;
-
-/// Host sequencing of the arm controller around a lane-specific guard (the
-/// Isaac command-age guard). Every member is required.
-struct RetainedRos2ControlArmGuardHooks final {
-  /// Every motion path of the arm (goals and replacements) is admitted
-  /// only while this holds.
-  std::function<bool()> motion_admitted;
-  /// Run before every activation; an error refuses it before effect.
-  std::function<core::Result<void>()> before_activation;
-  /// The operator's Recover of the arm (the Reset after a trip).
-  std::function<void()> on_recover;
-  /// A guard fault awaiting the operator (reported as a `fault` cause).
-  std::function<std::optional<std::string>()> fault;
-  /// Optional: stops and joins the guard's own worker, which polls this
-  /// handle. The last external owner calls it first, off that worker.
-  std::function<void()> stop{};
-};
 
 /// The robot's tool context with the TCP at a compiled frame, or at
 /// its default TCP when absent (the flange without one).
@@ -419,8 +403,6 @@ public:
       std::shared_ptr<PreparedMeasuredStateSources> installed,
       std::shared_ptr<ros2_control_execution::Ros2TransportResources> candidate,
       std::shared_ptr<ros2_control_execution::SelectedRosEndpointFacts> candidate_activity = {});
-  [[nodiscard]] core::Result<void> CommitMeasuredOwnerRebind(
-      const std::shared_ptr<StagedMeasuredOwnerRebind> &stage);
   /// Validate the measured slots under handle/storage locks and invoke an
   /// enclosing no-throw commit before publishing the measured replacement.
   [[nodiscard]] bool CommitMeasuredOwnerRebindWith(
@@ -431,9 +413,6 @@ public:
       const std::shared_ptr<StagedMeasuredOwnerRebind> &stage);
   [[nodiscard]] bool OwnsPreparedMeasuredSource(
       const std::shared_ptr<PreparedMeasuredStateSources> &source) const;
-
-  /// Installs the lane guard's hooks; only before `StartBackend`.
-  void InstallGuardHooks(RetainedRos2ControlArmGuardHooks hooks);
 
   /// The vendor family's tool-context hook and the
   /// robot's tool context sources, which the hook applies at Enable (the
@@ -532,8 +511,6 @@ public:
   /// The same update from the payload follower (a worker): it waits for a
   /// step in flight instead of being refused.
   [[nodiscard]] core::Result<void> FollowLatestCommittedToolPayload();
-  [[nodiscard]] core::Result<void> ApplyCommittedToolPayload(
-      const CommittedSceneSourceFn &read);
 
   /// The participant's pre-planning sync of an admitted motion: after a
   /// tool-context send that may have re-armed the robot, binds the
@@ -543,8 +520,7 @@ public:
   [[nodiscard]] core::Result<void> RebindPendingRearm();
 
 private:
-  friend core::Result<void> host_detail::ResetCompositionActiveTcps(
-      host_detail::Composition &, host_detail::ExecutionCompositionAccess &);
+  friend class host_detail::AdmittedActiveTcpReset;
   // Only the direct method or the all-member host admission may enter here.
   [[nodiscard]] core::Result<void> ResetActiveTcpAdmitted();
   /// The caller holds a step that excludes payload sends (a `kToolPayload`
@@ -654,21 +630,11 @@ public:
   /// source reports an exit; not during a stop this host ordered). False
   /// without an installed launch. A pure read of the cached exit.
   [[nodiscard]] bool ControllerLaunchExited() const;
-  /// Cache the already captured diagnostic of this exact process occurrence.
-  /// The host checks its installed handle/process under the existing fence;
-  /// construction/encoding occurs outside all observation/control locks.
-  [[nodiscard]] bool CacheControllerProcessIncidentDiagnostic(
-      std::string incident_id,
-      std::shared_ptr<const content_identity::CanonicalValue> snapshot);
-  [[nodiscard]] bool
-  HasControllerProcessIncidentDiagnostic(const std::string &incident_id) const;
-  /// Whether this exact handle/process occurrence already caches its first
-  /// exit snapshot. This makes no claim about durable incident persistence.
-  [[nodiscard]] bool HasControllerProcessIncidentDiagnostic() const;
 
-  /// Called on the transport executor, at the lane's state rate, with every
-  /// new controller sample of the current binding epoch (the arm's
-  /// commanded-state publication). Only before `StartBackend`.
+  /// Called on the arm's sample consumer thread (off the ROS callbacks) once
+  /// per new controller sample of the current binding epoch, when the state
+  /// path stores it (the arm's commanded-state publication; OD-499 (58)).
+  /// Only before `StartBackend`.
   void InstallSampleObserver(
       std::function<void(const core::ExecutionControllerSampleDTO &)> observer);
 
@@ -856,6 +822,9 @@ private:
   /// Graph refresh stays on the existing NRT Observe/observer path; health
   /// only consumes the maintained endpoint facts.
   void RefreshEndpointFacts();
+  /// The sample consumer's step: the current epoch's latest sample to the
+  /// sample observer when it is new, then `reset_wake`.
+  void ObserveNewSample(const std::shared_ptr<RetainedObservationWake> &reset_wake);
   [[nodiscard]] std::optional<core::ErrorDTO> ReadEndpointDiagnostic() const;
   void PublishReadinessLocked();
   /// The lifecycle of a gripper without a controller manager (the Isaac
@@ -960,6 +929,21 @@ private:
   std::condition_variable serialized_step_released_;
   const std::shared_ptr<RetainedObservationWake> reset_observation_wake_{
       std::make_shared<RetainedObservationWake>()};
+  /// OD-524 (3): a controller-manager call waits for its answer, a Stop,
+  /// its time, or the controller manager lost, whichever comes first. The
+  /// answer's callback and the accepted loss of the controller manager raise
+  /// `wake` without a lock (they run on the ROS owner); `losses` counts the
+  /// losses. A caller reads `losses` before it sends.
+  struct ControllerCallSignal final {
+    core::GenerationWake wake;
+    std::atomic<std::uint64_t> losses{};
+    void Lost() noexcept {
+      losses.fetch_add(1U, std::memory_order_seq_cst);
+      wake.Notify();
+    }
+  };
+  const std::shared_ptr<ControllerCallSignal> controller_call_signal_{
+      std::make_shared<ControllerCallSignal>()};
   // Declared before dependent resources: destroyed after their teardown.
   std::shared_ptr<core::IClock> clock_owner_;
   std::shared_ptr<ros2_control_execution::Ros2TransportResources> resources_;
@@ -1017,7 +1001,6 @@ private:
   /// The Mock `gripper_feedback` stream (lane `gripper_feedback_stream`),
   /// declared and recorded the same way.
   std::shared_ptr<core::StreamRecorder> gripper_feedback_stream_;
-  std::optional<RetainedRos2ControlArmGuardHooks> guard_hooks_;
   /// The vendor family's tool-context hook; none without a vendor driver.
   std::optional<ToolContextHook> tool_context_hook_;
   RetainedToolContextSourceFn tool_context_source_;
@@ -1052,12 +1035,12 @@ private:
   std::function<bool()> launch_settled_;
   std::chrono::steady_clock::time_point launch_settle_bound_{};
   std::chrono::steady_clock::duration launch_settle_span_{};
-  std::string process_diagnostic_incident_id_;
-  std::shared_ptr<const content_identity::CanonicalValue>
-      process_diagnostic_snapshot_;
   std::function<void(const core::ExecutionControllerSampleDTO &)>
       sample_observer_;
-  rclcpp::TimerBase::SharedPtr sample_timer_;
+  /// OD-499 (58) F12: the arm's sample consumer (with a sample observer) and
+  /// the endpoint-count refresh on the node's graph events.
+  std::shared_ptr<ControllerSampleConsumer> sample_consumer_;
+  std::shared_ptr<ros2_control_execution::GraphEventObserver> endpoint_observer_;
   std::function<void(const sensor_msgs::msg::JointState &)>
       measured_state_observer_;
   rclcpp::SubscriptionBase::SharedPtr measured_state_subscription_;

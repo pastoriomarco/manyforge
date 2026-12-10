@@ -179,7 +179,7 @@ TEST_F(PersistentCleanupReference, AnotherRegisterVersionRefusesTheEngineByName)
   WriteFile(v1);
   auto opened = PersistentRegister::Open(directory_, std::string(kStartA), log_);
   ASSERT_TRUE(std::holds_alternative<TypedError>(opened));
-  EXPECT_EQ(std::get<TypedError>(opened).code, codes::kPersistentKeyRegisterVersionUnsupported);
+  EXPECT_EQ(std::get<TypedError>(opened).code(), codes::kPersistentKeyRegisterVersionUnsupported);
   EXPECT_EQ(ReadFile(), v1);
 }
 

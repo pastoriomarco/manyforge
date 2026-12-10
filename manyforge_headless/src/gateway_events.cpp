@@ -1,20 +1,22 @@
 // The execution host's event-stream follower, its mirrors and the
-// subscriptions (EXECUTION_PATH plan S1/S2, OD-380). Ports
-// `manyforge_headless_api/execution_event_stream.py`,
-// `manyforge_headless_api/private_stream.py` (client side) and the pushed
-// tables of `manyforge_behavior/kernel_client.py`.
+// subscriptions (EXECUTION_PATH plan S1/S2, OD-380): the typed MFEV client
+// (execution_events.fbs; the host's side is manyforge_roboplan/src/
+// execution_event_stream.hpp) and the pushed tables of
+// `manyforge_behavior/kernel_client.py`.
 
 #include "manyforge_headless/gateway_events.hpp"
+
+#include <manyforge_link_schema/encoder.hpp>
+#include <manyforge_link_schema/execution_events_encode.generated.hpp>
+#include <manyforge_link_schema/schema_json.hpp>
+#include <manyforge_private_stream/packet_framing.hpp>
 
 #include <poll.h>
 #include <pthread.h>
 #include <sys/eventfd.h>
-#include <sys/socket.h>
-#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
-#include <array>
 #include <cerrno>
 #include <cmath>
 #include <cstring>
@@ -25,13 +27,11 @@ namespace manyforge::headless::gateway {
 namespace {
 
 using Clock = std::chrono::steady_clock;
-using content_identity::canonical_json;
-using content_identity::CanonicalJsonParseLimits;
-using content_identity::kMaximumCanonicalJsonDepth;
-using content_identity::parse_canonical_json;
+namespace cat = link::catalog;
 
 constexpr std::string_view kInvalid = "execution_event_stream_invalid";
 constexpr std::string_view kUnavailable = "execution_owner_unavailable";
+constexpr std::string_view kVersionMismatch = "link_schema_version_mismatch";
 constexpr double kMaximumSafe = 9007199254740991.0;
 
 /// `_counter`: an integer in [0, 2^53 - 1].
@@ -86,63 +86,53 @@ int PollMilliseconds(Clock::duration remaining) {
 }  // namespace
 
 // ---------------------------------------------------------------------------
-// Message validation (decode_event_stream_message).
+// The typed frames (execution_events.fbs), shared with the Manager.
 // ---------------------------------------------------------------------------
 
-CanonicalValue DecodeEventStreamMessage(std::string_view payload) {
-  CanonicalValue message;
-  try {
-    message = parse_canonical_json(
-        payload, CanonicalJsonParseLimits{kMaximumEventStreamMessageBytes,
-                                          kMaximumCanonicalJsonDepth,
-                                          content_identity::kMaximumCanonicalJsonNodes});
-  } catch (const std::exception &) {
-    throw GatewayError(std::string(kInvalid), "event stream message is not JSON");
-  }
-  if (!message.is_object())
+namespace {
+
+/// One client frame (`hello` or `subscribe`) with the schema's generated
+/// codec, within the request bound.
+template <class In>
+std::string EncodeClientFrame(const link::ExecutionEventMessage type, const In &in) {
+  link::Encoder encoder(cat::kExecutionEventFrameRequestBytes,
+                        cat::kExecutionEventFrameRequestOffsets, false);
+  encoder.Begin();
+  link::ExecutionEventFrameIn frame;
+  frame.message = {type, &in};
+  const auto bytes =
+      encoder.Finish(link::Encode(encoder, frame), link::ExecutionEventFrameIdentifier());
+  if (encoder.failed() || bytes.empty())
     throw GatewayError(std::string(kInvalid),
-                       "event stream message root must be an object");
-  const auto *api = message.find_object_member("api_version");
-  if (api == nullptr || !api->is_string() ||
-      api->as_string() != kEventStreamApiVersion)
-    throw GatewayError(std::string(kInvalid),
-                       "event stream message has another version");
-  const auto *kind_value = message.find_object_member("type");
-  const std::string kind =
-      kind_value != nullptr && kind_value->is_string() ? kind_value->as_string()
-                                                       : std::string();
-  if (kind == "error") {
-    const auto *error = message.find_object_member("error");
-    const auto *code = error != nullptr ? Member(*error, "code") : nullptr;
-    const auto *text = error != nullptr ? Member(*error, "message") : nullptr;
-    throw GatewayError(
-        code != nullptr && code->is_string() && !code->as_string().empty()
-            ? code->as_string()
-            : std::string("execution_event_stream_failed"),
-        text != nullptr && text->is_string() ? text->as_string()
-                                             : std::string("event stream ended"));
-  }
-  const auto member_is = [&](std::string_view name, auto predicate) {
-    const auto *member = message.find_object_member(name);
-    return member != nullptr && predicate(*member);
-  };
-  const bool valid =
-      (kind == "snapshot" || kind == "event" || kind == "state" ||
-       kind == "progress" || kind == "heartbeat") &&
-      !((kind == "snapshot" || kind == "heartbeat") &&
-        !Counter(message.find_object_member("cursor"))) &&
-      !((kind == "snapshot" || kind == "state") &&
-        !member_is("state", [](const auto &v) { return v.is_object(); })) &&
-      !(kind == "progress" &&
-        !member_is("operation_progress", [](const auto &v) { return v.is_array(); })) &&
-      !(kind == "event" &&
-        !member_is("event", [](const auto &v) {
-          return v.is_object() && Counter(v.find_object_member("sequence"));
-        }));
-  if (!valid)
-    throw GatewayError(std::string(kInvalid),
-                       "event stream message has an invalid envelope");
-  return message;
+                       "the event stream opening exceeds its schema bound");
+  return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+}
+
+}  // namespace
+
+std::string EncodeEventStreamHello(const link::Role role,
+                                   const std::string_view application_start_id) {
+  link::HelloIn hello;
+  hello.role = role;
+  hello.application_start_id = application_start_id;
+  hello.schema_version = cat::kExecutionEventFrameSchemaVersion;
+  return EncodeClientFrame(link::ExecutionEventMessage::hello, hello);
+}
+
+std::string EncodeEventStreamSubscribe(const std::uint64_t after_cursor) {
+  link::ExecutionEventSubscribeIn subscribe;
+  subscribe.after_cursor = after_cursor;
+  return EncodeClientFrame(link::ExecutionEventMessage::subscribe, subscribe);
+}
+
+const link::ExecutionEventFrame *VerifiedEventFrame(const std::string_view bytes) {
+  flatbuffers::Verifier::Options options;
+  options.max_depth = cat::kExecutionEventFrameVerifierMaxDepth;
+  options.max_tables = cat::kExecutionEventFrameVerifierMaxTables;
+  flatbuffers::Verifier verifier(reinterpret_cast<const std::uint8_t *>(bytes.data()),
+                                 bytes.size(), options);
+  if (!link::VerifyExecutionEventFrameBuffer(verifier)) return nullptr;
+  return link::GetExecutionEventFrame(bytes.data());
 }
 
 // ---------------------------------------------------------------------------
@@ -336,22 +326,18 @@ void FollowerSignal::Clear() noexcept {
 
 namespace {
 
-/// The stream position a message carries (snapshot, heartbeat, event).
-std::optional<std::uint64_t> MessageCursor(const CanonicalValue &message) {
-  const auto &kind = message.find_object_member("type")->as_string();
-  if (kind == "snapshot" || kind == "heartbeat")
-    return Counter(message.find_object_member("cursor"));
-  if (kind == "event")
-    return Counter(message.find_object_member("event")->find_object_member("sequence"));
-  return std::nullopt;
-}
-
-EventMessage Disconnected(const std::string &code, const std::string &text) {
-  return std::make_shared<const CanonicalValue>(CanonicalValue::Object{
+EventMessage Disconnected(const std::string &code, const std::string &text,
+                          const bool truncated = false,
+                          const std::string &history_event_id = {}) {
+  CanonicalValue::Object members{
       {"type", CanonicalValue("disconnected")},
       {"code", CanonicalValue(Text(code))},
       {"message", CanonicalValue(Text(text))},
-  });
+  };
+  if (truncated) members.emplace_back("truncated", CanonicalValue(true));
+  if (!history_event_id.empty())
+    members.emplace_back("history_event_id", CanonicalValue(Text(history_event_id)));
+  return std::make_shared<const CanonicalValue>(std::move(members));
 }
 
 }  // namespace
@@ -463,7 +449,10 @@ struct ExecutionEvents::Link {
         epoch(other.epoch),
         fd(std::exchange(other.fd, -1)),
         delay(other.delay),
-        due(other.due) {}
+        due(other.due),
+        held(other.held),
+        over(other.over),
+        partial(std::move(other.partial)) {}
   Link &operator=(Link &&other) noexcept {
     if (this != &other) {
       Disconnect();
@@ -472,6 +461,9 @@ struct ExecutionEvents::Link {
       fd = std::exchange(other.fd, -1);
       delay = other.delay;
       due = other.due;
+      held = other.held;
+      over = other.over;
+      partial = std::move(other.partial);
     }
     return *this;
   }
@@ -480,6 +472,9 @@ struct ExecutionEvents::Link {
   void Disconnect() noexcept {
     if (fd >= 0) ::close(fd);
     fd = -1;
+    held = false;
+    over = false;
+    partial.clear();
   }
   /// Closed; the next connect after the current delay, which doubles.
   void Lost(std::chrono::milliseconds maximum) {
@@ -501,6 +496,12 @@ struct ExecutionEvents::Link {
   std::chrono::milliseconds delay;
   /// Open: the dead-link deadline; closed: the next connect.
   Clock::time_point due{};
+  /// The host's hello arrived on this connection.
+  bool held{false};
+  /// The message being gathered passed the frame bound.
+  bool over{false};
+  /// The packets of the message being gathered (its capacity kept).
+  std::string partial;
 };
 
 struct ExecutionEvents::OwnFeed {
@@ -509,8 +510,10 @@ struct ExecutionEvents::OwnFeed {
 };
 
 ExecutionEvents::ExecutionEvents(std::filesystem::path execution_run_root,
+                                 const std::string_view application_start_id,
                                  ExecutionEventsOptions options)
     : root_(std::move(execution_run_root)),
+      hello_(EncodeEventStreamHello(link::Role::headless, application_start_id)),
       options_(options),
       signal_(std::make_shared<FollowerSignal>()),
       stop_fd_(::eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK)) {
@@ -615,7 +618,6 @@ void ExecutionEvents::Rescan(std::vector<OwnFeed> &own) {
 }
 
 void ExecutionEvents::Run() {
-  receive_buffer_.resize(kMaximumEventStreamMessageBytes);
   Link shared(0, 0, options_.backoff_initial);
   std::vector<OwnFeed> own;
   std::vector<OwnFeed *> polled;
@@ -653,11 +655,11 @@ void ExecutionEvents::Run() {
     std::size_t index = 2;
     if (shared_polled) {
       if (watched[index++].revents != 0) {
-        EventMessage message;
-        auto failure = Receive(shared, message);
-        if (!failure && message != nullptr) {
+        Received received;
+        auto failure = Receive(shared, received);
+        if (!failure && received.message != nullptr) {
           try {
-            Deliver(shared, message);
+            Deliver(shared, received);
           } catch (const GatewayError &error) {
             failure = LinkFailure{error.code(), error.what()};
           }
@@ -669,11 +671,11 @@ void ExecutionEvents::Run() {
     }
     for (auto *feed : polled) {
       if (watched[index++].revents != 0) {
-        EventMessage message;
-        if (auto failure = Receive(feed->link, message))
+        Received received;
+        if (auto failure = Receive(feed->link, received))
           OwnLost(*feed, *failure);
-        else if (message != nullptr)
-          FeedOwn(*feed, message);
+        else if (received.message != nullptr)
+          FeedOwn(*feed, received);
       } else if (now >= feed->link.due) {
         OwnLost(*feed, dead);
       }
@@ -684,65 +686,108 @@ void ExecutionEvents::Run() {
 std::optional<ExecutionEvents::LinkFailure> ExecutionEvents::Open(Link &link) {
   try {
     link.fd = root_.Connect(kExecutionEventsSocketFile, options_.connect_limit,
-                            static_cast<int>(kMaximumEventStreamMessageBytes));
+                            static_cast<int>(cat::kExecutionEventFrameAnswerBytes));
   } catch (const std::exception &error) {
     return LinkFailure{std::string(kUnavailable),
                        std::string("event stream connect failed: ") + error.what()};
   }
-  const auto request = canonical_json(CanonicalValue(CanonicalValue::Object{
-      {"after_cursor", CanonicalValue(static_cast<double>(link.cursor))},
-      {"api_version", CanonicalValue("manyforge.execution_command.v5")},
-      {"command", CanonicalValue("subscribe_events")},
-  }));
-  ssize_t sent = -1;
-  do {
-    sent = ::send(link.fd, request.data(), request.size(), MSG_NOSIGNAL | MSG_DONTWAIT);
-  } while (sent < 0 && errno == EINTR);
-  if (sent < 0)
-    return LinkFailure{std::string(kUnavailable),
-                       std::string("event stream connect failed: ") +
-                           std::strerror(errno)};
-  if (static_cast<std::size_t>(sent) != request.size())
-    return LinkFailure{"execution_command_transport_failure",
-                       "subscribe packet was truncated"};
+  // OD-470 (j): the hello, then the subscribe, at once (the host reads both
+  // within its subscribe limit); a fresh connection has room for both.
+  const auto deadline = Clock::now() + options_.connect_limit;
+  const auto subscribe = EncodeEventStreamSubscribe(link.cursor);
+  for (const std::string_view request : {std::string_view(hello_), std::string_view(subscribe)}) {
+    const auto sent = private_stream::SendMessage(
+        link.fd, stop_fd_, request, cat::kExecutionEventFrameRequestBytes, deadline);
+    if (sent != private_stream::MessageSent::kSent)
+      return LinkFailure{std::string(kUnavailable),
+                         "the event stream opening was not sent"};
+  }
   link.due = Clock::now() + options_.dead_link;
   return std::nullopt;
 }
 
 std::optional<ExecutionEvents::LinkFailure> ExecutionEvents::Receive(
-    Link &link, EventMessage &message) {
-  // Receive (PrivateStreamSubscription.receive); poll found the link readable.
-  iovec buffer{receive_buffer_.data(), receive_buffer_.size()};
-  msghdr header{};
-  header.msg_iov = &buffer;
-  header.msg_iovlen = 1;
-  ssize_t count = -1;
-  do {
-    count = ::recvmsg(link.fd, &header, MSG_DONTWAIT);
-  } while (count < 0 && errno == EINTR);
-  if (count < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) return std::nullopt;
-  if (count < 0)
-    return LinkFailure{std::string(kUnavailable),
-                       std::string("event stream failed: ") + std::strerror(errno)};
-  if (count == 0) return LinkFailure{std::string(kUnavailable), "event stream closed"};
-  if ((header.msg_flags & MSG_TRUNC) != 0)
-    return LinkFailure{std::string(kInvalid), "event stream message is oversized"};
-  try {
-    message = std::make_shared<const CanonicalValue>(DecodeEventStreamMessage(
-        std::string_view(receive_buffer_.data(), static_cast<std::size_t>(count))));
-  } catch (const GatewayError &error) {
-    return LinkFailure{error.code(), error.what()};
+    Link &link, Received &received) {
+  // One packet (poll found the link readable; a zero wait takes none).
+  const auto read = private_stream::ReadPacket(
+      link.fd, -1, link.partial, cat::kExecutionEventFrameAnswerBytes, link.over,
+      Clock::now());
+  switch (read) {
+    case private_stream::PacketRead::kMore:
+    case private_stream::PacketRead::kTimedOut:
+      return std::nullopt;
+    case private_stream::PacketRead::kLast:
+      break;
+    case private_stream::PacketRead::kEnd:
+      return LinkFailure{std::string(kUnavailable), "event stream closed"};
+    default:
+      return LinkFailure{std::string(kUnavailable), "event stream read failed"};
   }
+  if (link.over)
+    return LinkFailure{std::string(kInvalid), "event stream message is oversized"};
+  const auto *frame = VerifiedEventFrame(link.partial);
+  if (frame == nullptr)
+    return LinkFailure{std::string(kInvalid), "event stream message is invalid"};
+  const auto type = frame->message_type();
+  if (type == link::ExecutionEventMessage::error) {
+    // The host's own typed error ends the link (C18, C21).
+    const auto &error = *frame->message_as_error()->error();
+    return LinkFailure{error.code()->str(), error.message()->str(),
+                       error.truncated().value_or(false),
+                       error.history_event_id() != nullptr ? error.history_event_id()->str()
+                                                           : std::string()};
+  }
+  if (!link.held) {
+    // The host's hello first, of this schema version (OD-470 (j), (v); C22).
+    const auto *hello = frame->message_as_hello();
+    if (hello == nullptr)
+      return LinkFailure{std::string(kInvalid), "the event stream did not start with a hello"};
+    if (hello->schema_version() != cat::kExecutionEventFrameSchemaVersion)
+      return LinkFailure{std::string(kVersionMismatch),
+                         "the host's event stream schema version is not this client's"};
+    link.held = true;
+    link.partial.clear();
+    link.due = Clock::now() + options_.dead_link;
+    return std::nullopt;
+  }
+  received.type = type;
+  switch (type) {
+    case link::ExecutionEventMessage::snapshot:
+      received.cursor = frame->message_as_snapshot()->cursor();
+      break;
+    case link::ExecutionEventMessage::heartbeat:
+      received.cursor = frame->message_as_heartbeat()->cursor();
+      break;
+    case link::ExecutionEventMessage::event:
+      received.cursor = frame->message_as_event()->event()->sequence();
+      break;
+    case link::ExecutionEventMessage::state:
+    case link::ExecutionEventMessage::progress:
+      break;
+    default:
+      return LinkFailure{std::string(kInvalid), "event stream sent a client frame"};
+  }
+  // The consumers' JSON view, by the link schemas' one converter.
+  static const int frame_table = link::schema_json::TableIndex("ExecutionEventFrame");
+  try {
+    received.message = std::make_shared<const CanonicalValue>(link::schema_json::ToCanonicalValue(
+        reinterpret_cast<const flatbuffers::Table *>(frame), frame_table));
+  } catch (const link::schema_json::SchemaJsonError &error) {
+    return LinkFailure{std::string(kInvalid),
+                       std::string("event stream message is invalid: ") + error.what()};
+  }
+  link.partial.clear();
   return std::nullopt;
 }
 
-void ExecutionEvents::Deliver(Link &link, const EventMessage &message) {
-  const auto &kind = message->find_object_member("type")->as_string();
-  if (kind == "snapshot" || kind == "state") {
+void ExecutionEvents::Deliver(Link &link, const Received &received) {
+  const auto &message = received.message;
+  if (received.type == link::ExecutionEventMessage::snapshot ||
+      received.type == link::ExecutionEventMessage::state) {
     operations_.ApplyState(*message->find_object_member("state"));
-    if (kind == "snapshot") connected_.store(true);
+    if (received.type == link::ExecutionEventMessage::snapshot) connected_.store(true);
   }
-  const auto cursor = MessageCursor(*message);
+  const auto cursor = received.cursor;
   EventMessage overflow;
   for (const auto &subscriber : Subscribers())
     if (subscriber->Push(message, cursor, 0) == EventSubscription::PushResult::kFull) {
@@ -762,9 +807,9 @@ void ExecutionEvents::Deliver(Link &link, const EventMessage &message) {
   link.Delivered(options_);
 }
 
-void ExecutionEvents::FeedOwn(OwnFeed &feed, const EventMessage &message) {
-  const auto cursor = MessageCursor(*message);
-  if (feed.subscription->Push(message, cursor, feed.link.epoch) !=
+void ExecutionEvents::FeedOwn(OwnFeed &feed, const Received &received) {
+  const auto cursor = received.cursor;
+  if (feed.subscription->Push(received.message, cursor, feed.link.epoch) !=
       EventSubscription::PushResult::kPushed) {
     // A resync moved the subscription to a newer feed (this feed is read only
     // with room, so it is not full): the next rescan starts that one.
@@ -780,7 +825,8 @@ void ExecutionEvents::SharedLost(Link &link, const LinkFailure &failure) {
   // Unavailable, never stale, until the next snapshot.
   operations_.StreamLost();
   connected_.store(false);
-  const auto message = Disconnected(failure.code, failure.message);
+  const auto message = Disconnected(failure.code, failure.message, failure.truncated,
+                                    failure.history_event_id);
   bool detached = false;
   for (const auto &subscriber : Subscribers())
     if (subscriber->Push(message, std::nullopt, 0) == EventSubscription::PushResult::kFull) {
@@ -794,8 +840,9 @@ void ExecutionEvents::OwnLost(OwnFeed &feed, const LinkFailure &failure) {
   feed.link.Lost(options_.backoff_maximum);
   // There is room: an own feed connects and reads only with room. A resync
   // in between makes it stale, and its own `disconnected` stands.
-  static_cast<void>(feed.subscription->Push(Disconnected(failure.code, failure.message),
-                                            std::nullopt, feed.link.epoch));
+  static_cast<void>(feed.subscription->Push(
+      Disconnected(failure.code, failure.message, failure.truncated, failure.history_event_id),
+      std::nullopt, feed.link.epoch));
 }
 
 }  // namespace manyforge::headless::gateway

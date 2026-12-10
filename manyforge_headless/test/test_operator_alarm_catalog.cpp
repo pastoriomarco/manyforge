@@ -108,7 +108,7 @@ TEST(OperatorAlarmCatalog, LoadsThePackagedDigestVerifiedClosedCatalog) {
   EXPECT_EQ(catalog.catalog_version(), "2.13.0");
   EXPECT_EQ(catalog.descriptor_digest(),
             "sha256:"
-            "91ecd935863feb4c6aa72700ab88b846cfd55a07d66f29efdbfae871254b9fde");
+            "c59c4c1404b2bb7712ae53c31f8840c65fa66c3d97372316d4a280960003ddf9");
   ASSERT_FALSE(catalog.definitions().empty());
   // The dedicated carried-object alarm repeats its error row's compact text,
   // needs acknowledgement and gates no motion.

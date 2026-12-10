@@ -1,9 +1,7 @@
 #include "manyforge_component_manager/canonical_empty_bootstrap_coordinator.hpp"
 
 #include <gtest/gtest.h>
-#include <openssl/evp.h>
 
-#include <array>
 #include <barrier>
 #include <cstddef>
 #include <cstdint>
@@ -12,14 +10,15 @@
 #include <filesystem>
 #include <functional>
 #include <future>
+#include <map>
 #include <mutex>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
+#include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_deployment/canonical_empty_admission.hpp>
 
 namespace manyforge::component_manager {
@@ -175,90 +174,50 @@ ProjectionBootstrapEvidenceDTO ZeroNativeEvidence(
   };
 }
 
-void AppendExpectedField(
-    std::string& record,
-    const std::string_view name,
-    const std::string_view value) {
-  record.append(std::to_string(name.size()));
-  record.push_back(':');
-  record.append(name);
-  record.push_back('=');
-  record.append(std::to_string(value.size()));
-  record.push_back(':');
-  record.append(value);
-  record.push_back('\n');
-}
-
+// OD-470 (ag): an independent vector. The preimage is built here from the
+// shared scheme by hand ("manyforge.content-identity.v1" NUL domain NUL
+// api_version NUL RFC 8785 JSON); not with the production encoder
+// (canonical_json / framed_sha256). Every member is an ASCII identity or a
+// small integer, so the JSON needs no escaping, and byte order (std::map) is
+// RFC 8785's code-unit order. Only the SHA-256 primitive is shared.
 ContentDigest ExpectedZeroCaseDigest(
     const std::string_view domain,
     const std::string_view count_name,
     const deployment::CanonicalEmptyRetainedBundleAdmission& admission,
     const ManagerBootstrapIntentDTO& intent,
     const ManagerBootstrapAcceptedTargetDTO& target) {
-  std::string record;
-  AppendExpectedField(record, "domain", domain);
-  AppendExpectedField(
-      record, "admission_digest", admission.admission_digest().value());
-  AppendExpectedField(record, "cell_id", admission.cell_id().value());
-  AppendExpectedField(
-      record, "retained_bundle_id", admission.retained_bundle_id().value());
-  AppendExpectedField(
-      record, "graph_revision", admission.graph_revision().value());
-  AppendExpectedField(
-      record, "bootstrap_id", intent.bootstrap_id.value());
-  AppendExpectedField(
-      record,
-      "bootstrap_generation",
-      std::to_string(intent.bootstrap_generation.value()));
-  AppendExpectedField(
-      record,
-      "target_retained_bundle_id",
-      target.canonical_empty_target.retained_bundle_id.value());
-  AppendExpectedField(
-      record,
-      "target_graph_revision",
-      target.canonical_empty_target.graph_revision.value());
-  AppendExpectedField(
-      record,
-      "target_scene_id",
-      target.canonical_empty_target.scene_revision.scene_id.value());
-  AppendExpectedField(
-      record,
-      "target_scene_revision",
-      std::to_string(
-          target.canonical_empty_target.scene_revision.revision_id));
-  AppendExpectedField(
-      record,
-      "target_scene_content_digest",
-      target.canonical_empty_target.scene_revision.content_hash.value());
-  AppendExpectedField(record, count_name, "0");
-
-  std::array<unsigned char, EVP_MAX_MD_SIZE> output{};
-  unsigned int output_length = 0U;
-  auto* context = EVP_MD_CTX_new();
-  if (context == nullptr) {
-    throw std::runtime_error("cannot allocate test SHA-256 context");
-  }
-  const auto release = [&]() { EVP_MD_CTX_free(context); };
-  if (EVP_DigestInit_ex(context, EVP_sha256(), nullptr) != 1 ||
-      EVP_DigestUpdate(context, record.data(), record.size()) != 1 ||
-      EVP_DigestFinal_ex(context, output.data(), &output_length) != 1) {
-    release();
-    throw std::runtime_error("test SHA-256 computation failed");
-  }
-  release();
-  constexpr std::array<char, 16> kHex{
-      '0', '1', '2', '3', '4', '5', '6', '7',
-      '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+  const auto quoted = [](const std::string_view value) {
+    return "\"" + std::string(value) + "\"";
   };
-  std::string digest("sha256:");
-  digest.reserve(7U + (output_length * 2U));
-  for (const auto byte :
-       std::span<const unsigned char>(output.data(), output_length)) {
-    digest.push_back(kHex[byte >> 4U]);
-    digest.push_back(kHex[byte & 0x0fU]);
+  const auto& revision = target.canonical_empty_target;
+  const std::map<std::string, std::string> members{
+      {"admission_digest", quoted(admission.admission_digest().value())},
+      {"cell_id", quoted(admission.cell_id().value())},
+      {"retained_bundle_id", quoted(admission.retained_bundle_id().value())},
+      {"graph_revision", quoted(admission.graph_revision().value())},
+      {"bootstrap_id", quoted(intent.bootstrap_id.value())},
+      {"bootstrap_generation", std::to_string(intent.bootstrap_generation.value())},
+      {"target_retained_bundle_id", quoted(revision.retained_bundle_id.value())},
+      {"target_graph_revision", quoted(revision.graph_revision.value())},
+      {"target_scene_id", quoted(revision.scene_revision.scene_id.value())},
+      {"target_scene_revision", std::to_string(revision.scene_revision.revision_id)},
+      {"target_scene_content_digest", quoted(revision.scene_revision.content_hash.value())},
+      {std::string(count_name), "0"},
+  };
+  std::string json = "{";
+  for (const auto& [name, value] : members) {
+    if (json.size() > 1U) json += ",";
+    json += quoted(name) + ":" + value;
   }
-  return ContentDigest(std::move(digest));
+  json += "}";
+  std::string preimage("manyforge.content-identity.v1");
+  preimage.push_back('\0');
+  preimage.append(domain);
+  preimage.push_back('\0');
+  preimage.append("manyforge.component-manager.canonical-empty.v2");
+  preimage.push_back('\0');
+  preimage.append(json);
+  return ContentDigest(content_identity::sha256_digest(preimage));
 }
 
 class RecoverableSceneOwner final

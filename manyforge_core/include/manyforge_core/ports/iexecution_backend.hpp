@@ -64,6 +64,23 @@ class IExecutionBackend : public IControlDomainExecutionPort {
   /// execution. Failure retains membership and prevents owner release.
   virtual Result<void> RetirePreparedExecution(std::uint64_t execution_id) = 0;
 
+  /// Returns once no execution is still running and no Stop stage is in
+  /// flight (what `RetirePreparedExecution` requires), or on `stop`. No
+  /// period: it wakes on the controller's reports, a Stop stage's end and the
+  /// binding's loss, which ends the execution (OD-214). The caller holds no
+  /// lock (OD-524 (1)).
+  virtual void WaitUntilQuiescent(std::stop_token stop) = 0;
+
+  /// Ends every wait on this backend's execution handles now (lock-free; a
+  /// waiter re-checks and waits again). The Kernel's worker raises it for a
+  /// retirement's stop and a replacement's progress (OD-524 (1)).
+  virtual void WakeWaiters() noexcept = 0;
+
+  /// The wake generation a handle waiter reads before its own checks and
+  /// passes in `ExecutionWait::seen`: a `WakeWaiters` (or report) after the
+  /// read ends that wait (OD-524 (1)).
+  [[nodiscard]] virtual WakeGeneration ReadWakeGeneration() const noexcept = 0;
+
   /// Optional source-fenced takeover on this same execution owner. Unsupported
   /// backends retain ordinary preparation/dispatch behavior unchanged.
   virtual Result<PreparedMotionReplacementSourceDTO> CaptureReplacementSource(

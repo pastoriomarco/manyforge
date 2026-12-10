@@ -71,6 +71,18 @@ describe('typed blackboard values', () => {
       position_m: [0, 0, 0],
       orientation: { rpy_deg: [0, 0, 0] },
     }), RESOURCES)).toMatch(/Frame reference/);
+    // OD-470 (x): a component frame is the v5 `frame: {component_id, frame_id}`.
+    const componentFrame = {
+      frame_ref: { kind: 'target_frame', frame: { component_id: 'arm', frame_id: 'tcp' } },
+      position_m: [0, 0, 0],
+      orientation: { rpy_deg: [0, 0, 0] },
+    };
+    expect(parseBlackboardValueDraft('stored_pose', JSON.stringify(componentFrame)))
+      .toEqual(componentFrame);
+    expect(blackboardValueDraftIssue('stored_pose', JSON.stringify({
+      ...componentFrame,
+      frame_ref: { kind: 'target_frame', target_role: 'arm', frame_role: 'tcp' },
+    }))).toMatch(/Frame reference/);
     expect(blackboardValueDraftIssue('stored_pose', JSON.stringify({
       frame_ref: { kind: 'cell_frame' },
       position_m: [0, 0],
@@ -104,7 +116,7 @@ describe('typed blackboard values', () => {
     expect(formatBlackboardValue('int64', 3)).toBe('3');
     expect(formatBlackboardValue('string_list', [])).toBe('no items');
     expect(formatBlackboardValue('stored_pose', {
-      frame_ref: { kind: 'target_frame', target_role: 'arm', frame_role: 'tcp' },
+      frame_ref: { kind: 'target_frame', frame: { component_id: 'arm', frame_id: 'tcp' } },
       position_m: [1, 2, 3],
       orientation: { xyzw: [0, 0, 0, 1] },
     })).toBe('arm/tcp · [1, 2, 3] m');

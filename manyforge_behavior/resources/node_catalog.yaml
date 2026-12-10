@@ -1,8 +1,8 @@
 # Built-in node catalog. Edit the entries here, then run manyforge_behavior/scripts/generate_effective_node_catalog.py to refresh catalog_digest.
 api_version: manyforge.node_catalog.v4
-content_version: 5.1.0
+content_version: 5.2.0
 catalog_id: manyforge_builtin
-catalog_digest: sha256:eca00404ba0e96fe1b701b37c920627eb9cfa6e75014cae88da526b816aa0799
+catalog_digest: sha256:6de06067234d7800bb542a64beb267640e8f1a43d2b3d0839e2db31cffc77061
 schema_types:
   tcp_selector:
     type: object
@@ -3883,7 +3883,8 @@ entries:
   - id: operator
     required: false
     description: 'Comparison: ==, !=, <, <=, >, or >=. Omitted: ==. Ordering operators
-      need numeric keys; bool and string keys accept only == and !=.'
+      need numeric keys; bool, string and tcp_entry (active TCP) keys accept only
+      == and !=.'
     default: ==
     schema:
       type: enum
@@ -3905,6 +3906,7 @@ entries:
       - float64
       - int64
       - string
+      - tcp_entry
   - id: tolerance
     required: false
     description: 'Allowed absolute difference for == and != on numeric keys; 0 or
@@ -3946,6 +3948,9 @@ entries:
       missing_key: wait
     - key_parameter: key
       value_type: string
+      missing_key: wait
+    - key_parameter: key
+      value_type: tcp_entry
       missing_key: wait
     writes: []
   execution:

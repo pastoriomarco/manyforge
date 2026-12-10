@@ -509,16 +509,15 @@ def _with_catalog_version(document: dict[str, Any], version: str) -> dict[str, A
     return _identified(changed)
 
 
-def test_program_saved_under_older_catalog_minor_loads_as_active(monkeypatch: pytest.MonkeyPatch) -> None:
-    import manyforge_behavior.catalog as catalog_module
-
+def test_program_saved_under_older_catalog_minor_loads_as_active() -> None:
     catalog = _catalog()
-    # The shipped v4 catalog (content 5.0.0) starts at minor zero. Exercise
-    # the same compatibility boundary against a later synthetic active minor.
-    monkeypatch.setattr(catalog_module, "EXPECTED_CONTENT_VERSION", "5.1.0")
+    # The shipped catalog (content 5.2.0) is a later minor than 0.4.2's 5.1.0:
+    # a Program saved under the previous minor loads as the active one.
     major, minor, _patch = catalog.content_version.split(".")
     assert int(minor) > 0
-    source = _with_catalog_version(load_strict_json_yaml(_ROOT / _MINIMAL_PROGRAM), "5.1.0")
+    source = _with_catalog_version(
+        load_strict_json_yaml(_ROOT / _MINIMAL_PROGRAM), catalog.content_version
+    )
     active = Program.from_dict(source, catalog)
     older = _with_catalog_version(source, f"{major}.{int(minor) - 1}.0")
 

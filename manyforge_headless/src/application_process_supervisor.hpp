@@ -4,6 +4,7 @@
 
 #include <sys/types.h>
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
@@ -66,7 +67,9 @@ struct ApplicationProcessExit final {
 /// Starts, watches and stops the listed processes. Used only from the
 /// Manager's main thread, which lives as long as the Manager, so the
 /// children's PR_SET_PDEATHSIG stays bound to the Manager (build spec 3.2
-/// caveat). No lock is held anywhere in it.
+/// caveat). No lock is held anywhere in it. Each running child has its pidfd
+/// in one epoll set (ExitFd): an exit is an event (OD-497 (20) M15), never a
+/// periodic check.
 class ApplicationProcessSupervisor final {
 public:
   /// `core_dump_limit_bytes`: the soft core-file size limit each child
@@ -90,27 +93,46 @@ public:
   [[nodiscard]] bool after_baseline_started() const noexcept {
     return after_baseline_started_;
   }
-  /// One `waitpid(WNOHANG)` per running child; the first exit found.
+  /// The `after_baseline` entries: each holds one exit descriptor (pidfd)
+  /// once launched (OD-529, the Manager's declared descriptor bound).
+  [[nodiscard]] std::size_t AfterBaselineCount() const noexcept {
+    return static_cast<std::size_t>(
+        std::count_if(specs_.begin(), specs_.end(),
+                      [](const ApplicationProcessSpec &spec) { return spec.after_baseline; }));
+  }
+  /// Readable (POLLIN) while a running child has exited and is not reaped
+  /// yet: the caller's poll set wakes on an exit, then calls PollExit.
+  [[nodiscard]] int ExitFd() const noexcept { return exits_; }
+  /// One `waitpid(WNOHANG)` per running child; the first exit found (reaped).
   [[nodiscard]] std::optional<ApplicationProcessExit> PollExit();
-  /// Reverse list order: SIGTERM, then wait for the exit with no time limit
-  /// (OD-187 (1)), logging the wait and the exit. While `force_requested`
-  /// answers true, each process still running is killed (SIGKILL) with one
-  /// typed line. Returns true when it killed a process.
-  [[nodiscard]] bool
-  StopAll(const std::function<bool()> &force_requested) noexcept;
+  /// All in parallel (OD-470 (z) W4): SIGTERM to each (reverse list order),
+  /// then wait for every exit with no time limit (OD-187 (1)), logging the
+  /// waits and each exit as it comes. The wait ends on the exits (ExitFd) or
+  /// on `forced_fd` (-1: none) becoming readable, an eventfd that stays
+  /// readable once the stop is forced: `forced` is called once, then every
+  /// process still running is killed (SIGKILL), each with one typed line.
+  /// Returns true when it killed a process.
+  [[nodiscard]] bool StopAll(int forced_fd,
+                             const std::function<void()> &forced) noexcept;
 
 private:
   struct Running final {
     std::size_t spec_index;
     pid_t pid;
+    /// Its pidfd, in the `exits_` set until it is reaped.
+    int pidfd;
   };
 
   void Launch(std::size_t spec_index);
+  /// Reaps `running_[index]` and closes its pidfd (leaving the set).
+  void Forget(std::size_t index) noexcept;
 
   std::vector<ApplicationProcessSpec> specs_;
   std::string application_start_text_;
   std::uint64_t core_dump_limit_bytes_{};
   std::vector<Running> running_;
+  /// The epoll set of the running children's pidfds.
+  int exits_{-1};
   bool after_baseline_started_{};
 };
 

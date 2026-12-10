@@ -19,6 +19,10 @@ from manyforge_headless_api.activity_history import (
 )
 from manyforge_headless_api.app import create_app
 from manyforge_headless_api.execution import ExecutionEventPump
+
+# The native History rules write activity_event v5 (OD-510 (5),
+# manager_history_payloads.fbs ManagerHistoryActivitySchema).
+NATIVE_SCHEMA_VERSION = "manyforge.activity_event.v5"
 from manyforge_headless_api.models import SceneTransactionRequest
 from manyforge_headless_api.native import HeadlessApiError
 from manyforge_headless_api.service import TrustedAttribution
@@ -328,6 +332,18 @@ def test_a_program_reset_outcome_is_recorded_through_the_route() -> None:
 # Program node attempts from the Program Runner (OD-375) ---------------------------
 
 
+def test_headless_records_carry_the_version_the_native_history_check_accepts() -> None:
+    # The native check refuses any other version (history_records.cpp
+    # ActivityRecordEvent): with v4 every component action, Apply and scene
+    # change record was refused (`activity_record_invalid`) and lost.
+    assert SCHEMA_VERSION == NATIVE_SCHEMA_VERSION
+    for record in (
+        component_action_record("arm", "enable", "succeeded"),
+        apply_record("scenario_load", "succeeded"),
+    ):
+        assert record["schema_version"] == NATIVE_SCHEMA_VERSION
+
+
 def _attempt(**changes: Any) -> dict[str, Any]:
     return {
         "program_run_id": 3, "node_instance_id": "pick_1",
@@ -344,7 +360,7 @@ def test_a_node_attempt_record_carries_its_attempt_facts_and_a_display_line() ->
         outcome="failed", error={"code": "motion_plan_failed", "message": "No path",
                                  "details": {"input_problem": "invalid"}}))
     assert failed == {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": NATIVE_SCHEMA_VERSION,
         "kind": "program_node_attempt",
         "subject": "motion.move_to_pose",
         "action": None,
@@ -360,8 +376,9 @@ def test_a_node_attempt_record_carries_its_attempt_facts_and_a_display_line() ->
             "finished_at_ns": "5000000000",
             "finished_at_wall": "2026-11-24T10:00:01.365+00:00", "duration_ms": 1240.0,
             "scene_operation": None, "scene_resource_id": None,
-            # activity_event v3 (S1.10b).
-            "caused_by": None, "ended_by": None, "triggers": None,
+            # activity_event v3 (S1.10b); v5 (OD-510 (5)): `assessment`, no
+            # `triggers`.
+            "caused_by": None, "ended_by": None, "assessment": None,
         },
     }
     scene = program_node_attempt_record(_attempt(

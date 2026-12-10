@@ -7,11 +7,11 @@
   "description": "Real Lite6 pneumatic pick and place: site address lite6_main, illustrative controller output CO0 and output polarity, and a separate periodically published ROS Boolean workpiece input. Configure the actual cell wiring, polarity and sensor topic before use. Needs a site settings file (MANYFORGE_SITE_SETTINGS) that maps lite6_main to the robot's address; see Real robot setup.",
   "members": {
     "deployment.yaml": "sha256:b6285938d255928e34d0b64811aaf740c884254aa7634f260fa6e41607cf0b45",
-    "program.yaml": "sha256:07eddee5000872f0d7d2bbe2f99effc80defe9874ed0cb3afcd830d56d186724"
+    "program.yaml": "sha256:7283fae1dc9eb8bce26b1bc58300cec2d4ebc86e6134904db93ecc39a21cbd42"
   },
   "name": "real_lite6_pneumatic_pick_and_place",
   "saved_status": {
-    "checked_content_digest": "sha256:d31fd4d1126cefd346a90d27c539cde8b2e09db5674432f2014a778a4ca3d0da",
+    "checked_content_digest": "sha256:4c887a97533786eae95586cf72be9b859b6aee6c7aa038143410b011caa5827c",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.2"
   },

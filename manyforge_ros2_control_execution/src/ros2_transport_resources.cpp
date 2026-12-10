@@ -15,6 +15,7 @@
 #include <manyforge_ros2_control_execution/ros2_transport_resources.hpp>
 
 #include "scene_projection_worker.hpp"
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/time/stuck_drain_wait.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 #include <cassert>
@@ -377,6 +378,7 @@ void Ros2TransportResources::run_time_critical_thread() noexcept {
   bool notify_fault = false;
   const auto fail = [&](const char *text) noexcept {
     executor_failure_started_.store(true, std::memory_order_release);
+    core::NotifyComponentChange();  // the components' transport fault (OD-499 (57) F11)
     (void)executor_failure_source_.request_stop();
     close_dispatch();
     notify_fault = record_executor_fault(text);
@@ -487,11 +489,13 @@ void Ros2TransportResources::start() {
       executor_->spin();
     } catch (const std::exception &error) {
       executor_failure_started_.store(true, std::memory_order_release);
+    core::NotifyComponentChange();  // the components' transport fault (OD-499 (57) F11)
       (void)executor_failure_source_.request_stop();
       close_dispatch();
       notify_fault = record_executor_fault(error.what());
     } catch (...) {
       executor_failure_started_.store(true, std::memory_order_release);
+    core::NotifyComponentChange();  // the components' transport fault (OD-499 (57) F11)
       (void)executor_failure_source_.request_stop();
       close_dispatch();
       notify_fault = record_executor_fault("unknown_non_std_exception");
@@ -597,6 +601,8 @@ Ros2TransportResources::record_owner_stall_locked(
   owner_stall_began_ = wait_began;
   std::shared_ptr<const OwnerStallSnapshot> raised = std::move(next_owner_stall_);
   owner_stall_.store(raised, std::memory_order_release);
+  // The stall is the owner's components' fault (OD-499 (57) F11); lock-free.
+  core::NotifyComponentChange();
   return raised;
 }
 
@@ -611,6 +617,7 @@ Ros2TransportResources::end_owner_stall_locked(const bool owner_moved_on,
     return {};
   // Non-null: a waiter is counted only once a stall is current.
   auto ended = owner_stall_.exchange(nullptr, std::memory_order_acq_rel);
+  core::NotifyComponentChange();  // the stall fault clears (OD-499 (57) F11)
   lasted = std::chrono::steady_clock::now() - owner_stall_began_;
   next_owner_stall_ = std::make_shared<OwnerStallSnapshot>();
   next_owner_stall_->owner = owner_name_;
@@ -804,6 +811,7 @@ bool Ros2TransportResources::trigger_dispatch() noexcept {
   } catch (const std::exception &error) {
     triggered = false;
     executor_failure_started_.store(true, std::memory_order_release);
+    core::NotifyComponentChange();  // the components' transport fault (OD-499 (57) F11)
     {
       std::lock_guard<std::mutex> lock(dispatch_mutex_);
       if (!notifier_fault_)
@@ -814,6 +822,7 @@ bool Ros2TransportResources::trigger_dispatch() noexcept {
   } catch (...) {
     triggered = false;
     executor_failure_started_.store(true, std::memory_order_release);
+    core::NotifyComponentChange();  // the components' transport fault (OD-499 (57) F11)
     {
       std::lock_guard<std::mutex> lock(dispatch_mutex_);
       if (!notifier_fault_)
@@ -1009,6 +1018,7 @@ bool Ros2TransportResources::record_executor_fault(
       return false;
     executor_fault_ = exception_text;
   }
+  core::NotifyComponentChange();  // OD-499 (57) F11
   return true;
 }
 

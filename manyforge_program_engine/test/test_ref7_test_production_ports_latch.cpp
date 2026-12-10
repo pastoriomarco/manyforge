@@ -1,13 +1,15 @@
 #include "node_action_test_support.hpp"
+#include "typed_values_support.hpp"
 
 namespace manyforge::program_engine::test {
 namespace {
 
 using Object = CanonicalValue::Object;
 
+/// The scene runtime's identity (l2.fbs SceneRuntimeIdentity: bundle, graph
+/// and generations; it has no `scene_runtime_id`).
 Object RuntimeIdentity() {
-  return {{"retained_bundle_id", Text("")}, {"graph_revision", Text("")},
-          {"scene_runtime_id", Text("runtime")}};
+  return {{"retained_bundle_id", Text("")}, {"graph_revision", Text("")}};
 }
 
 Object RelativeMoveWithSceneReferences() {
@@ -85,17 +87,17 @@ TEST(BetweenNodesPortReference, LatchRefusesCrossedDeploymentOrSceneLineage) {
     auto action = setup.rig.Make("simulation.reset", {});
     auto context = setup.rig.Context();
     ASSERT_TRUE(action->Enter(context).running());
-    ASSERT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("succeeded")}})).running());
-    ASSERT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"robots", Arr({})}})).running());
-    ASSERT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"runtime_identity", Obj(RuntimeIdentity())}}))
+    ASSERT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"outcome", Text("succeeded")}})).running());
+    ASSERT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"robots", Arr({})}})).running());
+    ASSERT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"runtime_identity", Obj(RuntimeIdentity())}}))
                     .running());
     ASSERT_EQ(context.Last().command, "scene_runtime_latch_between_nodes");
     Object response = answer;
     response.emplace_back("runtime_identity", Obj(RuntimeIdentity()));
-    const auto step = action->Resume(context, ResultOf(context.LastRef(), std::move(response)));
+    const auto step = JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), std::move(response)));
     ASSERT_TRUE(step.failed());
-    EXPECT_EQ(step.failure()->code, "pose_source_apply_failed");
-    EXPECT_EQ(Member(step.failure()->details, "reason"), Text("scene_runtime_latch_failed"));
+    EXPECT_EQ(step.failure()->code(), "pose_source_apply_failed");
+    EXPECT_EQ(Member(PresentedDetails(*step.failure()), "reason"), Text("scene_runtime_latch_failed"));
     EXPECT_EQ(context.sent.size(), 4U);
   }
 }
@@ -112,16 +114,16 @@ TEST(BetweenNodesPortReference, MalformedOrRefusedLatchPreventsMotionDispatch) {
   auto context = setup.rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_EQ(context.sent.size(), 1U);
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(context.LastRef(), {{"operation_id", Num(7.0)}})).running());
-  const auto step = action->Resume(
-      context, ResultOf(context.LastRef(),
+  ASSERT_TRUE(JudgeAct(*action, context, CompleteAcceptedOf(context, context.LastRef(), {{"operation_id", Num(7.0)}})).running());
+  const auto step = JudgeAct(*action,
+      context, CompleteResultOf(context, context.LastRef(),
                         {{"outcome", Text("failed")},
                          {"terminal_error", Obj({{"code", Text("pose_source_apply_failed")},
                                                  {"message", Text("between-nodes latch failed")},
                                                  {"details", Obj({{"reason", Text("stale_scene_projection")}})}})}}));
   ASSERT_TRUE(step.failed());
-  EXPECT_EQ(step.failure()->code, "pose_source_apply_failed");
-  EXPECT_EQ(Member(step.failure()->details, "reason"), Text("stale_scene_projection"));
+  EXPECT_EQ(step.failure()->code(), "pose_source_apply_failed");
+  EXPECT_EQ(Member(PresentedDetails(*step.failure()), "reason"), Text("stale_scene_projection"));
 }
 
 }  // namespace

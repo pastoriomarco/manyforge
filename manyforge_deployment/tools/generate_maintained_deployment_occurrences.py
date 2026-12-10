@@ -46,7 +46,7 @@ MOTION_CONTROLLED_STOP_SCHEMA_ID: Final = (
     "manyforge.value_schema.provider_contract.motion_controlled_stop.v1"
 )
 MOTION_CONTROLLED_STOP_SCHEMA_REVISION: Final = (
-    "sha256:65e6f4462981225916834490d4e3cb4d42b70611a2287e1b76fdb1cbcabcb113"
+    "sha256:3091f21c31529cb1b386684fa603b6586b176b762bc24615e1fafc1b9df59e44"
 )
 # The xArm-family arm and gripper lifecycle providers.
 XARM_LIFECYCLE_PROVIDER_ID: Final = "xarm_arm_provider"

@@ -178,11 +178,15 @@ public:
     return Presence(query, id);
   }
 
-  [[nodiscard]] std::uint64_t ProgressRequestMark() override { return 0U; }
+  // Only an Apply reads it; no Apply runs here.
+  [[nodiscard]] std::optional<RuntimeUnitSourceReport>
+  EnsuredReadiness(const RuntimeUnitConvergenceQueryDTO &) override {
+    return std::nullopt;
+  }
 
   [[nodiscard]] std::optional<RuntimeUnitSourceReport>
   ObserveProgress(const RuntimeUnitConvergenceQueryDTO &query,
-                  const RuntimeEpoch &runtime_epoch, std::uint64_t) override {
+                  const RuntimeEpoch &runtime_epoch) override {
     const auto id = query.plan.runtime_unit_id.value();
     events.push_back("progress:" + id);
     const auto found = epochs.find(id);

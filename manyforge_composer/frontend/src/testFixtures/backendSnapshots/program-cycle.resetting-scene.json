@@ -211,7 +211,7 @@
       "owner_identities": [
         {
           "application_start_id": "0123456789abcdef",
-          "role": "kernel_operations"
+          "role": "manager"
         },
         {
           "application_start_id": "0123456789abcdef",
@@ -250,7 +250,8 @@
     "run_revision": 3,
     "schema_version": "manyforge.program_run_status.v8",
     "state": "stopped",
-    "tree_status": "invalid"
+    "tree_status": "invalid",
+    "values_revision": 0
   },
   "run_end": {
     "details": {
@@ -262,11 +263,11 @@
   "runner_commands": {
     "ended": [
       {
-        "accepted_at_ns": "1000000000000",
+        "accepted_at_ns": 1000000000000,
         "end": {
           "code": null,
           "details": null,
-          "finished_at_ns": "1000000000000",
+          "finished_at_ns": 1000000000000,
           "outcome": "succeeded"
         },
         "kind": "start",
@@ -275,7 +276,7 @@
       }
     ],
     "in_progress": {
-      "accepted_at_ns": "1000000000000",
+      "accepted_at_ns": 1000000000000,
       "end": null,
       "kind": "reset",
       "request_key": "5e7a1c0d9b3f42e8a6d1c4b7e0f39a25",
@@ -337,5 +338,5 @@
     "schema_version": "manyforge.program_runtime_control_projection.v11"
   },
   "state": "resetting",
-  "terminal_or_settlement_reference": "sha256:b35f3178c9b377b6c6e14430ed0c19db53320f8f9405d81b2334276aeb5d6cd5"
+  "terminal_or_settlement_reference": "sha256:d804db8bfedbea9da7ca9cff93b1bdc69050386194372a871cdbbe40c01474ae"
 }

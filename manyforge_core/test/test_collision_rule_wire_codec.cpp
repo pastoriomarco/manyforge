@@ -1,5 +1,4 @@
-// The JSON shape of collision rules: round trip of every selection and value,
-// complete releases, and closed-shape refusals.
+// The JSON shape of collision rules: every selection and value as written.
 
 #include <manyforge_core/collision_rule_codec.hpp>
 
@@ -14,7 +13,6 @@ namespace manyforge::core {
 namespace {
 
 using content_identity::canonical_json;
-using content_identity::parse_canonical_json;
 
 std::vector<CollisionRuleDTO> rules() {
   CollisionReleaseRule release;
@@ -50,75 +48,46 @@ std::vector<CollisionRuleDTO> rules() {
   };
 }
 
-TEST(CollisionRuleCodec, RoundTripsEveryRow) {
+TEST(CollisionRuleCodec, WritesEveryRow) {
   const auto encoded = CollisionRulesValue(rules());
-  const auto decoded = DecodeCollisionRules(encoded);
-  ASSERT_TRUE(decoded.ok()) << decoded.error().message;
-  EXPECT_EQ(decoded.value(), rules());
+  EXPECT_EQ(canonical_json(encoded),
+            R"([{"clearance_m":0.002,"rule_id":"everything"},)"
+            R"({"a":[{"kind":"active_tcp_contact_bodies"}],"b":[{"kind":"scene_object",)"
+            R"("scene_resource_id":"part"}],"contact":{"end_from_fraction":0.8,)"
+            R"("max_penetration_m":0.002},"rule_id":"tip_on_part"},{"a":[{"component_id":"gripper",)"
+            R"("kind":"attached_object"}],"b":[{"kind":"scene_objects"}],)"
+            R"("release":{"allow_recontact":true,"enforce_max_start_penetration":true,)"
+            R"("max_start_penetration_m":0.002,"min_release_progress_m":0,)"
+            R"("release_evidence_mode":"signed_penetration","release_tolerance_m":0.00001,)"
+            R"("require_separation_by_end":true,"require_strictly_decreasing_penetration":true},)"
+            R"("rule_id":"lift"},{"a":[{"component_id":"robot","kind":"component"},)"
+            R"({"component_id":"robot","kind":"link","link":"link5"},{"component_id":"robot",)"
+            R"("group":"manipulator","kind":"model_group"}],)"
+            R"("b":[{"collision_body_id":"gripper_collision","component_id":"gripper",)"
+            R"("kind":"collision_body"}],"clearance_m":0.01,"rule_id":"arm_far"},)"
+            R"({"a":[{"collision_body_id":"holder_rod","component_id":"tube_holder",)"
+            R"("kind":"collision_body"},{"collision_body_role_id":"holder_rod",)"
+            R"("component_id":"tube_holder","kind":"attached_object"}],"b":[{"kind":"scene_object",)"
+            R"("scene_resource_id":"endplate"}],"contact":{"end_from_fraction":0,)"
+            R"("max_compression_step_m":0.001,"max_penetration_m":0.02,"spring_group":{"axis":[0,0,)"
+            R"(1],"component_id":"tube_holder","element_id":"holder_rod"}},)"
+            R"("rule_id":"tube_into_endplate"}])");
   // The row without selections has no `a` and no `b`.
   EXPECT_EQ(encoded.as_array().front().find_object_member("a"), nullptr);
   EXPECT_EQ(encoded.as_array().front().find_object_member("b"), nullptr);
 }
 
-TEST(CollisionRuleCodec, RefusesAReleaseThatLeavesAKeyOut) {
-  const auto decoded = DecodeCollisionRules(parse_canonical_json(
-      R"([{"a":[{"component_id":"gripper","kind":"attached_object"}],)"
-      R"("b":[{"kind":"scene_objects"}],"release":{},"rule_id":"lift"}])"));
-  ASSERT_FALSE(decoded.ok());
-  EXPECT_EQ(decoded.error().details.at("reason"), "collision_rule_value_invalid");
-}
-
-TEST(CollisionRuleCodec, RefusesAnythingOutsideTheClosedShape) {
-  const auto reason = [](const std::string& json) {
-    const auto decoded = DecodeCollisionRules(parse_canonical_json(json));
-    return decoded.ok() ? std::string{} : decoded.error().details.at("reason");
-  };
-  EXPECT_EQ(reason(R"({})"), "collision_rules_bound_exceeded");
-  // Two values on one row.
-  EXPECT_EQ(reason(R"([{"clearance_m":0.001,"contact":{},"rule_id":"r"}])"),
-            "collision_rule_value_invalid");
-  // An unknown row key (`leg` is never sent).
-  EXPECT_EQ(reason(R"([{"clearance_m":0.001,"leg":"descend","rule_id":"r"}])"),
-            "collision_rule_selection_invalid");
-  // An unknown selection kind and a selection with a missing key.
-  EXPECT_EQ(reason(R"([{"a":[{"kind":"model_group"}],"b":[{"kind":"scene_objects"}],)"
-                   R"("contact":{},"rule_id":"r"}])"),
-            "collision_rule_selection_invalid");
-  EXPECT_EQ(reason(R"([{"a":[{"kind":"component"}],"b":[{"kind":"scene_objects"}],)"
-                   R"("contact":{},"rule_id":"r"}])"),
-            "collision_rule_selection_invalid");
-  // A blackboard key is resolved before the row is sent.
-  EXPECT_EQ(reason(R"([{"a":[{"blackboard_key":"k","kind":"scene_object"}],)"
-                   R"("b":[{"kind":"scene_objects"}],"contact":{},"rule_id":"r"}])"),
-            "collision_rule_selection_invalid");
-  // An unknown contact key.
-  EXPECT_EQ(reason(R"([{"a":[{"kind":"scene_objects"}],"b":[{"kind":"scene_objects"}],)"
-                   R"("contact":{"during":"end"},"rule_id":"r"}])"),
-            "collision_rule_value_invalid");
-  // The shape check runs on the decoded rows.
-  EXPECT_EQ(reason(R"([{"clearance_m":0.5,"rule_id":"r"}])"), "collision_rule_value_invalid");
-}
-
-TEST(CollisionRuleCodec, ReadsTheSpringSliderRowAsSent) {
+TEST(CollisionRuleCodec, WritesTheSpringSliderRowAsSent) {
   // OD-371: the expanded `spring_slider` row of a motion payload.
-  const auto decoded = DecodeCollisionRules(parse_canonical_json(
-      R"([{"a":[{"collision_body_id":"holder_rod","component_id":"tube_holder",)"
-      R"("kind":"collision_body"},{"collision_body_role_id":"holder_rod",)"
-      R"("component_id":"tube_holder","kind":"attached_object"}],)"
-      R"("b":[{"kind":"scene_object","scene_resource_id":"endplate"}],)"
-      R"("contact":{"end_from_fraction":0,"max_compression_step_m":0.001,)"
-      R"("max_penetration_m":0.02,"spring_group":{"axis":[0,0,1],)"
-      R"("component_id":"tube_holder","element_id":"holder_rod"}},)"
-      R"("rule_id":"tube_into_endplate"}])"));
-  ASSERT_TRUE(decoded.ok()) << decoded.error().message;
-  EXPECT_EQ(decoded.value(), std::vector<CollisionRuleDTO>{rules().back()});
-  // A spring group without a spring is refused.
-  const auto no_spring = DecodeCollisionRules(parse_canonical_json(
-      R"([{"a":[{"kind":"scene_objects"}],"b":[{"kind":"scene_objects"}],)"
-      R"("contact":{"spring_group":{"axis":[0,0,1],"component_id":"t","element_id":"e"}},)"
-      R"("rule_id":"r"}])"));
-  ASSERT_FALSE(no_spring.ok());
-  EXPECT_EQ(no_spring.error().details.at("reason"), "collision_rule_value_invalid");
+  EXPECT_EQ(canonical_json(CollisionRulesValue(std::vector<CollisionRuleDTO>{rules().back()})),
+            R"([{"a":[{"collision_body_id":"holder_rod","component_id":"tube_holder",)"
+            R"("kind":"collision_body"},{"collision_body_role_id":"holder_rod",)"
+            R"("component_id":"tube_holder","kind":"attached_object"}],)"
+            R"("b":[{"kind":"scene_object","scene_resource_id":"endplate"}],)"
+            R"("contact":{"end_from_fraction":0,"max_compression_step_m":0.001,)"
+            R"("max_penetration_m":0.02,"spring_group":{"axis":[0,0,1],)"
+            R"("component_id":"tube_holder","element_id":"holder_rod"}},)"
+            R"("rule_id":"tube_into_endplate"}])");
 }
 
 TEST(CollisionRuleCodec, AdmittedRulesWriteResolvedBodies) {

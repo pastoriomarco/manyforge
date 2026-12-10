@@ -8,6 +8,7 @@
 
 #include "engine_test_support.hpp"
 #include "node_action_test_support.hpp"
+#include "typed_values_support.hpp"
 
 namespace manyforge::program_engine::test {
 namespace {
@@ -62,17 +63,19 @@ struct HaltRig {
   }
 
   void Accept(const std::uint64_t request_id) {
-    el::Accepted accepted;
-    accepted.seq = ++engine.seq;
-    accepted.request_id = request_id;
-    accepted.value = {{"registration", Text("token-" + std::to_string(request_id))}};
-    engine.inbox.PostFrame(LinkId::kExecutionHost, accepted);
+    const CanonicalValue registration =
+        Obj({{"catalog_generation", Text("1")},
+             {"registration_id", Text(std::to_string(request_id))},
+             {"scope", Obj({{"program_run_id", Int(7)},
+                            {"node", Obj({{"node_instance_id", Text("w")}, {"node_attempt_id", Int(1)}})}})}});
+    Deliver(engine.loop, AcceptedOf(RequestRef{LinkId::kExecutionHost, request_id}, "io_register_io_watch",
+                                    {{"registration", registration}}));
     Settle();
   }
 
   void Matched(const std::uint64_t request_id) {
-    engine.PostFact(std::string(el::kFactWatchMatched),
-                    {{"request_id", IntegerValue(static_cast<std::int64_t>(request_id))}}, {});
+    engine.PostFact("watch_matched",
+                    {{"request_id", IntegerValue(static_cast<std::int64_t>(request_id))}}, NoSampleMatch());
     Settle();
   }
 
@@ -140,24 +143,27 @@ TEST(HaltPausesWaits, ALevelInputWaitIsEvaluatedAgainAtTheHostAtTheResume) {
   EXPECT_EQ(halt.run->tree_end(), TreeEnd::kSucceeded);
 }
 
-// An edge wait needs a new edge after the resume: the edge seen during the
-// Halt is disregarded and the new watch waits for the next one.
-TEST(HaltPausesWaits, AnEdgeWaitNeedsANewEdgeAfterTheResume) {
+// OD-499 (62) B2: the authored `edge` is `level` (the catalog and the schema
+// accept only `level`, node_parameters.fbs:57; before: an `edge: edge` wait,
+// which the product never accepted). The match during the Halt is
+// disregarded; the new watch is registered `level`, a late report of the
+// paused watch changes nothing, and the new watch's match ends the node.
+TEST(HaltPausesWaits, ALateReportOfThePausedWatchChangesNothingAfterTheResume) {
   HaltRig halt({}, "io.wait_for_input",
-               {{"signal", Input()}, {"expected_value", Flag(true)}, {"edge", Text("edge")}});
+               {{"signal", Input()}, {"expected_value", Flag(true)}, {"edge", Text("level")}});
   halt.Accept(1U);
   halt.run->SetHalted(true);
-  halt.Matched(1U);  // the edge happened during the Halt
+  halt.Matched(1U);  // reported during the Halt: disregarded
   halt.run->SetHalted(false);
   halt.Settle();
   ASSERT_EQ(halt.engine.host.sent.size(), 2U);
   EXPECT_EQ(Member(Member(halt.engine.host.sent[1].members, "request").as_object(), "trigger"),
-            Text("edge"));
+            Text("level"));
   halt.Accept(2U);
-  EXPECT_FALSE(halt.run->tree_end().has_value());  // no edge since the resume
+  EXPECT_FALSE(halt.run->tree_end().has_value());  // no match since the resume
   halt.Matched(1U);  // a late report of the paused watch changes nothing
   EXPECT_FALSE(halt.run->tree_end().has_value());
-  halt.Matched(2U);  // the edge after the resume
+  halt.Matched(2U);  // the new watch's match
   EXPECT_EQ(halt.run->tree_end(), TreeEnd::kSucceeded);
 }
 

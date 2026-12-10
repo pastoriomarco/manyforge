@@ -622,16 +622,37 @@ install(TARGETS manyforge_roboplan_candidate_worker RUNTIME DESTINATION bin)
 # S1.6: the pushed facts' publisher (contract §4) is part of it.
 # OD-427: the simulator element's requests on the simulator component's
 # clients (ISimulationRequests) are part of it too.
+# The link schemas (OD-470 (b), (p)): L1's generated catalog, readers and
+# encoders. Guarded as manyforge_program_engine adds them.
+set(
+  MANYFORGE_LINK_SCHEMA_SOURCE_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_link_schema"
+  CACHE PATH
+  "Path to the link schema package")
+if(NOT TARGET manyforge::link_schema)
+  if(NOT DEFINED MANYFORGE_LINK_SCHEMA_BUILD_TESTING)
+    set(MANYFORGE_LINK_SCHEMA_BUILD_TESTING OFF)
+  endif()
+  add_subdirectory(
+    "${MANYFORGE_LINK_SCHEMA_SOURCE_DIR}"
+    "${CMAKE_CURRENT_BINARY_DIR}/manyforge_link_schema"
+    EXCLUDE_FROM_ALL)
+endif()
+
 add_library(manyforge_roboplan_engine_routing STATIC
   src/execution_host_engine_routing.cpp
   src/execution_host_engine_facts.cpp
   src/execution_host_engine_elements.cpp
-  src/execution_host_simulation_requests.cpp)
+  src/execution_host_simulation_requests.cpp
+  src/execution_host_typed_values.cpp
+  # OD-506 (77) S1: the host's own History records of its free text.
+  src/execution_host_history_record.cpp)
 target_include_directories(manyforge_roboplan_engine_routing
   PUBLIC ${CMAKE_CURRENT_SOURCE_DIR}/src
   PUBLIC $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>)
 target_link_libraries(manyforge_roboplan_engine_routing
-  PUBLIC manyforge_core manyforge::engine_link Threads::Threads)
+  PUBLIC manyforge_core manyforge::engine_link manyforge::link_schema
+    manyforge::link_schema_canonical manyforge::content_identity Threads::Threads)
 
 if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
   # The host's units, compiled once with the installed host's flags and
@@ -739,6 +760,19 @@ if(BUILD_TESTING)
   if(GTest_FOUND)
     include(GoogleTest)
     find_package(roboplan_example_models REQUIRED)
+    # The link schemas' test-only JSON view (frames written from JSON in the
+    # host's command and reply tests), from the link schema package's test
+    # sources (its own target exists only with its tests on).
+    if(TARGET manyforge_link_schema_json_view)
+      add_library(manyforge_roboplan_link_json_view ALIAS manyforge_link_schema_json_view)
+    else()
+      add_library(manyforge_roboplan_link_json_view STATIC
+        "${MANYFORGE_LINK_SCHEMA_SOURCE_DIR}/test/json_view.cpp")
+      target_include_directories(manyforge_roboplan_link_json_view PUBLIC
+        "${MANYFORGE_LINK_SCHEMA_SOURCE_DIR}/test")
+      target_link_libraries(manyforge_roboplan_link_json_view PUBLIC
+        manyforge::link_schema_canonical)
+    endif()
 
     if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
       # Each test process runs in its own ROS domain (Fast DDS #6599).
@@ -940,14 +974,16 @@ if(BUILD_TESTING)
         "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include")
       target_link_libraries(test_controller_launch_process PRIVATE
         manyforge_roboplan_ros2_control_runtime manyforge_roboplan_retained_consumer
+        manyforge_roboplan_cell_admission_command_codec
         manyforge_core_sqlite_operation_journal manyforge_deployment manyforge_component_manager
-        manyforge::scene_value_codec SQLite::SQLite3 Threads::Threads)
+        manyforge::scene_value_codec manyforge::private_stream SQLite::SQLite3 Threads::Threads)
     endif()
 
     add_executable(test_cell_admission_command_codec
       test/test_cell_admission_command_codec.cpp)
     target_link_libraries(test_cell_admission_command_codec PRIVATE
-      manyforge_roboplan_cell_admission_command_codec GTest::gtest_main)
+      manyforge_roboplan_cell_admission_command_codec manyforge_roboplan_link_json_view
+      GTest::gtest_main)
 
     # The projection registry compiled alone, behind an injected asset source
     # and clock; the installed hosts compile the same source unit.
@@ -1030,8 +1066,8 @@ if(BUILD_TESTING)
       test/test_retained_backends.cpp)
     target_include_directories(test_retained_backends PRIVATE
       "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include")
-    target_compile_definitions(test_retained_backends PRIVATE
-      MANYFORGE_CORE_TEST_GOLDEN_DIR="${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test/golden")
+    target_include_directories(test_retained_backends SYSTEM PRIVATE
+      "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test")
     target_link_libraries(test_retained_backends PRIVATE
       manyforge_roboplan_native_gripper
       manyforge_roboplan_execution_host
@@ -1103,10 +1139,11 @@ if(BUILD_TESTING)
         manyforge_roboplan_execution_host_support
         manyforge_roboplan_controller_launch_process
         manyforge_roboplan_retained_consumer
+        manyforge_roboplan_cell_admission_command_codec
         manyforge_core_sqlite_operation_journal
         manyforge_deployment manyforge_component_manager manyforge_core
         manyforge::content_identity manyforge::scene_value_codec
-        SQLite::SQLite3 Threads::Threads
+        manyforge::private_stream SQLite::SQLite3 Threads::Threads
         GTest::gtest_main)
       gtest_discover_tests(test_retained_ros2_control_backend_factory)
 
@@ -1159,7 +1196,7 @@ if(BUILD_TESTING)
           manyforge_roboplan_retained_consumer
           manyforge_deployment manyforge_component_manager manyforge_core
           manyforge::content_identity manyforge::scene_value_codec
-          SQLite::SQLite3 Threads::Threads
+          manyforge::private_stream SQLite::SQLite3 Threads::Threads
           manyforge_core_sqlite_operation_journal GTest::gtest_main)
         add_test(NAME retained_motion_leaf_timing
           COMMAND test_retained_motion_leaf_timing --gtest_filter=RetainedMotionLeafTiming.*)
@@ -1170,8 +1207,8 @@ if(BUILD_TESTING)
         test/test_ros2_control_kernel_stop_integration.cpp)
       target_include_directories(test_ros2_control_kernel_stop_integration PRIVATE
         "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include")
-      target_compile_definitions(test_ros2_control_kernel_stop_integration PRIVATE
-        MANYFORGE_CORE_TEST_GOLDEN_DIR="${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test/golden")
+      target_include_directories(test_ros2_control_kernel_stop_integration SYSTEM PRIVATE
+        "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test")
       target_link_libraries(test_ros2_control_kernel_stop_integration PRIVATE
         manyforge_roboplan_ros2_control_runtime
         manyforge_roboplan_execution_host_support
@@ -1359,6 +1396,8 @@ if(BUILD_TESTING)
       "${CMAKE_CURRENT_SOURCE_DIR}/src"
       "${CMAKE_CURRENT_SOURCE_DIR}/test"
       "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include")
+    target_include_directories(test_native_stop_qualification_seams SYSTEM PRIVATE
+      "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test")
     target_link_libraries(test_native_stop_qualification_seams PRIVATE
       manyforge_core
       manyforge_roboplan_native_state_projection
@@ -1436,7 +1475,7 @@ if(BUILD_TESTING)
         manyforge_deployment manyforge_component_manager manyforge_core
         manyforge_core_sqlite_operation_journal
         manyforge::content_identity manyforge::scene_value_codec
-        manyforge::private_stream
+        manyforge::private_stream manyforge_roboplan_link_json_view
         SQLite::SQLite3 Threads::Threads GTest::gtest_main)
       add_dependencies(test_host_io_provider_installation
         manyforge_prepare_activation)
@@ -1474,6 +1513,7 @@ if(BUILD_TESTING)
         COAL_DISABLE_HPP_FCL_WARNINGS
         MANYFORGE_ROS2_CONTROL_EXECUTION_HOST=1)
       target_link_libraries(test_execution_host_io_output_lane PRIVATE
+        manyforge_roboplan_link_json_view
         manyforge_roboplan_managed_kernel_apply_fence
         manyforge_deployment_program_io_condition_compiler
         manyforge_roboplan_cell_admission_command_codec
@@ -1511,13 +1551,16 @@ if(BUILD_TESTING)
       target_include_directories(test_execution_host_control_end PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src"
         "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_component_manager/src"
-        "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include")
+        "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include"
+        "${MANYFORGE_DEPLOYMENT_SOURCE_DIR}/src")
       target_include_directories(test_execution_host_control_end SYSTEM PRIVATE
         "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test")
       target_compile_definitions(test_execution_host_control_end PRIVATE
         COAL_DISABLE_HPP_FCL_WARNINGS MANYFORGE_ROS2_CONTROL_EXECUTION_HOST=1
         MANYFORGE_CORE_TEST_GOLDEN_DIR="${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test/golden")
-      target_link_libraries(test_execution_host_control_end PRIVATE ${_l1_fixture_link_libraries})
+      # OD-510 (6): the cell-fact test installs a real retained I/O product.
+      target_link_libraries(test_execution_host_control_end PRIVATE ${_l1_fixture_link_libraries}
+        manyforge_deployment_canonical_package_generator)
       gtest_discover_tests(test_execution_host_control_end
         PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
@@ -1536,7 +1579,8 @@ if(BUILD_TESTING)
         PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
       list(REMOVE_ITEM _l1_fixture_link_libraries GTest::gtest_main)
-      target_link_libraries(generate_l1_producer_fixtures PRIVATE ${_l1_fixture_link_libraries})
+      target_link_libraries(generate_l1_producer_fixtures PRIVATE ${_l1_fixture_link_libraries}
+        manyforge_roboplan_link_json_view)
       add_test(NAME L1RealProducerFixturesFresh
         COMMAND "${Python3_EXECUTABLE}"
           "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_program_engine/test/fixtures/generate_l1_producer_fixtures.py"
@@ -1585,12 +1629,13 @@ if(BUILD_TESTING)
       GTest::gtest_main)
 
     add_executable(test_execution_event_stream
-      test/test_execution_event_stream.cpp)
+      test/test_execution_event_stream.cpp
+      src/execution_host_history_record.cpp)
     target_include_directories(test_execution_event_stream PRIVATE
       ${CMAKE_CURRENT_SOURCE_DIR}/src)
     target_link_libraries(test_execution_event_stream PRIVATE
       manyforge_core manyforge::content_identity manyforge::private_stream
-      Threads::Threads GTest::gtest_main)
+      manyforge::link_schema Threads::Threads GTest::gtest_main)
 
     add_executable(test_roboplan_worker_protocol
       test/test_roboplan_worker_protocol.cpp)
@@ -1890,7 +1935,7 @@ if(BUILD_TESTING)
     endif()
     foreach(_MANYFORGE_IO_HELPER_TEST IN ITEMS
         test_host_io_output_channels test_host_io_provider_installation
-        test_retained_measured_robot_geometry)
+        test_retained_measured_robot_geometry test_execution_host_control_end)
       if(TARGET ${_MANYFORGE_IO_HELPER_TEST})
         target_compile_definitions(${_MANYFORGE_IO_HELPER_TEST} PRIVATE
           MANYFORGE_LITE6_STRUCTURAL_FIXTURE_ROOT="${_MANYFORGE_ROBOPLAN_LITE6_FIXTURE_ROOT}"
@@ -1978,10 +2023,20 @@ if(BUILD_TESTING)
       target_link_libraries(test_retained_product_consumer PRIVATE
         manyforge_roboplan_cell_admission_command_codec
         manyforge_roboplan_ros2_control_runtime
-        manyforge::component_manager)
+        manyforge::component_manager manyforge::private_stream)
       target_compile_definitions(test_retained_product_consumer PRIVATE
         MANYFORGE_RETAINED_ROS2_CONTROL_TEST_FACTORY=1)
     endif()
+
+    # The registry's Drain test prepares a real Lite6 retained candidate.
+    target_compile_definitions(test_managed_projection_registry PRIVATE
+      MANYFORGE_LITE6_STRUCTURAL_FIXTURE_ROOT="${_MANYFORGE_ROBOPLAN_LITE6_FIXTURE_ROOT}"
+      MANYFORGE_LITE6_STRUCTURAL_SOURCE_ROOT="${_MANYFORGE_ROBOPLAN_LITE6_SOURCE_ROOT}")
+    target_include_directories(test_managed_projection_registry PRIVATE
+      "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_deployment/src"
+      "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_deployment/test")
+    target_link_libraries(test_managed_projection_registry PRIVATE
+      manyforge_preparation_support)
 
     if(MANYFORGE_BUILD_ROS2_CONTROL_RUNTIME)
     add_executable(test_retained_execution_host_unit_adapter
@@ -2009,7 +2064,12 @@ if(BUILD_TESTING)
       # it only through another shared library's DT_NEEDED).
       manyforge::scene_value_codec
       manyforge_roboplan_execution_host
+      # The execution sockets' commands and replies as JSON (W2c frames;
+      # test/execution_command_frames.hpp, which includes src/ headers).
+      manyforge_roboplan_link_json_view
       GTest::gtest_main)
+    target_include_directories(test_retained_execution_host_unit_adapter
+      PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/src")
 
     endif()
 

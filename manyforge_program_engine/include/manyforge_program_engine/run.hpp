@@ -1,30 +1,46 @@
 #pragma once
 
-// One Program run inside the engine: its tree, its Program clock, its inbox
-// and its ready branches (model §2.2; D37). Owned by the EventLoop and used
-// on the event loop thread only: no lock.
+// One Program run inside the engine: its tree, its Program clock and its
+// ready branches (model §2.2; D37). Owned by the EventLoop and used on the
+// event loop thread only: no lock.
 //
-// A tick of a run: the observer's tick start (commands, RB-02); the events
-// routed since the last tick go to the leaves that wait for them; the
-// deadlines that passed on the Program clock make their branches ready; then
-// each branch that was ready when the tick began gets one node step, in
-// queue order. A step ends when the node returns, sends its request or
-// starts waiting; the branch then goes to the back of the run's ready queue
-// (D37). Branches start in child order, so the interleaving is the same for
-// the same events, and nested Parallels use the same queue. A run is
-// quiescent when no branch is ready and no event is waiting for it.
+// Arrival (OD-470 (aw), N3, N6): the loop hands the run each event routed to
+// it at the event's arrival. The observer sees it first; then every leaf
+// that waits for it judges it at once (LeafAction::Judge, without effects),
+// in leaf index order, and a leaf with something to act on puts its branch on
+// the run's ready line. Nothing is stored for the leaves between arrival and
+// judgement: what was judged is the action's own state. The loop then steps
+// the run (Advance) until it is quiescent, before it reads its next message.
+//
+// A round of Advance: the observer's round start (RB-02); the deadlines that
+// passed on the Program clock are judged by their leaves; then each branch
+// that was ready when the round began gets one node step, in queue order. A
+// step ends when the node returns, sends its request or starts waiting; the
+// branch then goes to the back of the run's ready queue (D37). Branches start
+// in child order, so the interleaving is the same for the same events, and
+// nested Parallels use the same queue. Rounds follow each other until no
+// branch is ready (B1): the next request leaves in the arrival's turn. Loops
+// stay paced (D6), so a run's work up to its next wait is bounded.
+//
+// State (C2, C3, C6): everything is sized at Open from the run image
+// (run_image.hpp): branches, the ready line, deadlines, the waiter indexes
+// (requests, value watches, commands: each leaf's wait holds at most its
+// inline entries, wait.hpp), each leaf's one fact watch (N4), the run's
+// `run_scope` slot and the changed-node marks. An arrival only judges,
+// queues branches and links or unlinks entries that exist: nothing grows.
 
 #include "manyforge_program_engine/clock.hpp"
 #include "manyforge_program_engine/leaf.hpp"
 #include "manyforge_program_engine/run_event.hpp"
+#include "manyforge_program_engine/run_image.hpp"
 #include "manyforge_program_engine/tree.hpp"
 #include "manyforge_program_engine/types.hpp"
 #include "manyforge_program_engine/wait.hpp"
 
 #include <cstdint>
-#include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string_view>
 #include <variant>
 
@@ -34,21 +50,22 @@ namespace manyforge::program_engine {
 class RunServices {
  public:
   virtual ~RunServices() = default;
-  /// Sends one request of a node attempt on `link` and routes its answers
-  /// and facts to this run.
-  [[nodiscard]] virtual std::variant<RequestRef, NodeFailure> Send(
-      RunId run, const NodeAttempt &attempt, LinkId link,
-      OutgoingRequest request) = 0;
+  /// Sends one request of a node attempt on `link` (a non-blocking send on
+  /// the loop) and routes its answers and facts to this run.
+  [[nodiscard]] virtual std::variant<RequestRef, NodeFailure> Send(RunId run, const NodeAttempt &attempt,
+                                                                    const OutgoingRequest &request) = 0;
   virtual void ReleaseRequest(RunId run, RequestRef request) = 0;
-  /// The latest engine-wide fact of a subject (rule states, system values,
-  /// the cell, the scene revision); null before the first one.
-  [[nodiscard]] virtual const CanonicalValue::Object *LatestGlobalFact(
-      const FactKey &key) const = 0;
-  /// Engine-wide facts of `key` are routed to `run` while it watches them.
-  virtual void WatchGlobalFact(RunId run, const FactKey &key) = 0;
-  virtual void UnwatchGlobalFact(RunId run, const FactKey &key) = 0;
-  /// The run has work outside an event (opened, resumed, holds changed,
-  /// ended): it joins the ready line.
+  /// The current value of a declared engine-wide subject (rule states,
+  /// system values, the cell, the scene revision); null when absent.
+  [[nodiscard]] virtual const KeptFact *LatestGlobalFact(const FactKey &key) const = 0;
+  /// Links `watch` (its run and leaf set) to the declared engine-wide subject
+  /// `key`, in (run, leaf) order; it stays unlinked when no such subject is
+  /// declared. `observer`: an observer's watch (sees every fact) rather than
+  /// a leaf's wait (judges every fact). Memory only.
+  virtual void LinkFact(FactWatch &watch, const FactKey &key, bool observer) = 0;
+  virtual void UnlinkFact(FactWatch &watch) noexcept = 0;
+  /// The run has work (opened, a branch became ready, resumed, holds
+  /// changed, ended): the loop steps it in this turn.
   virtual void WakeRun(RunId run) = 0;
 };
 
@@ -79,8 +96,17 @@ enum class ParkedOutcome : std::uint8_t { kAsRecorded, kEnterAgain, kSucceeded, 
 /// from each entry until it returns; then its result, kept until it is
 /// entered again (as a leaf's). OD-458: once an enclosing composite is
 /// entered again, a node not yet reached in that pass shows idle
-/// (VisitNodes).
+/// (NodeView::not_reached).
 enum class CompositeStatus : std::uint8_t { kIdle, kRunning, kSucceeded, kFailed };
+
+/// What the tree shows of one node.
+struct NodeView {
+  /// A composite's own status; kIdle for a leaf.
+  CompositeStatus status{CompositeStatus::kIdle};
+  /// OD-458: an enclosing composite was entered since the node was last
+  /// reached (also true for a node never reached under an entered root).
+  bool not_reached{false};
+};
 
 class Run {
  public:
@@ -98,19 +124,23 @@ class Run {
   // --- Controls for the run owner (S2.4). ---
 
   /// False: a Halt, or a failure pause that keeps the tree dormant. The
-  /// Program clock stands still and no node advances; events are kept, in
-  /// order, for the leaves, and the observer still sees each one at once.
+  /// Program clock stands still. In a failure pause each branch whose event
+  /// was judged steps at once (OD-499 (61), E1, E11): a later failure joins
+  /// the existing hold, and every other branch waits for Execute. Under a
+  /// Halt no node advances (OD-439): events are judged at their arrival and
+  /// acted on at Execute, in the order judged. The observer sees each event
+  /// at once.
   void SetTreeScheduled(bool scheduled);
   [[nodiscard]] bool tree_scheduled() const noexcept;
   /// OD-423: a Halt pauses the tree (SetTreeScheduled(false)) and its waits.
-  /// While halted, what a wait's watch reports is disregarded: a report kept
-  /// for a waiting leaf that PausesWithHalt is dropped at the resume, before
+  /// While halted, what a wait's watch reports (a fact, a met value watch) to
+  /// a waiting leaf that PausesWithHalt is disregarded at its arrival (B3);
   /// the leaf is evaluated again on the current value
-  /// (LeafAction::ResumeAfterHalt) in the first tick after it. Timeouts stay
-  /// frozen with the Program clock. Results and accepted frames are kept,
-  /// except those for a leaf its parent ended (D4): it takes them at once, its
-  /// result is recorded and its operation closed; its parent returns at Execute
-  /// (OD-439).
+  /// (LeafAction::ResumeAfterHalt) in the first step after the Halt.
+  /// Timeouts stay frozen with the Program clock. Results and accepted frames
+  /// are judged at arrival and acted on at Execute, except those for a leaf
+  /// its parent ended (D4): it acts on them at once, its result is recorded
+  /// and its operation closed; its parent returns at Execute (OD-439).
   void SetHalted(bool halted);
   [[nodiscard]] bool halted() const noexcept;
 
@@ -125,38 +155,54 @@ class Run {
   /// Ends the routing of a node request sent with `facts_follow_result`
   /// (S2.4: once the bookkeeping after its result ended).
   void ReleaseRequest(RequestRef request);
-  /// Engine-wide facts of `key` reach the observer while watched.
+  /// Every fact of the declared engine-wide subject `key` reaches the
+  /// observer (OnEvent) while watched. Run start only (configuration).
   void WatchFact(const FactKey &key);
   void UnwatchFact(const FactKey &key);
 
   // --- Reads. ---
 
   [[nodiscard]] const ProgramClock &program_clock() const noexcept;
-  /// Ticks made so far (a run waiting on an edge makes none, gap 5).
+  /// Rounds made so far (a run waiting on an edge makes none, gap 5).
   [[nodiscard]] std::uint64_t ticks() const noexcept;
   [[nodiscard]] std::optional<TreeEnd> tree_end() const noexcept;
-  /// Each node (the root first, in tree order) with a composite's own
-  /// status (kIdle for a leaf) and whether it is not reached yet in its
-  /// enclosing composites' current pass (OD-458: an enclosing composite was
-  /// entered since the node was last reached). One pass over the tree.
-  void VisitNodes(
-      const std::function<void(const NodeSpec &, CompositeStatus, bool not_reached)> &visit) const;
-  /// Moves when what VisitNodes reports changes.
-  [[nodiscard]] std::uint64_t composite_revision() const noexcept;
-  /// The latest run-scoped fact of a subject (F3 `run_scope`).
-  [[nodiscard]] const CanonicalValue::Object *LatestRunFact(
-      const FactKey &key) const;
+  /// The flattened tree; node indices are its.
+  [[nodiscard]] const RunImage &image() const noexcept;
+  /// What the tree shows of `node` now.
+  [[nodiscard]] NodeView View(NodeIndex node) const noexcept;
+  /// OD-470 (m), M5: the nodes whose View may have changed since the last
+  /// ClearChangedNodes, each once, in the order they were first marked: a
+  /// composite's status, a reached node no longer shown not reached, every
+  /// node of a re-entered composite's subtree that becomes not reached, a
+  /// held leaf parked at its entry. Empty when nothing changed.
+  [[nodiscard]] std::span<const NodeIndex> ChangedNodes() const noexcept;
+  void ClearChangedNodes() noexcept;
+  /// The run's current `run_scope` (F3) when `key` is its subject; null
+  /// otherwise or before the first one.
+  [[nodiscard]] const KeptFact *LatestRunFact(const FactKey &key) const;
 
   // --- The event loop's side. ---
 
-  /// An event routed to this run: the observer sees it now; the leaves at
-  /// the next tick.
-  void Deliver(RunEvent event);
-  /// An engine-local event of this run (S2.2: a met value watch, ValueMet):
-  /// delivered as Deliver does, and the run is woken. Memory only; may be
-  /// called from the run's own tick.
+  /// An event routed to this run at its arrival (an answer or a fact naming
+  /// one of its requests or the run, a closed link): the observer sees it,
+  /// then the leaves that wait for it judge it. The run keeps a `run_scope`
+  /// fact's value as its current value (KeptFact).
+  void Arrive(RunEvent event);
+  /// OD-510 (2): a frame for one of the run's requests, before it arrives:
+  /// the link rule it breaks (its observer's RunObserver::Admit), else nullopt.
+  [[nodiscard]] std::optional<std::string> Admit(const LinkFrame &frame);
+  /// An engine-wide fact the run's observer watches: the observer sees it.
+  void Observe(const RunEvent &event);
+  /// An engine-wide fact the leaf `leaf` waits for: the leaf judges it.
+  void JudgeWatched(NodeIndex leaf, const RunEvent &event);
+  /// An engine-local event of this run (S2.2: a met value watch, ValueMet;
+  /// an operator's answer to a node attempt, Command): judged as Arrive
+  /// judges, and the run is woken. Memory only; may be called from the
+  /// run's own step (a watch met at once when armed reaches its leaf once
+  /// the leaf's wait is set). A Command naming no node only wakes the run.
   void DeliverLocal(RunEvent event);
-  void Tick();
+  /// Steps the run until it is quiescent (rounds, see above).
+  void Advance();
   [[nodiscard]] bool Quiescent() const noexcept;
   /// The earliest deadline a branch waits for, on the Program clock; nullopt
   /// when none, or while the tree is not scheduled.

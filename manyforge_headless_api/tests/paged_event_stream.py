@@ -45,6 +45,8 @@ def _state(page: dict[str, Any]) -> dict[str, Any]:
         "interrupt_rule_catalog": page.get("interrupt_rule_catalog"),
         "interrupt_rule_state_baseline": page.get("interrupt_rule_state_baseline"),
         "runtime_faults": page["runtime_faults"],
+        # OD-470 (bh) 115: the host's staging projection health (required).
+        "staging_projection": page.get("staging_projection", {"health_revision": 0}),
         # Kernel memory facts of stream v3 (OD-205 (b)), when the fake has them.
         **{
             name: page[name]

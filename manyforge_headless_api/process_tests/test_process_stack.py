@@ -242,7 +242,6 @@ class ProcessStack:
             self.artifact_root,
         ):
             path.mkdir()
-        self.program_cycle_journal = root / "program-cycle.sqlite3"
         self.program_runner_liveness_socket = self.manager_run_root / "program-runner-liveness.sock"
         self.history_directory = root / "history"
         self.history_directory.mkdir()
@@ -483,7 +482,12 @@ class ProcessStack:
         last_error: Exception | None = None
         while time.monotonic() < deadline:
             if self.manager is not None and self.manager.poll() is not None:
-                raise RuntimeError(f"Manager exited with {self.manager.returncode}")
+                recent = (self.root / "process-stack.log").read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines()[-20:]
+                raise RuntimeError(
+                    f"Manager exited with {self.manager.returncode}: " + " | ".join(recent)
+                )
             if host.is_socket() and manager.is_socket() and status.is_socket():
                 try:
                     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as client:
@@ -544,8 +548,6 @@ class ProcessStack:
                 str(self.manager_run_root),
                 "--execution-run-root",
                 str(self.execution_run_root),
-                "--cycle-journal-path",
-                str(self.program_cycle_journal),
                 "--persistent-key-register-directory",
                 str(self.persistent_key_register_directory),
                 "--manager-liveness-socket",
@@ -574,6 +576,7 @@ class ProcessStack:
             try:
                 with ProgramRunnerClient(
                     self.manager_run_root,
+                    application_start_id=self.application_start_id,
                     timeout_seconds=0.25,
                 ) as client:
                     return client.runs(active_only=True, limit=1)
@@ -617,7 +620,12 @@ class ProcessStack:
         last_error: Exception | None = None
         while time.monotonic() < deadline:
             if self.api is not None and self.api.poll() is not None:
-                raise RuntimeError(f"API exited with {self.api.returncode}")
+                recent = (self.root / "process-stack.log").read_text(
+                    encoding="utf-8", errors="replace"
+                ).splitlines()[-20:]
+                raise RuntimeError(
+                    f"API exited with {self.api.returncode}: " + " | ".join(recent)
+                )
             try:
                 with HeadlessHttpClient(
                     self.base_url,

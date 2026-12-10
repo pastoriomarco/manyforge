@@ -44,6 +44,7 @@
     ]
   },
   "tree_status": "running",
+  "values_revision": 0,
   "node_status_revision": 2,
   "node_statuses": {
     "start_rest": "held",

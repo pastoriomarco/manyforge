@@ -1,5 +1,12 @@
-// Isolated timing build reuses the production Kernel fixtures; product is uninstrumented.
-#include "test_execution_kernel.cpp"
+// Isolated timing build: the Kernel test fixtures (shared header, compiled
+// once here) over an instrumented Kernel; the product is uninstrumented.
+// Most fixtures are used only by the Kernel test file, not here.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wunused-variable"
+#pragma GCC diagnostic ignored "-Wunused-const-variable"
+#include "execution_kernel_test_fixtures.hpp"
+#pragma GCC diagnostic pop
 #include <manyforge_core/detail/lookahead_retirement_timing.hpp>
 
 namespace manyforge::core {

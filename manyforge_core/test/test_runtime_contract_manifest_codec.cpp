@@ -128,8 +128,7 @@ TEST(RuntimeContractManifestCodec, RejectsMalformedIdsDigestsAndClosedFields) {
   EXPECT_FALSE(DecodeRuntimeContractOffer(wrong_version).ok());
 }
 
-TEST(RuntimeContractManifestCodec,
-     RejectsUnknownFieldsForRequirementAndManifestSet) {
+TEST(RuntimeContractManifestCodec, RejectsUnknownFieldsForRequirement) {
   const auto requirement_encoding =
       EncodeRuntimeContractRequirement(Requirement());
   ASSERT_TRUE(requirement_encoding.ok());
@@ -138,18 +137,6 @@ TEST(RuntimeContractManifestCodec,
       requirement_with_unknown_field.size() - 1U, ",\"unknown\":true");
   EXPECT_FALSE(
       DecodeRuntimeContractRequirement(requirement_with_unknown_field).ok());
-
-  const auto manifest_set_result = MakeRuntimeContractManifestSet({Offer()});
-  ASSERT_TRUE(manifest_set_result.ok());
-  const auto manifest_set_encoding =
-      EncodeRuntimeContractManifestSet(manifest_set_result.value());
-  ASSERT_TRUE(manifest_set_encoding.ok());
-  auto manifest_set_with_unknown_field = manifest_set_encoding.value();
-  manifest_set_with_unknown_field.insert(
-      manifest_set_with_unknown_field.size() - 1U, ",\"unknown\":true");
-  EXPECT_FALSE(DecodeRuntimeContractManifestSet(
-                   manifest_set_with_unknown_field)
-                   .ok());
 }
 
 TEST(RuntimeContractManifestCodec, RejectsDuplicateUnsortedAndOversizedRows) {
@@ -248,11 +235,7 @@ TEST(RuntimeContractManifestCodec, ManifestSetIsBoundedSortedAndNested) {
   ASSERT_TRUE(set_result.ok());
   ASSERT_EQ(set_result.value().offers.front().runtime_implementation_id.value(),
             "native-family");
-  const auto encoded = EncodeRuntimeContractManifestSet(set_result.value());
-  ASSERT_TRUE(encoded.ok());
-  const auto decoded = DecodeRuntimeContractManifestSet(encoded.value());
-  ASSERT_TRUE(decoded.ok());
-  EXPECT_EQ(decoded.value(), set_result.value());
+  EXPECT_TRUE(VerifyRuntimeContractManifestSet(set_result.value()).ok());
 
   auto tampered = set_result.value();
   tampered.offers.front().offer_digest =

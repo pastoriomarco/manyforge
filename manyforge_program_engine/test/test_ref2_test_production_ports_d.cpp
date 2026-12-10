@@ -6,7 +6,8 @@
 // binding is the engine's real view (run_starter.cpp), read from the fixture
 // copied from the other files. A fake link answers by hand; no sleep.
 
-#include "node_action_test_support.hpp"
+#include "operation_oracle_support.hpp"
+#include <manyforge_link_schema/schema_json.hpp>
 
 #include "manyforge_program_engine/catalog_rules.hpp"
 #include "manyforge_program_engine/run_starter.hpp"
@@ -75,18 +76,26 @@ void Set(Object &object, const std::string &name, CanonicalValue value) {
 }
 
 [[nodiscard]] Object Identity(const std::string &graph = kGraphId) {
-  return {{"cell_id", Text("cell-1")}, {"graph_revision", Text(graph)}, {"retained_bundle_id", Text(kBundleId)}};
+  return {{"active_publication_generation", Int(1)}, {"application_start_id", Text("start-1")},
+          {"cell_id", Text("cell-1")}, {"control_management_mode", Text("component_lifecycle")},
+          {"graph_revision", Text(graph)}, {"retained_bundle_id", Text(kBundleId)},
+          {"schema_version", Text("manyforge.execution_identity.v1")}};
 }
 
 [[nodiscard]] Object Targets(const Object &descriptor, const Object &identity) {
   const CanonicalValue command = Obj({{"command_schema_id", Text("gripper.command_position")},
                                       {"command_schema_revision", Text(kSchemaId)},
+                                      // The schema's required members (shared.fbs TargetCommandDescriptor).
+                                      {"manual_control", Obj({{"program_binding_id", Text(kBindingId)}, {"program_revision", Text(kRevisionId)}})},
+                                      {"target", Target("tool.1", "gripper.command")},
                                       {"target_descriptor", CanonicalValue(descriptor)}});
   const CanonicalValue target_row = Obj({{"command_target_id", Text("gripper.command")},
                                          {"operation_capability_id", Text("tool.gripper.command")},
                                          {"presentation", Text("gripper")},
                                          {"command", command}});
-  const CanonicalValue component = Obj({{"controllable_component_id", Text("tool.1")}, {"targets", Arr({target_row})}});
+  const CanonicalValue component = Obj({{"availability", Obj({{"command_eligible", Flag(true)}, {"reason", CanonicalValue()}})},
+                                        {"controllable_component_id", Text("tool.1")},
+                                        {"targets", Arr({target_row})}});
   return {{"identity", CanonicalValue(identity)},
           {"targets", Obj({{"schema_version", Text("manyforge.execution_targets.v5")}, {"components", Arr({component})}})}};
 }
@@ -95,41 +104,69 @@ void Set(Object &object, const std::string &name, CanonicalValue value) {
   const CanonicalValue schema = Obj({{"command_schema_id", Text("gripper.command_position")},
                                      {"command_schema_revision", Text(kSchemaId)}});
   const auto frame_row = [](const std::string &component, const std::string &frame) {
-    return Obj({{"reference", FrameOf(component, frame)}, {"model_instance_id", Text("model." + component)}});
+    return Obj({{"reference", FrameOf(component, frame)},
+                {"compiled_frame_name", Text(component + "/" + frame)},
+                {"model_instance_id", Text("model." + component)},
+                {"model_revision", Text("revision")}});
   };
-  const CanonicalValue arm = Obj({{"target", Target("robot.1", "arm.command")},
-                                  {"capability_bindings", Arr({Obj({{"capability_id", Text("execution.trajectory.execute")}}),
-                                                               Obj({{"capability_id", Text("execution.reset")}}),
-                                                               Obj({{"capability_id", Text("execution.stop.soft")}})})},
-                                  {"frame_references", Arr({FrameOf("robot.1", "base"), FrameOf("robot.1", "tcp")})},
-                                  {"collision_body_references",
-                                   Arr({Obj({{"component_id", Text("robot.1")}, {"collision_body_id", Text("tool_collision")}})})},
-                                  {"pneumatic_io", CanonicalValue()}});
-  const CanonicalValue tool = Obj({{"target", Target("tool.1", "gripper.command")},
-                                   {"capability_bindings", Arr({Obj({{"capability_id", Text("tool.gripper.command")}, {"command_schema", schema}})})},
-                                   {"frame_references", Arr({FrameOf("tool.1", "tcp"), FrameOf("tool.1", "tip")})},
-                                   {"collision_body_references", Arr({})},
-                                   {"pneumatic_io", CanonicalValue()}});
-  const CanonicalValue output = Obj({{"reference", Obj({{"component_id", Text("io.2")}, {"signal_name", Text("valve.a")}})},
-                                     {"value_type", Text("bool")},
-                                     {"direction", Text("output")},
-                                     {"transition_capability", Text("sampled_only")}});
-  return Obj({{"program_binding_id", Text(kBindingId)},
+  const auto capability_row = [](const char *capability, CanonicalValue command_schema = CanonicalValue()) {
+    return Obj({{"capability_definition_revision", Text("1")},
+                {"capability_id", Text(capability)},
+                {"capability_provider_binding", CanonicalValue()},
+                {"command_schema", std::move(command_schema)},
+                {"control_binding", CanonicalValue()}});
+  };
+  const auto target_row = [](CanonicalValue target, CanonicalValue capabilities, CanonicalValue frames,
+                             CanonicalValue bodies) {
+    return Obj({{"target", std::move(target)},
+                {"capability_bindings", std::move(capabilities)},
+                {"frame_references", std::move(frames)},
+                {"collision_body_references", std::move(bodies)},
+                {"frame_associations", Arr({})},
+                {"resource_role_bindings", Arr({})},
+                {"signal_references", Arr({})}});
+  };
+  const auto signal_row = [](const char *component, const char *signal, const char *direction) {
+    return Obj({{"reference", Obj({{"component_id", Text(component)}, {"signal_name", Text(signal)}})},
+                {"target", Target(component, "io")},
+                {"runtime_unit_id", Text(std::string(component) + ".unit")},
+                {"signal_descriptor_digest", Text(Digest('f'))},
+                {"value_type", Text("bool")},
+                {"direction", Text(direction)},
+                {"transition_capability", Text("sampled_only")}});
+  };
+  const CanonicalValue arm = target_row(
+      Target("robot.1", "arm.command"),
+      Arr({capability_row("execution.trajectory.execute"), capability_row("execution.reset"),
+           capability_row("execution.stop.soft")}),
+      Arr({FrameOf("robot.1", "base"), FrameOf("robot.1", "tcp")}),
+      Arr({Obj({{"component_id", Text("robot.1")}, {"collision_body_id", Text("tool_collision")}})}));
+  Object tool = target_row(Target("tool.1", "gripper.command"), Arr({capability_row("tool.gripper.command", schema)}),
+                           Arr({FrameOf("tool.1", "tcp"), FrameOf("tool.1", "tip")}), Arr({}))
+                    .as_object();
+  return Obj({{"api_version", Text("manyforge.program_binding.v1")},
+              {"program_binding_id", Text(kBindingId)},
               {"program_revision", Text(kRevisionId)},
               {"graph_revision", Text(kGraphId)},
               {"retained_bundle_id", Text(kBundleId)},
+              {"node_environment", Obj({{"catalog_digest", Text(Digest('1'))}, {"catalog_id", Text("catalog")},
+                                        {"content_version", Text("1")}, {"environment_digest", Text(Digest('2'))}})},
+              {"node_policies", Arr({})},
+              {"provenance", Obj({{"binding_compiler_contract_digest", Text(Digest('3'))},
+                                  {"resolved_output_records", Arr({})},
+                                  {"source_records", Arr({})}})},
+              {"collision_rule_bodies", Arr({})},
+              {"component_bindings", Arr({})},
               {"frame_bindings", Arr({frame_row("robot.1", "base"), frame_row("robot.1", "tcp"), frame_row("tool.1", "tcp"),
                                       frame_row("tool.1", "tip")})},
               {"collision_body_bindings",
-               Arr({Obj({{"reference", Obj({{"component_id", Text("robot.1")}, {"collision_body_id", Text("tool_collision")}})}})})},
-              {"target_bindings", Arr({arm, tool})},
-              {"signal_bindings",
-               Arr({output, Obj({{"reference", Obj({{"component_id", Text("io.3")}, {"signal_name", Text("part")}})},
-                                 {"value_type", Text("bool")},
-                                 {"direction", Text("input")},
-                                 {"transition_capability", Text("sampled_only")}})})}});
+               Arr({Obj({{"reference", Obj({{"component_id", Text("robot.1")}, {"collision_body_id", Text("tool_collision")}})},
+                         {"compiled_collision_body_names", Arr({})},
+                         {"model_instance_id", Text("model.robot.1")},
+                         {"model_revision", Text("revision")}})})},
+              {"target_bindings", Arr({arm, CanonicalValue(std::move(tool))})},
+              {"signal_bindings", Arr({signal_row("io.2", "valve.a", "output"), signal_row("io.3", "part", "input")})}});
 }
-
 
 struct Bench {
   explicit Bench(std::vector<KeyDeclaration> keys = {}, const Object &targets = Targets(Descriptor(), Identity()))
@@ -137,8 +174,17 @@ struct Bench {
     rig.services.binding = view.get();
   }
 
+  /// The view the run start reads: the Applied binding (the L2
+  /// ProgramBindingDocument) and the host's `targets` read, both built from
+  /// their canonical JSON.
   static std::unique_ptr<ProgramBindingView> Read(const Object &targets) {
-    auto read = ProgramBindingView::Read(BindingValue(), targets, 3U);
+    namespace jv = link::json_view;
+    flatbuffers::FlatBufferBuilder document;
+    document.Finish(jv::FromJson(document, jv::TableIndex("ProgramBindingDocument"), BindingValue()));
+    flatbuffers::FlatBufferBuilder reply;
+    reply.Finish(jv::FromJson(reply, jv::TableIndex("TargetsReply"), Obj(targets)));
+    auto read = ProgramBindingView::Read(*flatbuffers::GetRoot<link::ProgramBindingDocument>(document.GetBufferPointer()),
+                                         flatbuffers::GetRoot<link::TargetsReply>(reply.GetBufferPointer()), 3U);
     if (auto *found = std::get_if<std::unique_ptr<ProgramBindingView>>(&read))
       return std::move(*found);
     ADD_FAILURE() << "the fixture Program Binding does not read";
@@ -149,16 +195,11 @@ struct Bench {
   Rig rig;
 };
 
-[[nodiscard]] const CanonicalValue &M(const OutgoingRequest &request, const std::string_view name) {
+[[nodiscard]] const CanonicalValue &M(const SentRequest &request, const std::string_view name) {
   return Member(request.members, name);
 }
 
-[[nodiscard]] const CanonicalValue *FindMember(const Object &object, const std::string_view name) {
-  for (const auto &[member, value] : object)
-    if (member == name)
-      return &value;
-  return nullptr;
-}
+using manyforge::link::schema_json::FindMember;
 
 /// The Python port's pick sequence inputs (`_pick_inputs`), in engine form.
 [[nodiscard]] Object PickInputs(const std::string &policy = "pause_for_operator") {
@@ -203,21 +244,22 @@ struct Bench {
 }
 
 /// A planned pick job for `sequence_id`, every pose at (0.4, 0, 0.2)
-/// (production_ports.py `_PickPlaceTransport`'s planned result).
+/// (production_ports.py `_PickPlaceTransport`'s planned result), in its full
+/// form (operation_oracle_support.hpp FullPlanningJob; shared.fbs PlanningJob).
 [[nodiscard]] Object PlannedPickJob(const std::string &sequence_id) {
   const CanonicalValue pose = WirePose(0.4, 0.0, 0.2);
-  Object planning{{"schema_version", Text("manyforge.pick_place_planning_result.v1")},
-                  {"sequence_id", Text(sequence_id)},
-                  {"kind", Text("pick")},
-                  {"selected_object_id", Text("graspable")},
-                  {"status", Text("planned")},
-                  {"attempted_candidate_count", Int(1)},
-                  {"reports", Arr({})},
-                  {"plan", Obj({{"approach_motion", Obj({{"kind", Text("pose_goal")}, {"goal", pose}})},
-                                {"descend_motion", Obj({{"kind", Text("cartesian_path")}, {"waypoints", Arr({pose, pose})}})},
-                                {"retreat_motion", Obj({{"kind", Text("cartesian_path")}, {"waypoints", Arr({pose, pose})}})}})}};
-  return {{"planning_job", Obj({{"job_id", Text(sequence_id)}, {"kind", Text("pick")}, {"state", Text("done")},
-                                {"planning_result", Obj(std::move(planning))}})}};
+  Object job = FullPlanningJob("pick", sequence_id, "done", "planned");
+  Object planning_job = Member(job, "planning_job").as_object();
+  Object planning = Member(planning_job, "planning_result").as_object();
+  Object plan = Member(planning, "plan").as_object();
+  plan = Replaced(std::move(plan), {{"approach_motion", Obj({{"kind", Text("pose_goal")}, {"goal", pose}})},
+                                    {"descend_motion", WirePath({pose, pose})},
+                                    {"retreat_motion", WirePath({pose, pose})}});
+  planning = Replaced(std::move(planning), {{"selected_object_id", Text("graspable")},
+                                            {"attempted_candidate_count", Int(1)},
+                                            {"plan", Obj(std::move(plan))}});
+  planning_job = Replaced(std::move(planning_job), {{"planning_result", Obj(std::move(planning))}});
+  return {{"planning_job", Obj(std::move(planning_job))}};
 }
 
 /// Whether any member name in a value contains `needle`.
@@ -257,7 +299,7 @@ TEST(PickPlanning, PickPlanningAssemblesPortableIntentWithoutPreparedAuthority) 
   const Object &intent = M(context.Last(), "intent").as_object();
   const std::string sequence_id = Member(intent, "sequence_id").as_string();
 
-  const LeafStep done = action->Resume(context, ResultOf(context.LastRef(), PlannedPickJob(sequence_id)));
+  const LeafStep done = JudgeAct(*action, context, ResultOf(context, context.LastRef(), PlannedPickJob(sequence_id)));
   EXPECT_TRUE(done.succeeded());
 
   // The portable output, written at the output key.
@@ -400,7 +442,7 @@ TEST(PickPlanning, PickOffsetObjectKeyIsBoundToTheSelectedObjectOnDescend) {
   auto refused_context = second.rig.Context("plan-pick-two-objects");
   const LeafStep step = refused->Enter(refused_context);
   ASSERT_TRUE(step.failed());
-  EXPECT_NE(step.failure()->message.find("more than one runtime object"), std::string::npos);
+  EXPECT_NE(step.failure()->message().find("more than one runtime object"), std::string::npos);
   EXPECT_TRUE(refused_context.sent.empty());
 }
 
@@ -439,7 +481,7 @@ TEST(PickPlanning, PickOffsetsAcceptCellAndOtherRobotFramesLikeMotionReferences)
   auto unbound_context = second.rig.Context("plan-pick-unbound-offset");
   const LeafStep step = unbound->Enter(unbound_context);
   ASSERT_TRUE(step.failed());
-  EXPECT_NE(step.failure()->message.find("absent from the Program Binding"), std::string::npos);
+  EXPECT_NE(step.failure()->message().find("absent from the Program Binding"), std::string::npos);
   EXPECT_TRUE(unbound_context.sent.empty());
 }
 
@@ -484,25 +526,24 @@ TEST(PickPlanning, PickOffsetsAcceptCellAndOtherRobotFramesLikeMotionReferences)
 /// 11, its participant with the terminal error when it has one) and that
 /// terminal error.
 [[nodiscard]] CanonicalValue::Object StoppedResult(const CanonicalValue &terminal_error = CanonicalValue()) {
-  Object participant{{"state", Text("stopped")}, {"terminal_error", terminal_error}};
-  Object result{{"outcome", Text("interrupted")},
-                {"operation", Obj({{"operation_id", Int(4)},
-                                   {"operation_revision", Int(3)},
-                                   {"state", Text("stopped")},
-                                   {"stop_event_id", Int(11)},
-                                   {"participants", Arr({CanonicalValue(std::move(participant))})}})}};
+  // The full forms (operation_oracle_support.hpp; l1_values.fbs SubmitResult,
+  // shared.fbs OperationState / OperationParticipant).
+  const CanonicalValue operation = FullOperation(4, 3, "stopped", {FullParticipant(4, "stopped", {{"terminal_error", terminal_error}})},
+                                                 {{"stop_event_id", Int(11)}});
+  Object result{{"outcome", Text("interrupted")}, {"operation", operation}};
   if (!terminal_error.is_null())
     result.emplace_back("terminal_error", terminal_error);
-  return result;
+  return SubmitResultOf(std::move(result));
 }
 
 /// The operation's pushed recovery assessment (F4) of `recovery_class`.
 [[nodiscard]] CanonicalValue::Object StopAssessment(const std::string &recovery_class) {
   const Object operation = StoppedResult();
-  return {{"operation", Member(operation, "operation")}, {"operation_id", Int(4)},
-          {"recovery_assessment", Obj({{"recovery_class", Text(recovery_class)}, {"stop_event_id", Int(11)},
-                                       {"execution_state", Text("Stopped")},
-                                       {"status", Text("action_required")}})}};
+  return FullAssessmentValue(Member(operation, "operation"),
+                             FullRecoveryAssessment({{"recovery_class", Text(recovery_class)},
+                                                     {"stop_event_id", Int(11)},
+                                                     {"execution_state", Text("Stopped")},
+                                                     {"status", Text("action_required")}}));
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_native_motion_stop_projects_exact_operator_recovery_policy
@@ -515,19 +556,20 @@ TEST(NativeMotionResults, NativeMotionStopProjectsExactOperatorRecoveryPolicy) {
   auto action = bench.rig.Make("motion.move_to_pose", MovePose());
   auto context = bench.rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  ASSERT_TRUE(action->Resume(context, FactOf(context.LastRef(), std::string(el::kFactOperationAssessment),
+  ASSERT_TRUE(JudgeAct(*action, context, FactOf(context.LastRef(), "operation_assessment",
                                              StopAssessment("ordinary_operator_stop")))
                   .running());
-  const LeafStep step = action->Resume(context, ResultOf(context.LastRef(), StoppedResult()));
+  const LeafStep step = JudgeAct(*action, context, ResultOf(context, context.LastRef(), StoppedResult()));
   ASSERT_TRUE(step.interrupted());
   EXPECT_FALSE(step.failed());
-  EXPECT_EQ(step.failure()->code, "operation_stopped");
-  const CanonicalValue *stop_event = FindMember(step.failure()->details, "stop_event_id");
+  EXPECT_EQ(step.failure()->code(), "operation_stopped");
+  const Object details = PresentedDetails(*step.failure());
+  const CanonicalValue *stop_event = FindMember(details, "stop_event_id");
   ASSERT_NE(stop_event, nullptr);
   EXPECT_EQ(*stop_event, Int(11));
-  EXPECT_EQ(FindMember(step.failure()->details, "active_stop_id"), nullptr);
-  EXPECT_EQ(*FindMember(step.failure()->details, "authored_failure_policy"), Text("pause_for_operator"));
-  EXPECT_EQ(*FindMember(step.failure()->details, "authored_failure_policy_parameter"), Text("operator_stop_policy"));
+  EXPECT_EQ(FindMember(details, "active_stop_id"), nullptr);
+  EXPECT_EQ(*FindMember(details, "authored_failure_policy"), Text("pause_for_operator"));
+  EXPECT_EQ(*FindMember(details, "authored_failure_policy_parameter"), Text("operator_stop_policy"));
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_native_motion_program_stop_fails_with_its_cause_and_never_holds
@@ -556,14 +598,15 @@ TEST(NativeMotionResults, NativeMotionProgramStopFailsWithItsCauseAndNeverHolds)
     auto action = bench.rig.Make("motion.move_to_pose", MovePose());
     auto context = bench.rig.Context();
     ASSERT_TRUE(action->Enter(context).running());
-    ASSERT_TRUE(action->Resume(context, FactOf(context.LastRef(), std::string(el::kFactOperationAssessment),
+    ASSERT_TRUE(JudgeAct(*action, context, FactOf(context.LastRef(), "operation_assessment",
                                                StopAssessment("ordinary_program_stop")))
                     .running());
-    const LeafStep step = action->Resume(context, ResultOf(context.LastRef(), StoppedResult(kase.terminal_error)));
+    const LeafStep step = JudgeAct(*action, context, ResultOf(context, context.LastRef(), StoppedResult(kase.terminal_error)));
     ASSERT_TRUE(step.interrupted());
-    EXPECT_EQ(step.failure()->code, kase.code);
-    EXPECT_EQ(FindMember(step.failure()->details, "authored_failure_policy"), nullptr);
-    EXPECT_EQ(FindMember(step.failure()->details, "authored_failure_policy_parameter"), nullptr);
+    EXPECT_EQ(step.failure()->code(), kase.code);
+    const Object details = PresentedDetails(*step.failure());
+    EXPECT_EQ(FindMember(details, "authored_failure_policy"), nullptr);
+    EXPECT_EQ(FindMember(details, "authored_failure_policy_parameter"), nullptr);
   }
 }
 
@@ -576,21 +619,22 @@ TEST(NativeMotionResults, NativeMotionCleanCollisionStopFailsWithItsCollisionCau
   auto action = bench.rig.Make("motion.move_to_pose", MovePose());
   auto context = bench.rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  ASSERT_TRUE(action->Resume(context, FactOf(context.LastRef(), std::string(el::kFactOperationAssessment),
+  ASSERT_TRUE(JudgeAct(*action, context, FactOf(context.LastRef(), "operation_assessment",
                                              StopAssessment("runtime_collision")))
                   .running());
-  const LeafStep step = action->Resume(
+  const LeafStep step = JudgeAct(*action,
       context,
-      ResultOf(context.LastRef(),
+      ResultOf(context, context.LastRef(),
                StoppedResult(Obj({{"code", Text("execution_aborted")},
                                   {"message", Text("Runtime collision containment stopped the operation")},
                                   {"details", Obj({{"reason", Text("runtime_collision_fault")}})}}))));
   ASSERT_TRUE(step.interrupted());
-  EXPECT_EQ(step.failure()->code, "execution_aborted");
-  const CanonicalValue *reason = FindMember(step.failure()->details, "reason");
+  EXPECT_EQ(step.failure()->code(), "execution_aborted");
+  const Object details = PresentedDetails(*step.failure());
+  const CanonicalValue *reason = FindMember(details, "reason");
   ASSERT_NE(reason, nullptr);
   EXPECT_EQ(*reason, Text("runtime_collision_fault"));
-  EXPECT_EQ(FindMember(step.failure()->details, "authored_failure_policy"), nullptr);
+  EXPECT_EQ(FindMember(details, "authored_failure_policy"), nullptr);
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_accepted_native_motion_recovery_releases_the_obsolete_task
@@ -622,10 +666,19 @@ TEST(FrameRead, FrameReadForwardsItsFrameAndAnswersTheCellFramePose) {
   const Object &query = Member(context.Last().members, "query").as_object();
   EXPECT_EQ(Member(query, "kind"), Text("frame_pose"));
   EXPECT_EQ(Member(query, "frame"), FrameOf("tool.1", "tcp"));
-  const LeafStep done = action->Resume(
-      context, ResultOf(context.LastRef(),
+  const LeafStep done = JudgeAct(*action,
+      context, ResultOf(context, context.LastRef(),
+                        // The observation in its full form (shared.fbs
+                        // FramePoseTargetObservation).
                         {{"target_observation",
-                          Obj({{"value", Obj({{"position_m", Obj({{"x_m", Num(1.0)}, {"y_m", Num(2.0)}, {"z_m", Num(3.0)}})},
+                          Obj({{"kind", Text("frame_pose")},
+                               {"frame", FrameOf("tool.1", "tcp")},
+                               {"program_binding_id", Text(kBindingId)},
+                               {"schema_version", Text("manyforge.target_observation.v3")},
+                               {"source_epoch", Text("epoch-1")},
+                               {"source_sequence", Int(1)},
+                               {"target", Target("tool.1", "gripper.command")},
+                               {"value", Obj({{"position_m", Obj({{"x_m", Num(1.0)}, {"y_m", Num(2.0)}, {"z_m", Num(3.0)}})},
                                               {"orientation", Obj({{"x", Num(0.0)}, {"y", Num(0.0)}, {"z", Num(0.0)}, {"w", Num(1.0)}})}})}})}}));
   ASSERT_TRUE(done.succeeded());
   ASSERT_TRUE(std::holds_alternative<CanonicalValue>(bench.rig.store->Read("pose")));
@@ -644,25 +697,88 @@ TEST(FrameRead, FrameReadForwardsItsFrameAndAnswersTheCellFramePose) {
 // (catalog_rules.cpp:344-347), so the legacy `tcp_frame_role` is accepted
 // by the catalog check and sent by the node.
 TEST(LegacyTcpRole, MotionStartRejectsLegacyTcpFrameRoleBeforeSubmission) {
-  const CanonicalValue catalog = Obj({
-      {"api_version", Text("manyforge.node_catalog.v4")},
-      {"entries",
-       Arr({Obj({{"id", Text("motion.move_to_pose")},
-                 {"parameters",
-                  Arr({Obj({{"id", Text("target")}, {"schema", Obj({{"type", Text("object")}, {"additional_properties", Flag(true)}})}}),
-                       Obj({{"id", Text("tcp_endpoint")}, {"schema", Obj({{"type", Text("object")}, {"additional_properties", Flag(true)}})}}),
-                       Obj({{"id", Text("goal")}, {"schema", Obj({{"type", Text("object")}, {"additional_properties", Flag(true)}})}})})},
-                 {"required_capabilities", Arr({})},
-                 {"execution", Obj({{"awaits_result", Flag(true)}, {"cancellable", Flag(true)}, {"owner_api", Text("kernel.operation")}})}})})},
-  });
-  auto read = CatalogParameterRules::FromCatalog(catalog);
-  ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const CatalogParameterRules>>(read));
-  const auto rules = std::get<std::shared_ptr<const CatalogParameterRules>>(read);
-  auto store = OpenStore(Program({}));
+  // OD-493: node parameters are typed from the catalog (the generated
+  // node_parameters tables); a member the kind does not declare is refused
+  // when the authored parameters are read, so the legacy `tcp_frame_role`
+  // never reaches a run (the run-time catalog check covers sourced values
+  // only).
   Object parameters = MovePose();
   parameters.emplace_back("tcp_frame_role", Text("tcp"));
-  const auto problem = rules->Check("motion.move_to_pose", parameters, *store);
-  EXPECT_TRUE(problem.has_value());
+  params::Parameters typed;
+  const auto problem =
+      params::FromCanonicalValue(link::NodeParameters::motion_move_to_pose, Obj(std::move(parameters)), typed);
+  ASSERT_TRUE(problem.has_value());
+  EXPECT_EQ(problem->member, "tcp_frame_role");
+}
+
+// --- OD-470 (bl) 137: the typed OperationIntent leaves as today's bytes. ---
+
+// Each leg of a pick's planning intent is the schema's canonical form, and the
+// approach leg is today's JSON (production_ports.py `_phase_operation` with
+// `_phase_motion_payload`'s defaults; the 0.4.1 JSON builder).
+TEST(OperationIntentBytes, APicksPhaseOperationsAreTodaysJsonAndTheSchemasCanonicalForm) {
+  Bench bench({Key("pick_plan", "pick_planning_result")});
+  auto action = bench.rig.Make("planning.plan_pick_sequence", PickInputs(), "plan-pick");
+  auto context = bench.rig.Context("plan-pick");
+  ASSERT_TRUE(action->Enter(context).running());
+  const Object &intent = M(context.Last(), "intent").as_object();
+  for (const std::string phase : {"approach", "descend", "tool", "retreat"}) {
+    SCOPED_TRACE(phase);
+    ExpectCanonicalOperation(Member(intent, phase + "_operation"));
+  }
+  const CanonicalValue &approach = Member(intent, "approach_operation");
+  const Object &participant = Member(approach.as_object(), "participants").as_array().at(0).as_object();
+  const CanonicalValue payload =
+      Obj({{"kind", Text("motion")},
+           {"move_id", Member(Member(participant, "payload").as_object(), "move_id")},
+           {"base_frame", FrameOf("robot.1", "base")},
+           {"tcp_endpoint", Obj({{"kind", Text("entry")},
+                                 {"target", Target("robot.1", "arm.command")},
+                                 {"frame", FrameOf("robot.1", "tcp")}})},
+           {"tolerances", Obj({{"joint_position_tol_rad", Num(0.05)},
+                               {"translation_tol_m", Num(0.005)},
+                               {"rotation_tol_rad", Num(0.05)}})},
+           {"speed_profile", Obj({{"velocity_scale", Num(0.35)},
+                                  {"acceleration_scale", Num(1.0)},
+                                  {"max_tcp_linear_speed_mps", CanonicalValue()}})},
+           {"timeouts", Obj({{"planning_timeout_s", Num(2.0)}, {"execution_timeout_s", Num(10.0)}})},
+           {"cache_mode", Text("disable")},
+           {"target_mode", Text("absolute")},
+           {"target_reference", CanonicalValue()},
+           {"offset_reference", CanonicalValue()},
+           {"motion", Obj({{"kind", Text("pose_goal")},
+                           {"goal", Obj({{"position_m", Obj({{"x_m", Num(0.0)}, {"y_m", Num(0.0)}, {"z_m", Num(0.0)}})},
+                                         {"orientation", Obj({{"x", Num(0.0)},
+                                                              {"y", Num(0.0)},
+                                                              {"z", Num(0.0)},
+                                                              {"w", Num(1.0)}})}})}})},
+           {"collision_rules", Arr({})},
+           {"per_joint_dynamics_limits", Obj({})},
+           {"motion_interrupt_scopes", Arr({})},
+           {"runtime_object_bindings", Arr({})},
+           {"planner", Obj({{"optimize", Text("best_of_n")}, {"n", Int(3)}})}});
+  const CanonicalValue today = Obj(
+      {{"program_revision", Text(kRevisionId)},
+       {"program_binding_id", Text(kBindingId)},
+       {"expected_graph_revision", Text(kGraphId)},
+       {"expected_retained_bundle_id", Text(kBundleId)},
+       {"request_context",
+        Obj({{"request_key", Member(Member(approach.as_object(), "request_context").as_object(), "request_key")},
+             {"source_label", Text("manyforge_behavior")}})},
+       {"program_run_id", Int(7)},
+       {"expected_scene_revision", CanonicalValue()},
+       {"participants",
+        Arr({Obj({{"target", Target("robot.1", "arm.command")},
+                  {"required_capability_id", Text("execution.trajectory.execute")},
+                  {"action_span", Obj({{"action_source", Text("program_node")},
+                                       {"action_span_id", Text("1:approach")},
+                                       {"program_run_id", Int(7)},
+                                       {"node_instance_id", Text("plan-pick/approach")},
+                                       {"node_attempt_id", Text("1:approach")},
+                                       {"parent_node_attempt_id", Text("1")}})},
+                  {"execution_scope", Obj({{"node_instance_id", Text("plan-pick")}, {"node_attempt_id", Int(1)}})},
+                  {"payload", payload}})})}});
+  EXPECT_EQ(content_identity::canonical_json(approach), content_identity::canonical_json(today));
 }
 
 }  // namespace

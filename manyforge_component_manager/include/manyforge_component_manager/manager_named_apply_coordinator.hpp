@@ -121,12 +121,6 @@ struct ManagerNamedApplyResult final {
 /// interrupted operation as unknown rather than resuming it automatically.
 class ManagerNamedApplyCoordinator final {
 public:
-  /// Exact, verified Program/Binding projection captured before any Apply
-  /// effect. The source may read retained products; it must not select a
-  /// mutable public or authoring workspace.
-  using InitialSceneSource = std::function<std::vector<manyforge::core::AddObjectRequestDTO>(
-      const ManagerApplyPreparedActivationDTO &,
-      const manyforge::deployment::RetainedBundle &)>;
   /// Fresh caller continuation after the host accepted the Apply. It
   /// runs before Scene Begin and publication. Retained or recovered
   /// acceptance cannot reconstruct this callback.
@@ -152,8 +146,6 @@ public:
           &artifact_source,
       manyforge::core::IActiveBundlePublicationStore &publication_store,
       manyforge::core::IManagerSceneProjectionMaintenancePort &scene_owner,
-      manyforge::core::IManagerSceneProjectionBootstrapPort
-          *bootstrap_scene_owner,
       manyforge::core::IManagerKernelApplyFencePort &kernel_fence,
       manyforge::core::IKernelCellAdmissionPort &cell_admission,
       IManagerSelectedRuntimeCompositionPort &runtime_composition,
@@ -164,7 +156,6 @@ public:
       std::vector<std::string> launch_environment_contracts,
       RuntimeObservationReducer::Clock clock_ns,
       ApplyIdFactory apply_id_factory,
-      InitialSceneSource initial_scene_source,
       RuntimePreStartGuard pre_start_guard = {},
       ApplyProgressObserver apply_progress_observer = {},
       SuccessfulSettlementPreparation successful_settlement_preparation = {},
@@ -326,14 +317,12 @@ private:
   manyforge::core::IKernelCellAdmissionPort &cell_admission_;
   IManagerSelectedRuntimeCompositionPort &runtime_composition_port_;
   ApplyIdFactory apply_id_factory_;
-  InitialSceneSource initial_scene_source_;
   ApplyProgressObserver apply_progress_observer_;
   SuccessfulSettlementPreparation successful_settlement_preparation_;
   /// This machine's site facts: every component spec is derived with them.
   manyforge::deployment::SiteFacts site_facts_;
   ManagerApplyFenceCoordinator fence_coordinator_;
   ManagerPlannedMaintenanceCoordinator &planned_maintenance_;
-  ManagerActiveRuntimeCoordinator active_runtime_coordinator_;
   ManagerApplyRuntimeConvergenceCoordinator runtime_coordinator_;
   ManagerSelectedRuntimeCompositionCoordinator runtime_composition_coordinator_;
   ManagerSelectedBundleTransitionCoordinator selected_bundle_coordinator_;

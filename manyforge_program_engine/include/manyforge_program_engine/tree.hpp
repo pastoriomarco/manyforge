@@ -143,6 +143,13 @@ enum class LeafEnd : std::uint8_t {
 class RunObserver {
  public:
   virtual ~RunObserver() = default;
+  /// OD-510 (2): a frame for one of the run's requests, before it is routed
+  /// (EventLoop::Admit): the link rule it breaks (the link then closes, a
+  /// peer violation), else nullopt.
+  [[nodiscard]] virtual std::optional<std::string> Admit(const LinkFrame &frame) {
+    static_cast<void>(frame);
+    return std::nullopt;
+  }
   /// Every event routed to the run, in arrival order, when it is routed
   /// (also while the tree is dormant): the facts the owner records Stop
   /// outcomes from (E12, D17, ordering R3).
@@ -157,14 +164,11 @@ class RunObserver {
   }
   /// A node attempt sent a request (S2.4: the pushed F4 facts and the
   /// results name the request; the owner maps them to the node for its Stop
-  /// recording, E12, D17). `command` and `element` as sent.
-  virtual void OnRequestSent(const NodeAttempt &attempt, RequestRef request,
-                             std::string_view command,
-                             const CanonicalValue::Object &element) {
+  /// recording, E12, D17). `sent` as encoded, valid for this call only.
+  virtual void OnRequestSent(const NodeAttempt &attempt, RequestRef request, const OutgoingRequest &sent) {
     static_cast<void>(attempt);
     static_cast<void>(request);
-    static_cast<void>(command);
-    static_cast<void>(element);
+    static_cast<void>(sent);
   }
   /// `ended_by_parent`: its parent (or Run::EndTree) ended the attempt; `end`
   /// is then the result it recorded once its cancel was confirmed, or kEnded.

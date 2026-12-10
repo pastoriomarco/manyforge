@@ -67,20 +67,6 @@ TEST(RecoveryCertificateStoreTest, OwnerSessionProgressUpgradesButNeverDuplicate
   EXPECT_EQ(store.last_revision(), 2u);
 }
 
-TEST(StopOwnerIdentityTrackerTest, BindsGenerationCoherentlyToExecution) {
-  StopOwnerIdentityTracker tracker;
-  const auto first = tracker.begin(17);
-  EXPECT_NE(first, 0u);
-  EXPECT_EQ(tracker.ensure(17), first);
-  EXPECT_EQ(tracker.generation_for_execution(17), first);
-  EXPECT_EQ(tracker.generation_for_execution(18), 0u);
-
-  const auto second = tracker.ensure(18);
-  EXPECT_GT(second, first);
-  EXPECT_EQ(tracker.generation_for_execution(17), 0u);
-  EXPECT_EQ(tracker.generation_for_execution(18), second);
-}
-
 TEST(ObservedReadinessTrackerTest, UnsafeRevokesImmediatelySafeNeedsDwell) {
   ObservedReadinessTracker tracker;
   RecoveryReadinessPolicy policy;

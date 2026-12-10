@@ -1,3 +1,4 @@
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_roboplan/retained_ros2_control_runtime_handle.hpp>
 #include <manyforge_roboplan/retained_gripper_runtime.hpp>
 #include <manyforge_component_manager/execution_host_exit.hpp>
@@ -18,6 +19,8 @@
 #include <thread>
 #include <utility>
 
+#include <pthread.h>
+
 #include <controller_manager_msgs/msg/controller_manager_activity.hpp>
 #include <controller_manager_msgs/srv/set_hardware_component_state.hpp>
 #include <controller_manager_msgs/srv/switch_controller.hpp>
@@ -31,6 +34,7 @@
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/types/motion_interrupt.hpp>
 #include <manyforge_roboplan/retained_execution_host.hpp>
+#include <manyforge_ros2_control_execution/graph_event_observer.hpp>
 #include <manyforge_ros2_control_execution/selected_ros_endpoint_facts.hpp>
 #include <sensor_msgs/msg/joint_state.hpp>
 #include <std_msgs/msg/float64_multi_array.hpp>
@@ -132,6 +136,29 @@ wait_for_endpoints(const std::stop_token &cancellation,
         std::chrono::steady_clock::now() >= deadline)
       return refused;
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+}
+
+// OD-524 (3): how a controller-manager call's wait ended.
+enum class ControllerCallEnd { kAnswered, kCancelled, kLost, kExpired };
+
+// Waits for the call's answer, a Stop, `deadline`, or the controller manager
+// lost since `losses` was read, whichever comes first; an answer wins. The
+// answer's callback and the loss raise `signal.wake` (no poll, no lock). The
+// generation is read before the predicates, so a raise after them ends the
+// wait.
+template <typename Signal, typename Future>
+[[nodiscard]] ControllerCallEnd wait_for_controller_call(
+    Signal &signal, const Future &future, const std::uint64_t losses,
+    const std::stop_token &cancellation, const std::chrono::steady_clock::time_point deadline) {
+  for (;;) {
+    const auto seen = signal.wake.Generation();
+    if (future.wait_for(std::chrono::seconds(0)) == std::future_status::ready)
+      return ControllerCallEnd::kAnswered;
+    if (signal.losses.load(std::memory_order_seq_cst) != losses) return ControllerCallEnd::kLost;
+    if (cancellation.stop_requested()) return ControllerCallEnd::kCancelled;
+    if (std::chrono::steady_clock::now() >= deadline) return ControllerCallEnd::kExpired;
+    static_cast<void>(signal.wake.WaitAfter(seen, deadline, cancellation));
   }
 }
 
@@ -307,20 +334,16 @@ struct BoundComponentStreams final {
 } // namespace
 
 /// One binding epoch's port as Core sees it: the JTC adapter in the
-/// participant's compiled joint names, with the lane guard's motion gate
-/// on every motion command. Readings and Cancel/SetScale pass through.
+/// participant's compiled joint names; a pending position Reset refuses
+/// every motion command. Readings and Cancel/SetScale pass through.
 class RetainedRos2ControlRuntimeHandle::ArmPort final
     : public core::IExecutionPort {
 public:
-  using Gate = std::function<bool()>;
-
   ArmPort(std::shared_ptr<ros2_control_execution::Ros2ControlExecutionBackend>
               adapter,
           std::vector<std::string> compiled,
-          std::vector<std::string> controller, std::shared_ptr<const Gate> gate,
           std::shared_ptr<const std::atomic<bool>> reset_motion_admitted)
       : adapter_(std::move(adapter)), compiled_(std::move(compiled)),
-        controller_(std::move(controller)), gate_(std::move(gate)),
         reset_motion_admitted_(std::move(reset_motion_admitted)) {}
 
   [[nodiscard]] ros2_control_execution::Ros2ControlExecutionBackend &
@@ -333,9 +356,8 @@ public:
          const core::TrajectoryDTO &trajectory,
          std::shared_ptr<core::ExecutionDispatchToken> token = {}) override {
     if (const auto refused = Refusal()) return *refused;
-    auto renamed = Rename(trajectory);
-    if (!renamed) return InvalidJoints();
-    return adapter_->Submit(key, *renamed, std::move(token));
+    if (!InBinding(trajectory)) return InvalidJoints();
+    return adapter_->Submit(key, trajectory, std::move(token));
   }
 
   core::ExecutionPortCommandResultDTO
@@ -344,9 +366,8 @@ public:
           const core::TrajectoryDTO &trajectory,
           std::shared_ptr<core::ExecutionDispatchToken> token = {}) override {
     if (const auto refused = Refusal()) return *refused;
-    auto renamed = Rename(trajectory);
-    if (!renamed) return InvalidJoints();
-    return adapter_->Replace(active_key, next_key, *renamed, std::move(token));
+    if (!InBinding(trajectory)) return InvalidJoints();
+    return adapter_->Replace(active_key, next_key, trajectory, std::move(token));
   }
 
   core::ExecutionPortCommandResultDTO
@@ -357,10 +378,9 @@ public:
                    std::shared_ptr<core::ExecutionDispatchToken> token = {}) override {
     if (const auto refused = Refusal())
       return *refused;
-    auto renamed = Rename(trajectory);
-    if (!renamed)
+    if (!InBinding(trajectory))
       return InvalidJoints();
-    return adapter_->ReplaceScheduled(active_key, next_key, *renamed, start, std::move(token));
+    return adapter_->ReplaceScheduled(active_key, next_key, trajectory, start, std::move(token));
   }
 
   core::ExecutionPortCommandResultDTO
@@ -403,20 +423,13 @@ public:
 private:
   [[nodiscard]] std::optional<core::ExecutionPortCommandResultDTO>
   Refusal() const {
-    if (!reset_motion_admitted_->load())
-      return core::ExecutionPortCommandResultDTO{
-          core::ExecutionPortDispatch::kNotDispatched,
-          core::ExecutionPortRefusal::kNotReady,
-          core::ErrorDTO{"execution_rejected",
-                         "The accepted position Reset has not completed",
-                         {{"reason", "mock_reset_position_pending"}}}};
-    if (!*gate_ || (*gate_)()) return std::nullopt;
+    if (reset_motion_admitted_->load()) return std::nullopt;
     return core::ExecutionPortCommandResultDTO{
         core::ExecutionPortDispatch::kNotDispatched,
         core::ExecutionPortRefusal::kNotReady,
         core::ErrorDTO{"execution_rejected",
-                       "The lane guard does not admit motion on this arm",
-                       {{"reason", "lane_guard_motion_not_admitted"}}}};
+                       "The accepted position Reset has not completed",
+                       {{"reason", "mock_reset_position_pending"}}}};
   }
 
   [[nodiscard]] static core::ExecutionPortCommandResultDTO InvalidJoints() {
@@ -427,21 +440,19 @@ private:
                            {{"reason", "trajectory_joint_outside_binding"}}}};
   }
 
-  [[nodiscard]] std::optional<core::TrajectoryDTO>
-  Rename(const core::TrajectoryDTO &trajectory) const {
-    auto renamed = trajectory;
-    for (auto &name : renamed.joint_names) {
-      const auto found = std::find(compiled_.begin(), compiled_.end(), name);
-      if (found == compiled_.end()) return std::nullopt;
-      name = controller_[static_cast<std::size_t>(found - compiled_.begin())];
-    }
-    return renamed;
+  /// Every joint the trajectory names is one of the binding's; the adapter
+  /// maps the compiled names to the controller's joints itself
+  /// (JtcExecutionAdapterConfig::trajectory_joint_names), no copy (F13).
+  [[nodiscard]] bool InBinding(const core::TrajectoryDTO &trajectory) const {
+    return std::all_of(trajectory.joint_names.begin(), trajectory.joint_names.end(),
+                       [this](const std::string &name) {
+                         return std::find(compiled_.begin(), compiled_.end(), name) !=
+                                compiled_.end();
+                       });
   }
 
   std::shared_ptr<ros2_control_execution::Ros2ControlExecutionBackend> adapter_;
   std::vector<std::string> compiled_;
-  std::vector<std::string> controller_;
-  std::shared_ptr<const Gate> gate_;
   std::shared_ptr<const std::atomic<bool>> reset_motion_admitted_;
 };
 
@@ -470,7 +481,6 @@ struct RetainedRos2ControlRuntimeHandle::ArmState final {
   core::ComponentLifecycleStateDTO requested{
       core::ComponentLifecycleStateDTO::kDeclared};
   RetainedRos2ControlArmActivity activity;
-  std::shared_ptr<ArmPort::Gate> gate{std::make_shared<ArmPort::Gate>()};
   rclcpp::Subscription<ActivityMessage>::SharedPtr activity_subscription;
   std::shared_ptr<ros2_control_execution::SelectedRosEndpointFacts>
       activity_endpoints;
@@ -509,6 +519,43 @@ struct RetainedRos2ControlRuntimeHandle::GripperOnlyState final {
 
 // Unpublished replacement resources. The stage pins both epochs and all
 // entity handles until the enclosing authority finishes its commit.
+/// OD-499 (58) F12: the consumer of an arm's controller samples, off the ROS
+/// callback. Its thread lives as long as the machine owner it serves (the
+/// lifetime the state-rate timer had); it is never a work queue. It waits on
+/// the arm's change signal (W10: the state path raises it when it stores a
+/// sample, without a lock; OD-507 P5: the core generation wake, no period),
+/// then `observe` reads the latest sample and calls the observer when it
+/// moved. The generation is read before each read of the sample, so a sample
+/// stored meanwhile always wakes the next wait.
+/// Destroyed without the handle's mutex held (it joins the thread).
+class ControllerSampleConsumer final {
+public:
+  ControllerSampleConsumer(std::shared_ptr<core::GenerationWake> changes,
+                           std::function<void()> observe)
+      : thread_([changes = std::move(changes), observe = std::move(observe)](const std::stop_token stop) {
+          static_cast<void>(::pthread_setname_np(::pthread_self(), "mf_arm_samples"));
+          auto seen = changes->Generation();
+          while (!stop.stop_requested()) {
+            observe();
+            seen = changes->WaitAfter(seen, stop);
+          }
+        }) {}
+
+  ControllerSampleConsumer(const ControllerSampleConsumer &) = delete;
+  ControllerSampleConsumer &operator=(const ControllerSampleConsumer &) = delete;
+
+  ~ControllerSampleConsumer() {
+    thread_.request_stop();
+    // `observe` holds the handle while it reads; when that was the handle's
+    // last reference, the handle (and this) is destroyed on the consumer's
+    // own thread, which then ends by itself at its stop check.
+    if (thread_.get_id() == std::this_thread::get_id()) thread_.detach();
+  }
+
+private:
+  std::jthread thread_;
+};
+
 struct RetainedRos2ControlRuntimeHandle::StagedMachineOwner final {
   std::shared_ptr<ros2_control_execution::Ros2TransportResources> previous;
   std::shared_ptr<ros2_control_execution::Ros2TransportResources> candidate;
@@ -517,7 +564,6 @@ struct RetainedRos2ControlRuntimeHandle::StagedMachineOwner final {
   std::optional<RetainedRos2ControlArmTransport> arm_transport;
   std::string component_id;
   std::uint64_t previous_epoch{};
-  std::shared_ptr<const ArmPort::Gate> motion_gate;
   std::shared_ptr<const std::atomic<bool>> reset_motion_admitted;
   RetainedRos2ControlArmController controller;
   bool has_controller{};
@@ -549,7 +595,8 @@ struct RetainedRos2ControlRuntimeHandle::StagedMachineOwner final {
   rclcpp::Subscription<pal_statistics_msgs::msg::Statistics>::SharedPtr statistics_subscription;
   rclcpp::SubscriptionBase::SharedPtr measured_subscription;
   rclcpp::SubscriptionBase::SharedPtr display_subscription;
-  rclcpp::TimerBase::SharedPtr sample_timer;
+  std::shared_ptr<ros2_control_execution::GraphEventObserver> endpoint_observer;
+  std::shared_ptr<ControllerSampleConsumer> sample_consumer;
   std::function<void(const sensor_msgs::msg::JointState &)> measured_observer;
   std::function<void(const core::ExecutionControllerSampleDTO &)> sample_observer;
   std::shared_ptr<const DisplayJointSource> display_source;
@@ -601,7 +648,6 @@ RetainedRos2ControlRuntimeHandle::StageMachineOwner() {
       stage->previous_adapter = arm_->adapter;
       stage->participant = participant_;
       stage->previous_epoch = arm_->epoch;
-      stage->motion_gate = arm_->gate;
       stage->reset_motion_admitted = arm_->reset_motion_admitted;
       stage->controller = arm_->transport.controller;
       stage->has_controller = true;
@@ -621,12 +667,12 @@ RetainedRos2ControlRuntimeHandle::StageMachineOwner() {
     const auto &arm = *stage->arm_transport;
     auto adapter_config = arm.adapter;
     adapter_config.binding_epoch = core::ExecutionBindingEpoch(stage->previous_epoch + 1U);
+    adapter_config.trajectory_joint_names = arm.compiled_joint_names;
     stage->epoch = make_jtc_epoch_resources(*stage->candidate, stage->component_id);
     stage->adapter = std::make_shared<ros2_control_execution::Ros2ControlExecutionBackend>(
         stage->epoch, clock_owner_, *scheduler_, std::move(adapter_config), stage->callbacks_enabled);
     stage->port = std::make_shared<ArmPort>(
-        stage->adapter, arm.compiled_joint_names,
-        arm.adapter.lane_facts.joint_names, stage->motion_gate, stage->reset_motion_admitted);
+        stage->adapter, arm.compiled_joint_names, stage->reset_motion_admitted);
     if (stage->participant) {
       auto staged_port = stage->participant->StageOwnerRebind(stage->port);
       if (!staged_port.ok()) throw std::runtime_error(staged_port.error().message);
@@ -746,38 +792,22 @@ RetainedRos2ControlRuntimeHandle::StageMachineOwner() {
     if (stage->display_source && stage->display_channel)
       stage->display_subscription = stage->candidate->retain_entity(
           CreateDisplayJointSubscription(node, *stage->display_source, stage->display_channel, gate));
-    if (stage->sample_observer || stage->measured_observer) {
-      const auto rate = transport.adapter.lane_facts.state_rate_hz;
-      if (!(rate > 0.0)) throw std::invalid_argument("ROS arm lane has no controller state rate");
-      stage->sample_timer = stage->candidate->retain_entity(node->create_wall_timer(
-          std::chrono::nanoseconds(static_cast<std::int64_t>(1e9 / rate)),
-          [weak, gate, reset_wake = reset ? reset_observation_wake_ : nullptr]() {
+    // OD-499 (58) F12: as StartBackend, gated until the stage is activated.
+    if (stage->sample_observer || stage->measured_observer)
+      stage->endpoint_observer = stage->candidate->retain_entity(
+          std::make_shared<ros2_control_execution::GraphEventObserver>(
+              node, node->get_node_base_interface()->get_default_callback_group(),
+              [weak, gate] {
+                if (!gate->load(std::memory_order_acquire)) return;
+                if (const auto self = weak.lock()) self->RefreshEndpointFacts();
+              }));
+    if (stage->sample_observer)
+      stage->sample_consumer = std::make_shared<ControllerSampleConsumer>(
+          transport.adapter.change_signal,
+          [weak, gate, reset_wake = reset ? reset_observation_wake_ : nullptr] {
             if (!gate->load(std::memory_order_acquire)) return;
-            const auto self = weak.lock();
-            if (!self) return;
-            self->RefreshEndpointFacts();
-            std::shared_ptr<ArmPort> port;
-            std::function<void(const core::ExecutionControllerSampleDTO &)> observer;
-            {
-              std::lock_guard lock(self->mutex_);
-              if (!self->arm_) return;
-              port = self->arm_->port;
-              observer = self->sample_observer_;
-            }
-            if (!observer) return;
-            const auto sample = port->adapter().ReadSample();
-            if (!sample) return;
-            const std::pair<std::uint64_t, std::uint64_t> identity{
-                sample->binding_epoch.value(), sample->local_receipt_count.value()};
-            {
-              std::lock_guard lock(self->mutex_);
-              if (self->last_observed_sample_ == identity) return;
-              self->last_observed_sample_ = identity;
-            }
-            observer(*sample);
-            if (reset_wake) reset_wake->notify();
-          }));
-    }
+            if (const auto self = weak.lock()) self->ObserveNewSample(reset_wake);
+          });
   }
   if (source_snapshot) {
     stage->installed_sources = source_snapshot();
@@ -873,9 +903,13 @@ void RetainedRos2ControlRuntimeHandle::ActivateStagedMachineOwner(
     std::lock_guard lock(mutex_);
     if (resources_ != stage->candidate) return;
   }
-  std::lock_guard lock(stage->activity_mutex);
-  PublishStagedActivityLocked(stage);
-  stage->callbacks_enabled->store(true, std::memory_order_release);
+  {
+    std::lock_guard lock(stage->activity_mutex);
+    PublishStagedActivityLocked(stage);
+    stage->callbacks_enabled->store(true, std::memory_order_release);
+  }
+  // OD-499 (58) F12: the first endpoint refresh once the gate is open.
+  if (stage->endpoint_observer) static_cast<void>(stage->endpoint_observer->request_refresh());
 }
 
 struct PreparedMeasuredStateSources::Storage final {
@@ -1132,13 +1166,6 @@ RetainedRos2ControlRuntimeHandle::StageMeasuredOwnerRebind(
     });
   }
   return stage;
-}
-
-core::Result<void> RetainedRos2ControlRuntimeHandle::CommitMeasuredOwnerRebind(
-    const std::shared_ptr<StagedMeasuredOwnerRebind> &stage) {
-  if (CommitMeasuredOwnerRebindWith(stage, [](void *) noexcept { return true; }, nullptr))
-    return core::Result<void>::Ok();
-  return reject<void>("measured_state_owner_mismatch", "measured source owner is not ready or changed during rebind");
 }
 
 bool RetainedRos2ControlRuntimeHandle::CommitMeasuredOwnerRebindWith(
@@ -1413,10 +1440,8 @@ RetainedRos2ControlRuntimeHandle::HostQuiesceResult
 RetainedRos2ControlRuntimeHandle::StopAndQuiesce(
     const std::chrono::steady_clock::time_point deadline) noexcept {
   const auto started = std::chrono::steady_clock::now();
-  // The lane guard stops first (it calls back into this handle). Children
-  // then close admission while callbacks and borrowed resources are
+  // Children close admission while callbacks and borrowed resources are
   // quiesced; repeated calls repeat only their idempotent local shutdown.
-  std::optional<RetainedRos2ControlArmGuardHooks> hooks;
   std::shared_ptr<ros2_control_execution::Ros2ControlExecutionBackend> adapter;
   std::shared_ptr<ros2_control_execution::Ros2TransportResources> epoch_resources;
   std::shared_ptr<ros2_control_execution::Ros2TransportResources> machine_resources;
@@ -1432,8 +1457,6 @@ RetainedRos2ControlRuntimeHandle::StopAndQuiesce(
     machine_resources = resources_;
     gripper = gripper_.get();
     gripper_timeout = owner_shutdown_timeout_ns_;
-    hooks = std::move(guard_hooks_);
-    guard_hooks_.reset();
     if (arm_) {
       had_arm = true;
       adapter = arm_->adapter;
@@ -1441,11 +1464,6 @@ RetainedRos2ControlRuntimeHandle::StopAndQuiesce(
       lifecycle_timeout = arm_->transport.adapter.lifecycle_command_timeout_ns;
     } else if (owner_shutdown_timeout_ns_) lifecycle_timeout = *owner_shutdown_timeout_ns_;
   }
-  // A guard worker in a poll holds an internal lease; joining it here, while
-  // this owner still holds one, keeps that poll from being the last owner.
-  if (hooks && hooks->stop)
-    hooks->stop();
-  hooks.reset();
   if (!machine_resources && !epoch_resources && !gripper) {
     std::lock_guard lock(mutex_);
     if (!resources_ && !gripper_ && !arm_)
@@ -1565,7 +1583,8 @@ RetainedRos2ControlRuntimeHandle::~RetainedRos2ControlRuntimeHandle() {
     std::fflush(stderr);
     std::_Exit(component_manager::kExecutionHostShutdownIncompleteExitStatus);
   }
-  sample_timer_.reset();
+  sample_consumer_.reset();
+  endpoint_observer_.reset();
   sample_observer_ = {};
   measured_state_subscription_.reset();
   display_joint_subscription_.reset();
@@ -1804,6 +1823,11 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::Bind(
 
   auto state = std::make_shared<ArmState>();
   state->transport = std::move(arm);
+  // W10: one change signal per arm, shared by every epoch's adapter; the
+  // sample consumer waits on it (OD-499 (58)). The composition passes the
+  // one its participant waits on; a handle composed without one makes it.
+  if (!state->transport.adapter.change_signal)
+    state->transport.adapter.change_signal = std::make_shared<core::GenerationWake>();
   state->component_id = motion_binding.value().controllable_component_id.value();
   state->epoch = 1U;
   state->transport.adapter.binding_epoch =
@@ -1811,12 +1835,13 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::Bind(
   std::shared_ptr<core::ExecutionPortParticipant> participant;
   try {
     state->epoch_resources = make_jtc_epoch_resources(*resources, state->component_id);
+    auto adapter_config = state->transport.adapter;
+    adapter_config.trajectory_joint_names = state->transport.compiled_joint_names;
     state->adapter =
         std::make_shared<ros2_control_execution::Ros2ControlExecutionBackend>(
-            state->epoch_resources, clock_owner, scheduler, state->transport.adapter);
+            state->epoch_resources, clock_owner, scheduler, std::move(adapter_config));
     state->port = std::make_shared<ArmPort>(
         state->adapter, state->transport.compiled_joint_names,
-        state->transport.adapter.lane_facts.joint_names, state->gate,
         state->reset_motion_admitted);
     participant = make_participant(state->port);
   } catch (const std::exception &error) {
@@ -1900,19 +1925,6 @@ RetainedRos2ControlRuntimeHandle::controller_joint_names() const {
 rclcpp::Node::SharedPtr RetainedRos2ControlRuntimeHandle::node() const {
   std::lock_guard lock(mutex_);
   return resources_ ? resources_->node() : nullptr;
-}
-
-void RetainedRos2ControlRuntimeHandle::InstallGuardHooks(
-    RetainedRos2ControlArmGuardHooks hooks) {
-  std::lock_guard lock(mutex_);
-  if (!arm_ || start_attempted_ || guard_hooks_.has_value() ||
-      !hooks.motion_admitted || !hooks.before_activation || !hooks.on_recover ||
-      !hooks.fault) {
-    throw std::logic_error(
-        "ROS arm guard hooks are installed once, complete, before start");
-  }
-  *arm_->gate = hooks.motion_admitted;
-  guard_hooks_ = std::move(hooks);
 }
 
 void RetainedRos2ControlRuntimeHandle::InstallToolContext(
@@ -2147,6 +2159,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::RebindRetainedToolContext(
       } else {
         std::lock_guard lock(mutex_);
         if (!tool_context_fault_) tool_context_fault_ = sent.error();
+        core::NotifyComponentChange();  // OD-499 (57) F11; lock-free
       }
     }
   }
@@ -2210,6 +2223,7 @@ void RetainedRos2ControlRuntimeHandle::ReportToolContextFailure(const core::Erro
   if (!tool_context_effect_remains(error)) return;
   std::lock_guard lock(mutex_);
   if (!tool_context_fault_) tool_context_fault_ = error;
+  core::NotifyComponentChange();  // OD-499 (57) F11; lock-free
 }
 
 core::Result<bool> RetainedRos2ControlRuntimeHandle::SendToolContextAtRest(
@@ -2265,6 +2279,7 @@ core::Result<bool> RetainedRos2ControlRuntimeHandle::SendPreparedToolOffset(
       if (applied.value()) {
         std::lock_guard lock(mutex_);
         if (!tool_context_fault_) tool_context_fault_ = rebound.error();
+        core::NotifyComponentChange();  // OD-499 (57) F11; lock-free
       }
       return core::Result<bool>::Err(rebound.error());
     }
@@ -2394,12 +2409,6 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::ResetActiveTcpAdmitted() {
                          true);
 }
 
-core::Result<void> RetainedRos2ControlRuntimeHandle::ApplyCommittedToolPayload(
-    const CommittedSceneSourceFn &read) {
-  SerializedStep step(*this, SerializedStepKind::kToolPayload);
-  return ApplyCommittedToolPayloadClaimed(read);
-}
-
 core::Result<void> RetainedRos2ControlRuntimeHandle::ApplyLatestCommittedToolPayload() {
   return ApplyLatestCommittedToolPayloadAs(SerializedStepEntry::kMotionStart);
 }
@@ -2435,6 +2444,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::ApplyCommittedToolPayloadCl
   const auto fault = [this](core::ErrorDTO error) {
     std::lock_guard lock(mutex_);
     if (!tool_context_fault_) tool_context_fault_ = error;
+    core::NotifyComponentChange();  // OD-499 (57) F11; lock-free
     return core::Result<void>::Err(std::move(error));
   };
   const auto unavailable = [](const std::string &message) {
@@ -2715,34 +2725,6 @@ void RetainedRos2ControlRuntimeHandle::ReplaceControllerProcessFaultSource(
   process_fault_source_ = std::move(source);
   process_health_source_ = std::move(health_source);
   process_output_tail_ = std::move(output_tail);
-  process_diagnostic_incident_id_.clear();
-  process_diagnostic_snapshot_.reset();
-}
-
-bool RetainedRos2ControlRuntimeHandle::CacheControllerProcessIncidentDiagnostic(
-    std::string incident_id,
-    std::shared_ptr<const content_identity::CanonicalValue> snapshot) {
-  if (incident_id.empty() || !snapshot)
-    return false;
-  std::lock_guard lock(mutex_);
-  if (!process_fault_source_ || process_diagnostic_incident_id_ == incident_id)
-    return false;
-  process_diagnostic_incident_id_ = std::move(incident_id);
-  process_diagnostic_snapshot_ = std::move(snapshot);
-  return true;
-}
-
-bool RetainedRos2ControlRuntimeHandle::HasControllerProcessIncidentDiagnostic(
-    const std::string &incident_id) const {
-  std::lock_guard lock(mutex_);
-  return process_diagnostic_snapshot_ &&
-         process_diagnostic_incident_id_ == incident_id;
-}
-
-bool RetainedRos2ControlRuntimeHandle::HasControllerProcessIncidentDiagnostic()
-    const {
-  std::lock_guard lock(mutex_);
-  return process_diagnostic_snapshot_ && !process_diagnostic_incident_id_.empty();
 }
 
 void RetainedRos2ControlRuntimeHandle::InstallMeasuredStateObserver(
@@ -3163,58 +3145,55 @@ void RetainedRos2ControlRuntimeHandle::StartBackend() {
                 observer(*message);
               }, measured_options);
     }
+    // OD-499 (58) F12: the endpoint counts refresh on the node's graph
+    // events (a publisher appearing or leaving), on the owner executor; the
+    // arms that had the state-rate timer for them.
     if (sample_observer_ || measured_state_observer_) {
-      const auto rate = arm_->transport.adapter.lane_facts.state_rate_hz;
-      if (!(rate > 0.0))
-        throw std::invalid_argument("ROS arm lane has no controller state rate");
-      sample_timer_ = node->create_wall_timer(
-          std::chrono::nanoseconds(static_cast<std::int64_t>(1e9 / rate)),
-          [weak,
-           reset_wake = reset_target ? reset_observation_wake_ : nullptr]() {
-            const auto self = weak.lock();
-            if (!self)
-              return;
-            // The existing observer timer also runs while no state sample is
-            // present. It refreshes the endpoint publisher counts (including
-            // unmatched QoS endpoints) without a separate poller or a graph
-            // call in Core.
-            self->RefreshEndpointFacts();
-            std::shared_ptr<ArmPort> port;
-            std::function<void(const core::ExecutionControllerSampleDTO &)>
-                observer;
-            {
-              std::lock_guard lock(self->mutex_);
-              if (!self->arm_)
-                return;
-              port = self->arm_->port;
-              observer = self->sample_observer_;
-            }
-            // A measured arm keeps this timer for the endpoint facts only.
-            if (!observer)
-              return;
-            const auto sample = port->adapter().ReadSample();
-            if (!sample)
-              return;
-            const std::pair<std::uint64_t, std::uint64_t> identity{
-                sample->binding_epoch.value(),
-                sample->local_receipt_count.value()};
-            {
-              std::lock_guard lock(self->mutex_);
-              if (self->last_observed_sample_ == identity)
-                return;
-              self->last_observed_sample_ = identity;
-            }
-            observer(*sample);
-            if (reset_wake)
-              reset_wake->notify();
-          });
+      endpoint_observer_ = resources_->retain_entity(
+          std::make_shared<ros2_control_execution::GraphEventObserver>(
+              node, node->get_node_base_interface()->get_default_callback_group(),
+              [weak] {
+                if (const auto self = weak.lock()) self->RefreshEndpointFacts();
+              }));
     }
+    // OD-499 (58) F12: each new controller sample is observed once, on the
+    // arm's sample consumer (off the ROS callback), woken when the state path
+    // stores it.
+    if (sample_observer_)
+      sample_consumer_ = std::make_shared<ControllerSampleConsumer>(
+          arm_->transport.adapter.change_signal,
+          [weak, reset_wake = reset_target ? reset_observation_wake_ : nullptr] {
+            if (const auto self = weak.lock()) self->ObserveNewSample(reset_wake);
+          });
     arm_->epoch_resources->start();
     resources_->start();
   } catch (...) {
     start_failure_ = std::current_exception();
     throw;
   }
+}
+
+void RetainedRos2ControlRuntimeHandle::ObserveNewSample(
+    const std::shared_ptr<RetainedObservationWake> &reset_wake) {
+  std::shared_ptr<ArmPort> port;
+  {
+    std::lock_guard lock(mutex_);
+    if (!arm_ || !sample_observer_) return;
+    port = arm_->port;
+  }
+  const auto sample = port->adapter().ReadSample();
+  if (!sample) return;
+  const std::pair<std::uint64_t, std::uint64_t> identity{sample->binding_epoch.value(),
+                                                         sample->local_receipt_count.value()};
+  {
+    std::lock_guard lock(mutex_);
+    if (last_observed_sample_ == identity) return;
+    last_observed_sample_ = identity;
+  }
+  // Installed once before start and cleared only by the destructor, after
+  // the consumer has ended: called in place, not copied.
+  sample_observer_(*sample);
+  if (reset_wake) reset_wake->notify();
 }
 
 void RetainedRos2ControlRuntimeHandle::RefreshEndpointFacts() {
@@ -3266,11 +3245,31 @@ RetainedRos2ControlRuntimeHandle::arm_activity() const {
 void RetainedRos2ControlRuntimeHandle::ObserveActivity(
     RetainedRos2ControlArmActivity activity,
     std::optional<RetainedRos2ControlArmActivity> gripper_activity) {
+  // OD-499 (57) F11: the controller manager's report is the component's
+  // state; reported after this handle's lock (lock-free).
+  struct NotifyAfterUnlock final {
+    ~NotifyAfterUnlock() { core::NotifyComponentChange(); }
+  } notify_after_unlock;
+  // OD-524 (3): the accepted loss of this handle's controller manager ends
+  // every call waiting for its answer; raised after the lock (lock-free).
+  bool lost = false;
+  struct LostAfterUnlock final {
+    const bool &lost;
+    ControllerCallSignal &signal;
+    ~LostAfterUnlock() {
+      if (lost) signal.Lost();
+    }
+  } lost_after_unlock{lost, *controller_call_signal_};
   std::lock_guard lock(mutex_);
   if (!arm_) {
-    if (gripper_only_ && gripper_activity) gripper_activity_ = *gripper_activity;
+    if (gripper_only_ && gripper_activity) {
+      lost = gripper_activity_.controller_manager_present &&
+             !gripper_activity->controller_manager_present;
+      gripper_activity_ = *gripper_activity;
+    }
     return;
   }
+  lost = arm_->activity.controller_manager_present && !activity.controller_manager_present;
   arm_->activity = activity;
   if (gripper_activity)
     gripper_activity_ = *gripper_activity;
@@ -3316,6 +3315,7 @@ void RetainedRos2ControlRuntimeHandle::RetainLateCancelObligationsLocked(
     if (found == pending_late_cancel_handoff_.end())
       pending_late_cancel_handoff_.push_back(std::move(goal));
   }
+  core::NotifyComponentChange();  // the guard fault (OD-499 (57) F11)
 }
 
 void RetainedRos2ControlRuntimeHandle::InstallLateCancelJournalHook(
@@ -3365,6 +3365,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::FlushLateCancelHandoff() {
       return current.binding_epoch == row.binding_epoch && current.key == row.key &&
              current.execution_id == row.execution_id;
     });
+    core::NotifyComponentChange();  // OD-499 (57) F11; lock-free
   }
   return core::Result<void>::Ok();
 }
@@ -3418,10 +3419,9 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::RotateEpochLocked(
     const auto old_arm = arm_;
     auto config = arm_->transport.adapter;
     config.binding_epoch = core::ExecutionBindingEpoch(arm_->epoch + 1U);
+    config.trajectory_joint_names = arm_->transport.compiled_joint_names;
     const auto component_id = arm_->component_id;
     const auto compiled_joint_names = arm_->transport.compiled_joint_names;
-    const auto lane_joint_names = arm_->transport.adapter.lane_facts.joint_names;
-    const auto gate = arm_->gate;
     const auto reset_motion_admitted = arm_->reset_motion_admitted;
     const auto clock_owner = clock_owner_;
     auto *const scheduler = scheduler_;
@@ -3438,7 +3438,7 @@ core::Result<void> RetainedRos2ControlRuntimeHandle::RotateEpochLocked(
     }
     if (old_machine->started()) epoch_resources->start();
     auto port = std::make_shared<ArmPort>(
-        adapter, compiled_joint_names, lane_joint_names, gate, reset_motion_admitted);
+        adapter, compiled_joint_names, reset_motion_admitted);
     lock.lock();
     if (closing_ || arm_ != old_arm || arm_->adapter != old_adapter ||
         arm_->epoch_resources != old_epoch || resources_ != old_machine ||
@@ -3619,41 +3619,55 @@ RetainedRos2ControlRuntimeHandle::SendControllerSwitch(
                     "The controller switch step deadline elapsed before dispatch");
   const auto started = std::chrono::steady_clock::now();
   const auto logger = node->get_logger();
-  std::optional<decltype(client->async_send_request(request))> pending;
-  if (!owner->try_sdk_send([&] { pending.emplace(client->async_send_request(request)); }))
+  const auto signal = controller_call_signal_;
+  const auto losses = signal->losses.load(std::memory_order_seq_cst);
+  const auto answered = [signal](rclcpp::Client<SwitchService>::SharedFuture) {
+    signal->wake.Notify();
+  };
+  std::optional<decltype(client->async_send_request(request, answered))> pending;
+  if (!owner->try_sdk_send([&] { pending.emplace(client->async_send_request(request, answered)); }))
     return not_sent("ros2_control_switch_unavailable", "The ROS owner closed before switch dispatch");
   auto future = std::move(*pending);
-  while (future.wait_for(std::chrono::milliseconds(10)) !=
-         std::future_status::ready) {
-    if (cancellation.stop_requested()) {
-      client->remove_pending_request(future);
+  // Allowed min(the call cap, the Reset bound, the lifecycle command time),
+  // as the hardware transition (OD-524 (3)).
+  auto deadline = allowed_until(started, response_deadline);
+  if (lifecycle_deadline) deadline = std::min(deadline, *lifecycle_deadline);
+  // A response that is ready is still accepted below (the lifecycle
+  // callers' existing semantics); only a missing one ends here.
+  const auto waited = wait_for_controller_call(*signal, future, losses, cancellation, deadline);
+  if (waited != ControllerCallEnd::kAnswered) {
+    client->remove_pending_request(future);
+    const auto now = std::chrono::steady_clock::now();
+    if (waited == ControllerCallEnd::kCancelled) {
       log_call(logger, "switch_controller", "cancelled", started);
       return {RetainedRos2ControlSwitchOutcome::kUncertain,
               switch_error("ros2_control_switch_cancelled",
                            "the controller switch was cancelled before its "
                            "answer; its effect is unknown")};
     }
-    if (response_deadline &&
-        std::chrono::steady_clock::now() >= *response_deadline) {
-      client->remove_pending_request(future);
-      log_call(logger, "switch_controller", "timeout", started);
+    if (waited == ControllerCallEnd::kLost) {
+      log_call(logger, "switch_controller", "lost", started);
+      return {RetainedRos2ControlSwitchOutcome::kUncertain,
+              switch_error("controller_manager_unresponsive",
+                           "the controller manager was lost before it answered "
+                           "the controller switch; its effect is unknown")};
+    }
+    log_call(logger, "switch_controller", "timeout", started);
+    if (response_deadline && now >= *response_deadline)
       return {RetainedRos2ControlSwitchOutcome::kUncertain,
               switch_error("ros2_control_switch_timeout",
                            "The controller switch response exceeded the stock "
                            "CM 1 s fault bound; its effect is unknown")};
-    }
-    // A response that is ready is still accepted below (the lifecycle
-    // callers' existing semantics); only a missing one ends here.
-    if (lifecycle_deadline &&
-        std::chrono::steady_clock::now() >= *lifecycle_deadline) {
-      client->remove_pending_request(future);
-      log_call(logger, "switch_controller", "timeout", started);
+    if (lifecycle_deadline && now >= *lifecycle_deadline)
       return {RetainedRos2ControlSwitchOutcome::kUncertain,
               switch_error("ros2_control_switch_timeout",
                            "the controller manager did not answer the "
                            "controller switch within the lifecycle command "
                            "time; its effect is unknown")};
-    }
+    return {RetainedRos2ControlSwitchOutcome::kUncertain,
+            switch_error("ros2_control_switch_timeout",
+                         "the controller manager did not answer the controller "
+                         "switch within its call cap; its effect is unknown")};
   }
   const auto response = future.get();
   log_call(logger, "switch_controller", "answered", started);
@@ -3753,7 +3767,6 @@ RetainedRos2ControlRuntimeHandle::ActivateArmController(
   RefreshEndpointFacts();
   if (auto error = ReadEndpointDiagnostic())
     return {RetainedRos2ControlSwitchOutcome::kNotSent, std::move(error)};
-  std::function<core::Result<void>()> before_activation;
   std::optional<ToolContextHook> hook;
   CommittedToolContextSourceFn committed_tool_context;
   CommittedSceneSourceFn committed_scene;
@@ -3770,8 +3783,6 @@ RetainedRos2ControlRuntimeHandle::ActivateArmController(
     // Enable is satisfied; a switch would be refused.
     if (arm_->bound && arm_->activity.observed && arm_->activity.controller_active)
       return {RetainedRos2ControlSwitchOutcome::kSucceeded, std::nullopt};
-    if (guard_hooks_.has_value())
-      before_activation = guard_hooks_->before_activation;
     hook = tool_context_hook_;
     committed_tool_context = committed_enable_tool_context_source_;
     committed_scene = committed_scene_source_;
@@ -3779,11 +3790,6 @@ RetainedRos2ControlRuntimeHandle::ActivateArmController(
     if (active_tcp_.value())
       active_tcp_frame = active_tcp_.value()->frame.compiled_frame_name;
     offset_sync = active_tcp_offset_sync_;
-  }
-  if (before_activation) {
-    const auto gated = before_activation();
-    if (!gated.ok())
-      return {RetainedRos2ControlSwitchOutcome::kNotSent, gated.error()};
   }
   std::shared_ptr<const core::LogicalSceneSnapshotDTO> committed_snapshot;
   if (committed_scene) {
@@ -3970,24 +3976,28 @@ RetainedRos2ControlRuntimeHandle::SendHardwareState(
   const auto logger = owner->node()->get_logger();
   const auto started = std::chrono::steady_clock::now();
   const auto deadline = allowed_until(started, step_deadline);
-  std::optional<decltype(client->async_send_request(request))> pending;
-  if (!owner->try_sdk_send([&] { pending.emplace(client->async_send_request(request)); }))
+  const auto signal = controller_call_signal_;
+  const auto losses = signal->losses.load(std::memory_order_seq_cst);
+  const auto answered = [signal](rclcpp::Client<HardwareStateService>::SharedFuture) {
+    signal->wake.Notify();
+  };
+  std::optional<decltype(client->async_send_request(request, answered))> pending;
+  if (!owner->try_sdk_send([&] { pending.emplace(client->async_send_request(request, answered)); }))
     return not_sent("ros2_control_hardware_state_unavailable", "The ROS owner closed before hardware-state dispatch");
   auto future = std::move(*pending);
-  while (future.wait_for(std::chrono::milliseconds(10)) !=
-         std::future_status::ready) {
-    if (cancellation.stop_requested() ||
-        std::chrono::steady_clock::now() >= deadline) {
-      client->remove_pending_request(future);
-      log_call(logger, "set_hardware_component_state",
-               cancellation.stop_requested() ? "cancelled" : "timeout", started);
-      return {RetainedRos2ControlSwitchOutcome::kUncertain,
-              switch_error(cancellation.stop_requested()
-                               ? "ros2_control_hardware_state_cancelled"
-                               : "ros2_control_hardware_state_timeout",
-                           "the hardware transition got no answer; its "
-                           "effect is unknown")};
-    }
+  const auto waited = wait_for_controller_call(*signal, future, losses, cancellation, deadline);
+  if (waited != ControllerCallEnd::kAnswered) {
+    client->remove_pending_request(future);
+    const char *const outcome = waited == ControllerCallEnd::kCancelled ? "cancelled"
+                                : waited == ControllerCallEnd::kLost    ? "lost"
+                                                                        : "timeout";
+    log_call(logger, "set_hardware_component_state", outcome, started);
+    return {RetainedRos2ControlSwitchOutcome::kUncertain,
+            switch_error(waited == ControllerCallEnd::kCancelled ? "ros2_control_hardware_state_cancelled"
+                         : waited == ControllerCallEnd::kLost    ? "controller_manager_unresponsive"
+                                                                 : "ros2_control_hardware_state_timeout",
+                         "the hardware transition got no answer; its "
+                         "effect is unknown")};
   }
   const auto response = future.get();
   log_call(logger, "set_hardware_component_state", "answered", started);
@@ -4191,6 +4201,7 @@ RetainedRos2ControlRuntimeHandle::ResetMockPosition(
     if (!rerun || !arm_->reset_writer_active) writer_on.push_back(target.controller_name);
     if (!rerun || arm_->activity.controller_active) controller_off.push_back(controller);
     arm_->reset_position_pending = true;
+    core::NotifyComponentChange();  // busy (OD-499 (57) F11); lock-free
     arm_->reset_motion_admitted->store(false);
     arm_->reset_writer_possibly_active = true;
     PublishReadinessLocked();
@@ -4235,6 +4246,7 @@ RetainedRos2ControlRuntimeHandle::ResetMockPosition(
     // occurred, so the marks return to what they were before this attempt.
     std::lock_guard lock(mutex_);
     arm_->reset_position_pending = rerun;
+    core::NotifyComponentChange();  // OD-499 (57) F11; lock-free
     arm_->reset_motion_admitted->store(!rerun);
     arm_->reset_writer_possibly_active = rerun && rerun_possibly_active;
     PublishReadinessLocked();
@@ -4336,6 +4348,7 @@ RetainedRos2ControlRuntimeHandle::ResetMockPosition(
     std::lock_guard lock(mutex_);
     arm_->reset_position_pending = false;
     arm_->reset_motion_admitted->store(true);
+    core::NotifyComponentChange();  // OD-499 (57) F11; lock-free
     PublishReadinessLocked();
   }
   return switched;
@@ -4345,14 +4358,11 @@ RetainedRos2ControlSwitchResult
 RetainedRos2ControlRuntimeHandle::RecoverArmController(
     const std::stop_token cancellation, const MockResetPositionStepDeadline deadline) {
   SerializedStep step(*this, SerializedStepKind::kArm);
-  std::function<void()> on_recover;
   bool active = false;
   {
     std::lock_guard lock(mutex_);
     if (!arm_)
       return not_sent("ros2_control_arm_unbound", "no arm controller is bound");
-    if (guard_hooks_.has_value())
-      on_recover = guard_hooks_->on_recover;
     active = arm_->activity.controller_active;
   }
   if (active) {
@@ -4363,8 +4373,6 @@ RetainedRos2ControlRuntimeHandle::RecoverArmController(
     if (result.outcome != RetainedRos2ControlSwitchOutcome::kSucceeded)
       return result;
   }
-  if (on_recover)
-    on_recover();
   // The hardware is left as it is (see PrepareArmController).
   std::lock_guard lock(mutex_);
   // Active TCP: Recover ends a tool-context fault; Enable re-syncs.
@@ -4779,7 +4787,8 @@ core::ActionResult RetainedRos2ControlRuntimeHandle::RecoverFaultedOwner(
         }
         self.measured_state_subscription_.swap(s.measured_subscription);
         self.display_joint_subscription_.swap(s.display_subscription);
-        self.sample_timer_.swap(s.sample_timer);
+        self.endpoint_observer_.swap(s.endpoint_observer);
+        self.sample_consumer_.swap(s.sample_consumer);
         self.live_machine_stage_.swap(c.stage);
         self.published_transport_owners_.store(s.published_owners, std::memory_order_release);
         c.replacement->machine = self.resources_;
@@ -4901,7 +4910,8 @@ core::ActionResult RetainedRos2ControlRuntimeHandle::RecoverFaultedOwner(
     stage->statistics_subscription.reset();
     stage->measured_subscription.reset();
     stage->display_subscription.reset();
-    stage->sample_timer.reset();
+    stage->endpoint_observer.reset();
+    stage->sample_consumer.reset();
     stage->gripper.reset();
     stage->measured.reset();
     stage->participant_stage.reset();
@@ -4938,7 +4948,6 @@ RetainedRos2ControlRuntimeHandle::ReadObservation(const core::TimePoint now_ns) 
   }
   std::function<core::Result<std::optional<std::string>>()> process_health;
   std::function<std::string()> process_output_tail;
-  std::function<std::optional<std::string>()> guard_fault;
   std::shared_ptr<ros2_control_execution::Ros2ControlExecutionBackend> adapter;
   ros2_control_execution::Ros2GripperCommandBackend *gripper{};
   std::optional<std::pair<std::uint64_t, std::uint64_t>> recovery_marker;
@@ -4967,7 +4976,6 @@ RetainedRos2ControlRuntimeHandle::ReadObservation(const core::TimePoint now_ns) 
         observation.transport_fault = "ROS transport executor thread failed: " + *failed +
                                       " (owner " + arm_->epoch_resources->owner_name() + ")";
     }
-    if (guard_hooks_) guard_fault = guard_hooks_->fault;
     if (tool_context_fault_) observation.tool_context_fault = tool_context_fault_->message;
     gripper = gripper_.get();
     const auto &activity = arm_ ? arm_->activity : gripper_activity_;
@@ -5012,7 +5020,6 @@ RetainedRos2ControlRuntimeHandle::ReadObservation(const core::TimePoint now_ns) 
     if (observation.process_fault && process_output_tail)
       observation.process_output_tail = process_output_tail();
   }
-  if (guard_fault) observation.guard_fault = guard_fault();
   // A second publisher on the component's controller-manager or
   // controller topics (another instance) is the component's fault.
   // An endpoint not yet established is no fault.

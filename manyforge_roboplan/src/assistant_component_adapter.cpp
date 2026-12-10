@@ -141,6 +141,16 @@ core::ComponentState AssistantComponentAdapter::State(const std::int64_t now_ns)
                                  now_ns);
 }
 
+std::optional<std::int64_t> AssistantComponentAdapter::NextStateChangeAt(
+    const std::int64_t now_ns) const {
+  const auto observed = link_->Observed();
+  const auto budget = static_cast<std::int64_t>(settings_.stream_budget_s * 1e9);
+  if (observed.endpoint.empty() || !observed.last_health_ns ||
+      now_ns - *observed.last_health_ns > budget)
+    return std::nullopt;
+  return *observed.last_health_ns + budget + 1;
+}
+
 core::ActionResult AssistantComponentAdapter::Run(const core::ComponentAction action,
                                                   std::stop_token stop) {
   const auto started_at_ns = clock_->now();

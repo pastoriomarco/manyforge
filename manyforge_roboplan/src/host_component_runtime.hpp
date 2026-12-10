@@ -1,5 +1,6 @@
 #pragma once
 
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <manyforge_core/component_coordinator.hpp>
@@ -13,6 +14,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -55,9 +57,11 @@ class HostComponentRuntime final {
     std::function<std::optional<core::ErrorDTO>(const std::string &component_id,
                                                 const core::IComponentAdapter *)>
         transport_effect_fault;
-    /// Re-observe a rebuilt shared owner on the existing host tick, before
-    /// the coordinator publishes component state. No composition lock held.
-    std::function<void()> refresh_shared_transport;
+    /// Re-observe a rebuilt shared owner on every host read of the adapters,
+    /// before the coordinator publishes component state. No composition lock
+    /// held. Returns when it must run again with no report (a recovery whose
+    /// evidence can only be sampled, clock time), or none (OD-499 (57) F11).
+    std::function<std::optional<std::int64_t>()> refresh_shared_transport;
     /// Pure membership snapshot, published before SetComponents.
     std::function<bool(const std::string &component_id)> uses_shared_transport;
     std::function<core::IComponentAdapter::PreparedRecovery(
@@ -98,7 +102,8 @@ class HostComponentRuntime final {
 
   /// A Stop was accepted: the component actions it names are interrupted
   /// (every action for Stop all, Halt, the cell Stop and the Kernel's own
-  /// cell-wide Stops; PD-2). Called after the Kernel's locks are released.
+  /// cell-wide Stops; PD-2), and so is each named component's output-write
+  /// Stop epoch (OD-330 (a)). Called after the Kernel's locks are released.
   void InterruptActions(const core::StopComponentInterrupts &interrupts);
 
   /// OD-452: the Stops of these components ended uncontained ("stop
@@ -107,8 +112,10 @@ class HostComponentRuntime final {
   /// the mark. Called after the Kernel's locks are released; memory only.
   void ForwardNextStates(const core::StopComponentInterrupts &components);
 
-  /// The host tick: reads every adapter and publishes on change.
-  void Refresh();
+  /// The host's read of every adapter: publishes on change and returns the
+  /// earliest time an adapter's state changes with no report (steady clock),
+  /// or none (OD-499 (57) F11).
+  std::optional<std::chrono::steady_clock::time_point> Refresh();
 
   [[nodiscard]] Publication Read() const;
   [[nodiscard]] std::optional<std::string> ReserveForApply(
@@ -125,6 +132,10 @@ class HostComponentRuntime final {
     std::shared_ptr<core::IComponentAdapter> adapter;
     bool uses_shared_transport{};
     bool uses_adapter_transport{};
+    /// OD-330 (a): the component's current Stop epoch for an output write
+    /// admitted now. A later Stop covering the component requests it; a
+    /// write not yet sent is then not sent.
+    std::stop_token stop;
   };
   [[nodiscard]] EffectAdapter AdapterForEffect(const std::string &component_id) const;
 
@@ -137,6 +148,7 @@ class HostComponentRuntime final {
 
   void Publish(const std::vector<core::ComponentState> &states);
 
+  core::IClock &clock_;
   Hooks hooks_;
   mutable std::mutex mutex_;
   Publication publication_;

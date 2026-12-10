@@ -37,6 +37,13 @@ struct RetainedPlannerSceneProjectionConfig final {
 /// as the stable publisher handle used by a runtime composition, so explicit
 /// rebuild may replace the concrete publisher without leaving consumers
 /// attached to a stale instance.
+/// OD-470 (bh): the host's native projection health revision, one counter for
+/// every projection participant of this process. It goes up by one whenever
+/// a participant's health changes (its state, the identity it is healthy
+/// for, or its error); the event stream's `state` carries it as
+/// `staging_projection.health_revision`.
+[[nodiscard]] std::uint64_t HostProjectionHealthRevision() noexcept;
+
 class RetainedPlannerSceneProjection final
     : public core::IPlannerSceneProjection,
       public core::ICollisionWorldSnapshotPublisher {
@@ -221,7 +228,27 @@ private:
   // a distinct identity within this projection lifetime.
   mutable std::uint64_t next_publisher_incarnation_{1U};
 
-  mutable std::mutex mutex_;
+  /// The projection's lock. A health change noted under it
+  /// (NoteHealthLocked) is published when it is released: the host's
+  /// projection health revision goes up by one and the change signal is
+  /// raised (OD-470 (bh)), never under this lock.
+  class HealthPublishingMutex final {
+   public:
+    void lock() { mutex_.lock(); }
+    [[nodiscard]] bool try_lock() { return mutex_.try_lock(); }
+    void unlock() noexcept;
+    /// Under the lock.
+    void NoteHealthChanged() noexcept { health_changed_ = true; }
+
+   private:
+    std::mutex mutex_;
+    bool health_changed_{false};
+  };
+  /// Under mutex_: notes a change of `health_`'s state, the identity it is
+  /// healthy for or its error, against `before`.
+  void NoteHealthLocked(const core::ProjectionHealthDTO &before) const noexcept;
+
+  mutable HealthPublishingMutex mutex_;
   core::ProjectionHealthDTO health_;
   std::shared_ptr<const core::LogicalSceneSnapshotDTO> logical_snapshot_;
   std::map<std::uint64_t, TransactionRecord> transaction_records_;

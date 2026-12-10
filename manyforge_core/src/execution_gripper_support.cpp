@@ -31,11 +31,6 @@ GripperCommandStatusDTO ExecutionKernel::get_gripper_status(const std::string& g
   return status;
 }
 
-Result<std::uint64_t> ExecutionKernel::stop_gripper(const std::string&, std::uint64_t,
-                                                    std::uint64_t) {
-  return Result<std::uint64_t>::Err(gripper_not_configured_error());
-}
-
 Result<void> ExecutionKernel::reset_gripper(const std::string&, std::uint64_t, std::uint64_t) {
   return Result<void>::Err(gripper_not_configured_error());
 }

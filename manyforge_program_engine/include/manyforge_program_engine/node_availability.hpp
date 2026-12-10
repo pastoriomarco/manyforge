@@ -19,6 +19,8 @@
 #include "manyforge_program_engine/catalog_rules.hpp"
 #include "manyforge_program_engine/types.hpp"
 
+#include <manyforge_link_schema/l2_generated.h>
+
 #include <map>
 #include <optional>
 #include <string>
@@ -42,7 +44,7 @@ struct AvailabilityFact {
 
 /// The ports the node environment's rows use (the facts `owner_by_port` must
 /// name, exactly).
-[[nodiscard]] std::vector<std::string> NodeOwnerPorts(const CanonicalValue::Object &node_environment,
+[[nodiscard]] std::vector<std::string> NodeOwnerPorts(const link::NodeEnvironmentProjection &node_environment,
                                                       const CatalogParameterRules &catalog);
 
 /// `manyforge.node_execution_availability.v2`. `required_node_ids`: the
@@ -50,7 +52,7 @@ struct AvailabilityFact {
 /// `owner_by_port` must name exactly the rows' ports. Refused
 /// `program_node_availability_incompatible` when the facts are not exact.
 [[nodiscard]] std::variant<CanonicalValue, TypedError> ProjectNodeAvailability(
-    const CanonicalValue::Object &node_environment, const CatalogParameterRules &catalog,
+    const link::NodeEnvironmentProjection &node_environment, const CatalogParameterRules &catalog,
     const std::string &program_binding_id, const std::map<std::string, AvailabilityFact, std::less<>> &owner_by_port,
     const std::vector<std::string> &required_node_ids);
 

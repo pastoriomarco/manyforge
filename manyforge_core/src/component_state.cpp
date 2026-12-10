@@ -55,7 +55,7 @@ constexpr WireNames<ActionOutcome, 3U> kOutcomeNames{{
     {ActionOutcome::kUnknown, "unknown"},
 }};
 
-constexpr WireNames<FaultCode, 13U> kFaultCodeNames{{
+constexpr WireNames<FaultCode, 14U> kFaultCodeNames{{
     {FaultCode::kProtectiveStop, "fault_protective_stop"},
     {FaultCode::kSafeguardStop, "fault_safeguard_stop"},
     {FaultCode::kLimitViolation, "fault_limit_violation"},
@@ -69,6 +69,7 @@ constexpr WireNames<FaultCode, 13U> kFaultCodeNames{{
     {FaultCode::kVendorFault, "fault_vendor"},
     {FaultCode::kOwnerStalled, "component_owner_stalled"},
     {FaultCode::kRosTransportFailed, "fault_ros_transport_failed"},
+    {FaultCode::kIoInboxFull, "io_inbox_full"},
 }};
 
 constexpr WireNames<FaultOperatorAction, 3U> kOperatorActionNames{{
@@ -247,26 +248,11 @@ std::string_view to_string(const CellLatchCauseKind value) noexcept {
 std::optional<ComponentLifecycle> parse_component_lifecycle(const std::string_view wire) noexcept {
   return parse(kLifecycleNames, wire);
 }
-std::optional<ComponentActivity> parse_component_activity(const std::string_view wire) noexcept {
-  return parse(kActivityNames, wire);
-}
-std::optional<StreamFreshness> parse_stream_freshness(const std::string_view wire) noexcept {
-  return parse(kFreshnessNames, wire);
-}
-std::optional<Capability> parse_capability(const std::string_view wire) noexcept {
-  return parse(kCapabilityNames, wire);
-}
 std::optional<ComponentAction> parse_component_action(const std::string_view wire) noexcept {
   return parse(kActionNames, wire);
 }
-std::optional<ActionOutcome> parse_action_outcome(const std::string_view wire) noexcept {
-  return parse(kOutcomeNames, wire);
-}
 std::optional<FaultCode> parse_fault_code(const std::string_view wire) noexcept {
   return parse(kFaultCodeNames, wire);
-}
-std::optional<StopCode> parse_stop_code(const std::string_view wire) noexcept {
-  return parse(kStopCodeNames, wire);
 }
 std::optional<FaultOperatorAction> parse_fault_operator_action(
     const std::string_view wire) noexcept {

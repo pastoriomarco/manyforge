@@ -22,21 +22,6 @@ void Reset(CycleRig &rig, const std::uint64_t reply, Object options, const std::
   rig.Post(reply, "reset_cycle", std::move(options), key);
 }
 
-void RefuseHost(CycleRig &rig, const std::string &command, const std::string &code, Object details = {},
-                const std::string &message = "refused") {
-  const el::Request *sent = rig.Last(command);
-  if (sent == nullptr) {
-    ADD_FAILURE() << "no host request `" << command << "` to refuse";
-    return;
-  }
-  el::Result result;
-  result.seq = ++rig.engine.seq;
-  result.request_id = sent->request_id;
-  result.outcome = el::LinkError{code, message, std::move(details), "kernel"};
-  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, result);
-  rig.engine.Settle();
-}
-
 [[nodiscard]] std::string FailureCode(const CycleRig &rig) {
   const CanonicalValue failure = Member(FrameOf(rig.owner), "failure");
   return failure.is_object() ? Member(failure.as_object(), "code").as_string() : std::string();
@@ -76,8 +61,8 @@ TEST(RuntimeRef8H05, TheRunProjectionCarriesTheCauseOfAHaltWhileHalting) {
   ASSERT_NE(rig.owner.run_owner(), nullptr);
   EXPECT_TRUE(Member(rig.owner.run_owner()->StatusObject(), "halt").is_null());
   const CanonicalValue none(CanonicalValue::Array{});
-  rig.engine.PostFact(
-      std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(1)}},
+  rig.PostFact(
+      "run_scope", {{"program_run_id", IntegerValue(1)}},
       {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(2)},
                                        {"held_node_indices", CanonicalValue(CanonicalValue::Array{IntegerValue(0)})},
                                        {"stopping_node_indices",
@@ -107,7 +92,7 @@ TEST(RuntimeRef8H05, AFailedPositionResetIsRetriedByTheNextReset) {
   Reset(rig, 2U, {{"reset_robot_position", CanonicalValue(true)}});
   rig.ProgramEnd();
   rig.AnswerHost("close_run", {});
-  const el::Request *position = rig.Last("reset_robot_position");
+  const SentRequest *position = rig.Last("reset_robot_position");
   ASSERT_NE(position, nullptr);
   rig.engine.Answer(position->request_id, false);
   rig.engine.Settle();
@@ -128,11 +113,12 @@ TEST(RuntimeRef8H05, AFailedPositionResetIsRetriedByTheNextReset) {
 // (the run created on the host, its owner built, then the start failed): the
 // Reset stops the run once, releases the claim once, and ends idle. The
 // runner's unknown lost reply is not reproduced (the engine answers once).
-// DX 2026-11-27: disabled, expectation unverified (new Reset order?), check (ledger H05).
-TEST(RuntimeRef8H05, DISABLED_AFailedStartWithAHostRunIsStoppedAndReleasedOnceByReset) {
+// OD-470 (ba): enabled with its defect fixed (an owner whose run never opened
+// in the loop has no end to wait for; the Stop's answer moves the Reset on).
+TEST(RuntimeRef8H05, AFailedStartWithAHostRunIsStoppedAndReleasedOnceByReset) {
   CycleRig rig;
   rig.starter.build_refusal =
-      TypedError{"program_run_admission_failed", "query_model has no retained assistant projection", {}, {}};
+      TypedError::Plain("program_run_admission_failed", "query_model has no retained assistant projection");
   rig.Start();
   ASSERT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
   EXPECT_EQ(FailureCode(rig), "program_run_started_then_failed");
@@ -156,7 +142,7 @@ TEST(RuntimeRef8H05, AFailedStartWithoutAHostRunIsResetWithoutAStop) {
   rig.AnswerHost("cell_admission_acquire", rig.StartClaim());
   rig.AnswerManager(CycleRig::Applied());
   ASSERT_NE(rig.Last("open_run"), nullptr);
-  RefuseHost(rig, "open_run", "program_run_admission_failed", {}, "capture refused");
+  rig.RefuseHost("open_run", "program_run_admission_failed", {}, "capture refused");
   ASSERT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
   EXPECT_EQ(FailureCode(rig), "program_run_started_then_failed");
 
@@ -179,7 +165,7 @@ TEST(RuntimeRef8H05, ARunThatStopsWhileTheCellIsLatchedEndsByACellFault) {
   CycleRig rig;
   rig.Start();
   // The latch, as the host pushes it on F8 (`cell_latch`, execution_host_surface.cpp EngineFactCell).
-  rig.engine.PostFact(std::string(el::kFactCell), {},
+  rig.PostFact("cell", {},
                       {{"admission_generation", IntegerValue(41)},
                        {"authoring_allowed", CanonicalValue(false)},
                        {"cell_latch", CanonicalValue(Object{

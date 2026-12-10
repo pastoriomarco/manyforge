@@ -76,12 +76,20 @@ jobs:
           - name: core-tsan
             suite: core-tsan
             command: bash scripts/ci/run-core-tsan.sh
+          # The generated link stand-ins and the digest golden vectors.
+          - name: contract
+            suite: contract
+            command: ./scripts/test-all.sh contract
+          # Release: every example Scenario, link contract and edge case,
+          # and the full stress loops (OD-470 (ab), (aj)).
           - name: ros-integration-and-e2e
             suite: ros-e2e
             image: manyforge-ros-lyrical-full
             command: |
               ./scripts/test-all.sh ros
               ./scripts/test-all.sh ros-e2e
+              MANYFORGE_TEST_SCOPE=nightly ./scripts/test-all.sh e2e
+              MANYFORGE_TEST_SCOPE=nightly ./scripts/test-all.sh stress
     steps:
       - name: Prepare local clone
         id: checkout

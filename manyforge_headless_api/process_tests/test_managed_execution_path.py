@@ -23,8 +23,8 @@ from tempfile import TemporaryDirectory
 from typing import Any, Iterator, Mapping
 
 from fastapi.testclient import TestClient
+import manyforge_headless_py as core  # type: ignore[import-not-found]
 import pytest
-import rfc8785
 
 from manyforge_headless_api.app import TrustedPrincipal, create_app
 from manyforge_headless_api.cell_admission import CellAdmissionClient
@@ -38,6 +38,7 @@ from manyforge_headless_api.models import (
     RuntimeScaleControlRequest,
     TargetObservationQuery,
 )
+from manyforge_headless_api.native import HeadlessApiError
 from manyforge_headless_api.private_transport import PinnedRunRoot
 from manyforge_headless_api.program_runner_client import ProgramRunnerClient
 from manyforge_headless_api.process_tests.test_process_stack import (
@@ -196,7 +197,11 @@ def _in_process_api(stack: ProcessStack, execution: HostProbe) -> TestClient:
                 UnusedCore(),  # type: ignore[arg-type]
                 UnusedManager(),  # type: ignore[arg-type]
                 execution,
-                ProgramRunnerClient(stack.manager_run_root, timeout_seconds=8.0),
+                ProgramRunnerClient(
+                    stack.manager_run_root,
+                    application_start_id=stack.application_start_id,
+                    timeout_seconds=8.0,
+                ),
                 application_start_id=stack.application_start_id,
             ),
             trusted_principal_adapter=FixedTrustedPrincipalAdapter(),
@@ -483,8 +488,8 @@ def _assert_delayed_first_packet(
             queued.settimeout(5.0)
             with pinned.socket_address("execution-command.sock") as address:
                 queued.connect(address)
-            queued.sendall(rfc8785.dumps(get))
-            queued_response = json.loads(queued.recv(4 * 1024 * 1024))
+            queued.sendall(core.encode_execution_command(get))
+            queued_response = core.decode_execution_reply(queued.recv(4 * 1024 * 1024))
         # The silent connection is still open and unanswered (a closed one
         # would read end-of-file).
         delayed.setblocking(False)
@@ -499,12 +504,12 @@ def _assert_delayed_first_packet(
             after_close.settimeout(5.0)
             with pinned.socket_address("execution-command.sock") as address:
                 after_close.connect(address)
-            after_close.sendall(rfc8785.dumps(get))
-            after_close_response = json.loads(after_close.recv(4 * 1024 * 1024))
+            after_close.sendall(core.encode_execution_command(get))
+            after_close_response = core.decode_execution_reply(after_close.recv(4 * 1024 * 1024))
         # The lateness under test: well beyond the former 1 s limit.
         time.sleep(1.5)
-        delayed.sendall(rfc8785.dumps(get))
-        delayed_response = json.loads(delayed.recv(4 * 1024 * 1024))
+        delayed.sendall(core.encode_execution_command(get))
+        delayed_response = core.decode_execution_reply(delayed.recv(4 * 1024 * 1024))
     assert queued_response == first
     assert after_close_response == first
     assert delayed_response == first
@@ -835,17 +840,16 @@ def test_frame_transform_query_uses_cell_resolver_and_direct_frames(
             "reason": "program_scene_resource_missing", "reference_type": "scene_resource",
             "reference_id": "absent",
         }
-        malformed = exchange({"source_frame": {"type": "component_frame", "frame": {"frame_id": frames[0]["frame_id"]}}})
-        assert malformed["ok"] is False
-        assert malformed["error"]["code"] == "execution_command_invalid"
+        with pytest.raises(HeadlessApiError) as malformed:
+            exchange({"source_frame": {"type": "component_frame",
+                                       "frame": {"frame_id": frames[0]["frame_id"]}}})
+        assert malformed.value.code == "execution_command_invalid"
         assert client.events(0) == before
 
 
 def test_program_operation_query_rejects_wrong_or_missing_context(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    import manyforge_headless_py as core
-
     with _managed_cell(monkeypatch) as stack:
         binding = _program_binding(stack)
         # The Program engine's internal gateway.
@@ -910,23 +914,34 @@ def test_cell_admission_crosses_real_execution_seqpacket_surface(
         proof = client.read_manual_handover(OperationIntentRequest.model_validate(operation),
                                             trusted_principal_id=None)
         assert proof["ok"] is True and proof["handover"] is None
-        for field, value in (("hold_revision", True), ("hold_revision", -1),
-                             ("hold_revision", float(2**53)), ("extra", 0)):
-            malformed_operation = copy.deepcopy(operation)
-            malformed_operation["manual_handover"][field] = value
-            invalid = client._exchange({
+        def handover_read(malformed_operation: dict[str, Any]) -> dict[str, Any]:
+            return client._exchange({
                 "api_version": EXECUTION_COMMAND_VERSION,
                 "command": "read_manual_handover",
                 "operation": malformed_operation,
                 "attribution": {"transport": "http", "assurance": "unverified",
                                 "principal_id": None},
             })
-            assert invalid["ok"] is False
+
+        # A shape the schema refuses never leaves the client (OD-470 (s));
+        # a value the schema carries is the host's to refuse.
+        for field, value in (("hold_revision", True), ("hold_revision", -1),
+                             ("extra", 0)):
+            malformed_operation = copy.deepcopy(operation)
+            malformed_operation["manual_handover"][field] = value
+            with pytest.raises(HeadlessApiError) as refused:
+                handover_read(malformed_operation)
+            assert refused.value.code == "execution_command_invalid"
+        unsafe_operation = copy.deepcopy(operation)
+        unsafe_operation["manual_handover"]["hold_revision"] = float(2**53)
+        invalid = handover_read(unsafe_operation)
+        assert invalid["ok"] is False
+        assert invalid["error"]["code"] == "execution_command_invalid"
         assert client._exchange(get) == first
 
-        malformed = client._exchange({**get, "unexpected": True})
-        assert malformed["ok"] is False
-        assert malformed["error"]["code"] == "execution_command_invalid"
+        with pytest.raises(HeadlessApiError) as malformed:
+            client._exchange({**get, "unexpected": True})
+        assert malformed.value.code == "execution_command_invalid"
 
         # The cell-admission codec answers its commands on every lane, with
         # its own response version (kCellAdmissionResponseApiVersion).
@@ -1312,7 +1327,7 @@ def test_ordered_active_tcp_read_waits_for_queued_set_tcp(
                 client.settimeout(5.0)
                 with pinned.socket_address("execution-command.sock") as address:
                     client.connect(address)
-                client.send(rfc8785.dumps(packet))
+                client.send(core.encode_execution_command(packet))
                 clients.append(client)
             # The ordinary request has been handled after both connections,
             # while the preview holds the submission lane.
@@ -1326,8 +1341,8 @@ def test_ordered_active_tcp_read_waits_for_queued_set_tcp(
                 "request_context": _context("tcp-barrier-stop", "test"),
                 "program_run_id": 44,
             }))["ok"] is True
-            set_result = json.loads(clients[0].recv(4 * 1024 * 1024))
-            read_result = json.loads(clients[1].recv(4 * 1024 * 1024))
+            set_result = core.decode_execution_reply(clients[0].recv(4 * 1024 * 1024))
+            read_result = core.decode_execution_reply(clients[1].recv(4 * 1024 * 1024))
             assert set_result["ok"] is True, set_result
             assert read_result["ok"] is True, read_result
             actual = next(item for item in read_result["robots"]

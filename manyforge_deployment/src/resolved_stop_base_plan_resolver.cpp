@@ -921,10 +921,7 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
       if (stage_kind == core::StopEscalationStageKind::kNominal &&
           command.command_kind ==
               core::StopContainmentCommandKind::kMotionControlledStop) {
-        const auto legacy = parameters->find("recoverable_substitution_mode");
         const auto selected = parameters->find("fallback_stop_modes");
-        if (legacy != parameters->end() && selected != parameters->end())
-          fail("conflicting fallback fields");
         std::vector<core::MotionControlledStopMode> fallbacks;
         const auto parse_mode = [&](const core::JsonValueDTO &value) {
           const auto *mode = std::get_if<std::string>(&value.value);
@@ -939,13 +936,6 @@ core::ResolvedStopBasePlanDTO resolve_verified_stop_base_plan(
           fail("invalid Stop mode");
         };
         const auto primary = parse_mode(parameters->at("stop_mode"));
-        if (legacy != parameters->end()) {
-          if (primary != core::MotionControlledStopMode::kSoftOnPath ||
-              parse_mode(legacy->second) !=
-                  core::MotionControlledStopMode::kSpringBackHold)
-            fail("invalid legacy Stop substitution");
-          fallbacks = {core::MotionControlledStopMode::kSpringBackHold};
-        }
         if (selected != parameters->end()) {
           const auto *modes =
               std::get_if<core::JsonValueDTO::Array>(&selected->second.value);

@@ -923,15 +923,17 @@ core::Pose3DTO YawPose(const double x, const double yaw) {
   return {{x, 0.0, 0.05}, {0.0, 0.0, std::sin(yaw / 2.0), std::cos(yaw / 2.0)}};
 }
 
-// Records each Stop request with the scene's commit count at that moment.
+// Records each Stop request with the scene's commit count at that moment;
+// `not_sent` is the typed error of a Stop that could not be sent.
 struct StopRecorder final {
   std::vector<SceneRuntimeCarriedObjectLoss> requests;
   std::vector<std::size_t> commits_before;
+  std::optional<core::ErrorDTO> not_sent;
   SceneRuntimeCarrierStopRequester Requester(const FakeSceneAuthority &scene) {
     return [this, &scene](const SceneRuntimeCarriedObjectLoss &loss) {
       requests.push_back(loss);
       commits_before.push_back(scene.commit_count);
-      return std::optional<core::ErrorDTO>{};
+      return not_sent;
     };
   }
 };
@@ -943,7 +945,8 @@ void ExpectLostStoppedThenDetached(
     const std::size_t prior_commits = 0U) {
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, "carried_object_lost");
-  EXPECT_EQ(result.error().details.at("stop"), "requested");
+  // OD-498 (i): the Stop's outcome is the Kernel's, not a detail here.
+  EXPECT_FALSE(result.error().details.contains("stop"));
   EXPECT_EQ(result.error().details.at("detach"), "true");
   EXPECT_EQ(result.error().details.at("detach_result"), "committed");
   EXPECT_NE(result.error().message.find("box moved "), std::string::npos);
@@ -1203,7 +1206,7 @@ TEST(SceneRuntimePoseProjector, OnGraspLostFlagsDriveSignalStopDetachAndAlarm) {
               core::CommandTargetId("arm"));
     EXPECT_EQ(signals.published.front().carried_object_attachment_id,
               core::CarriedObjectAttachmentId("attachment.1"));
-    EXPECT_EQ(details.at("signal"), "published");
+    EXPECT_EQ(details.at("signal"), "sent");
     // The loss event id and the stored key reach the host row.
     EXPECT_EQ(signals.published.front().loss_event_id, details.at("event_id"));
     EXPECT_EQ(signals.published.front().set_key, response.set_key);
@@ -1213,7 +1216,7 @@ TEST(SceneRuntimePoseProjector, OnGraspLostFlagsDriveSignalStopDetachAndAlarm) {
     EXPECT_EQ(details.at("detach"), response.detach ? "true" : "false");
     EXPECT_EQ(details.contains("set_key"), response.set_key.has_value());
     EXPECT_EQ(stops.requests.size(), response.stop_motion ? 1U : 0U);
-    EXPECT_EQ(details.contains("stop"), response.stop_motion);
+    EXPECT_FALSE(details.contains("stop"));
     EXPECT_EQ(scene.detached_at.has_value(), response.detach);
     EXPECT_EQ(details.contains("detach_result"), response.detach);
     EXPECT_EQ(lost.error().message.find("the motion stopped") != std::string::npos,
@@ -1283,21 +1286,29 @@ TEST(SceneRuntimePoseProjector, FailedSignalPublicationFailsClosedOncePerLoss) {
   }
 }
 
-TEST(SceneRuntimePoseProjector, TargetWithoutSignalFollowsItsFlags) {
-  // A grasp check on a target without the system signal (not a gripper
-  // target: the host answers `io_signal_unbound`) is not a failure: the
-  // configured flags apply as before.
+TEST(SceneRuntimePoseProjector, StopIsSentBeforeTheSignalWithoutWaiting) {
+  // OD-499 (53) W2-2: the carrier Stop goes first, then the signal; the
+  // signal is sent, not awaited (its answer is settled by the caller), and
+  // the configured flags apply as they are.
   const core::CellId cell_id("cell.1");
   FakeSceneAuthority scene;
   scene.pose = core::Pose3DTO{{0.25, -0.5, 0.75}, {}};
   auto check = GraspCheck();
-  check.on_grasp_lost = core::GraspLostResponseDTO{false, false, std::nullopt, false};
+  check.on_grasp_lost = core::GraspLostResponseDTO{false, true, std::nullopt, false};
   AttachInSnapshot(scene, {}, check);
-  StopRecorder stops;
+  std::vector<std::string> order;
   SceneRuntimePoseProjector projector(
-      scene, cell_id, Keys(), {}, stops.Requester(scene),
-      [](const SceneRuntimeCarriedObjectLoss &) {
-        return std::optional(core::ErrorDTO{"io_signal_unbound", "no signal", {}});
+      scene, cell_id, Keys(), {},
+      [&](const SceneRuntimeCarriedObjectLoss &loss) {
+        EXPECT_TRUE(loss.stop_requested);
+        order.emplace_back("stop");
+        return std::optional<core::ErrorDTO>{};
+      },
+      [&](const SceneRuntimeCarriedObjectLoss &loss) {
+        EXPECT_TRUE(loss.stop_requested);
+        EXPECT_FALSE(loss.raise_alarm);
+        order.emplace_back("signal");
+        return std::optional<core::ErrorDTO>{};
       });
   const auto apply = [&](const std::uint64_t sequence, const double x) {
     return projector.Apply(
@@ -1310,12 +1321,40 @@ TEST(SceneRuntimePoseProjector, TargetWithoutSignalFollowsItsFlags) {
   const auto lost = apply(3U, 0.40);
   ASSERT_FALSE(lost.ok());
   const auto &details = lost.error().details;
-  EXPECT_EQ(details.at("signal"), "not_applicable");
+  EXPECT_EQ(order, (std::vector<std::string>{"stop", "signal"}));
+  EXPECT_EQ(details.at("signal"), "sent");
   EXPECT_FALSE(details.contains("signal_error"));
+  EXPECT_FALSE(details.contains("stop_error"));
   EXPECT_EQ(details.at("raise_alarm"), "false");
-  EXPECT_EQ(details.at("stop_motion"), "false");
-  EXPECT_TRUE(stops.requests.empty());
-  EXPECT_FALSE(scene.detached_at.has_value());
+  EXPECT_EQ(details.at("stop_motion"), "true");
+}
+
+TEST(SceneRuntimePoseProjector, AStopThatCouldNotBeSentIsTheLossFact) {
+  // OD-499 (53) W2-1: a carrier Stop that never reached the Kernel carries
+  // its typed error in the loss's details; the signal is still sent.
+  const core::CellId cell_id("cell.1");
+  FakeSceneAuthority scene;
+  scene.pose = core::Pose3DTO{{0.25, -0.5, 0.75}, {}};
+  AttachInSnapshot(scene, {}, GraspCheck());
+  StopRecorder stops;
+  stops.not_sent = core::ErrorDTO{"carrier_stop_unavailable", "no socket", {}};
+  SignalRecorder signals;
+  SceneRuntimePoseProjector projector(scene, cell_id, Keys(), {}, stops.Requester(scene),
+                                      signals.Publisher());
+  const auto apply = [&](const std::uint64_t sequence, const double x) {
+    return projector.Apply(
+        std::vector{Provider(cell_id)}, scene.projection.retained_bundle_id,
+        scene.projection.graph_revision,
+        Newer(Observation(PosePayload(x)), sequence), std::nullopt, "continuous");
+  };
+  ASSERT_TRUE(apply(2U, 0.30).ok());
+  AttachInSnapshot(scene, core::Pose3DTO{{0.05, 0.0, 0.0}, {}}, GraspCheck());
+  const auto lost = apply(3U, 0.40);
+  ASSERT_FALSE(lost.ok());
+  EXPECT_EQ(lost.error().details.at("stop_error"), "carrier_stop_unavailable");
+  EXPECT_EQ(stops.requests.size(), 1U);
+  EXPECT_EQ(signals.published.size(), 1U);
+  EXPECT_EQ(lost.error().details.at("signal"), "sent");
 }
 
 TEST(SceneRuntimePoseProjector, RefusedDetachKeepsTheGraspBaseline) {

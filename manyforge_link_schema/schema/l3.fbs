@@ -1,0 +1,306 @@
+include "shared.fbs";
+
+namespace manyforge.link;
+// L3: Program engine -> model receiver (model-receiver.sock). The engine
+// sends one request per assistant.* node on element `{kind: "model"}`
+// (ModelAction, node_actions.cpp:4202-4211; members ModelRunContext::
+// RequestMembers, model_requests.cpp:96-120) and `cancel` (ActionBase::
+// SendCancel, node_action_base.cpp:343-355). The receiver is Python
+// (manyforge_model_receiver/receiver.py, service.py) behind the C++ link
+// (ModelReceiverServer; pybind manyforge_headless/python/engine_link_bindings.cpp).
+// It never sends `accepted` (receiver.py has no send_accepted call): there
+// is no L3Accepted union. A refusal is LinkError (producer "model_receiver",
+// details = the authored failure policy + the failure's details,
+// receiver.py:248-256).
+//
+// Paths are relative to the rebuild-042 tree.
+
+// =========================================================================
+// Request members
+// =========================================================================
+
+/// The retained assistant audit policy (assistant_settings_codec.cpp:
+/// 1093-1097; engine check run_starter.cpp:526-535).
+table AssistantAuditPolicy {
+  redact_argument_values:bool;
+  store_full_prompts:bool;
+  store_full_responses:bool;
+}
+
+/// An `ai_models` row (AssistantAiModels, applied_program_projection.cpp:
+/// 356-370; engine check run_starter.cpp:536-552; read by service.py:731-732).
+table AssistantAiModel {
+  api_key_env:string (nullable);
+  base_url:string (required);
+  controllable_component_id:string (required);
+  model:string (required);
+}
+
+enum ToolCallFamily : ubyte { openai_chat_tools, qwen3_coder, qwen3_xml }
+enum ReasoningSwitch : ubyte { on, off }
+
+/// encode_model_sampling (assistant_settings_codec.cpp:469-484).
+table ModelSampling {
+  temperature:double = null (omittable);
+  top_k:ulong = null (omittable);
+  top_p:double = null (omittable);
+}
+
+/// encode_model_request_contract (assistant_settings_codec.cpp:486-517).
+/// The engine passes the projection row unchanged (model_requests.cpp:79-80),
+/// so `reasoning`/`sampling` may be present (run_starter.cpp strips them
+/// only for its own check).
+table ModelRequestContract {
+  default_timeout_s:double;
+  max_output_tokens:ulong;
+  supported_image_transports:[ImageTransport] (required);
+  supports_image_input:bool;
+  supports_json_object:bool;
+  supports_response_tools:bool;
+  tool_call_family:ToolCallFamily;
+  reasoning:ReasoningSwitch = null (omittable);
+  sampling:ModelSampling (omittable);
+}
+
+/// A `model_endpoint_aliases` row (assistant_settings_codec.cpp:1110-1120;
+/// read by service.py:240-258, 666-678).
+table AssistantModelEndpoint {
+  external_resource_alias:string (required);
+  model_endpoint_alias:string (required);
+  model_id:string (required);
+  request_contract:ModelRequestContract (required);
+}
+
+/// encode_prompt_response_contract (assistant_settings_codec.cpp:529-545),
+/// discriminated by `response_mode`.
+table JsonObjectResponse {}
+table ToolCallResponse {
+  tool_description:string (required);
+  tool_name:string (required);
+}
+union PromptResponseContract { json_object:JsonObjectResponse, tool_call:ToolCallResponse }
+
+/// The closed template variable types (assistant_settings_codec.cpp:418-424).
+enum TemplateVariableType : ubyte {
+  type_bool (json: "bool"),
+  type_float64 (json: "float64"),
+  type_int64 (json: "int64"),
+  type_string (json: "string"),
+  type_string_list (json: "string_list")
+}
+table TemplateVariableDeclaration {
+  key:string (key, required);
+  value:TemplateVariableType;
+}
+
+/// A `prompt_templates` row (assistant_settings_codec.cpp:1099-1109; read by
+/// service.py:657-740).
+table AssistantPromptTemplate {
+  content_digest:string (required);
+  prompt_template_id:string (required);
+  response_contract:PromptResponseContract (required, json_tag: "response_mode");
+  template_text:string (required);
+  variables:[TemplateVariableDeclaration] (required, json_map);
+  version:string (required);
+}
+
+/// `context.assistant` of the selection nodes (AssistantContext,
+/// model_requests.cpp:72-78): the projection's members when present.
+table ModelAssistantContext {
+  audit_policy:AssistantAuditPolicy (omittable);
+  projection_digest:string (omittable);
+}
+
+/// `context.assistant` of `assistant.query_model` (model_requests.cpp:72-94):
+/// the endpoint by alias, its AI model, the template by id; each null when
+/// not found.
+table ModelQueryAssistantContext {
+  audit_policy:AssistantAuditPolicy (omittable);
+  projection_digest:string (omittable);
+  ai_model:AssistantAiModel (nullable);
+  endpoint:AssistantModelEndpoint (nullable);
+  template:AssistantPromptTemplate (nullable);
+}
+
+/// `context` of the selection nodes (model_requests.cpp:107-111). The
+/// identities are null when the applied selection lacked them
+/// (FromAppliedSelection, model_requests.cpp:38-41).
+table ModelNodeContext {
+  assistant:ModelAssistantContext (nullable);
+  graph_revision:string (nullable);
+  /// Always null for the selection nodes (model_requests.cpp:103-106).
+  output_declaration:Value (nullable);
+  retained_bundle_id:string (nullable);
+  scene_resource_ids:[string] (required);
+}
+
+/// `context` of `assistant.query_model`.
+table ModelQueryContext {
+  assistant:ModelQueryAssistantContext (nullable);
+  graph_revision:string (nullable);
+  // Value: the Program's blackboard declaration row of `output_key` (a
+  // fragment of the stored Program document, carried as the engine found
+  // it; read by service.py:684-688 `_json_schema`). Null when undeclared.
+  output_declaration:Value (nullable);
+  retained_bundle_id:string (nullable);
+  scene_resource_ids:[string] (required);
+}
+
+/// `assistant.query_model` (model_requests.cpp:115-120).
+table ModelAssistantQueryModelCommand {
+  // Value (each entry): the Program values the node reads, key -> value
+  // (user Program values).
+  blackboard:[Member] (required, json_map);
+  context:ModelQueryContext (required);
+  // Value (each entry): the node's authored parameters (Program content
+  // whose shape is the node catalog's, data not code); read with defaults
+  // by service.py (timeout_s, min_confidence, template_variables ...).
+  parameters:[Member] (required, json_map);
+}
+/// `assistant.build_scene_selection`.
+table ModelAssistantBuildSceneSelectionCommand {
+  blackboard:[Member] (required, json_map);
+  context:ModelNodeContext (required);
+  parameters:[Member] (required, json_map);
+}
+/// `assistant.validate_scene_selection`.
+table ModelAssistantValidateSceneSelectionCommand {
+  blackboard:[Member] (required, json_map);
+  context:ModelNodeContext (required);
+  parameters:[Member] (required, json_map);
+}
+/// `cancel` (node_action_base.cpp:348-351; receiver.py:93-95, 185-215).
+table ModelCancelCommand {
+  target_request_id:ulong;
+}
+
+// =========================================================================
+// Results
+// Each node's result is either {output, metadata} (receiver.py:181) or the
+// cancelled answer {message, outcome: "interrupted", reason_code}
+// (receiver.py:163-172, 200-213). With no discriminator in the first shape
+// both are one table per node with every member omittable.
+// Consumer: ModelAction::OnResult (node_actions.cpp:4212-4230) reads
+// `outcome`, `reason_code`, `message`, `output`; it ignores `metadata`.
+// =========================================================================
+
+enum ModelOutcome : ubyte { interrupted }
+
+/// A snapshot image's source (snapshot_source.py:227-233).
+table SnapshotSource {
+  height:ulong;
+  image_sha256:string (required);
+  schema_version:string (required);
+  viewer_generation:ulong;
+  width:ulong;
+}
+
+/// `assistant.query_model`'s metadata (service.py:892-926).
+table ModelQueryMetadata {
+  /// assistant.get("projection_digest"): null if the context lacked it.
+  assistant_projection_digest:string (nullable);
+  argument_digests:[TextEntry] (required, json_map);
+  /// None unless the output schema declares a numeric confidence.
+  confidence:double = null (nullable);
+  latency_ms:double;
+  model_call_attempt_count:ulong;
+  model_endpoint_alias:string (required);
+  model_response_digest:string (required);
+  model_version:string (required);
+  prompt_digest:string (required);
+  prompt_template_digest:string (required);
+  prompt_template_id:string (required);
+  prompt_template_version:string (required);
+  /// After a parse retry.
+  initial_prompt_digest:string (omittable);
+  attachment_digest:string (omittable);
+  snapshot_source:SnapshotSource (omittable);
+  // Value (each entry): the template variables' values (user Program
+  // values), unless the audit policy redacts them.
+  template_variables:[Member] (omittable, json_map);
+  /// Under store_full_prompts: the prompt sent (up to the 4 MiB model text
+  /// bound, engine_link.hpp:84-89).
+  prompt:string (omittable);
+  initial_prompt:string (omittable);
+  // Value: the raw model response (text, or the tool call's arguments
+  // object) under store_full_responses.
+  raw_response:Value (omittable);
+  // Value (each entry): the provider's token usage counters (provider-defined
+  // names, dict(response.usage)).
+  usage:[Member] (omittable, json_map);
+}
+
+table ModelAssistantQueryModelResult {
+  // Value: the model's output, validated against the authored output schema
+  // (user-defined shape; written to the Program value `output_key`).
+  output:Value (omittable);
+  metadata:ModelQueryMetadata (omittable);
+  outcome:ModelOutcome = null (omittable);
+  reason_code:string (omittable);
+  message:string (omittable);
+}
+
+/// `assistant.build_scene_selection`'s metadata (service.py:325-328).
+table ModelBuildSceneSelectionMetadata {
+  scene_frame_id:string (required);
+  /// Present when the context has an assistant (may then be null: see notes).
+  assistant_projection_digest:string (omittable);
+}
+table ModelAssistantBuildSceneSelectionResult {
+  // Value: the scene-selection context (manyforge_behavior scene_selection.py
+  // build_scene_selection_context), written as a Program value and read back
+  // through the blackboard by validate_scene_selection.
+  output:Value (omittable);
+  metadata:ModelBuildSceneSelectionMetadata (omittable);
+  outcome:ModelOutcome = null (omittable);
+  reason_code:string (omittable);
+  message:string (omittable);
+}
+
+/// `{}` (service.py:346).
+table ModelEmptyMetadata {}
+table ModelAssistantValidateSceneSelectionResult {
+  // Value: the validated selection (scene_selection.py validate_scene_selection),
+  // written as a Program value.
+  output:Value (omittable);
+  metadata:ModelEmptyMetadata (omittable);
+  outcome:ModelOutcome = null (omittable);
+  reason_code:string (omittable);
+  message:string (omittable);
+}
+
+/// `{}` (receiver.py:215).
+table ModelCancelResult {}
+
+// =========================================================================
+// Catalog unions
+// =========================================================================
+
+// Catalog columns: the engine-receiver contract's where it defines them
+// (manyforge_specs docs/plans/industrial-execution/ENGINE-RECEIVER-CONTRACT.md
+// at 03b5319, "C:<line>"), else what 0.4.1 does (paths relative to
+// rebuild-042; R = manyforge_model_receiver/receiver.py).
+// - The model requests: e4 "opens" (C:266), scope "run" (node requests name
+//   their run, C:202), disposition "workers" (C:218 "Its workers; no order
+//   between model nodes"), capacity_class "addressed" (C:218 "`assistant.*`
+//   nodes").
+// - cancel: e4 "completes" (always answered `{}`, R:186-216); scope "run" (the
+//   target's run and node, manyforge_program_engine/src/node_action_base.cpp:343-356);
+//   disposition "workers" (its own control worker, R:101-103); capacity_class
+//   "uncounted" (the receiver counts no request,
+//   manyforge_headless/src/model_receiver_link.cpp:139-145).
+// - attribution "none": the engine adds attribution on L1 only
+//   (manyforge_program_engine/src/event_loop.cpp:53).
+union L3Request {
+  model_assistant_query_model:ModelAssistantQueryModelCommand (element: "model", command: "assistant.query_model", e4: "opens", scope: "run", disposition: "workers", capacity_class: "addressed", attribution: "none"),
+  model_assistant_build_scene_selection:ModelAssistantBuildSceneSelectionCommand (element: "model", command: "assistant.build_scene_selection", e4: "opens", scope: "run", disposition: "workers", capacity_class: "addressed", attribution: "none"),
+  model_assistant_validate_scene_selection:ModelAssistantValidateSceneSelectionCommand (element: "model", command: "assistant.validate_scene_selection", e4: "opens", scope: "run", disposition: "workers", capacity_class: "addressed", attribution: "none"),
+  model_cancel:ModelCancelCommand (element: "model", command: "cancel", e4: "completes", scope: "run", disposition: "workers", capacity_class: "uncounted", attribution: "none")
+}
+
+union L3Result {
+  model_assistant_query_model:ModelAssistantQueryModelResult,
+  model_assistant_build_scene_selection:ModelAssistantBuildSceneSelectionResult,
+  model_assistant_validate_scene_selection:ModelAssistantValidateSceneSelectionResult,
+  model_cancel:ModelCancelResult
+}

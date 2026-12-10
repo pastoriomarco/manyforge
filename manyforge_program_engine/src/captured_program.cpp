@@ -3,9 +3,11 @@
 #include <manyforge_core/types/error_catalog.generated.hpp>
 
 #include <algorithm>
+#include <type_traits>
 #include <cmath>
 #include <set>
 #include <utility>
+#include <vector>
 
 namespace manyforge::program_engine {
 namespace {
@@ -26,26 +28,24 @@ constexpr std::pair<std::string_view, std::string_view> kValueWrites[] = {
 
 /// The keys a condition names as operands (interrupt_condition.py
 /// `condition_keys`: every compare's `operand.key`).
-void ConditionKeys(const CanonicalValue &value, std::set<std::string> &keys) {
-  if (value.is_array()) {
-    for (const auto &item : value.as_array())
-      ConditionKeys(item, keys);
-  } else if (value.is_object()) {
-    for (const auto &[name, member] : value.as_object()) {
-      if (name == "operand" && member.is_object())
-        if (const CanonicalValue *key = member.find_object_member("key"); key != nullptr && key->is_string())
-          keys.insert(key->as_string());
-      ConditionKeys(member, keys);
-    }
-  }
+void ConditionKeys(const params::ComponentInterruptCondition &condition, std::set<std::string> &keys) {
+  for (const auto *list : {&condition.all, &condition.any})
+    if (list->has_value())
+      for (const auto &item : **list)
+        ConditionKeys(item, keys);
+  if (condition.not_.has_value())
+    ConditionKeys(*condition.not_, keys);
+  if (condition.compare.has_value() && condition.compare->operand.key.has_value())
+    keys.insert(*condition.compare->operand.key);
 }
 
 /// Whether a collision rule list holds a `contact` rule.
-[[nodiscard]] bool HasContactRule(const CanonicalValue *rules) {
-  if (rules == nullptr || !rules->is_array())
-    return false;
-  return std::any_of(rules->as_array().begin(), rules->as_array().end(),
-                     [](const CanonicalValue &rule) { return rule.is_object() && rule.find_object_member("contact") != nullptr; });
+/// A motion's or a pick sequence's collision rules (CollisionRuleParameter,
+/// SequenceCollisionRule): any with a contact.
+template <class Rule>
+[[nodiscard]] bool HasContactRule(const std::optional<std::vector<Rule>> &rules) {
+  return rules.has_value() &&
+         std::any_of(rules->begin(), rules->end(), [](const Rule &rule) { return rule.contact.has_value(); });
 }
 
 [[nodiscard]] bool OneOf(const std::string_view value, const auto &set) {
@@ -53,18 +53,23 @@ void ConditionKeys(const CanonicalValue &value, std::set<std::string> &keys) {
 }
 
 [[nodiscard]] TypedError Unresolved(const std::string &path, const std::string &problem) {
-  return TypedError{std::string(codes::kProgramCaptureResolutionFailed),
-                    "the captured Program cannot be read: " + path + ": " + problem,
-                    {{"path", CanonicalValue(path)}},
-                    {}};
+  link::HistErrorDetailsProgramCaptureResolutionFailedIn details;
+  details.path = path;
+  const std::string message = "the captured Program cannot be read: " + path + ": " + problem;
+  return TypedError::Encode(codes::kProgramCaptureResolutionFailed, message, details);
 }
 
-[[nodiscard]] const CanonicalValue *Member(const CanonicalValue &object, const std::string_view name) {
-  return object.is_object() ? object.find_object_member(name) : nullptr;
+/// A code without a details shape of its own (error_details.fbs): the
+/// fallback arm's text members, in key order.
+[[nodiscard]] TypedError PlainWith(const std::string_view code, const std::string &message,
+                                   std::vector<link::ExecutionErrorDetailEntryIn> members) {
+  std::sort(members.begin(), members.end(),
+            [](const link::ExecutionErrorDetailEntryIn &a, const link::ExecutionErrorDetailEntryIn &b) { return a.key < b.key; });
+  return TypedError::Plain(code, message, {}, {members.data(), members.size()});
 }
 
-[[nodiscard]] std::string Text(const CanonicalValue *value) {
-  return value != nullptr && value->is_string() ? value->as_string() : std::string();
+[[nodiscard]] std::string Text(const flatbuffers::String *text) {
+  return text != nullptr ? text->str() : std::string();
 }
 
 /// One node's resolved inheritance from its parent.
@@ -80,27 +85,19 @@ class Compiler {
  public:
   explicit Compiler(const CatalogParameterRules &catalog) : catalog_(catalog) {}
 
-  std::optional<TypedError> Visit(const CanonicalValue &node, const std::string &path,
-                                  const Inherited &inherited, std::size_t depth) {
-    // The validators bound the depth (256); the engine reads only what they
-    // accepted, so a deeper tree is a malformed capture.
-    if (depth > 256U)
-      return Unresolved(path, "the tree is deeper than 256");
-    if (!node.is_object())
-      return Unresolved(path, "a node is not an object");
+  std::optional<TypedError> Visit(const link::ProgramNode &node, const Inherited &inherited) {
+    // The verifier bounds the depth (l2.fbs ProgramNode nesting 256,
+    // kMaximumProgramTreeDepth).
     CapturedNode row;
-    row.instance_id = Text(Member(node, "instance_id"));
-    row.node_id = Text(Member(node, "node_id"));
+    row.instance_id = Text(node.instance_id());
+    row.kind = node.parameters_type();
+    row.node_id = Text(node.node_id());
     row.parent = inherited.parent;
-    if (row.instance_id.empty() || row.node_id.empty())
-      return Unresolved(path, "a node has no instance_id or node_id");
-    const NodeKindExecution *execution = catalog_.Execution(row.node_id);
+    const NodeKindExecution *execution = catalog_.Execution(row.kind);
     if (execution == nullptr)
-      return Unresolved(path, "node kind " + row.node_id + " is not in the catalog");
-    const CanonicalValue *children = Member(node, "children");
-    if (children == nullptr || !children->is_array())
-      return Unresolved(path, "a node has no children list");
-    row.leaf = children->as_array().empty() && execution->owner_api != "orchestration.control_flow";
+      return Unresolved("program.tree." + row.instance_id, "node kind " + row.node_id + " is not in the catalog");
+    const auto &children = *node.children();
+    row.leaf = children.size() == 0U && execution->owner_api != "orchestration.control_flow";
     row.owner_api = execution->owner_api;
     row.counted_in_history = CountedInHistory(execution->owner_api, execution->awaits_result);
     row.later_motions_depend = execution->later_motions_depend;
@@ -111,115 +108,108 @@ class Compiler {
       program_.simulator_nodes = true;
 
     // timing: the authored value or the kind's default (spec 420 §9.2).
-    if (const CanonicalValue *timing = Member(node, "timing")) {
-      const std::string value = Text(timing);
-      const auto &accepted = execution->accepted_timings;
-      if (std::find(accepted.begin(), accepted.end(), value) == accepted.end()) {
-        CanonicalValue::Array allowed;
-        for (const auto &item : accepted)
-          allowed.emplace_back(item);
-        return TypedError{std::string(codes::kNodeTimingUnsupported),
-                          row.node_id + " accepts no timing '" + value + "'",
-                          {{"accepted", CanonicalValue(std::move(allowed))},
-                           {"instance_id", CanonicalValue(row.instance_id)},
-                           {"node_id", CanonicalValue(row.node_id)},
-                           {"timing", *timing}},
-                          {}};
-      }
-      row.timing = value;
+    // A timing the kind does not accept is refused at Apply against the same
+    // build's catalog (manyforge_deployment program_contract.cpp, OD-493;
+    // OD-498 (a) C-4).
+    if (const auto timing = node.timing(); timing.has_value()) {
+      row.timing = std::string(link::EnumNameNodeTiming(*timing));
       row.timing_authored = true;
     } else if (execution->default_timing.has_value()) {
       row.timing = *execution->default_timing;
     }
 
     // operator_stop_policy (spec 420 §7).
-    const std::string stop = Text(Member(node, "operator_stop_policy"));
-    if (stop == "hold") {
+    const auto stop = node.operator_stop_policy().value_or(link::OperatorStopPolicy::inherit);
+    if (stop == link::OperatorStopPolicy::hold) {
       row.stop_policy = StopPolicy::kHold;
-    } else if (stop == "continue") {
+    } else if (stop == link::OperatorStopPolicy::continue_) {
       row.stop_policy = StopPolicy::kContinue;
-    } else if (stop.empty() || stop == "inherit") {
+    } else {
       row.stop_policy = !inherited.stop_policy.has_value() ? StopPolicy::kContinue
                         : row.leaf                         ? StopPolicy::kHold
                                                            : *inherited.stop_policy;
-    } else {
-      return Unresolved(path + ".operator_stop_policy", "unknown value " + stop);
     }
     row.hold_scope = row.stop_policy == StopPolicy::kHold ? row.instance_id : inherited.hold_scope;
 
     // recovery_policy (spec 420 §9; the canonical form omits the default).
-    if (const CanonicalValue *recovery = Member(node, "recovery_policy")) {
-      const CanonicalValue *allow = Member(*recovery, "allow_intervention");
-      const CanonicalValue *retries = Member(*recovery, "max_retries");
-      if (allow == nullptr || !allow->is_bool() || retries == nullptr || !retries->is_number())
-        return Unresolved(path + ".recovery_policy", "malformed");
-      row.recovery_policy = allow->as_bool() ? RecoveryPolicy::kPauseForOperator : RecoveryPolicy::kFail;
-      row.max_retries = static_cast<std::int64_t>(retries->as_number());
-      row.own_groups_only = Text(Member(*recovery, "intervention_stop_scope")) == "own_groups";
+    if (const auto *recovery = node.recovery_policy()) {
+      row.recovery_policy = recovery->allow_intervention() ? RecoveryPolicy::kPauseForOperator : RecoveryPolicy::kFail;
+      row.max_retries = static_cast<std::int64_t>(recovery->max_retries());
+      row.own_groups_only = recovery->intervention_stop_scope() == link::InterventionStopScope::own_groups;
     }
 
     // execution_groups: inherited, `all` (no named group) or a list.
     row.groups = inherited.groups;
-    if (const CanonicalValue *groups = Member(node, "execution_groups")) {
-      if (groups->is_string() && groups->as_string() == "all") {
+    switch (node.execution_groups_type()) {
+      case link::NodeExecutionGroups::all_groups:
         row.groups.clear();
-      } else if (groups->is_array()) {
+        break;
+      case link::NodeExecutionGroups::named_groups:
         row.groups.clear();
-        for (const auto &group : groups->as_array())
-          row.groups.push_back(Text(&group));
+        for (const auto *group : *node.execution_groups_as_named_groups()->value())
+          row.groups.push_back(group->str());
         std::sort(row.groups.begin(), row.groups.end());
-      } else if (!(groups->is_string() && groups->as_string() == "inherit")) {
-        return Unresolved(path + ".execution_groups", "malformed");
-      }
+        break;
+      default:
+        break;
     }
     for (const auto &group : row.groups)
       program_.groups[group].push_back(row.instance_id);
     // program.py `_resolve_execution_selections`: `all` is every node.
     program_.groups["all"].push_back(row.instance_id);
 
-    const CanonicalValue *parameters = Member(node, "parameters");
-    for (const auto &[kind, key_parameter] : kValueWrites)
-      if (row.node_id == kind && parameters != nullptr)
-        row.written_key = Text(Member(*parameters, key_parameter));
-    if (row.motion && parameters != nullptr) {
-      if (const CanonicalValue *target = Member(*parameters, "target")) {
-        row.robot_component_id = Text(Member(*target, "component_id"));
-        row.robot_command_target_id = Text(Member(*target, "command_target_id"));
-      }
-      row.active_contact_rule = HasContactRule(Member(*parameters, "collision_rules"));
-      if (row.interrupt_motion)
-        if (const CanonicalValue *condition = Member(*parameters, "interrupt_condition"))
-          ConditionKeys(*condition, rule_keys_);
-    }
+    // The few parameters the run owner reads (OD-493: typed, by field).
+    const params::Parameters parameters = params::FromTable(row.kind, node.parameters());
+    std::visit(
+        [&](const auto &p) {
+          using T = std::decay_t<decltype(p)>;
+          if constexpr (std::is_same_v<T, params::LogicSetValueParameters>) {
+            row.written_key = p.key.value_or(std::string());
+          } else if constexpr (std::is_same_v<T, params::GeometryOffsetPoseParameters>) {
+            row.written_key = p.output_key.value_or(std::string());
+          } else if constexpr (std::is_same_v<T, params::RulesSetActiveParameters>) {
+            if (p.rule_id.has_value() && !p.rule_id->empty())
+              rules_.insert(*p.rule_id);
+          }
+          if constexpr (requires { p.target; p.collision_rules; }) {
+            if (row.motion) {
+              if (p.target.has_value()) {
+                row.robot_component_id = p.target->component_id;
+                row.robot_command_target_id = p.target->command_target_id;
+              }
+              row.active_contact_rule = HasContactRule(p.collision_rules);
+            }
+          }
+          if constexpr (requires { p.interrupt_condition; }) {
+            if (row.interrupt_motion && p.interrupt_condition.has_value())
+              ConditionKeys(*p.interrupt_condition, rule_keys_);
+          }
+        },
+        parameters);
     if (row.motion)
-      if (const CanonicalValue *sources = Member(node, "value_sources"); sources != nullptr && sources->is_object()) {
+      if (const auto *sources = node.value_sources()) {
         std::set<std::string> bound;
-        for (const auto &[source_path, source] : sources->as_object()) {
+        for (const auto *source : *sources) {
           // A Program parameter is constant during a run, so it has no
           // writer; a key, a key's field or an expression (which reads keys)
           // can still be written.
-          if (Text(Member(source, "kind")) == "program_parameter")
+          if (source->source_type() == link::ValueSource::program_parameter)
             continue;
           // A value path's first segment is the parameter (`a.b[0]` -> `a`).
-          bound.insert(source_path.substr(0, source_path.find_first_of(".[")));
+          const std::string_view path = source->path()->string_view();
+          bound.emplace(path.substr(0, path.find_first_of(".[")));
         }
         row.key_bound_parameters.assign(bound.begin(), bound.end());
       }
 
-    if (row.node_id == "rules.set_active" && parameters != nullptr)
-      if (const std::string rule = Text(Member(*parameters, "rule_id")); !rule.empty())
-        rules_.insert(rule);
-
     Inherited next{row.instance_id, row.stop_policy, row.hold_scope, row.groups};
-    std::size_t index = 0U;
-    for (const auto &child : children->as_array()) {
-      row.children.push_back(Text(Member(child, "instance_id")));
-      if (auto refused = Visit(child, path + ".children[" + std::to_string(index++) + "]", next,
-                               depth + 1U))
+    for (const auto *child : children) {
+      row.children.push_back(Text(child->instance_id()));
+      if (auto refused = Visit(*child, next))
         return refused;
     }
     if (!ids_.insert(row.instance_id).second)
-      return Unresolved(path, "instance_id " + row.instance_id + " is duplicated");
+      return Unresolved("program.tree." + row.instance_id, "instance_id " + row.instance_id + " is duplicated");
     program_.nodes.push_back(std::move(row));
     return std::nullopt;
   }
@@ -263,44 +253,30 @@ const CapturedNode *CapturedProgram::Node(const std::string_view instance_id) co
 }
 
 std::variant<CapturedProgram, TypedError> CompileCapturedProgram(
-    const CanonicalValue &program, const CatalogParameterRules &catalog,
+    const link::ProgramDocument &program, const CatalogParameterRules &catalog,
     const std::vector<std::string> &deployment_rule_keys) {
-  if (!program.is_object())
-    return Unresolved("program", "not an object");
-  const std::string version = Text(Member(program, "api_version"));
+  const std::string version = Text(program.api_version());
   if (version != kProgramApiVersion)
-    return TypedError{std::string(codes::kProgramFormatUnsupported),
-                      "Program format '" + version + "' is unsupported; expected '" +
-                          std::string(kProgramApiVersion) +
-                          "'. A Scenario saved by an earlier version is converted by Upgrade and "
-                          "load in the Composer's Load dialog.",
-                      {{"actual_api_version", CanonicalValue(version)},
-                       {"supported_api_version", CanonicalValue(std::string(kProgramApiVersion))}},
-                      {}};
-  const CanonicalValue *selector = Member(program, "catalog");
-  if (selector == nullptr || Text(Member(*selector, "api_version")) != kNodeCatalogApiVersion)
+    return PlainWith(codes::kProgramFormatUnsupported,
+                     "Program format '" + version + "' is unsupported; expected '" +
+                         std::string(kProgramApiVersion) +
+                         "'. A Scenario saved by an earlier version is converted by Upgrade and "
+                         "load in the Composer's Load dialog.",
+                     {{"actual_api_version", version}, {"supported_api_version", kProgramApiVersion}});
+  if (program.catalog()->api_version()->string_view() != kNodeCatalogApiVersion)
     return Unresolved("program.catalog", "the catalog selector is not " +
                                              std::string(kNodeCatalogApiVersion));
   Compiler compiler(catalog);
   CapturedProgram &captured = compiler.program();
-  captured.program_revision = Text(Member(program, "program_revision"));
-  if (const CanonicalValue *look_ahead = Member(program, "look_ahead_motions")) {
-    if (!look_ahead->is_number() || std::floor(look_ahead->as_number()) != look_ahead->as_number() ||
-        look_ahead->as_number() < 0.0 ||
-        look_ahead->as_number() > static_cast<double>(kLookAheadMotionsMaximum))
-      return Unresolved("program.look_ahead_motions", "not an integer from 0 to 5");
-    captured.look_ahead_motions = static_cast<std::int64_t>(look_ahead->as_number());
-  }
-  if (const CanonicalValue *cycle = Member(program, "min_background_cycle_s")) {
-    if (!cycle->is_number() || cycle->as_number() < 0.001 || cycle->as_number() > 1.0)
-      return Unresolved("program.min_background_cycle_s", "not from 0.001 to 1 s");
-    captured.min_background_cycle_s = cycle->as_number();
-  }
-  const CanonicalValue *tree = Member(program, "tree");
-  if (tree == nullptr)
-    return Unresolved("program.tree", "missing");
-  captured.root = Text(Member(*tree, "instance_id"));
-  if (auto refused = compiler.Visit(*tree, "program.tree", Inherited{}, 0U))
+  captured.program_revision = Text(program.program_revision());
+  // The verifier and the Program validators bound both settings
+  // (program_contract.cpp:38-40).
+  if (const auto look_ahead = program.look_ahead_motions(); look_ahead.has_value())
+    captured.look_ahead_motions = *look_ahead;
+  if (const auto cycle = program.min_background_cycle_s(); cycle.has_value())
+    captured.min_background_cycle_s = *cycle;
+  captured.root = Text(program.tree()->instance_id());
+  if (auto refused = compiler.Visit(*program.tree(), Inherited{}))
     return std::move(*refused);
   return compiler.Finish(deployment_rule_keys);
 }
@@ -310,10 +286,7 @@ std::optional<TypedError> RequireKnownRules(const CapturedProgram &program,
   for (const auto &rule : program.activated_rules)
     if (std::find(deployment_rule_ids.begin(), deployment_rule_ids.end(), rule) ==
         deployment_rule_ids.end())
-      return TypedError{std::string(codes::kRuleUnknown),
-                        "Rule " + rule + " is not in the Deployment",
-                        {{"rule_id", CanonicalValue(rule)}},
-                        {}};
+      return PlainWith(codes::kRuleUnknown, "Rule " + rule + " is not in the Deployment", {{"rule_id", rule}});
   return std::nullopt;
 }
 

@@ -46,6 +46,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <pthread.h>
 #include <random>
 #include <sstream>
 #include <stop_token>
@@ -104,6 +105,11 @@ public:
   [[nodiscard]] static bool EndpointsSettled(RetainedRos2ControlRuntimeHandle &handle) {
     handle.RefreshEndpointFacts();
     return !handle.ReadEndpointDiagnostic().has_value();
+  }
+  /// The endpoint diagnostic as last refreshed (no refresh here).
+  [[nodiscard]] static std::optional<core::ErrorDTO> EndpointDiagnostic(
+      const RetainedRos2ControlRuntimeHandle &handle) {
+    return handle.ReadEndpointDiagnostic();
   }
   [[nodiscard]] static bool GripperActive(const RetainedRos2ControlRuntimeHandle &handle) {
     std::lock_guard lock(handle.mutex_);
@@ -275,9 +281,10 @@ struct ArmWorld final {
           config.late_cycle_margin_s = 0.5;
           return std::make_shared<core::ExecutionPortParticipant>(
               binding, std::move(port), clock, scheduler,
-              [](core::TimePoint, const std::stop_token &) {
+              core::StopStageWaiter{[] { return core::WakeGeneration{}; },
+        [](core::WakeGeneration, core::TimePoint, const std::stop_token &) {
                 std::this_thread::sleep_for(1ms);
-              },
+              }, {}},
               core::ExecutionPortParticipantStateAuthority{
                   &publication, [] { return core::Result<void>::Ok(); }},
               std::move(config));
@@ -616,9 +623,10 @@ struct GripperWorld final {
           config.late_cycle_margin_s = 0.5;
           return std::make_shared<core::ExecutionPortParticipant>(
               motion, std::move(port), clock, scheduler,
-              [](core::TimePoint, const std::stop_token &) {
+              core::StopStageWaiter{[] { return core::WakeGeneration{}; },
+        [](core::WakeGeneration, core::TimePoint, const std::stop_token &) {
                 std::this_thread::sleep_for(1ms);
-              },
+              }, {}},
               core::ExecutionPortParticipantStateAuthority{
                   &publication, [] { return core::Result<void>::Ok(); }},
               std::move(config));
@@ -2564,6 +2572,19 @@ struct JawPairBridgeTool final {
     request.completion_timeout_s = 5.0;
     return gripper->command_gripper(request).accepted;
   }
+  /// Ends `server`'s held goal of `pair` as cancelled after a Stop. The Stop
+  /// sends the cancel itself when the bridge already holds the goal's
+  /// acceptance; an acceptance that reaches the bridge after the Stop has
+  /// its cancel sent from the Stop scheduler (no leaf lock in a ROS
+  /// callback), which runs in the product and is run here.
+  [[nodiscard]] bool FinishStopCancelled(HeldJawPairActions &server, const std::string &pair) {
+    const auto action = prefix + "/" + pair + "/gripper_cmd";
+    return fake::WaitUntil([&] {
+             scheduler.advance_to(clock->now(), core::SchedulerPriority::StopControl);
+             return server.cancels(action) > 0U;
+           }) &&
+           server.finish_cancelled(action);
+  }
   std::shared_ptr<core::FakeClock> clock{std::make_shared<core::FakeClock>()};
   core::ManualScheduler scheduler;
   std::string prefix;
@@ -2654,7 +2675,7 @@ void ExpectRefusalAtAnyTargetChangesNoTarget(const JawPairRefusal refusal) {
           // pending (unconsumed by a Disable) after the goal ended.
           ASSERT_TRUE(tool.Command(pair));
           tool.gripper->invalidate_gripper_target_commands(pair, core::GripperInvalidationReason::kStop);
-          ASSERT_TRUE(tool.actions.finish_cancelled(action));
+          ASSERT_TRUE(tool.FinishStopCancelled(tool.actions, pair));
           ASSERT_TRUE(fake::WaitUntil([&] {
             return tool.gripper->get_gripper_status(pair).state != core::GripperCommandState::kExecuting;
           }));
@@ -2687,6 +2708,33 @@ TEST(RetainedRos2ControlRuntimeHandle, ToolRequestRefusedByABusyTargetChangesNoT
 
 TEST(RetainedRos2ControlRuntimeHandle, ToolRequestRefusedByAPendingDisableChangesNoTarget) {
   ExpectRefusalAtAnyTargetChangesNoTarget(JawPairRefusal::kPendingDisable);
+}
+
+// OD-506 (76) H4: a Stop that reaches a command before the bridge has its
+// goal's acceptance (the server already holds the goal) leaves the same
+// pending Disable; the late acceptance's cancel is sent from the Stop
+// scheduler. The refusal changes no target.
+TEST(RetainedRos2ControlRuntimeHandle, ToolRequestRefusedByAPendingDisableOfALateAcceptance) {
+  for (const auto request : {ToolLifecycleRequest::kPrepare, ToolLifecycleRequest::kEnable}) {
+    SCOPED_TRACE(Name(request));
+    JawPairBridgeTool tool(true);
+    ASSERT_TRUE(tool.Ready());
+    const auto outer = tool.prefix + "/outer/gripper_cmd";
+    ASSERT_TRUE(tool.Send("outer"));
+    ASSERT_TRUE(fake::WaitUntil([&] { return tool.outer_held->goal_requests() == 1U; }));
+    tool.gripper->invalidate_gripper_target_commands("outer", core::GripperInvalidationReason::kStop);
+    EXPECT_EQ(tool.outer_held->cancels(outer), 0U);
+    tool.outer_held->release_acceptance();
+    ASSERT_TRUE(fake::WaitUntil([&] { return tool.outer_held->held(outer); }));
+    ASSERT_TRUE(tool.FinishStopCancelled(*tool.outer_held, "outer"));
+    ASSERT_TRUE(tool.gripper->lifecycle_disable_pending("outer"));
+    const auto before = Admissions(tool);
+    const auto result = RequestToolLifecycle(tool, request);
+    EXPECT_EQ(result.outcome, Outcome::kNotSent);
+    ASSERT_TRUE(result.error.has_value());
+    EXPECT_EQ(result.error->code, "ros2_control_gripper_bridge_busy");
+    EXPECT_EQ(Admissions(tool), before);
+  }
 }
 
 TEST(RetainedRos2ControlRuntimeHandle, ToolRequestRefusedByANotReadyTransportChangesNoTarget) {
@@ -2976,7 +3024,6 @@ TEST(RetainedRos2ControlRuntimeHandle, MeasuredRebindStagesSameReadersWithoutPub
   auto stage = world.handle->StageMeasuredOwnerRebind(configured.value(), candidate);
   ASSERT_TRUE(stage);
   EXPECT_EQ(configured.value()->readers().front(), reader);
-  EXPECT_FALSE(world.handle->CommitMeasuredOwnerRebind(stage).ok());
   EXPECT_FALSE(boundary_reader(0U));
   EXPECT_FALSE(world.handle->ActivateMeasuredOwnerRebind(stage).ok());
   stage.reset();
@@ -4505,6 +4552,182 @@ TEST(Ros2ControlComponentAdapterTest, ArmHardwareSwitchEndsAtTheStepDeadlineWith
   EXPECT_EQ(reported.error->code, "component_action_refused");
 }
 
+// OD-524 (3): a controller switch waiting for its answer ends at once, typed
+// `controller_manager_unresponsive`, when the controller manager is lost.
+TEST(RetainedRos2ControlRuntimeHandleTest, AControllerManagerLostWhileASwitchWaitsEndsItAtOnce) {
+  UnansweredSwitchWorld unanswered;
+  const auto started = std::chrono::steady_clock::now();
+  auto pending = unanswered.Activate(30'000'000'000);  // 30 s remaining
+  ASSERT_TRUE(fake::WaitUntil([&] { return unanswered.world.manager.reply_waiting(); }));
+  unanswered.world.manager.Vanish();
+  const bool ended = pending.wait_for(5s) == std::future_status::ready;
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  // The handle saw the controller manager go.
+  EXPECT_FALSE(unanswered.world.handle->arm_activity().controller_manager_present);
+  unanswered.world.manager.SetSwitchRepliesPaused(false);
+  ASSERT_TRUE(ended);
+  const auto outcome = pending.get();
+  EXPECT_LT(elapsed, 5s);
+  EXPECT_EQ(outcome.outcome, Outcome::kUncertain);
+  ASSERT_TRUE(outcome.error.has_value());
+  EXPECT_EQ(outcome.error->details.at("reason"), "controller_manager_unresponsive");
+  EXPECT_EQ(unanswered.world.manager.switch_requests(), 1U);
+}
+
+// OD-524 (3): a gripper-only tool's controller manager lost while its switch
+// waits for the answer ends that call at once, as the arm's.
+TEST(RetainedRos2ControlRuntimeHandleTest, AGripperOnlyControllerManagerLostEndsItsWaitingSwitch) {
+  using Access = RetainedRos2ControlRuntimeHandleTestAccess;
+  auto clock = std::make_shared<WallClock>();
+  core::ManualScheduler scheduler;
+  const auto tool = GripperBinding();
+  const auto prefix = "/manyforge_gripper_loss_" + fake::unique_suffix();
+  fake::FakeControllerManager manager(prefix + "/controller_manager", "gripper_controller",
+                                       "TestSystem", nullptr);
+  auto sink = std::make_shared<NullSink>();
+  auto resources = ros2_control_execution::Ros2TransportResources::create(
+      "manyforge_gripper_loss_" + fake::unique_suffix(), "/", 3U, sink, "gripper", *clock);
+  auto backend = std::make_unique<ros2_control_execution::Ros2GripperCommandBackend>(
+      resources, sink, *clock, scheduler, true);
+  ros2_control_execution::Ros2GripperActionConfig config;
+  config.state_freshness_timeout_s = 1.0;
+  config.action_name = prefix + "/gripper_controller/gripper_cmd";
+  config.group_id = "gripper";
+  config.joint_name = "gripper_joint";
+  backend->configure_gripper_action(tool.value().command_target_id.value(), config, 1'000'000'000);
+  auto handle = RetainedRos2ControlRuntimeHandle::Create();
+  static_cast<void>(handle->SetOwnerShutdownTimeout(1'000'000'000));
+  ASSERT_TRUE(handle->BindGripperOnly(std::move(resources), *clock, std::move(backend), {tool},
+                                      {prefix + "/controller_manager", "gripper_controller",
+                                       "TestSystem"},
+                                      clock, std::nullopt)
+                  .ok());
+  handle->StartBackend();
+  manager.SetControllerActive(true);
+  ASSERT_TRUE(fake::WaitUntil([&] { return Access::GripperActive(*handle); }));
+  manager.SetControllerActive(false);
+  ASSERT_TRUE(fake::WaitUntil([&] { return !Access::GripperActive(*handle); }));
+  ASSERT_TRUE(handle->node()
+                  ->create_client<controller_manager_msgs::srv::SwitchController>(
+                      prefix + "/controller_manager/switch_controller")
+                  ->wait_for_service(10s));
+  manager.SetSwitchRepliesPaused(true);
+  const auto started = std::chrono::steady_clock::now();
+  auto pending = std::async(std::launch::async, [&] {
+    return handle->SwitchGripperController(true, {}, std::chrono::steady_clock::now() + 30s);
+  });
+  ASSERT_TRUE(fake::WaitUntil([&] { return manager.reply_waiting(); }));
+  manager.Vanish();
+  const bool ended = pending.wait_for(5s) == std::future_status::ready;
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  manager.SetSwitchRepliesPaused(false);
+  ASSERT_TRUE(ended);
+  const auto outcome = pending.get();
+  EXPECT_LT(elapsed, 5s);
+  EXPECT_EQ(outcome.outcome, Outcome::kUncertain);
+  ASSERT_TRUE(outcome.error.has_value());
+  EXPECT_EQ(outcome.error->details.at("reason"), "controller_manager_unresponsive");
+}
+
+// OD-524 (3): the controller manager lost while a hardware transition waits
+// for its answer ends that call at once as `controller_manager_unresponsive`,
+// as a switch.
+TEST(Ros2ControlComponentAdapterTest, AControllerManagerLostWhileAHardwareCallWaitsEndsItAtOnce) {
+  ArmWorld world;
+  world.handle->StartBackend();
+  world.manager.SetHardwareActive(false);
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    const auto activity = world.handle->arm_activity();
+    return activity.observed && !activity.hardware_active &&
+           RetainedRos2ControlRuntimeHandleTestAccess::EndpointsSettled(*world.handle);
+  }));
+  ASSERT_TRUE(world.handle->node()
+                  ->create_client<controller_manager_msgs::srv::SetHardwareComponentState>(
+                      world.prefix + "/controller_manager/set_hardware_component_state")
+                  ->wait_for_service(10s));
+  // The hardware answer is held in the controller manager until released.
+  struct Gate final {
+    std::mutex mutex;
+    std::condition_variable changed;
+    bool released{false};
+    std::atomic<bool> entered{false};
+  };
+  const auto gate = std::make_shared<Gate>();
+  world.manager.SetHardwareActivateHook([gate] {
+    gate->entered = true;
+    std::unique_lock lock(gate->mutex);
+    gate->changed.wait(lock, [&] { return gate->released; });
+  });
+  std::future<RetainedRos2ControlSwitchResult> pending;
+  // Every exit releases the held answer before the call's future is destroyed.
+  struct Release final {
+    std::shared_ptr<Gate> gate;
+    ~Release() {
+      {
+        std::lock_guard lock(gate->mutex);
+        gate->released = true;
+      }
+      gate->changed.notify_all();
+    }
+  } release{gate};
+  const auto started = std::chrono::steady_clock::now();
+  pending = std::async(std::launch::async, [&] {
+    return world.handle->SwitchArmHardware(true, std::nullopt, {});
+  });
+  ASSERT_TRUE(fake::WaitUntil([&] { return gate->entered.load(); }));
+  world.manager.Vanish();
+  const bool ended = pending.wait_for(5s) == std::future_status::ready;
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  ASSERT_TRUE(ended);
+  const auto result = pending.get();
+  EXPECT_LT(elapsed, 5s);
+  EXPECT_EQ(result.outcome, RetainedRos2ControlSwitchOutcome::kUncertain);
+  ASSERT_TRUE(result.error.has_value());
+  EXPECT_EQ(result.error->details.at("reason"), "controller_manager_unresponsive");
+}
+
+// OD-524 (3): a switch without a step deadline (here the broadcaster's after
+// the hardware's) that the controller manager never answers ends at the
+// component call cap, as the hardware transition does.
+TEST(Ros2ControlComponentAdapterTest, AnUnansweredSwitchEndsAtTheComponentCallCap) {
+  ArmWorld world;
+  world.handle->StartBackend();
+  world.manager.SetHardwareActive(false);
+  world.manager.SetBroadcasterActive(false);
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    const auto activity = world.handle->arm_activity();
+    return activity.observed && !activity.hardware_active && !activity.controller_active &&
+           activity.broadcaster_loaded && !activity.broadcaster_active &&
+           RetainedRos2ControlRuntimeHandleTestAccess::EndpointsSettled(*world.handle);
+  }));
+  ASSERT_TRUE(world.handle->node()
+                  ->create_client<controller_manager_msgs::srv::SwitchController>(
+                      world.prefix + "/controller_manager/switch_controller")
+                  ->wait_for_service(10s));
+  ASSERT_TRUE(world.handle->node()
+                  ->create_client<controller_manager_msgs::srv::SetHardwareComponentState>(
+                      world.prefix + "/controller_manager/set_hardware_component_state")
+                  ->wait_for_service(10s));
+  world.manager.SetSwitchRepliesPaused(true);
+  const auto started = std::chrono::steady_clock::now();
+  auto pending = std::async(std::launch::async, [&] {
+    return world.handle->SwitchArmHardware(true, std::nullopt, {});
+  });
+  EXPECT_TRUE(fake::WaitUntil([&] { return world.manager.reply_waiting(); }));
+  const auto cap = std::chrono::nanoseconds(core::kComponentCallResponseCapNs);
+  const bool ended = pending.wait_for(cap + 10s) == std::future_status::ready;
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  // Release the fake before any fatal assertion, including failure teardown.
+  world.manager.SetSwitchRepliesPaused(false);
+  ASSERT_TRUE(ended);
+  const auto result = pending.get();
+  EXPECT_GE(elapsed, cap - 100ms);
+  EXPECT_EQ(result.outcome, RetainedRos2ControlSwitchOutcome::kUncertain);
+  ASSERT_TRUE(result.error.has_value());
+  EXPECT_EQ(result.error->details.at("reason"), "ros2_control_switch_timeout");
+  EXPECT_EQ(world.manager.switch_requests(), 1U);
+}
+
 TEST(Ros2ControlComponentAdapterTest, MockResetPositionIsDeclaredWithTheHostPhase) {
   ArmWorld world("arm_controller", nullptr, ArmBinding(), {}, true);
   EXPECT_TRUE(Ros2ControlComponentAdapter(world.handle, std::chrono::seconds(30)).capabilities().empty());
@@ -4543,6 +4766,64 @@ TEST(Ros2ControlComponentAdapterTest, PrimitiveOutcomesMapToActionResults) {
                                        {Outcome::kUncertain, error})
                 .outcome,
             core::ActionOutcome::kUnknown);
+}
+
+// OD-499 (58) F12: each controller sample the state path stores is observed
+// once, on the arm's sample consumer thread (off the ROS callbacks and with
+// no state-rate timer), woken by the store itself.
+TEST(RetainedRos2ControlRuntimeHandleTest, EachStoredControllerSampleIsObservedOnceOffTheRosCallbacks) {
+  std::mutex observed_mutex;
+  std::vector<std::uint64_t> receipts;
+  std::vector<std::string> threads;
+  ArmWorld world;
+  world.handle->InstallSampleObserver([&](const core::ExecutionControllerSampleDTO &sample) {
+    char name[16]{};
+    static_cast<void>(::pthread_getname_np(::pthread_self(), name, sizeof(name)));
+    std::lock_guard lock(observed_mutex);
+    receipts.push_back(sample.local_receipt_count.value());
+    threads.emplace_back(name);
+  });
+  world.handle->StartBackend();
+  ASSERT_TRUE(fake::WaitUntil(
+      [&] { return RetainedRos2ControlRuntimeHandleTestAccess::EndpointsSettled(*world.handle); }));
+  ASSERT_EQ(world.handle->ActivateArmController({}, Soon()).outcome, Outcome::kSucceeded);
+  ASSERT_TRUE(fake::WaitUntil([&] {
+    std::lock_guard lock(observed_mutex);
+    return receipts.size() >= 50U;
+  }));
+  std::lock_guard lock(observed_mutex);
+  for (const auto &name : threads) EXPECT_EQ(name, "mf_arm_samples");
+  // Never the same sample twice.
+  for (std::size_t i = 1U; i < receipts.size(); ++i) EXPECT_LT(receipts[i - 1U], receipts[i]);
+  // Every stored sample (the receipt count numbers them) is observed; a
+  // consumer delayed past a whole state period on a loaded machine sees the
+  // latest one only.
+  const auto stored = receipts.back() - receipts.front() + 1U;
+  EXPECT_GE(receipts.size() * 10U, stored * 9U) << receipts.size() << " of " << stored;
+}
+
+// OD-499 (58) F12: the endpoint counts refresh on the node's graph events.
+// A second state publisher of an incompatible QoS never matches the
+// subscription (no matched event), so only the graph event refreshes the
+// count: the duplicate shows, and clears when it leaves, with no caller
+// refreshing.
+TEST(RetainedRos2ControlRuntimeHandleTest, EndpointCountsRefreshOnTheGraphEvent) {
+  using Access = RetainedRos2ControlRuntimeHandleTestAccess;
+  ArmWorld world;
+  world.handle->InstallSampleObserver([](const core::ExecutionControllerSampleDTO &) {});
+  world.handle->StartBackend();
+  ASSERT_TRUE(fake::WaitUntil([&] { return Access::EndpointsSettled(*world.handle); }));
+  const auto duplicate = [&] {
+    const auto error = Access::EndpointDiagnostic(*world.handle);
+    return error.has_value() && error->code == "duplicate_component_instance";
+  };
+  {
+    fake::PeerNode second("manyforge_second_state_publisher");
+    const auto publisher = second.node()->create_publisher<control_msgs::msg::JointTrajectoryControllerState>(
+        world.prefix + "/arm_controller/controller_state", rclcpp::QoS(10).best_effort());
+    EXPECT_TRUE(fake::WaitUntil(duplicate));
+  }
+  EXPECT_TRUE(fake::WaitUntil([&] { return !Access::EndpointDiagnostic(*world.handle).has_value(); }));
 }
 
 } // namespace

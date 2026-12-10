@@ -2185,15 +2185,17 @@ def _observe_manager_ros() -> int:
     gripper_namespace = "/manyforge/" + args.gripper_component
     controller_manager = launch["controller_manager_name"]
 
+    import manyforge_headless_py as core  # type: ignore[import-not-found]
+
     def command(payload: dict[str, object], *, allow_refusal: bool = False) -> dict[str, object]:
         with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
             connection.settimeout(5.0)
             connection.connect(str(args.execution_root / "execution-command.sock"))
-            connection.sendall(canonical_json_bytes(payload))
+            connection.sendall(core.encode_execution_command(payload))
             data, _, flags, _ = connection.recvmsg(8 * 1024 * 1024)
             if not data or flags & socket.MSG_TRUNC:
                 raise AssertionError("Execution response exceeds fixture bound or is empty")
-        response = json.loads(data)
+        response = core.decode_execution_reply(data)
         if not allow_refusal and not response["ok"]:
             raise AssertionError(response)
         return response

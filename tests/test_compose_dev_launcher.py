@@ -75,7 +75,7 @@ case "$command" in
     elif [[ ${1:-} == --format && ${2:-} == '{{json .Mounts}}' ]]; then
       python3 -c 'import json,os; root=os.environ.get("FAKE_ACTUAL_STATE_ROOT"); print(json.dumps(([{"Type":"bind","Source":root,"Destination":"/tmp/manyforge-state"}] if root else [])+[{"Type":"bind","Source":os.environ["FAKE_WORKSPACE"],"Destination":"/workspace"}]))'
     elif [[ ${1:-} == --format ]]; then
-      python3 -c 'import json,os,sys;root=os.environ.get("FAKE_ACTUAL_STATE_ROOT");mounts=([{"Type":"bind","Source":root,"Destination":"/tmp/manyforge-state"}] if root else [])+[{"Type":"bind","Source":os.environ["FAKE_WORKSPACE"],"Destination":"/workspace"}]; print(json.dumps({"container_id":os.environ.get("FAKE_ACTUAL_ID","d"*64),"manyforge_export_kind":"console_tail" if "console_tail" in sys.argv[1] else "legacy_state","image":"sha256:test","mounts":mounts,"state":{"status":"exited","running":False,"exit_code":0,"finished_at":"time"}},separators=(",",":")))' "$2"
+      python3 -c 'import json,os,sys;root=os.environ.get("FAKE_ACTUAL_STATE_ROOT");mounts=([{"Type":"bind","Source":root,"Destination":"/tmp/manyforge-state"}] if root else [])+[{"Type":"bind","Source":os.environ["FAKE_WORKSPACE"],"Destination":"/workspace"}]; print(json.dumps({"container_id":os.environ.get("FAKE_ACTUAL_ID","d"*64),"manyforge_export_kind":"console_tail" if "console_tail" in sys.argv[1] else "legacy_state","image":"sha256:test","mounts":mounts,"state":{"status":"exited","running":os.environ.get("FAKE_SUMMARY_RUNNING")=="true","exit_code":0,"finished_at":"time"}},separators=(",",":")))' "$2"
       [[ ${FAKE_SUMMARY_FAIL:-false} != true ]] || exit 1
     elif [[ -n ${FAKE_OLDER_ROW:-} && "$*" == *"$FAKE_OLDER_ID"* ]]; then
       printf '[%s]\\n' "$FAKE_OLDER_ROW"
@@ -102,8 +102,8 @@ case "$command" in
     fi
     ;;
   image)
-    # A plain `image inspect <reference>` checks presence; -f reads the ID.
-    [[ ${FAKE_IMAGE_ABSENT:-false} != true || "$*" == *-f* || -e "$FAKE_DOCKER_CALLS.pulled" ]] || exit 1
+    # Absent until pulled; `-f {{.Id}}` reads the ID.
+    [[ ${FAKE_IMAGE_ABSENT:-false} != true || -e "$FAKE_DOCKER_CALLS.pulled" ]] || exit 1
     printf '%s\\n' "$MANYFORGE_DEV_IMAGE" ;;
   pull) : > "$FAKE_DOCKER_CALLS.pulled" ;;
   run)
@@ -116,6 +116,8 @@ case "$command" in
     printf '%s\\n' "${FAKE_ACTUAL_ID:-dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd}"
     ;;
   exec)
+    # frontend_ready: the frontend port check inside the container.
+    [[ ${FAKE_FRONTEND_DOWN:-false} != true || "$*" != *create_connection* ]] || exit 1
     if [[ -n ${FAKE_EXEC_STATUS:-} ]]; then
       printf '%s\\n' "$FAKE_EXEC_STATUS"
     else
@@ -127,6 +129,18 @@ case "$command" in
     : > "$FAKE_DOCKER_STOPPED"
     ;;
   logs)
+    if [[ ${1:-} == --follow ]]; then
+      # The serve container's output: nothing once it has exited, else the
+      # given lines or serve's ready line (dev-workbench.py _report_ready).
+      [[ ${FAKE_EXIT_AFTER_RUN:-false} != true ]] || exit 0
+      [[ ${FAKE_FOLLOW_HANGS:-false} != true ]] || exec sleep 30
+      if [[ -n ${FAKE_FOLLOW_OUTPUT:-} ]]; then
+        printf '%s\\n' "$FAKE_FOLLOW_OUTPUT"
+      else
+        printf 'starting Manager\\n{\\n  "ready": true,\\n  "timing": {\\n    "readiness_elapsed_seconds": 1.5\\n  },\\n  "url": "http://localhost:9000"\\n}\\n'
+      fi
+      exit 0
+    fi
     [[ ${FAKE_LOGS_FAIL:-false} != true ]] || exit 1
     if [[ ${FAKE_EVIDENCE_WRITE_FAIL:-false} == true ]]; then
       # The launcher streams these logs into <mount>/evidence/<partial>/.docker.log.next;
@@ -432,6 +446,9 @@ case "$1" in
     if [[ "$*" == *"scripts/dev-workbench.py"* ]]; then
       printf '{"ready":true,"unavailable_reasons":[]}\\n'
     fi
+    ;;
+  logs)
+    printf '{\\n  "classification": "development workbench; repository source",\\n  "ready": true,\\n  "url": "http://localhost:3000"\\n}\\n'
     ;;
   *) exit 98 ;;
 esac
@@ -1506,7 +1523,9 @@ def test_run_starts_the_prebuilt_image_as_operator_mode_without_building(
     # The status row stays in `status`; `run` prints only the phases.
     assert '"ready"' not in completed.stdout
     calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
-    assert calls[0] == f"image inspect {reference}"
+    # One image inspection reads the ID (OD-470 (z), startup A8).
+    assert calls[0] == f"image inspect -f {{{{.Id}}}} {reference}"
+    assert sum(call.startswith("image inspect") for call in calls) == (2 if absent else 1)
     assert (f"pull {reference}" in calls) == absent
     # Nothing is built: the image holds the programs and the built GUI.
     assert not any(call.startswith("run --rm ") for call in calls)
@@ -1586,7 +1605,7 @@ def test_run_loads_a_project_like_start_and_waits_for_it(tmp_path: Path, project
         MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(tmp_path / "runtime"))
     assert completed.returncode == 0, completed.stderr
     calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
-    assert calls[0] == "image inspect ghcr.io/pastoriomarco/manyforge@sha256:" + "a" * 64
+    assert calls[0] == "image inspect -f {{.Id}} ghcr.io/pastoriomarco/manyforge@sha256:" + "a" * 64
     # The same serve option start passes; the container maps a host path under
     # a project folder (dev-workbench.py), and ready requires that Scenario.
     serve = next(call for call in calls if call.startswith("run -d "))
@@ -1653,7 +1672,7 @@ def test_wrapper_maps_product_names_onto_the_launcher_settings(tmp_path: Path) -
     assert completed.returncode == 0, completed.stderr
     assert "s: http://localhost:9000" in completed.stdout
     calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
-    assert calls[0] == "image inspect ghcr.io/pastoriomarco/manyforge:9.8.7"
+    assert calls[0] == "image inspect -f {{.Id}} ghcr.io/pastoriomarco/manyforge:9.8.7"
     serve = next(call for call in calls if call.startswith("run -d "))
     data = tmp_path / "data/images/test"
     for part in ("--name manyforge-product", "--label manyforge.product=true",
@@ -1735,20 +1754,171 @@ def test_wrapper_offers_only_the_product_commands(tmp_path: Path, arguments: tup
     assert not Path(environment["FAKE_DOCKER_CALLS"]).exists()
 
 
-def test_run_prints_each_start_up_phase_once(tmp_path: Path) -> None:
+# OD-485 (a): the phases come as serve writes them to its output, which the
+# launcher follows for the ready line; each is printed as it comes, in
+# 0.4.2's wording, and nothing is replayed at ready.
+def test_run_prints_each_start_up_phase_as_serve_writes_it(tmp_path: Path) -> None:
     launcher = _copy_writable_launcher(tmp_path)
     (launcher.parents[1] / "VERSION").write_text("9.8.7\n")
-    status = {"ready": True, "scenario": {"ready": True, "current_scenario": {"scenario_id": "cell"}},
-              "services": {"manager": True, "headless_api": True,
-                           "program_runner": True, "composer": True}}
+    output = "\n".join((
+        "starting Manager",
+        '{"startup_phase":"manager"}',
+        '{"startup_phase":"headless_api"}',
+        '{"startup_phase":"program_runner"}',
+        '{"startup_phase":"composer"}',
+        '{"startup_phase":"scenario","scenario_id":"cell"}',
+        "{", '  "ready": true,', '  "url": "http://localhost:9000"', "}",
+    ))
     environment = _fake_docker_environment(tmp_path,
         FAKE_WORKSPACE=str(launcher.parents[1]), MANYFORGE_DEV_IMAGE="sha256:test",
         FAKE_CONTAINER_PRESENT="false", FAKE_IMAGE_ABSENT="false",
         MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(tmp_path / "runtime"),
-        FAKE_EXEC_STATUS=json.dumps(status))
+        FAKE_FOLLOW_OUTPUT=output, FAKE_EXEC_STATUS=json.dumps({"ready": True}))
     completed = subprocess.run(["bash", str(launcher), "run"], cwd=tmp_path,
         env=environment, capture_output=True, text=True, check=False)
     assert completed.returncode == 0, completed.stderr
-    phases = ["  container started", "  Manager ready", "  Headless API ready",
-              "  Program runner ready", "  Composer ready", "  Scenario cell loaded"]
-    assert [line for line in completed.stdout.splitlines() if line in phases] == phases, completed.stdout + completed.stderr
+    lines = completed.stdout.splitlines()
+    start = lines.index("  container started")
+    assert lines[start:start + 6] == [
+        "  container started", "  Manager ready", "  Headless API ready",
+        "  Program runner ready", "  Composer ready", "  Scenario cell loaded",
+    ], completed.stdout + completed.stderr
+    # Then the ready message; no phase is printed twice.
+    assert lines[start + 6].startswith("ManyForge is ready in ")
+    assert lines.count("  Manager ready") == 1
+
+
+# A start (not the prebuilt image) does not print the phase lines.
+def test_start_does_not_print_the_start_up_phases(tmp_path: Path) -> None:
+    output = '{"startup_phase":"manager"}\n{\n  "ready": true,\n}'
+    completed, _ = _run_launcher(
+        tmp_path, "start", MANYFORGE_DEV_IMAGE="sha256:test", FAKE_CONTAINER_PRESENT="false",
+        FAKE_FOLLOW_OUTPUT=output, MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(tmp_path / "runtime"))
+    assert completed.returncode == 0, completed.stderr
+    assert "Manager ready" not in completed.stdout
+
+
+# OD-470 (z) W4: start waits for serve's ready line in the container's output
+# (no 1 s polling), then reads the status once for its output. Startup A2:
+# the serve container sets PYTHONPYCACHEPREFIX, so `docker exec` Python uses
+# the bytecode under it.
+def test_start_waits_for_the_ready_line_and_reads_the_status_once(tmp_path: Path) -> None:
+    completed, environment = _run_launcher(
+        tmp_path, "start", MANYFORGE_DEV_IMAGE="sha256:test", FAKE_CONTAINER_PRESENT="false",
+        MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(tmp_path / "runtime"))
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.endswith('{"ready":true}\nDevelopment workbench: http://localhost:3000\n')
+    calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+    serve = next(index for index, call in enumerate(calls) if call.startswith("run -d "))
+    assert "-e PYTHONPYCACHEPREFIX=/tmp/manyforge-pycache" in calls[serve]
+    assert calls[serve + 1:] == [
+        "logs --follow " + "d" * 64,
+        "exec " + "d" * 64 + " python3 -c import socket; socket.create_connection("
+        '("127.0.0.1", 3000), timeout=0.5).close()',
+        "exec " + "d" * 64 + " python3 scripts/dev-workbench.py status",
+    ]
+
+
+# Decision 123a (OD-470 (bi)): as 0.4.1, the development workbench is reported
+# up only once frontend_ready holds; without it start does not report ready.
+def test_start_reports_up_only_once_the_frontend_is_ready(tmp_path: Path) -> None:
+    completed, environment = _run_launcher(
+        tmp_path, "start", MANYFORGE_DEV_IMAGE="sha256:test", FAKE_CONTAINER_PRESENT="false",
+        FAKE_FRONTEND_DOWN="true", MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(tmp_path / "runtime"))
+    assert completed.returncode == 69
+    assert "http://localhost:3000" not in completed.stdout
+    calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+    assert "exec " + "d" * 64 + " python3 scripts/dev-workbench.py status" not in calls
+
+
+@pytest.mark.parametrize("product", [False, True])
+def test_start_takes_only_the_ready_line_and_ends_with_the_container(
+    tmp_path: Path, product: bool
+) -> None:
+    # Not the ready line: compact JSON, a nested member, a member outside an
+    # object, an object whose top-level `ready` is false.
+    output = "\n".join((
+        '{"ready": true}',
+        '  "ready": true,',
+        "{",
+        '  "ready": false,',
+        '  "status": {',
+        '    "ready": true,',
+        "  }",
+        "}",
+    ))
+    completed, environment = _run_launcher(
+        tmp_path, "run" if product else "start", MANYFORGE_DEV_IMAGE="sha256:test",
+        FAKE_CONTAINER_PRESENT="false", FAKE_FOLLOW_OUTPUT=output,
+        MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(tmp_path / "runtime"))
+    # The output ended (the container stopped): its console tail, no timeout.
+    assert completed.returncode == 69
+    assert "preserved log" in completed.stderr
+    assert "bounded startup timeout" not in completed.stderr
+    calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+    assert not any(call.startswith("exec ") for call in calls)
+    assert "logs --timestamps --tail 200 " + "d" * 64 in calls
+
+
+def test_start_reports_the_timeout_when_no_ready_line_comes(tmp_path: Path) -> None:
+    completed, environment = _run_launcher(
+        tmp_path, "start", MANYFORGE_DEV_IMAGE="sha256:test", FAKE_CONTAINER_PRESENT="false",
+        FAKE_FOLLOW_HANGS="true", MANYFORGE_DEV_START_TIMEOUT_SECONDS="1",
+        MANYFORGE_DEV_RUNTIME_STATE_ROOT=str(tmp_path / "runtime"))
+    assert completed.returncode == 69
+    assert "did not become ready before its bounded startup timeout" in completed.stderr
+    calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+    assert not any(call.startswith("exec ") for call in calls)
+
+
+# Startup A8: one inspection serves the ownership check, the running state
+# and the status output.
+def test_product_status_inspects_the_container_once(tmp_path: Path) -> None:
+    completed, environment = _run_launcher(
+        tmp_path, "status", MANYFORGE_DEV_IMAGE="sha256:test", FAKE_PRODUCT_LABEL="true")
+    assert completed.returncode == 0, completed.stderr
+    calls = Path(environment["FAKE_DOCKER_CALLS"]).read_text().splitlines()
+    status = calls.index("inspect --format {{json .}} manyforge-development-workbench")
+    assert calls[status + 1:] == [
+        "exec manyforge-development-workbench python3 scripts/dev-workbench.py status "
+        "--operator-runtime --composer-port 9000"]
+
+
+# As 0.4.1 (decision 124, OD-470 (bi)): a summary that is not a stopped
+# container's is refused before anything is prepared.
+def test_capture_refuses_a_summary_of_a_running_container_before_preparing(tmp_path: Path) -> None:
+    completed, environment = _run_launcher(tmp_path, "stop", "--keep-evidence", FAKE_SUMMARY_RUNNING="true")
+    assert completed.returncode == 69
+    assert "Container is no longer stopped" in completed.stderr
+    assert "Could not inspect the stopped-container capture." in completed.stderr
+    assert "capture failed, container retained" in completed.stderr
+    assert "Could not prepare" not in completed.stderr
+    evidence = tmp_path / "container/manyforge-state/evidence"
+    assert not evidence.exists() or not any(evidence.iterdir())
+    assert not Path(environment["FAKE_DOCKER_REMOVED"]).exists()
+
+
+# Startup A5: the entrypoint's pinocchio lookup stops at the first match
+# (-quit), the one `find | head -1` took.
+def test_full_entrypoint_takes_the_first_pinocchio_match(tmp_path: Path) -> None:
+    venv = tmp_path / "venv"
+    (venv / "bin").mkdir(parents=True)
+    (venv / "bin/activate").write_text("")
+    for prefix in ("one", "two", "three"):
+        cmake = venv / prefix / "lib/cmake/pinocchio"
+        cmake.mkdir(parents=True)
+        (cmake / "pinocchioConfig.cmake").write_text("")
+    first = subprocess.run(
+        ["bash", "-c", f"find {venv} -name pinocchioConfig.cmake -printf '%h\\n' | head -1"],
+        capture_output=True, text=True, check=True).stdout.strip()
+    build = tmp_path / "build"
+    build.mkdir()
+    completed = subprocess.run(
+        ["bash", str(REPOSITORY_ROOT / "docker-entrypoint.ros-jazzy-full.sh"),
+         "printenv", "CMAKE_PREFIX_PATH"],
+        env={"PATH": os.environ["PATH"], "MANYFORGE_VENV": str(venv),
+             "MANYFORGE_BUILD_DIR": str(build), "ROS_DISTRO": "absent"},
+        capture_output=True, text=True, check=False)
+    assert completed.returncode == 0, completed.stderr
+    prefix = str(Path(first).parents[2])
+    assert completed.stdout.startswith(f"/usr/local:{prefix}:")

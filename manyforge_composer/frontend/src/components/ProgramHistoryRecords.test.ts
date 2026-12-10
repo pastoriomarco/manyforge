@@ -79,6 +79,28 @@ describe('OD-455 History rows', () => {
     expect(markup).toContain('<td>move_pick</td><td>motion.move_to_pose</td><td>9</td><td>interrupted</td>');
     expect(markup).toContain('<td>program_node_interrupted</td>');
     expect(markup).toContain('1 succeeded; each node is in the count row saved with this flight recorder.');
+    expect(markup).not.toContain('(cut)');
+  });
+
+  // OD-498 (e), W2-10: an error text History marked `truncated` shows "(cut)".
+  it('shows "(cut)" for an error text marked truncated', () => {
+    const event = parseHistorianEvent(recorderEvent, 'event');
+    const payload = event.payload as { attempts: { error: Record<string, unknown> | null }[] };
+    const attempts = payload.attempts.map((attempt) => (attempt.error === null
+      ? attempt : { ...attempt, error: { ...attempt.error, truncated: true } }));
+    const recorder = parseProgramFlightRecorder({ ...event.payload, attempts }, 'event.payload');
+    expect(recorder.attempts.filter((attempt) => attempt.errorCut).map((attempt) => attempt.errorCode))
+      .toEqual(['program_node_failed', 'program_node_interrupted']);
+    const markup = renderToStaticMarkup(createElement(FlightRecorderView, { recorder }));
+    expect(markup).toContain('<td>program_node_interrupted <small class="muted" title="The recorded error text is cut at its byte limit.">(cut)</small></td>');
+    const cut = { ...event, payload: { ...event.payload, error: { code: 'program_node_failed', message: 'x', truncated: true } } };
+    const detail = renderToStaticMarkup(createElement(ExecutionHistoryPanel, {
+      open: true,
+      onClose: vi.fn(),
+      events: [],
+      selectedDetail: { schemaVersion: 'manyforge.historian_detail.v3', sequence: 3, event: cut, sections: SECTIONS },
+    }));
+    expect(detail).toContain('Error text <small class="muted"');
   });
 
   it('refuses a flight recorder of another format', () => {

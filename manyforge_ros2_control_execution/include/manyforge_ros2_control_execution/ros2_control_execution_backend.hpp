@@ -5,6 +5,7 @@
 #include <control_msgs/action/follow_joint_trajectory.hpp>
 #include <control_msgs/msg/joint_trajectory_controller_state.hpp>
 #include <control_msgs/msg/speed_scaling_factor.hpp>
+#include <manyforge_core/generation_wake.hpp>
 #include <manyforge_core/ports/iexecution_port.hpp>
 #include <manyforge_core/time/ischeduler.hpp>
 #include <manyforge_ros2_control_execution/ros2_transport_resources.hpp>
@@ -23,8 +24,16 @@ struct JtcExecutionAdapterConfig {
   std::string scale_topic;
   core::ExecutionBindingEpoch binding_epoch{0U};
   core::ExecutionLaneFactsDTO lane_facts;
+  /// The joint names the trajectories carry (the participant's compiled
+  /// names), aligned with `lane_facts.joint_names`; empty: the lane's own
+  /// names. The goal maps the trajectory's columns to the controller's
+  /// joints once, so a trajectory is copied only into the goal (F13).
+  std::vector<std::string> trajectory_joint_names{};
   std::shared_ptr<VolatileMotionTrace> motion_trace{};
   core::Duration lifecycle_command_timeout_ns{};
+  /// W10: notified on every controller report (shared across epochs); the
+  /// arm participant's waits and its sample consumer wait on it (OD-507 P5).
+  std::shared_ptr<core::GenerationWake> change_signal{};
 };
 
 /// Transport and facts for one owner-verified controller binding. No planner,

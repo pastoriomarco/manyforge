@@ -12,9 +12,11 @@
 #include <manyforge_deployment/program_binding_outcome.hpp>
 #include <manyforge_deployment/program_reference_facts.hpp>
 #include <manyforge_deployment/retained_bundle.hpp>
+#include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 
 #include <cmath>
 #include <cstdint>
+#include <initializer_list>
 #include <map>
 #include <new>
 #include <optional>
@@ -192,7 +194,6 @@ AppliedProgramProjection::AppliedProgramProjection(
       program_repository_(config_.artifact_root),
       binding_repository_(config_.artifact_root),
       retained_model_map_source_(config_.package_root, config_.artifact_root),
-      retained_artifact_source_(config_.package_root, config_.artifact_root),
       // This reader validates the final path component with symlink_status;
       // "." keeps that component directory-valued.
       node_environment_projection_(config_.package_root / ".",
@@ -912,45 +913,17 @@ CanonicalValue AppliedProgramProjection::ComponentFrameLookup(const CanonicalVal
       {"frame", frame}, {"exists", CanonicalValue(true)}});
 }
 
-CanonicalValue AppliedProgramProjection::RetainedModelMap(const CanonicalValue &runtime_root,
-                                                          const std::string &retained_bundle_id) {
+CanonicalValue AppliedProgramProjection::ActiveFrameFacts(const CanonicalValue &runtime_root,
+                                                          const CanonicalValue &identities) {
+  // The engine's run-start read (OD-470 (x)): only for the active bundle,
+  // with the refusal the retained_model_map read it replaces gave.
   const auto &record = ActiveAppliedRecord(runtime_root);
   const auto &prepared = RequiredMember(record, "prepared_activation");
-  Require(RequiredString(prepared, "retained_bundle_id") == retained_bundle_id,
+  Require(RequiredString(prepared, "retained_bundle_id") ==
+              RequiredString(identities, "retained_bundle_id"),
           "program_applied_selection_unavailable",
           "the named retained bundle is not the active one");
-  const auto bundle =
-      retained_bundle_source_.get_verified(core::RetainedBundleId(retained_bundle_id));
-  Require(bundle != nullptr, "program_applied_selection_unavailable",
-          "the named retained bundle is no longer retained");
-  const auto &products = bundle->value().compiled_products.symbol_role_maps;
-  Require(products.size() == 1U && products.front().artifact_refs.size() == 1U,
-          "program_applied_selection_invalid",
-          "the retained bundle has no unique model-map product");
-  const auto &product = products.front();
-  const auto artifact = retained_artifact_source_.get_verified(deployment::RetainedProductArtifactQuery{
-      bundle->retained_bundle_id(), product.product_id, product.product_kind,
-      product.artifact_refs.front().artifact_role_id});
-  Require(artifact.has_value(), "program_applied_selection_unavailable",
-          "the retained model map is no longer retained");
-  // The stored map is exact RFC 8785 canonical JSON (its verifier refuses
-  // any other spelling), so it is carried as the JSON value: no escaping
-  // growth; the engine canonicalizes it again and checks the digest.
-  CanonicalValue map;
-  try {
-    content_identity::CanonicalJsonParseLimits limits;
-    limits.maximum_depth = content_identity::kMaximumCanonicalJsonDepth;
-    map = content_identity::parse_canonical_json(artifact->bytes(), limits);
-  } catch (const std::exception &) {
-    Require(false, "program_applied_selection_invalid",
-            "the retained model map is not canonical JSON");
-  }
-  return CanonicalValue(CanonicalValue::Object{
-      {"retained_bundle_id", CanonicalValue(retained_bundle_id)},
-      {"model_map_product_id", CanonicalValue(product.product_id.value())},
-      {"model_map_content_digest",
-       CanonicalValue(product.artifact_refs.front().content_digest.value())},
-      {"model_map", std::move(map)}});
+  return FrameFacts(identities);
 }
 
 CanonicalValue AppliedProgramProjection::FrameFacts(const CanonicalValue &identities) {
@@ -1033,6 +1006,187 @@ CanonicalValue ManagerGraphProjection(const CanonicalValue &runtime_root) {
           active.find_object_member("component_simulator_dependencies"))
     projection.emplace_back("component_simulator_dependencies", *dependencies);
   return CanonicalValue(std::move(projection));
+}
+
+namespace {
+
+/// `object` without the members `names`.
+CanonicalValue Without(const CanonicalValue &object,
+                       std::initializer_list<std::string_view> names) {
+  CanonicalValue::Object kept;
+  for (const auto &[name, member] : object.as_object())
+    if (std::find(names.begin(), names.end(), name) == names.end())
+      kept.emplace_back(name, member);
+  return CanonicalValue(std::move(kept));
+}
+
+/// A Program tree node and its children without `metadata`.
+CanonicalValue NodeWithoutMetadata(const CanonicalValue &node) {
+  if (!node.is_object()) return node;
+  CanonicalValue::Object kept;
+  for (const auto &[name, member] : node.as_object()) {
+    if (name == "metadata") continue;
+    if (name == "children" && member.is_array()) {
+      CanonicalValue::Array children;
+      children.reserve(member.as_array().size());
+      for (const auto &child : member.as_array())
+        children.push_back(NodeWithoutMetadata(child));
+      kept.emplace_back(name, CanonicalValue(std::move(children)));
+      continue;
+    }
+    kept.emplace_back(name, member);
+  }
+  return CanonicalValue(std::move(kept));
+}
+
+/// `applied_program`'s Program without node and scene metadata.
+CanonicalValue L2Program(const CanonicalValue &value) {
+  CanonicalValue::Object result;
+  for (const auto &[name, member] : value.as_object()) {
+    if (name != "program" || !member.is_object()) {
+      result.emplace_back(name, member);
+      continue;
+    }
+    CanonicalValue::Object program;
+    for (const auto &[field, content] : member.as_object()) {
+      if (field == "tree") {
+        program.emplace_back(field, NodeWithoutMetadata(content));
+      } else if (field == "scene" && content.is_array()) {
+        CanonicalValue::Array rows;
+        rows.reserve(content.as_array().size());
+        for (const auto &row : content.as_array())
+          rows.push_back(row.is_object() ? Without(row, {"metadata"}) : row);
+        program.emplace_back(field, CanonicalValue(std::move(rows)));
+      } else {
+        program.emplace_back(field, content);
+      }
+    }
+    result.emplace_back(name, CanonicalValue(std::move(program)));
+  }
+  return CanonicalValue(std::move(result));
+}
+
+/// L2RuntimeConfiguration (l2.fbs) of a ros2_control unit's configuration:
+/// each controller profile's component; each gripper target's component,
+/// actuation kind, output mode and whether `pneumatic_io` is set (the
+/// engine's lane-free tool check, run_starter.cpp).
+CanonicalValue L2RuntimeConfiguration(const CanonicalValue &configuration) {
+  const auto rows = [&](const std::string_view name) -> const CanonicalValue::Array * {
+    const auto *member = configuration.find_object_member(name);
+    return member != nullptr && member->is_array() ? &member->as_array() : nullptr;
+  };
+  const auto component = [](const CanonicalValue &row) {
+    const auto *id = row.find_object_member("controllable_component_id");
+    return id != nullptr ? *id : CanonicalValue(nullptr);
+  };
+  CanonicalValue::Array profiles;
+  if (const auto *source = rows("controller_profiles"))
+    for (const auto &row : *source)
+      profiles.emplace_back(CanonicalValue::Object{{"controllable_component_id", component(row)}});
+  CanonicalValue::Object result{{"controller_profiles", CanonicalValue(std::move(profiles))}};
+  if (const auto *source = rows("gripper_target_configurations")) {
+    CanonicalValue::Array grippers;
+    for (const auto &row : *source) {
+      const auto member = [&](const std::string_view name) {
+        const auto *value = row.find_object_member(name);
+        return value != nullptr ? *value : CanonicalValue(nullptr);
+      };
+      const auto *pneumatic = row.find_object_member("pneumatic_io");
+      grippers.emplace_back(CanonicalValue::Object{
+          {"actuation_kind", member("actuation_kind")},
+          {"controllable_component_id", component(row)},
+          {"output_mode", member("output_mode")},
+          {"pneumatic_io_present", CanonicalValue(pneumatic != nullptr && !pneumatic->is_null())},
+      });
+    }
+    result.emplace_back("gripper_target_configurations", CanonicalValue(std::move(grippers)));
+  }
+  return CanonicalValue(std::move(result));
+}
+
+/// `manager_graph` with L2CellGraph's runtime units.
+CanonicalValue L2Graph(const CanonicalValue &value) {
+  CanonicalValue::Object result;
+  for (const auto &[name, member] : value.as_object()) {
+    if (name != "cell_graph" || !member.is_object()) {
+      result.emplace_back(name, member);
+      continue;
+    }
+    CanonicalValue::Object graph;
+    for (const auto &[field, content] : member.as_object()) {
+      if (field != "runtime_units" || !content.is_array()) {
+        graph.emplace_back(field, content);
+        continue;
+      }
+      CanonicalValue::Array units;
+      units.reserve(content.as_array().size());
+      for (const auto &unit : content.as_array()) {
+        if (!unit.is_object()) {
+          units.push_back(unit);
+          continue;
+        }
+        const auto *profile = unit.find_object_member("runtime_profile_id");
+        const bool ros = profile != nullptr && profile->is_string() &&
+                         profile->as_string() ==
+                             deployment::ros2_control_execution_runtime_contract::kRuntimeProfileId;
+        const auto *configuration = unit.find_object_member("configuration");
+        CanonicalValue::Object reduced;
+        for (const auto &[unit_field, unit_value] : unit.as_object()) {
+          if (unit_field != "configuration") {
+            reduced.emplace_back(unit_field, unit_value);
+          } else if (ros && configuration->is_object()) {
+            reduced.emplace_back(unit_field, L2RuntimeConfiguration(*configuration));
+          }
+        }
+        units.emplace_back(std::move(reduced));
+      }
+      graph.emplace_back(field, CanonicalValue(std::move(units)));
+    }
+    result.emplace_back(name, CanonicalValue(std::move(graph)));
+  }
+  return CanonicalValue(std::move(result));
+}
+
+/// `manager_status` with L2ManagerStatus: `active`'s four members.
+CanonicalValue L2Status(const CanonicalValue &value) {
+  CanonicalValue::Object result;
+  for (const auto &[name, member] : value.as_object()) {
+    if (name != "status" || !member.is_object()) {
+      result.emplace_back(name, member);
+      continue;
+    }
+    const auto *active = member.find_object_member("active");
+    CanonicalValue::Object reduced;
+    if (active != nullptr && active->is_object())
+      for (const auto &[field, content] : active->as_object())
+        if (field == "canonical_empty" || field == "publication" ||
+            field == "retained_bundle_id" || field == "graph_revision")
+          reduced.emplace_back(field, content);
+    result.emplace_back(name, CanonicalValue(CanonicalValue::Object{
+                                  {"active", CanonicalValue(std::move(reduced))}}));
+  }
+  return CanonicalValue(std::move(result));
+}
+
+}  // namespace
+
+CanonicalValue L2RunStartValue(const std::string_view read, CanonicalValue value,
+                               const std::string_view installed_environment_digest) {
+  if (!value.is_object()) return value;
+  if (read == "applied_program") return L2Program(value);
+  if (read == "manager_graph") return L2Graph(value);
+  if (read == "manager_status") return L2Status(value);
+  if (read == "node_environment") {
+    // The engine's palette check (OD-470 (ay), l2.fbs NodeEnvironmentProjection)
+    // reads the installed environment beside the active one.
+    CanonicalValue::Object members = Without(value, {"catalog", "manifest"}).as_object();
+    members.emplace_back("installed_environment_digest",
+                         CanonicalValue(std::string(installed_environment_digest)));
+    std::sort(members.begin(), members.end(),
+              [](const auto &left, const auto &right) { return left.first < right.first; });
+    return CanonicalValue(std::move(members));
+  }
+  return value;
 }
 
 } // namespace manyforge::headless

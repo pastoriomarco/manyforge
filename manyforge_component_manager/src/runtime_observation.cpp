@@ -1,5 +1,6 @@
 #include "manyforge_component_manager/runtime_observation.hpp"
 
+#include <manyforge_core/types/projection_common.hpp>
 #include <algorithm>
 #include <limits>
 #include <map>
@@ -34,14 +35,6 @@ void ValidatePositive(
   if (value == 0U) {
     throw std::invalid_argument(std::string(label) + " must be positive");
   }
-}
-
-bool IsSha256Digest(const std::string_view value) noexcept {
-  return value.size() == 71U && value.starts_with("sha256:") &&
-         std::all_of(value.begin() + 7, value.end(), [](const char character) {
-           return (character >= '0' && character <= '9') ||
-                  (character >= 'a' && character <= 'f');
-         });
 }
 
 std::vector<std::string> NormalizeIdentifiers(
@@ -137,7 +130,7 @@ RuntimeUnitExpectation::RuntimeUnitExpectation(
     ValidatePositive(*maximum_progress_age_ns_, "maximum_progress_age_ns");
   }
   if (!selected_runtime_contract_offer_digest_.empty() &&
-      !IsSha256Digest(selected_runtime_contract_offer_digest_)) {
+      !core::IsExactLowercaseSha256Digest(selected_runtime_contract_offer_digest_)) {
     ValidateIdentifier(selected_runtime_contract_offer_digest_,
                        "selected_runtime_contract_offer_digest");
     throw std::invalid_argument(
@@ -302,7 +295,7 @@ RuntimeUnitSourceReport::RuntimeUnitSourceReport(
   ValidateIdentifier(product_identity_, "product_identity");
   ValidateIdentifier(configuration_identity_, "configuration_identity");
   if (!offered_runtime_contract_offer_digest_.empty() &&
-      !IsSha256Digest(offered_runtime_contract_offer_digest_)) {
+      !core::IsExactLowercaseSha256Digest(offered_runtime_contract_offer_digest_)) {
     ValidateIdentifier(offered_runtime_contract_offer_digest_,
                        "offered_runtime_contract_offer_digest");
     throw std::invalid_argument(
@@ -471,7 +464,7 @@ RuntimeUnitObservation::RuntimeUnitObservation(
         "observed_configuration_identity");
   }
   if (!observed_runtime_contract_offer_digest_.empty() &&
-      !IsSha256Digest(observed_runtime_contract_offer_digest_)) {
+      !core::IsExactLowercaseSha256Digest(observed_runtime_contract_offer_digest_)) {
     ValidateIdentifier(observed_runtime_contract_offer_digest_,
                        "observed_runtime_contract_offer_digest");
     throw std::invalid_argument(

@@ -14,7 +14,9 @@ Enforces two invariants across manyforge_program_engine/test/*.cpp:
    golden fixtures rather than hand-writing ad-hoc maps.
    Pre-existing legacy test files are explicitly allowlisted so existing unit
    tests keep passing while every newly added test file is strictly guarded.
-3. New tests posting covered L1 facts through PostFact or FactOf load the L1 fixture.
+3. New tests posting covered L1 facts through PostFact or FactOf load an L1 fixture
+   (real_producer_fixtures.hpp: L1FixtureValue, LoadFixtureObject/Value("l1", ...),
+   LoadL1FrameBytes).
 """
 
 from __future__ import annotations
@@ -58,7 +60,6 @@ LEGACY_P1_TEST_ALLOWLIST = frozenset(
         "test_ref5_test_production_ports_P2b.cpp",
         "test_ref5_test_runtime_R1.cpp",
         "test_ref5_test_runtime_R1_owner.cpp",
-        "test_ref6_test_cycle_journal.cpp",
         "test_ref6_test_failure_release_revision.cpp",
         "test_ref6_test_persistent_values.cpp",
         "test_ref6_test_runtime_b2.cpp",
@@ -157,6 +158,12 @@ _POST_L1_RE = re.compile(
     r'gripper_status|reset_position_capability|value_source_ready)")'
 )
 
+# The L1 fixture loaders of real_producer_fixtures.hpp (OD-470 (b) replaced
+# `LoadL1Frame` with these; the marker followed it).
+_LOADS_L1_FIXTURE_RE = re.compile(
+    r'\b(?:L1FixtureValue|LoadL1FrameBytes)\(|\bLoad(?:FixtureObject|FixtureValue)\(\s*"l1"'
+)
+
 
 def main() -> int:
     violations: list[str] = []
@@ -180,7 +187,7 @@ def main() -> int:
                 )
 
         if (path.name not in LEGACY_L1_TEST_ALLOWLIST and _POST_L1_RE.search(text)
-                and "LoadL1Frame(" not in text):
+                and not _LOADS_L1_FIXTURE_RE.search(text)):
             violations.append(
                 f"{path.name}: posts a covered L1 fact without a real-producer fixture"
             )

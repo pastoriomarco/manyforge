@@ -3,6 +3,8 @@
 
 #include <manyforge_roboplan/io_bank_component.hpp>
 
+#include <manyforge_core/execution_event_change_signal.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -122,6 +124,42 @@ std::uint32_t IoBankComponent::NextSeqLocked() {
 void IoBankComponent::NotifyLocked() {
   ++changes_;
   changed_.notify_all();
+  core::NotifyComponentChange();  // the activity (OD-499 (57) F11); lock-free
+}
+
+unsigned IoBankComponent::SampleFactsLocked(const std::int64_t now_ns) const {
+  const bool repeats = last_any_sample_at_ns_ &&
+                       now_ns - *last_any_sample_at_ns_ <= tracker_.StaleAfterNs();
+  return (tracker_.Fresh(now_ns) ? 1U : 0U) | (tracker_.AnyUnknown() ? 2U : 0U) |
+         (repeats ? 4U : 0U);
+}
+
+std::optional<std::int64_t> IoBankComponent::NextStateChangeAt(const std::int64_t now_ns) const {
+  std::lock_guard lock(mutex_);
+  std::optional<std::int64_t> next;
+  const auto bound = tracker_.StaleAfterNs();
+  const auto ends = [&](const std::optional<std::int64_t> &since) {
+    if (since && now_ns - *since <= bound && (!next || *since + bound + 1 < *next))
+      next = *since + bound + 1;
+  };
+  ends(tracker_.LastSampleAt());
+  ends(last_any_sample_at_ns_);
+  return next;
+}
+
+std::vector<core::IoSignalUpdateDTO> IoBankComponent::OnState(const IoBankStateSample &sample) {
+  std::vector<core::IoSignalUpdateDTO> updates;
+  bool changed{};
+  {
+    std::lock_guard lock(mutex_);
+    const auto before = SampleFactsLocked(sample.received_at_ns);
+    updates = OnStateLocked(sample);
+    changed = SampleFactsLocked(sample.received_at_ns) != before;
+  }
+  // OD-499 (57) F11: only a sample that changes what State() reads wakes the
+  // host's lane, never every sample of the device's rate.
+  if (changed) core::NotifyComponentChange();
+  return updates;
 }
 
 void IoBankComponent::EndLocked(Command &command, const std::optional<std::int64_t> decided_at_ns) {
@@ -137,8 +175,7 @@ void IoBankComponent::UnknownLocked(const std::shared_ptr<Command> &command,
   command->outcome = ActionOutcome::kUnknown;
 }
 
-std::vector<core::IoSignalUpdateDTO> IoBankComponent::OnState(const IoBankStateSample &sample) {
-  std::lock_guard lock(mutex_);
+std::vector<core::IoSignalUpdateDTO> IoBankComponent::OnStateLocked(const IoBankStateSample &sample) {
   last_any_sample_at_ns_ = sample.received_at_ns;
   // The same cycle again: the device's program didn't refresh the state.
   if (last_cycle_ && sample.cycle == *last_cycle_) return {};
@@ -377,6 +414,7 @@ SetOutputResult IoBankComponent::Submit(const std::vector<std::shared_ptr<Write>
   if (auto refusal = not_sendable()) return *refusal;
   if (stop.stop_requested()) return stopped();
   waiting_.insert(waiting_.end(), writes.begin(), writes.end());
+  core::NotifyComponentChange();  // busy (OD-499 (57) F11)
   // The command this caller sent, for its debug record.
   std::shared_ptr<Command> sent;
   std::int64_t sent_at_ns = 0;

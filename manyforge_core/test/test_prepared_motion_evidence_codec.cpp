@@ -41,87 +41,48 @@ namespace {
           world, CollisionPolicyRevision{5U, Digest('b')}, std::move(decision)};
 }
 
-TEST(PreparedMotionEvidenceCodecTest, RoundTripsAcceptedPlanningAndValidationEvidence) {
+[[nodiscard]] bool Contains(const std::string& bytes, const std::string& text) {
+  return bytes.find(text) != std::string::npos;
+}
+
+TEST(PreparedMotionEvidenceCodecTest, EncodesAcceptedPlanningAndValidationEvidence) {
   const auto planning = EncodePreparedMotionPlanningEvidence(Planning());
   ASSERT_TRUE(planning.ok()) << planning.error().message;
-  const auto decoded_planning = DecodePreparedMotionPlanningEvidence(planning.value());
-  ASSERT_TRUE(decoded_planning.ok()) << decoded_planning.error().message;
-  EXPECT_EQ(decoded_planning.value().planning_attempt_index, 2U);
-  EXPECT_EQ(decoded_planning.value().planner_capability_binding.provider_manifest_id,
-            ProviderManifestId("planner.manifest"));
-  EXPECT_EQ(EncodePreparedMotionPlanningEvidence(decoded_planning.value()).value(),
-            planning.value());
+  EXPECT_TRUE(Contains(planning.value(), "\"planning_attempt_index\":2"));
+  EXPECT_TRUE(Contains(planning.value(), "\"provider_manifest_id\":\"planner.manifest\""));
+  EXPECT_EQ(EncodePreparedMotionPlanningEvidence(Planning()).value(), planning.value());
+
+  auto failed = Planning();
+  failed.planning_result = PlanResultDTO{std::nullopt, ErrorDTO{"planning_failed", "failed", {}}, {}};
+  EXPECT_FALSE(EncodePreparedMotionPlanningEvidence(failed).ok());
 
   const auto validation = EncodePreparedMotionValidationEvidence(Validation());
   ASSERT_TRUE(validation.ok()) << validation.error().message;
-  const auto decoded_validation = DecodePreparedMotionValidationEvidence(validation.value());
-  ASSERT_TRUE(decoded_validation.ok()) << decoded_validation.error().message;
-  EXPECT_EQ(decoded_validation.value().collision_world_revision.revision_id, 3U);
-  ASSERT_TRUE(decoded_validation.value().noncollision_result.trajectory_metrics.has_value());
-  EXPECT_EQ(decoded_validation.value()
-                .noncollision_result.trajectory_metrics->peak_abs_joint_velocity_rad_s,
-            (std::vector<double>{0.5}));
-  EXPECT_EQ(decoded_validation.value()
-                .noncollision_result.trajectory_metrics->peak_abs_joint_acceleration_rad_s2,
-            (std::vector<double>{0.0}));
-  EXPECT_DOUBLE_EQ(
-      *decoded_validation.value().noncollision_result.trajectory_metrics->peak_tcp_linear_speed_mps,
-      0.02);
-  EXPECT_EQ(EncodePreparedMotionValidationEvidence(decoded_validation.value()).value(),
-            validation.value());
-}
-
-TEST(PreparedMotionEvidenceCodecTest, RejectsMalformedManifestIdsAndKeepsRevisionDigestStrict) {
-  for (const auto& invalid_id : std::vector<std::string>{
-           "", "manifest/invalid", "manifest invalid", Digest('8'),
-           std::string("manifest\0invalid", 16U), std::string(129U, 'a')}) {
-    SCOPED_TRACE(invalid_id);
-    auto invalid = Planning();
-    invalid.planner_capability_binding.provider_manifest_id = ProviderManifestId(invalid_id);
-    const auto encoded = EncodePreparedMotionPlanningEvidence(invalid);
-    ASSERT_TRUE(encoded.ok());
-    const auto decoded = DecodePreparedMotionPlanningEvidence(encoded.value());
-    ASSERT_FALSE(decoded.ok());
-    EXPECT_EQ(decoded.error().details.at("reason"), "planner_capability_binding_invalid");
-  }
-  auto invalid_revision = Planning();
-  invalid_revision.planner_capability_binding.provider_manifest_revision =
-      ProviderManifestRevision("logical.revision");
-  const auto encoded = EncodePreparedMotionPlanningEvidence(invalid_revision);
-  ASSERT_TRUE(encoded.ok());
-  EXPECT_FALSE(DecodePreparedMotionPlanningEvidence(encoded.value()).ok());
+  EXPECT_TRUE(Contains(validation.value(), "\"peak_abs_joint_velocity_rad_s\":[0.5]"));
+  EXPECT_TRUE(Contains(validation.value(), "\"peak_abs_joint_acceleration_rad_s2\":[0]"));
+  EXPECT_TRUE(Contains(validation.value(), "\"peak_tcp_linear_speed_mps\":0.02"));
+  EXPECT_EQ(EncodePreparedMotionValidationEvidence(Validation()).value(), validation.value());
 }
 
 TEST(PreparedMotionEvidenceCodecTest,
-     RoundTripsAcceptedCartesianFidelityDiagnosticsWithoutChangingLegacyShape) {
+     EncodesAcceptedCartesianFidelityDiagnosticsWithoutChangingLegacyShape) {
   auto cartesian = Validation();
   auto& metrics = *cartesian.noncollision_result.trajectory_metrics;
   metrics.cartesian_fidelity_metrics = CartesianFidelityMetricsDTO{
       0.005, 0.05, 0.001, 0.01, 0.0005, 0.002, 0.0015, 0.012};
   const auto encoded = EncodePreparedMotionValidationEvidence(cartesian);
   ASSERT_TRUE(encoded.ok()) << encoded.error().message;
-  const auto decoded = DecodePreparedMotionValidationEvidence(encoded.value());
-  ASSERT_TRUE(decoded.ok()) << decoded.error().message;
-  ASSERT_TRUE(decoded.value()
-                  .noncollision_result.trajectory_metrics->cartesian_fidelity_metrics.has_value());
-  EXPECT_EQ(*decoded.value().noncollision_result.trajectory_metrics->cartesian_fidelity_metrics,
-            *metrics.cartesian_fidelity_metrics);
+  EXPECT_TRUE(Contains(encoded.value(), "\"cartesian_fidelity_metrics\":{"));
 
   const auto legacy = EncodePreparedMotionValidationEvidence(Validation());
   ASSERT_TRUE(legacy.ok());
   EXPECT_EQ(legacy.value().find("cartesian_fidelity_metrics"), std::string::npos);
 }
 
-TEST(PreparedMotionEvidenceCodecTest, RejectsFailureEvidenceAndClosedShapeViolations) {
+TEST(PreparedMotionEvidenceCodecTest, RejectsFailureEvidence) {
   auto invalid = Validation();
   invalid.collision_decision.failure_archive_id = "archive.1";
   EXPECT_FALSE(EncodePreparedMotionValidationEvidence(invalid).ok());
-
-  const auto encoded = EncodePreparedMotionValidationEvidence(Validation());
-  ASSERT_TRUE(encoded.ok());
-  auto unknown = encoded.value();
-  unknown.insert(unknown.size() - 1U, ",\"unknown\":true");
-  EXPECT_FALSE(DecodePreparedMotionValidationEvidence(unknown).ok());
 
   auto mismatched = Validation();
   mismatched.collision_decision.collision_world_revision->revision_id += 1U;
@@ -130,52 +91,39 @@ TEST(PreparedMotionEvidenceCodecTest, RejectsFailureEvidenceAndClosedShapeViolat
   auto missing_metrics = Validation();
   missing_metrics.noncollision_result.trajectory_metrics.reset();
   EXPECT_FALSE(EncodePreparedMotionValidationEvidence(missing_metrics).ok());
+
+  auto invalid_world_digest = Validation();
+  invalid_world_digest.collision_world_revision.content_hash = "logical.revision";
+  invalid_world_digest.collision_decision.collision_world_revision->content_hash =
+      "logical.revision";
+  const auto refused = EncodePreparedMotionValidationEvidence(invalid_world_digest);
+  ASSERT_FALSE(refused.ok());
+  EXPECT_EQ(refused.error().details.at("reason"), "collision_world_content_hash_invalid");
 }
 
-TEST(PreparedMotionEvidenceCodecTest, RoundTripsOneNestedMovingPairAndRejectsMalformedMetrics) {
+TEST(PreparedMotionEvidenceCodecTest, EncodesOneNestedMovingPairAndRejectsMalformedMetrics) {
   auto evidence = Validation();
   evidence.noncollision_result.moving_replacement = MovingReplacementValidationEvidenceDTO{
       TrajectoryValidationMetricsDTO{0.25, {0.3}, {0.0}, 0.02},
       TrajectoryValidationMetricsDTO{0.75, {0.5}, {0.0}, 0.01}};
   const auto encoded = EncodePreparedMotionValidationEvidence(evidence);
   ASSERT_TRUE(encoded.ok()) << encoded.error().details.at("reason");
-  const auto decoded = DecodePreparedMotionValidationEvidence(encoded.value());
-  ASSERT_TRUE(decoded.ok()) << decoded.error().details.at("reason");
-  EXPECT_EQ(decoded.value().noncollision_result.moving_replacement,
-            evidence.noncollision_result.moving_replacement);
-  EXPECT_EQ(EncodePreparedMotionValidationEvidence(decoded.value()).value(), encoded.value());
+  EXPECT_TRUE(Contains(encoded.value(), "\"moving_replacement\":{\"changed_future\":{"));
+  EXPECT_TRUE(Contains(encoded.value(), "\"unchanged_prefix\":{"));
+  const auto valid = evidence;
   evidence.noncollision_result.moving_replacement->changed_future.peak_abs_joint_velocity_rad_s[0] =
       -0.1;
   EXPECT_FALSE(EncodePreparedMotionValidationEvidence(evidence).ok());
-  auto unknown = encoded.value();
-  const auto moving = unknown.find("\"moving_replacement\":{");
-  ASSERT_NE(moving, std::string::npos);
-  unknown.insert(moving + std::string("\"moving_replacement\":{").size(), "\"unknown\":true,");
-  EXPECT_FALSE(DecodePreparedMotionValidationEvidence(unknown).ok());
   const CartesianFidelityMetricsDTO fidelity{0.005,  0.05,  0.001, 0.01,
                                              0.0005, 0.002, 0.0015, 0.012};
-  auto bound_fidelity = Validation();
-  bound_fidelity.noncollision_result.trajectory_metrics->cartesian_fidelity_metrics = fidelity;
-  const auto bound_bytes = EncodePreparedMotionValidationEvidence(bound_fidelity);
-  ASSERT_TRUE(bound_bytes.ok());
-  const auto fidelity_begin = bound_bytes.value().find("\"cartesian_fidelity_metrics\":{");
-  ASSERT_NE(fidelity_begin, std::string::npos);
-  const auto fidelity_end = bound_bytes.value().find('}', fidelity_begin);
-  ASSERT_NE(fidelity_end, std::string::npos);
-  const auto fidelity_field =
-      bound_bytes.value().substr(fidelity_begin, fidelity_end - fidelity_begin + 1) + ",";
   for (const bool prefix : {true, false}) {
     SCOPED_TRACE(prefix);
-    auto invalid = decoded.value();
+    auto invalid = valid;
     auto& pair = *invalid.noncollision_result.moving_replacement;
     (prefix ? pair.unchanged_prefix : pair.changed_future).cartesian_fidelity_metrics = fidelity;
-    EXPECT_FALSE(EncodePreparedMotionValidationEvidence(invalid).ok());
-    auto unbound_bytes = encoded.value();
-    const std::string piece = prefix ? "\"unchanged_prefix\":{" : "\"changed_future\":{";
-    const auto piece_begin = unbound_bytes.find(piece);
-    ASSERT_NE(piece_begin, std::string::npos);
-    unbound_bytes.insert(piece_begin + piece.size(), fidelity_field);
-    EXPECT_FALSE(DecodePreparedMotionValidationEvidence(unbound_bytes).ok());
+    const auto refused = EncodePreparedMotionValidationEvidence(invalid);
+    ASSERT_FALSE(refused.ok());
+    EXPECT_EQ(refused.error().details.at("reason"), "moving_replacement_piece_fidelity_forbidden");
   }
   const auto ordinary = EncodePreparedMotionValidationEvidence(Validation());
   ASSERT_TRUE(ordinary.ok());

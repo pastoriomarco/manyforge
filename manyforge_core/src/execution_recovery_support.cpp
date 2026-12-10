@@ -45,86 +45,6 @@ std::optional<ObservedStateEvidenceDTO> capture_observed_state_evidence(
   return sample;
 }
 
-void apply_observed_state_to_stop_certificate(const ObservedRobotStatePublication* publication,
-                                              std::int64_t observed_at_ns,
-                                              double at_rest_velocity_threshold_rad_s,
-                                              KernelStopCertificateDTO& certificate) {
-  certificate.observed_state_sequence = 0;
-  certificate.observed_state_source_id.clear();
-  certificate.observed_state_source_timestamp_ns = 0;
-  certificate.observed_state_received_timestamp_ns = 0;
-  certificate.observed_state_fresh = false;
-  certificate.observed_state_at_rest = false;
-  certificate.at_rest_evidence = AtRestEvidence::kUnavailable;
-  if (publication == nullptr) {
-    return;
-  }
-  auto view = publication->acquire(observed_at_ns);
-  if (!view) {
-    return;
-  }
-  certificate.observed_state_sequence = view.sequence();
-  certificate.observed_state_source_id = std::string(view.source_id());
-  certificate.observed_state_source_timestamp_ns = view.source_timestamp_ns();
-  certificate.observed_state_received_timestamp_ns = view.received_timestamp_ns();
-  const auto budget_ns = view.freshness_budget_ns();
-  certificate.observed_state_fresh =
-      view.complete() && observed_at_ns >= view.received_timestamp_ns() &&
-      (budget_ns == 0 || observed_at_ns - view.received_timestamp_ns() < budget_ns);
-  certificate.observed_state_at_rest =
-      certificate.observed_state_fresh && view.velocities_complete();
-  if (certificate.observed_state_at_rest) {
-    for (const double velocity : view.velocities_rad_s()) {
-      if (!std::isfinite(velocity) || std::abs(velocity) > at_rest_velocity_threshold_rad_s) {
-        certificate.observed_state_at_rest = false;
-        break;
-      }
-    }
-  }
-  if (certificate.observed_state_at_rest) {
-    certificate.at_rest_evidence =
-        view.authority_profile() == ObservedRobotStateAuthorityProfile::kMeasured
-            ? AtRestEvidence::kMeasuredVelocity
-            : AtRestEvidence::kQualifiedCommandedState;
-  }
-}
-
-const char* stop_owner_kind_name(StopOwnerKind kind) {
-  switch (kind) {
-    case StopOwnerKind::kFaultPreemptWorker:
-      return "fault_preempt_worker";
-    case StopOwnerKind::kOperatorStopWorker:
-      return "operator_stop_worker";
-    case StopOwnerKind::kMotionTripStop:
-      return "motion_trip_stop";
-  }
-  return "unknown";
-}
-
-const char* stop_certificate_outcome_name(StopCertificateOutcome outcome) {
-  switch (outcome) {
-    case StopCertificateOutcome::kSucceeded:
-      return "succeeded";
-    case StopCertificateOutcome::kPartial:
-      return "partial";
-    case StopCertificateOutcome::kBackendPreemptFailed:
-      return "backend_preempt_failed";
-  }
-  return "unknown";
-}
-
-const char* at_rest_evidence_name(AtRestEvidence evidence) {
-  switch (evidence) {
-    case AtRestEvidence::kUnavailable:
-      return "unavailable";
-    case AtRestEvidence::kQualifiedCommandedState:
-      return "qualified_commanded_state";
-    case AtRestEvidence::kMeasuredVelocity:
-      return "measured_velocity";
-  }
-  return "unknown";
-}
-
 const char* recovery_class_name(RecoveryClass recovery_class) {
   switch (recovery_class) {
     case RecoveryClass::kNone:
@@ -302,23 +222,6 @@ std::optional<KernelStopCertificateDTO> RecoveryCertificateStore::find_authorita
     return std::nullopt;
   }
   return current;
-}
-
-std::uint64_t StopOwnerIdentityTracker::begin(std::uint64_t execution_id) {
-  selected_generation_ = ++generation_counter_;
-  selected_execution_id_ = execution_id;
-  return selected_generation_;
-}
-
-std::uint64_t StopOwnerIdentityTracker::ensure(std::uint64_t execution_id) {
-  if (selected_generation_ != 0 && selected_execution_id_ == execution_id) {
-    return selected_generation_;
-  }
-  return begin(execution_id);
-}
-
-std::uint64_t StopOwnerIdentityTracker::generation_for_execution(std::uint64_t execution_id) const {
-  return selected_execution_id_ == execution_id ? selected_generation_ : 0;
 }
 
 bool ObservedReadinessTracker::sample_safe(const ObservedStateEvidenceDTO& sample,

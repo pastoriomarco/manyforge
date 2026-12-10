@@ -1,0 +1,907 @@
+// P2 `program-status.sock` (engine -> Manager), relayed unchanged as M2
+// `manager-run-status.sock` (Manager -> Headless) and, as bytes inside
+// browser_status.fbs, on the browser's live status stream (OD-470 (aa),
+// (bb)): the Program cycle status as one snapshot on connect, then one
+// delta per publication point (OD-467 (g), OD-470 (f), (w); design
+// worktrees/N-INDEPENDENT-REACTION-042.md rev. 2 §3; C7, C8).
+//
+// Full forms (snapshot, P1 read answers) are tables whose canonical-JSON view
+// is today's JSON member for member (`P2ProgramCycle` = today's
+// `program_cycle`, control state v6; `P2RunStatus` = run status v8;
+// `P2RuntimeControlsProjection` = projection v11). Deltas are wire-only
+// (never shown as JSON): each carries only the sections that differ from the
+// previous publication point, keyed by stable identity (a node's rank in the
+// run's `node_ids`, C6), and the receiver applies them to its full form.
+// Applying the snapshot and every delta in order reproduces today's frame at
+// each publication point (policy rule 5; the hand-back has the table).
+//
+// Line numbers: 0.4.1 tree (worktrees/e2e-fix-1203), read 2026-12-04.
+// CO = manyforge_program_engine/src/cycle_owner.cpp, RO = .../run_owner.cpp,
+// LA = .../look_ahead.cpp, NA = .../node_actions.cpp, SO = .../stop_outcome.cpp,
+// RS = .../run_starter.cpp, PL = manyforge_headless/src/program_link.cpp,
+// PC = manyforge_headless_api/program_cycle.py, SVC = manyforge_headless_api/service.py,
+// CS = Headless control session (consumer, inventory I-109, I-154).
+// Consumers: the Manager (applies deltas, answers the P1 status reads,
+// relays to Headless; N§3), Headless (PC:335-460, SVC:2268-2395 validators),
+// Composer via Headless (`execution_control.v6`, I-154).
+include "l1_values.fbs";
+include "error_details.fbs";
+
+namespace manyforge.link;
+
+// =========================================================================
+// 1. Constants of today's JSON (schema strings and owner id as enums)
+// =========================================================================
+
+/// The `program_cycle` schema, the frame's `schema_version`
+/// (kProgramControlStateSchema, manyforge_headless/include/manyforge_headless/program_link.hpp:90).
+enum P2ControlStateSchema : ubyte { v6 (json: "manyforge.program_control_state.v6") }
+/// RO:3926.
+enum P2RunStatusSchema : ubyte { v8 (json: "manyforge.program_run_status.v8") }
+/// RS:64 kProgramRunCaptureSchema (run_starter.hpp:64).
+enum P2RunCaptureSchema : ubyte { v3 (json: "manyforge.program_run_capture.v3") }
+/// RO:4146.
+enum P2RuntimeControlsProjectionSchema : ubyte {
+  v11 (json: "manyforge.program_runtime_control_projection.v11")
+}
+/// RO:4140.
+enum P2RuntimeControlsSchema : ubyte { v4 (json: "manyforge.program_runtime_controls.v4") }
+/// RO:3483.
+enum P2OperatorQuestionSchema : ubyte { v1 (json: "manyforge.program_operator_question.v1") }
+/// `runs` answer (engine_surface.cpp:617-649, I-037).
+enum P2RunIndexSchema : ubyte { v3 (json: "manyforge.program_run_index.v3") }
+/// kEngineOwnerId (manyforge_program_engine/include/manyforge_program_engine/engine_surface.hpp:77).
+enum P2OwnerId : ubyte { program_runner (json: "program-runner") }
+
+// =========================================================================
+// 2. Cycle section (CO:2223-2388 Frame; I-100..I-104)
+// =========================================================================
+
+/// The cycle's lifecycle command (CO:826, 1112, 1446; CO:2323).
+enum P2LifecycleCommandKind : ubyte { program_run, program_reset }
+
+/// CO:2304-2322 (Phase; kNone/kOpening show null).
+enum P2ResetPhase : ubyte { stopping, settling, restoring_scene, restoring_position, releasing }
+
+/// The 13 shown row kinds (CO:2156-2169 kKinds and the same-name kinds of
+/// engine_surface.cpp:97-112; reconcile_persistent_values is never listed in
+/// `runner_commands`, CO:2226, 2372) and `reconcile_persistent_values`, which
+/// P1's command reply carries for that command (ReplyAccepted -> View ->
+/// StatusRow shows the unmapped kind as is, CO:2023-2025, 2081-2088, 2181).
+/// Consumer PC:169-183 RunnerCommandKind.
+enum P2RunnerCommandKind : ubyte {
+  start, reset, scene_preparation, runtime_blackboard_write, manual_result_stage,
+  recovery_action, resume_halt, start_motion, resume_motion, prepare_manual_handover,
+  persistent_value_set, persistent_value_reset, persistent_values_clear,
+  reconcile_persistent_values
+}
+
+/// RunnerStep (CO:2111-2130). Consumer PC:186-199 RunnerCommandStep.
+enum P2RunnerCommandStep : ubyte {
+  admitting, claiming, starting_run, applying, recovering, resuming, stopping, settling,
+  restoring_scene, restoring_position, releasing, preparing_scene
+}
+
+/// RowOutcome (CO:2134-2154). PC:200 also lists "interrupted", which the
+/// engine never writes.
+enum P2CommandOutcome : ubyte { succeeded, refused, failed, unknown }
+
+/// A cycle or row error: ErrorObject (CO:62-67) {code, message, details,
+/// producer|null}; the cycle failure adds `prior_scene_preparation_failure`
+/// (FailureValue CO:1461-1470), the same four keys, never nested further.
+/// Consumer PC:356 (`failure` an open dict), PC:318-326.
+/// nesting 2 (verifier depth, D8): the error and its one prior failure.
+table P2CycleError (nesting: "2") {
+  code:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  message:string (required, capacity: "message");  // OD-491 (160): message
+  /// The TypedError's details, typed by `code` (S2-HANDBACK-W2 item 8: History
+  /// and P2 encode from the HistErrorDetails union; error_details.fbs LinkError).
+  details:HistErrorDetails (required, json_tag: "", json_discriminator: "code");
+  producer:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  prior_scene_preparation_failure:P2CycleError (omittable);
+}
+
+/// `CommandEndDTO` (CO:2172-2180). Consumer PC:204-226.
+table P2CommandEnd {
+  outcome:P2CommandOutcome;
+  /// null exactly when succeeded.
+  code:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  /// The refusal's TypedError details, typed by `code` (S2-HANDBACK-W2 item
+  /// 8); null when succeeded or the details are empty (absent then).
+  details:HistErrorDetails (nullable, json_tag: "", json_discriminator: "code");
+  /// Wall-clock ns, int64 as `accepted_at_ns` (OD-499 (62) B8: one integer
+  /// ns representation; the JSON view writes it as common.fbs says).
+  finished_at_ns:long;
+}
+
+/// One runner command row (StatusRow CO:2156-2186). Consumer PC:228-246.
+table P2RunnerCommandRow {
+  kind:P2RunnerCommandKind;
+  /// null for a keyless command (prepare_applied_scene).
+  request_key:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  step:P2RunnerCommandStep = null (nullable);
+  /// Wall-clock ns (CO:33-35); null until accepted. int64 on every link
+  /// (OD-470 (bb): one width); the JSON view writes it as decimal text, as
+  /// today, since a wall-clock ns is beyond the safe range (common.fbs).
+  accepted_at_ns:long = null (nullable);
+  end:P2CommandEnd (nullable);
+}
+
+/// CO:2368-2373. Consumer PC:249-264.
+table P2RunnerCommands {
+  in_progress:P2RunnerCommandRow (nullable);
+  /// Newest first; kMaximumEndedCommandRows (cycle_owner.hpp:628, CO:2076),
+  /// also the consumer's MAXIMUM_ENDED_COMMAND_ROWS (PC:20).
+  ended:[P2RunnerCommandRow] (required, capacity: 8);
+}
+
+/// OD-457 (CO:2347-2352). Consumer PC:266-283.
+table P2FailureRelease {
+  program_run_id:ulong;
+  node_instance_id:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  node_attempt_id:ulong = null (nullable);
+  request_key:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+/// CO:2378-2383 (only while resetting). Consumer PC:300-310.
+table P2ResetOptions {
+  reload_initial_scene:bool;
+  reset_robot_position:bool;
+  reset_stored_values:bool;
+}
+
+/// ResetPositionStatus (CO:1920-1929) from the F19 fact. Consumer PC:328-338.
+table P2ResetPositionAvailability {
+  available:bool;
+  /// The fact's reason text (host), or the engine's "not pushed yet" text.
+  reason:string (nullable, capacity: "text");  // OD-491 (160): short text
+}
+
+/// The 17 rows' kinds, in their fixed order (CO:2256-2274).
+enum P2AllowedCommandKind : ubyte {
+  execution_recovery, halt, operation_reset, operation_start, operation_stop,
+  program_discard_halt, program_manual_handover, program_manual_result_stage,
+  program_motion_resume, program_motion_start, program_motion_stop, program_reset,
+  program_resume_halt, program_run, program_runtime_blackboard_write, runtime_scale, stop_all
+}
+
+/// CO:2276-2283: `program_cycle_state_<cycle state>`,
+/// `program_run_state_<run state|unavailable>`, or the scene failure code.
+enum P2CommandDisabledReason : ubyte {
+  program_cycle_state_idle_after_reset, program_cycle_state_starting,
+  program_cycle_state_running, program_cycle_state_resetting,
+  program_cycle_state_terminal_awaiting_reset,
+  program_run_state_running, program_run_state_intervention_required,
+  program_run_state_halting, program_run_state_halted, program_run_state_stopping,
+  program_run_state_stopped, program_run_state_succeeded,
+  program_run_state_failed, program_run_state_unavailable,
+  program_scene_preparation_failed
+}
+
+/// What a command names (CO:2237): the same in every row.
+table P2CommandTarget {
+  cycle_generation:ulong;
+  program_run_id:ulong = null (nullable);
+}
+
+/// CO:2284-2296.
+table P2AllowedCommand {
+  command_kind:P2AllowedCommandKind;
+  semantic_target:P2CommandTarget (required);
+  allowed:bool;
+  disabled_reason:P2CommandDisabledReason = null (nullable);
+}
+
+/// The cycle's own members (CO:2355-2385): everything of `program_cycle`
+/// except the run's projections and their copies. Snapshot: inside
+/// P2ProgramCycle. Delta: replaced whole when any member differs.
+/// `state`: ProgramCycleState (shared.fbs); the engine sends only
+/// idle_after_reset, starting, running, resetting, terminal_awaiting_reset
+/// (CO:253-266).
+table P2CycleScalars {
+  cycle_generation:ulong;
+  state:ProgramCycleState;
+  /// null until announced (CO:2232-2235).
+  program_run_id:ulong = null (nullable);
+  cycle_claim_generation:ulong = null (nullable);
+  terminal_or_settlement_reference:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  execution_control_revision:ulong;
+  causal_request_key:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  current_command_kind:P2LifecycleCommandKind = null (nullable);
+  runner_commands:P2RunnerCommands (required);
+  failure:P2CycleError (nullable);
+  /// Newest first; kMaximumFailureReleases (cycle_owner.hpp:630, CO:1717),
+  /// also PC:22 MAXIMUM_FAILURE_RELEASES.
+  failure_releases:[P2FailureRelease] (required, capacity: 8);
+  reset_phase:P2ResetPhase = null (nullable);
+  reset_options:P2ResetOptions (nullable);
+  reset_robot_position:P2ResetPositionAvailability (required);
+  allowed_commands:[P2AllowedCommand] (required, capacity: 17);  // one row per P2AllowedCommandKind, fixed order (CO:2256-2274)
+  /// KernelCycleStatus's facts (ProjectCycle engine_liveness.cpp:233-287,
+  /// I-121), so the Manager answers P3/the Kernel from its P2 state (OD-470
+  /// (ay), (bd)): the accepted Reset's proof (shared.fbs AcceptedProgramReset:
+  /// request_payload_digest, reset_claim_generation, ...) and the run the
+  /// cycle has claimed (set from the claim, before `program_run_id` above is
+  /// announced). Written by the engine on P2; omittable so the JSON views of
+  /// `program_cycle` (P1 reads, Headless) keep today's members: those views
+  /// leave them out.
+  accepted_reset:AcceptedProgramReset (omittable);
+  claimed_program_run_id:ulong = null (omittable);
+}
+
+// =========================================================================
+// 3. Run status v8 (StatusObject RO:3763-3951; I-105)
+// =========================================================================
+
+/// RunStateName (RO:158-180).
+enum P2RunState : ubyte {
+  running, intervention_required, halting, halted, stopping, stopped, succeeded, failed
+}
+/// RO:3867-3870.
+enum P2TreeStatus : ubyte { invalid, running, success, failure }
+/// V6NodeStatus (RO:3687-3698). Consumer SVC:2336-2343.
+enum P2NodeStatus : ubyte { idle, running, stopping, held, success, failure, interrupted }
+
+/// `manyforge.program_run_capture.v3` (RS:2744-2757). Fixed per run.
+/// Consumer SVC:2297-2370 (all members required, digests `sha256:`).
+table P2RunCapture {
+  schema_version:P2RunCaptureSchema;
+  program_run_id:ulong;
+  applied_record_digest:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  scenario_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  source_document_digest:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  program_revision:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  program_binding_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  retained_bundle_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  graph_revision:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  node_environment_digest:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  node_policies:[ProgramNodePolicy] (required, capacity: "runtime:nodes");  // one policy per Program node (kMaxProgramNodePolicies = tree nodes, program_contract.hpp:26)
+  node_policy_digest:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  // shared.fbs: the selection's roles + program_runner (RS:2651-2679)
+  owner_identities:[OwnerIdentity] (required, capacity: 5);  // one per OwnerIdentityRole, unique (run_starter.cpp:2823-2826)
+}
+
+/// The run's changing counters and state (RO:3925-3933). Delta: replaced
+/// whole when any member differs.
+table P2RunScalars {
+  run_revision:ulong;
+  state:P2RunState;
+  tree_status:P2TreeStatus;
+  node_status_revision:ulong;
+  /// null while running or intervention_required; else 0..4096 (RO:3778-3791).
+  active_operation_count:ulong = null (nullable);
+  /// The run's Program values revision: raised by one on every change of a
+  /// value, so the GUI value panel updates on change (OD-470 (ao), W13). New
+  /// member of run status.
+  values_revision:ulong;
+}
+
+// P2FailureOrigin: error_details.fbs (with the recovery offer; data/recovery_offer.fbs.in).
+
+/// A terminal fact of a participant that did not complete (SO:96-99).
+table P2TerminalFact {
+  kind:ParticipantExecutionFactKind;
+  effect:ParticipantEffectKnowledge;
+}
+/// SO:105-106.
+table P2OperationRef {
+  operation_id:ulong = null (nullable);
+  operation_revision:ulong;
+}
+/// SO:108-109 (message cut to 4096 bytes there).
+table P2OperationFailureText {
+  code:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  message:string (required, capacity: "message");  // OD-491 (160): message
+}
+/// One `operation_failures` row (OperationFailureRow RO:2651-2670 over
+/// FailureFact SO:79-111; RO:2645-2648, 3769-3776 add the revision).
+table P2OperationFailure {
+  node_instance_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  node_attempt_id:ulong;
+  operation:P2OperationRef (required);
+  resource_ids:[string] (required, capacity: "runtime:resources", string_capacity: "identity");  // the failed operation's participants' resources (SO:79-111), distinct; each identity
+  failure:P2OperationFailureText (required);
+  terminal_facts:[P2TerminalFact] (required, capacity: "runtime:participants");  // one per participant that did not complete (SO:96-99)
+  recovery_class:RecoveryClass;
+  operator_facing_run_revision:ulong;
+}
+
+/// F3's Halt cause while halting or halted (RO:3880-3888).
+table P2RunHalt {
+  kind:StopKind;
+  /// Never null, never "": written with `kind` from a resident Stop record
+  /// (resource_addressed_kernel_operations.cpp:3448-3465), whose label is
+  /// non-empty (stop_intent.cpp:13-26 bounded_utf8; Kernel stops carry fixed
+  /// labels, resource_addressed_kernel_stop.cpp:328-331, 362, 1454).
+  source_label:string (required, capacity: "text");  // kMaximumStopRequestLabelBytes 256 (operation_runtime.hpp:25)
+}
+
+/// `program_run_end` (RO:3891-3920), json_tag "end_reason"; each variant's
+/// members sit in `details`.
+table P2RunCompletedDetails {}
+table P2RunCompleted { details:P2RunCompletedDetails (required); }
+table P2RunEndError {
+  code:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  message:string (required, capacity: "message");  // OD-491 (160): message
+}
+table P2RunFailedDetails {
+  error:P2RunEndError (required);
+  node_instance_id:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+table P2RunFailed { details:P2RunFailedDetails (required); }
+enum P2RunStoppedBy : ubyte { operator_ (json: "operator"), rule }
+table P2RunStoppedDetails {
+  stopped_by:P2RunStoppedBy;
+  rule_id:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+table P2RunStopped { details:P2RunStoppedDetails (required); }
+table P2RunCellFaultDetails {
+  component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+table P2RunCellFault { details:P2RunCellFaultDetails (required); }
+union P2RunEnd {
+  completed:P2RunCompleted, failed:P2RunFailed, stopped:P2RunStopped, cell_fault:P2RunCellFault
+}
+
+/// `reference` of the bounded failure details: {component_id, <member>}, the
+/// member named by `reference_type` (failure_details.py:55-66 _DIRECT_MEMBERS;
+/// producer node_actions.cpp:870-875, a signal's {component_id, signal_name}).
+table P2FailureReference {
+  component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  command_target_id:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  signal_name:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  frame_id:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  collision_body_id:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+/// BoundedFailureDetails (failure_details.py:27-41 FAILURE_DETAIL_KEYS, the 12
+/// registered keys in their order; run_owner.hpp BoundedFailureDetails): a
+/// key is present only when its producer set it and it fits. Filled from the
+/// failure's typed details (OD-498 (a) A6/D3/G1-2/B-2): each key the text,
+/// enum or member of the code's shape; `reference` the typed reference beside
+/// `reference_type` (the io_input_unavailable and io_signal_* shapes'
+/// SignalReference); `retryable` a bool (the owners' "true"/"false",
+/// execution_error_details.yaml common.retryable). No producer writes a
+/// number under these keys (0.4.1 neither). A text over 256 bytes is left
+/// out, never shortened (failure_details.py:66-75); 2,048 canonical bytes in
+/// all (MAX_FAILURE_DETAILS_BYTES, :46); the full details stay in the
+/// failure's History record (the TypedError, OD-491 condition).
+table P2FailureDetails {
+  reason:string (omittable, capacity: "text");  // failure_details.py:44 MAX_FAILURE_DETAIL_TEXT_BYTES
+  reference_type:string (omittable, capacity: "text");  // failure_details.py:44
+  reference:P2FailureReference (omittable);
+  reference_id:string (omittable, capacity: "text");  // failure_details.py:44
+  input_problem:string (omittable, capacity: "text");  // failure_details.py:44
+  path:string (omittable, capacity: "text");  // failure_details.py:44
+  source_kind:string (omittable, capacity: "text");  // failure_details.py:44
+  source_reference:string (omittable, capacity: "text");  // failure_details.py:44
+  rule_id:string (omittable, capacity: "text");  // failure_details.py:44
+  component_id:string (omittable, capacity: "text");  // failure_details.py:44
+  retryable:bool = null (omittable);  // OD-498 (a) A6: failure_details.py:41 carried the scalar
+  required_action:string (omittable, capacity: "text");  // failure_details.py:44
+}
+
+/// The run's reason, failures, Halt and end (RO:3843-3920, 3934-3941,
+/// 3946, 3950). Changes only at state transitions. Delta: replaced whole.
+table P2RunOutcome {
+  reason_code:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  /// "" when none.
+  message:string (required, capacity: "message");  // OD-491 (160): message
+  /// BoundedFailureDetails (RO:3715-3760, status_stream.cpp:116-164) of a
+  /// node's or the owner's failure details; null when nothing remains.
+  details:P2FailureDetails (nullable);
+  origin:P2FailureOrigin (nullable);
+  operation_failures:[P2OperationFailure] (required, capacity: "runtime:nodes");  // one per leaf and the failed tip again (RO StatusObject :4054-4064): leaves + 1 <= nodes (the root is a composite)
+  halt:P2RunHalt (nullable);
+  run_end:P2RunEnd (nullable, json_tag: "end_reason");
+}
+
+/// node_statuses entry (RO:3863-3866): every leaf (RO:190-194) and, once the
+/// tree is attached, every composite (RO:3608-3622). Entries are only added
+/// or changed, never removed (nodes_ is never erased; run_ is set once,
+/// RO:220).
+table P2NodeStatusEntry {
+  node_instance_id:string (key, required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  status:P2NodeStatus;
+}
+
+/// node_running_since_utc_ns entry (RO:3792-3795; at most 64 running
+/// leaves by id, RO:4245-4253; empty once terminal).
+table P2RunningSinceEntry {
+  node_instance_id:string (key, required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  /// UTC ns; decimal text above 2^53 (nonnegative_int64_value, RO:3795).
+  utc_ns:ulong;
+}
+
+/// A wait read's text, cut to 256 bytes at a character boundary (RO:3820-3827;
+/// status_stream.cpp:84 kCutBytes, runtime.py `_wait_value`).
+table P2WaitText {
+  value:string (required, capacity: "text");  // RO:3820-3827: cut to 256 bytes
+}
+/// A wait read's value: ComparisonValue's arms (shared.fbs), the text one cut
+/// (P2WaitText); the same JSON (json_bare: the arm by the JSON kind).
+union P2WaitReadValue {
+  bool_value:BoolValue, int64_value:Int64Value, float64_value:Float64Value, text_value:P2WaitText
+}
+
+/// A Wait-for-value read (NA:446-451): `{kind:"key", key, value?,
+/// observed_at_utc_ns}`. `value`: the read's value when it has one; a
+/// structured value is shown as its canonical JSON text, text cut to 256
+/// bytes (RO:3820-3827).
+table P2KeyWaitValue {
+  key:string (required, capacity: 268);  // a Program key: an identity or a system key over identities, the longest active_tcp/<component>/<target> = 10 + 2 + 2 x 128 (program_values.cpp:522-529)
+  value:P2WaitReadValue (omittable, json_bare);
+  observed_at_utc_ns:ulong;
+}
+/// A gripper wait's read (NA:1161-1167): `{kind:"gripper", state,
+/// component_id?, observed_at_utc_ns}`.
+table P2GripperWaitValue {
+  state:GripperCommandState;
+  component_id:string (omittable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  observed_at_utc_ns:ulong;
+}
+/// json_tag "kind" (Observed RO:3000-3018 adds observed_at_utc_ns).
+/// Consumer SVC:362-383.
+union P2WaitValue { key:P2KeyWaitValue, gripper:P2GripperWaitValue }
+
+/// node_wait_values entry (RO:3797-3832; at most 32, only while some node
+/// runs and the run is not terminal).
+table P2WaitValueEntry {
+  node_instance_id:string (key, required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  value:P2WaitValue (required);
+}
+
+/// Look-ahead stop codes (LookAheadStopName LA:153-167).
+enum P2LookAheadStop : ubyte {
+  blocking_node, later_motion_depends, parallel_boundary, window_full, end_of_branch
+}
+/// look_ahead.hpp:19-28; consumer SVC:421.
+enum P2LookAheadDependsOn : ubyte { tool_or_scene, end_position, value }
+/// LA:224-227.
+table P2LookAheadReason {
+  code:P2LookAheadStop;
+  /// The blocking node's catalog kind; null unless blocking_node.
+  node_kind:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  /// null unless blocking_node.
+  other_timings:[NodeTiming] (nullable, capacity: 4);  // the node's accepted timings but its own: NodeTiming has 5 (look_ahead.cpp:134-137)
+  depends_on:P2LookAheadDependsOn = null (nullable);
+}
+/// One look-ahead entry (LookAheadArray LA:211-235); sorted by robot and
+/// branch (LA:203-206).
+table P2LookAheadEntry {
+  robot:TargetReference (required);
+  branch:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  stops_at:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  reason:P2LookAheadReason (required);
+}
+
+/// `motion_marks`: always `{}` in 0.4.1 (RO:3949).
+table P2MotionMarks {}
+
+/// Run status v8 (RO:3923-3951), 21 members (20 plus `operation_failures`).
+/// The answer of P1 `read_run` and each row of `runs`.
+table P2RunStatus {
+  schema_version:P2RunStatusSchema;
+  owner_id:P2OwnerId;
+  capture:P2RunCapture (required);
+  scalars:P2RunScalars (required, json_inline);
+  outcome:P2RunOutcome (required, json_inline);
+  node_statuses:[P2NodeStatusEntry] (required, json_map, capacity: "runtime:nodes");  // one per node of the run image (RO:190-194, 3608-3622)
+  /// 64: RO:4250 (the 64 first running leaves by id); consumer SVC:394.
+  node_running_since_utc_ns:[P2RunningSinceEntry] (required, json_map, capacity: 64);
+  /// 32: RO:3830; consumer SVC:400.
+  node_wait_values:[P2WaitValueEntry] (required, json_map, capacity: 32);
+  look_ahead:[P2LookAheadEntry] (required, capacity: "runtime:look_ahead_entries");  // the executing leaves' entries (LA:198-210 WalkLookAhead)
+  motion_marks:P2MotionMarks (required);
+}
+
+// =========================================================================
+// 4. Runtime controls projection v11 (RuntimeControlsObject RO:4135-4152;
+//    I-106)
+// =========================================================================
+
+// P2RecoveryFences: error_details.fbs (data/recovery_offer.fbs.in).
+
+/// retry_counts entry (RO:4137-4138); counts only grow (NoteRetry RO:3543).
+table P2RetryCountEntry {
+  node_instance_id:string (key, required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  count:ulong;
+}
+
+// P2RecoveryOfferAction, P2RecoveryActionDisabledReason,
+// P2ManualResultDisabledReason: error_details.fbs (data/recovery_offer.fbs.in).
+
+/// A staged output's text and text list, bounded by the run's value capacity
+/// (the stage is written to its key under it: run_owner.cpp:1248-1275,
+/// program_values.cpp:150-166 FirstExcess; a list's texts are at most
+/// text_bytes together, each at most text_bytes here).
+table P2StagedText {
+  value:string (required, capacity: "runtime:program_value_text_bytes");  // program_values.cpp:152-153
+}
+table P2StagedTextList {
+  // program_values.cpp:158-165: list_items elements, text_bytes of text
+  value:[string] (required, capacity: "runtime:program_value_list_items", string_capacity: "runtime:program_value_text_bytes", texts_together);
+}
+/// A staged output: ProgramValue's arms and JSON names (shared.fbs), its
+/// texts bounded by the run's value capacity.
+union P2StagedValue {
+  bool_value:BoolValue (json: "bool"), int64_value:Int64Value (json: "int64"),
+  float64_value:Float64Value (json: "float64"), text_value:P2StagedText (json: "string"),
+  text_list_value:P2StagedTextList (json: "string_list"),
+  stored_pose_value:StoredPose (json: "stored_pose"), tcp_entry_value:TcpEntryReference (json: "tcp_entry")
+}
+
+/// One audit event's facts by kind (Audit RO:3492-3506), json_tag "kind".
+/// RO:886-891, 1154-1158, 1465-1468, 1832-1837, 3546.
+table P2AuditRecoveryActionApplied {
+  offer_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  action_id:P2RecoveryOfferAction;
+  node_instance_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  node_attempt_id:ulong;
+  cycle_resumed:bool;
+}
+/// RO:690.
+table P2AuditHaltResumed {
+  reason:string (nullable, capacity: "text");  // OD-491 (160): short text
+}
+enum P2ManualResultOutcome : ubyte { succeeded, failed }
+/// RO:1275-1280.
+table P2AuditManualResultStaged {
+  node_instance_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  node_attempt_id:ulong;
+  outcome:P2ManualResultOutcome;
+  /// The staged node output: P1's `output` (p1.fbs P1ManualResultBody, a
+  /// ProgramValue), written under the run's value capacity
+  /// (run_owner.cpp:1248-1275); present only when succeeded and not null.
+  output:P2StagedValue (omittable, json_bare);
+}
+/// operator_choice_option `result` (node_catalog.yaml:1251-1256).
+enum P2OperatorChoiceResult : ubyte { success, failure }
+/// RO:1489-1496.
+table P2AuditOperatorChoiceAnswered {
+  node_instance_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  node_attempt_id:ulong = null (nullable);
+  option_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  /// Never null: the option is checked offered before it is applied
+  /// (run_owner.cpp:861-865) and the catalog requires its `label`
+  /// (node_catalog.yaml operator_choice_option); "" is a valid label.
+  label:string (required, capacity: "text");  // OD-491 (160): short text
+  /// Never null: the chosen option is an offered one (run_owner.cpp:857-868),
+  /// whose `result` the catalog requires (node_catalog.yaml
+  /// operator_choice_option) and P2OperatorQuestionOption carries.
+  result:P2OperatorChoiceResult;
+  request_key:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  /// Never null, never "": the P1 request's source label (run_owner.cpp:1493).
+  source_label:string (required, capacity: "text");  // OD-491 (160): short text
+}
+/// RO:1694-1695, 1718-1719.
+table P2AuditHeldFailureResolutionRefused {
+  node_instance_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  code:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+/// RO:3527-3532 (from the host's START answer, shared.fbs
+/// StartMockIoNodeSimulationReply).
+table P2AuditMockSimulation {
+  node_instance_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  node_attempt_id:ulong;
+  /// uint64 decimal text (the answer's).
+  node_start_index:string (required, capacity: 20);  // 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  /// int64 decimal text (the answer's).
+  started_at_ns:string (required, capacity: 20);  // 64-bit integer as decimal text: at most 20 bytes (std::to_string)
+  applied:[SignalReference] (required, capacity: "runtime:io_signals");  // the node script's signals, distinct (node_actions.cpp:207-218)
+  inactive:[SignalReference] (required, capacity: "runtime:io_signals");  // the node script's signals, distinct (node_actions.cpp:207-218)
+}
+/// RO:3538-3539 (MarkReset).
+table P2AuditRuntimeControlsReset {
+  request_key:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  source_label:string (nullable, capacity: "text");  // OD-491 (160): short text
+  action_id:P2RecoveryOfferAction;
+}
+/// RO:3544.
+table P2AuditNodeRetry {
+  node_instance_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  retry_count:ulong;
+}
+union P2AuditFacts {
+  cycle_recovery_action_applied:P2AuditRecoveryActionApplied,
+  halt_resumed:P2AuditHaltResumed,
+  manual_result_staged:P2AuditManualResultStaged,
+  program_operator_choice_answered:P2AuditOperatorChoiceAnswered,
+  held_failure_resolution_refused:P2AuditHeldFailureResolutionRefused,
+  program_node_mock_simulation:P2AuditMockSimulation,
+  program_runtime_controls_reset:P2AuditRuntimeControlsReset,
+  program_node_retry:P2AuditNodeRetry
+}
+/// {event_revision, kind, ...facts} (RO:3495-3496).
+table P2AuditEvent {
+  event_revision:ulong;
+  facts:P2AuditFacts (required, json_tag: "kind", json_inline);
+}
+
+/// `manyforge.program_runtime_controls.v4` (RO:4139-4144).
+table P2RuntimeControls {
+  schema_version:P2RuntimeControlsSchema;
+  program_run_id:ulong;
+  runtime_control_revision:ulong;
+  recovery_fences:P2RecoveryFences (required);
+  retry_counts:[P2RetryCountEntry] (required, json_map, capacity: "runtime:nodes");  // one per node of the run image (RO:190-194, 3608-3622)
+  /// The last 256 (RO:3503): a delta appends, the receiver keeps the newest
+  /// 256 (this capacity is that rule, one owner).
+  audit:[P2AuditEvent] (required, capacity: 256);
+}
+
+// P2RecoveryOfferActionRow, P2ManualResultAvailability, P2RecoveryOffer:
+// error_details.fbs (generated; the hand-written declarations are
+// data/recovery_offer.fbs.in: the offer's `details` and the typed error
+// details refer to each other, OD-470 (bh) decision 8).
+
+/// One failure hold's offer with its groups (RO:4093-4110).
+table P2RecoveryHold {
+  motion_group_ids:[string] (required, capacity: "runtime:groups", string_capacity: "identity");  // the hold's groups, `all` included (status_stream.cpp:405-412); each identity
+  intervention_stop_scope:InterventionStopScope;
+  offer:P2RecoveryOffer (required);
+}
+
+/// operator_choice_option (node_catalog.yaml:1233-1256; RO:3450-3456).
+table P2OperatorQuestionOption {
+  option_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  label:string (required, capacity: "text");  // OD-491 (160): short text
+  result:P2OperatorChoiceResult;
+}
+/// Ask Operator `severity` (node_catalog.yaml:5972-5982).
+enum P2OperatorQuestionSeverity : ubyte { info, warning, fault }
+/// `manyforge.program_operator_question.v1` (RefreshQuestions RO:3444-3489;
+/// opened by NA:3352-3363).
+table P2OperatorQuestion {
+  schema_version:P2OperatorQuestionSchema;
+  offer_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  offer_revision:ulong;
+  program_run_id:ulong;
+  node_instance_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  node_attempt_id:ulong;
+  message:string (required, capacity: "message");  // OD-491 (160): message
+  severity:P2OperatorQuestionSeverity;
+  options:[P2OperatorQuestionOption] (required, capacity: 8);  // operator.request_choice options (node_parameters.fbs:1590)
+  hold_motion_group_ids:[string] (required, capacity: "runtime:groups", string_capacity: "identity");  // the node's hold_motion groups (node_parameters.fbs:1593); each identity
+}
+
+/// The offers and questions (RO:4091-4113; only while the cycle runs).
+/// Delta: replaced whole when any differs; an offer's bytes are reused
+/// until its revision moves.
+table P2Offers {
+  /// The focused offer (Focused RO:3393-3400: a failure first, else an
+  /// operator Stop); the same table as in `recovery_offers` when focused
+  /// there (one offset, encoded once).
+  recovery_offer:P2RecoveryOffer (nullable);
+  recovery_offers:[P2RecoveryHold] (required, capacity: "runtime:nodes");  // one failure hold per leaf (RO:4093-4110)
+  operator_questions:[P2OperatorQuestion] (required, capacity: "runtime:nodes");  // one question per waiting leaf (RO:3444-3489)
+}
+
+/// GroupStateOf (RO:3624-3659) and RO:3976-3984.
+enum P2SelectionGroupState : ubyte {
+  running, ready, mixed, held, stopping, faulted, unavailable
+}
+/// A release's or a group's reason (RO:3639-3659, 413-431, 3982, 4014-4019):
+/// the engine's own, then the Kernel's release block
+/// (ProgramSelectionReleaseBlockReason, shared.fbs).
+enum P2SelectionUnavailableReason : ubyte {
+  selected_stop_fault_requires_recovery, selected_motion_is_stopping, selection_not_held,
+  terminal_cleanup_pending, program_run_not_running, selection_not_releasable,
+  cell_motion_admission_closed, program_run_admission_pending, program_halt_active,
+  stopping, stop_uncontained, operation_resident, manual_operation_active
+}
+/// RO:4024, 4040.
+enum P2RuntimeScaleUnavailableReason : ubyte {
+  selection_has_no_motion_targets, captured_motion_target_binding_unavailable
+}
+/// OD-342 (RO:4074-4077).
+enum P2SelectionStoppedBy : ubyte { program }
+
+/// One group row, 15 members (RO:4085-4100).
+table P2SelectionGroup {
+  group_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  node_count:ulong;
+  held_node_count:ulong;
+  ordinary_held_node_count:ulong = null (nullable);
+  state:P2SelectionGroupState;
+  stop_allowed:bool;
+  start_allowed:bool;
+  start_unavailable_reason:P2SelectionUnavailableReason = null (nullable);
+  resume_allowed:bool;
+  resume_unavailable_reason:P2SelectionUnavailableReason = null (nullable);
+  runtime_scale_selector:RuntimeScaleControlSelector (nullable);
+  runtime_scale_unavailable_reason:P2RuntimeScaleUnavailableReason = null (nullable);
+  resource_ids:[string] (required, capacity: "runtime:resources", string_capacity: "identity");  // the group's resources, distinct (RO:4085-4100); each identity
+  stopped_by:P2SelectionStoppedBy = null (nullable);
+  stopped_by_node_instance_id:string (nullable, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+
+/// ExecutionSelections (RO:3954-4133): the named groups and `all` in id
+/// order. Delta: replaced whole when any member differs.
+table P2ExecutionSelections {
+  /// 0 = none.
+  hold_revision:ulong;
+  motion_held:bool;
+  groups:[P2SelectionGroup] (required, capacity: "runtime:groups");  // the named groups and `all` (status_stream.cpp:1610-1613; run_starter.cpp:1015)
+}
+
+/// Projection v11 (RO:4145-4152). The answer of P1 `read_runtime_controls`.
+table P2RuntimeControlsProjection {
+  schema_version:P2RuntimeControlsProjectionSchema;
+  owner_id:P2OwnerId;
+  program_run_id:ulong;
+  /// The run status's run_revision of the same build (a copy).
+  run_revision:ulong;
+  runtime_controls:P2RuntimeControls (required);
+  offers:P2Offers (required, json_inline);
+  execution_selections:P2ExecutionSelections (required);
+}
+
+// =========================================================================
+// 5. The full `program_cycle` (22 members; CO:2355-2385)
+// =========================================================================
+
+/// Today's `program_cycle`. The answer of P1 `cycle_status`. `run` and
+/// `runtime_controls` are present together (the run announced and owned,
+/// CO:2330); the five copies equal their sources (CO:2331-2343).
+table P2ProgramCycle {
+  cycle:P2CycleScalars (required, json_inline);
+  /// = run.run_revision.
+  run_revision:ulong = null (nullable);
+  /// = run.node_status_revision.
+  node_status_revision:ulong = null (nullable);
+  /// = runtime_controls.runtime_controls.runtime_control_revision.
+  runtime_control_revision:ulong = null (nullable);
+  /// = runtime_controls.recovery_offer (the same table offset).
+  recovery_offer:P2RecoveryOffer (nullable);
+  run:P2RunStatus (nullable);
+  runtime_controls:P2RuntimeControlsProjection (nullable);
+  /// = run.run_end (the same table offset).
+  run_end:P2RunEnd (nullable, json_tag: "end_reason");
+}
+
+/// P1 `runs` (engine_surface.cpp:617-649, I-037), answered by the Manager
+/// from its P2 state and the runs it retains (N§3 "P1 reads").
+table P2RunIndex {
+  schema_version:P2RunIndexSchema;
+  owner_id:P2OwnerId;
+  /// The engine's, from its P2 Hello.
+  application_start_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  active_only:bool;
+  truncated:bool;
+  /// In run-number order.
+  runs:[P2RunStatus] (required, capacity: 4096);  // the `runs` read's limit, 0..4096 (engine_surface.cpp:532-546)
+}
+
+// =========================================================================
+// 6. Deltas (wire only; N§3.3)
+// =========================================================================
+
+/// I-088 / N§3.3: `node_progress` when the delta changes only wait values,
+/// else `critical`. A snapshot is always critical (the connection's first).
+enum P2EventClass : ubyte { critical, node_progress }
+
+/// A node's shown status changed (key: its rank in the run's node_ids).
+table P2NodeStatusChange {
+  node:uint;
+  status:P2NodeStatus;
+}
+table P2RunningSinceChange {
+  node:uint;
+  utc_ns:ulong;
+}
+table P2WaitValueChange {
+  node:uint;
+  value:P2WaitValue (required);
+}
+table P2RetryCountChange {
+  node:uint;
+  count:ulong;
+}
+
+/// A new run announced (CO:2232-2235, 2330): its full status and controls,
+/// and the node id table the later deltas key into.
+table P2RunOpened {
+  /// Every node of the run's Program, in id order (the run image's rank;
+  /// the key order of node_statuses). Wire only.
+  node_ids:[string] (required, capacity: "runtime:nodes", string_capacity: "identity");  // one per node of the run image (RO:190-194, 3608-3622); each identity
+  run:P2RunStatus (required);
+  runtime_controls:P2RuntimeControlsProjection (required);
+}
+
+/// The current run's changes since the previous publication point. Every
+/// member is absent when unchanged; a present section replaces or updates
+/// its full-form counterpart as noted.
+table P2RunChanges {
+  /// Replaces P2RunStatus.scalars.
+  scalars:P2RunScalars (omittable);
+  /// Replaces P2RunStatus.outcome.
+  outcome:P2RunOutcome (omittable);
+  /// Sets each named node's status (entries are never removed).
+  node_statuses:[P2NodeStatusChange] (omittable, capacity: "runtime:nodes");  // one per node of the run image (RO:190-194, 3608-3622)
+  /// Sets, then removes, running-since entries.
+  running_since:[P2RunningSinceChange] (omittable, capacity: 64);  // node_running_since_utc_ns holds at most 64 (RO:4245-4253)
+  running_since_removed:[uint] (omittable, capacity: 64);  // node_running_since_utc_ns holds at most 64 (RO:4245-4253)
+  /// Sets, then removes, wait-value entries (the progress class).
+  wait_values:[P2WaitValueChange] (omittable, capacity: 32);  // node_wait_values holds at most 32 (RO:3830)
+  wait_values_removed:[uint] (omittable, capacity: 32);  // node_wait_values holds at most 32 (RO:3830)
+  /// Replaces look_ahead (may be empty).
+  look_ahead:[P2LookAheadEntry] (omittable, capacity: "runtime:look_ahead_entries");  // as P2RunStatus.look_ahead
+  /// Replaces runtime_controls.runtime_control_revision.
+  runtime_control_revision:ulong = null (omittable);
+  /// Sets each named node's retry count.
+  retry_counts:[P2RetryCountChange] (omittable, capacity: "runtime:nodes");  // one per node of the run image (RO:190-194, 3608-3622)
+  /// Appended to runtime_controls.audit, oldest beyond 256 dropped.
+  audit_appended:[P2AuditEvent] (omittable, capacity: 256);  // the receiver keeps the newest 256 (RO:3503; P2RuntimeControls.audit)
+  /// Replaces the projection's offers and questions.
+  offers:P2Offers (omittable);
+  /// Replaces execution_selections.
+  execution_selections:P2ExecutionSelections (omittable);
+}
+
+/// The run is no longer shown (`run`, `runtime_controls` and the copies
+/// null: CO:2330 false).
+table P2RunClosed {}
+
+union P2RunChange { opened:P2RunOpened, changed:P2RunChanges, closed:P2RunClosed }
+
+/// One publication point's changes (N§3.3: at idle, and before a reply that
+/// needs its row).
+table P2Delta {
+  /// M10: strictly increasing per connection, continuing the snapshot's;
+  /// P1 replies name it.
+  sequence:ulong;
+  event_class:P2EventClass;
+  /// Replaces the cycle section.
+  cycle:P2CycleScalars (omittable);
+  run:P2RunChange (omittable);
+}
+
+/// The state on connect (C8; N§3.2): the engine's on P2 accept, the
+/// Manager's own on an M2 or browser subscription.
+table P2Snapshot {
+  /// M10: the connection's first number (the engine: 1; the Manager: the
+  /// last P2 sequence it applied, so relayed deltas continue it).
+  sequence:ulong;
+  schema_version:P2ControlStateSchema;
+  program_cycle:P2ProgramCycle (required);
+  /// Present exactly when program_cycle.run is (P2RunOpened.node_ids).
+  node_ids:[string] (omittable, capacity: "runtime:nodes", string_capacity: "identity");  // one per node of the run image (RO:190-194, 3608-3622); each identity
+}
+
+// =========================================================================
+// 7. The link
+// =========================================================================
+
+/// Engine (or Manager) -> subscriber: Hello, the snapshot, then deltas.
+/// Subscriber -> engine (or Manager): its Hello only; any later message
+/// ends the subscription (today: any client send ends it, I-086 header).
+/// An error frame (ErrorFrame, common.fbs) ends it, as today's error frame
+/// (I-093, I-096).
+union P2Message {
+  hello:Hello,
+  snapshot:P2Snapshot,
+  delta:P2Delta,
+  error:ErrorFrame
+}
+
+/// One root for P2 and M2 (one decoder; the Manager relays delta bytes
+/// unchanged); the browser's status stream relays these bytes inside its own
+/// root (browser_status.fbs, OD-470 (bb)).
+/// request_bytes and answer_bytes: kMaximumProgramStatusMessageBytes
+/// (manyforge_headless/include/manyforge_headless/program_link.hpp:100-101,
+/// 16 MiB + 1 KiB), today's bound on every P2/M2 message (PL:505, 588, 743);
+/// the subscriber sends only its Hello.
+/// path "hot": the status transitions of a running Program (OD-470 (u));
+/// the engine encodes each delta on its loop with no allocation (C2).
+/// schema_version 2: P2AuditOperatorChoiceAnswered `result` required (S0c), per-field capacities,
+/// typed details and values in place of `Value` (OD-491 (160)).
+/// schema_version 3: `finalizing` deleted from P2RunState and
+/// P2CommandDisabledReason, renumbering the later values (OD-516 (2)).
+table P2Frame (schema_version: "3", json_api_version: "manyforge.program_status_stream.v2",
+               request_bytes: "16778240", answer_bytes: "16778240", path: "hot") {
+  message:P2Message (required, json_tag: "");
+}
+
+root_type P2Frame;
+file_identifier "MFP2";

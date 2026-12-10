@@ -2,11 +2,12 @@
 
 #include "embedded_active_bundle_publication_schema.hpp"
 #include "sqlite_store_startup_internal.hpp"
+#include <manyforge_core/types/projection_common.hpp>
 #include <charconv>
 #include <manyforge_persistence/sqlite_read_only_preflight.hpp>
 #include <manyforge_persistence/sqlite_record_writer.hpp>
+#include <manyforge_content_identity/content_identity.hpp>
 
-#include <openssl/evp.h>
 #include <sqlite3.h>
 
 #if SQLITE_VERSION_NUMBER < 3037000
@@ -18,13 +19,11 @@
 #endif
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <limits>
 #include <map>
 #include <mutex>
 #include <optional>
-#include <span>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -47,8 +46,8 @@ using manyforge::core::ErrorDTO;
 using manyforge::core::NamedApplyPublicationTransactionDTO;
 using manyforge::core::Result;
 
-constexpr std::string_view kDigestPrefix =
-    "manyforge.active-bundle-publication-store.v1";
+constexpr std::string_view kDigestApiVersion =
+    "manyforge.active-bundle-publication-store.v2";
 constexpr int kBusyTimeoutMilliseconds = 10000;
 constexpr std::int64_t kWalCheckpointTargetBytes =
     16LL * 1024LL * 1024LL;
@@ -310,21 +309,10 @@ void ValidateBoundedIdentity(
   }
 }
 
-bool IsSha256Digest(const std::string_view value) {
-  return value.size() == 71U && value.starts_with("sha256:") &&
-      std::all_of(
-             value.begin() + 7,
-             value.end(),
-             [](const char character) {
-               return (character >= '0' && character <= '9') ||
-                   (character >= 'a' && character <= 'f');
-             });
-}
-
 void ValidateDigest(
     const std::string_view value,
     const std::string_view label) {
-  if (!IsSha256Digest(value)) {
+  if (!core::IsExactLowercaseSha256Digest(value)) {
     throw std::invalid_argument(
         std::string(label) + " must be a lowercase sha256 digest");
   }
@@ -344,102 +332,18 @@ std::int64_t CheckedSigned(
   return static_cast<std::int64_t>(value);
 }
 
-std::string Hex(const std::span<const unsigned char> bytes) {
-  constexpr std::array<char, 16> kHex{
-      '0', '1', '2', '3', '4', '5', '6', '7',
-      '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-  };
-  std::string result;
-  result.reserve(bytes.size() * 2U);
-  for (const auto byte : bytes) {
-    result.push_back(kHex[byte >> 4U]);
-    result.push_back(kHex[byte & 0x0FU]);
-  }
-  return result;
-}
+using content_identity::CanonicalValue;
+using content_identity::nonnegative_int64_value;
 
-std::string RawDigest(const std::span<const std::byte> bytes) {
-  std::array<unsigned char, EVP_MAX_MD_SIZE> output{};
-  unsigned int output_length = 0;
-  auto* context = EVP_MD_CTX_new();
-  if (context == nullptr) {
-    throw ActiveBundlePublicationIntegrityError(
-        "cannot allocate SHA-256 context");
-  }
-  const auto release = [&]() { EVP_MD_CTX_free(context); };
-  if (EVP_DigestInit_ex(context, EVP_sha256(), nullptr) != 1 ||
-      EVP_DigestUpdate(context, bytes.data(), bytes.size()) != 1 ||
-      EVP_DigestFinal_ex(context, output.data(), &output_length) != 1) {
-    release();
-    throw ActiveBundlePublicationIntegrityError(
-        "SHA-256 computation failed");
-  }
-  release();
-  return "sha256:" +
-      Hex(std::span<const unsigned char>(output.data(), output_length));
-}
-
-std::string RawDigest(const std::string_view value) {
-  return RawDigest(
-      std::span<const std::byte>(
-          reinterpret_cast<const std::byte*>(value.data()), value.size()));
-}
-
-std::string JsonString(const std::string_view value) {
-  std::string result{"\""};
-  result.reserve(value.size() + 2U);
-  for (const char character : value) {
-    if (character == '"' || character == '\\') {
-      result.push_back('\\');
-    }
-    result.push_back(character);
-  }
-  result.push_back('"');
-  return result;
-}
-
-using JsonField = std::pair<std::string, std::string>;
-
-std::string JsonObject(std::vector<JsonField> fields) {
-  std::sort(
-      fields.begin(),
-      fields.end(),
-      [](const auto& lhs, const auto& rhs) {
-        return lhs.first < rhs.first;
-      });
-  std::string result{"{"};
-  for (std::size_t index = 0; index < fields.size(); ++index) {
-    if (index != 0U) {
-      result.push_back(',');
-    }
-    result += JsonString(fields[index].first);
-    result.push_back(':');
-    result += fields[index].second;
-  }
-  result.push_back('}');
-  return result;
-}
-
-JsonField StringField(std::string name, const std::string_view value) {
-  return {std::move(name), JsonString(value)};
-}
-
-JsonField IntegerField(std::string name, const std::int64_t value) {
-  return {std::move(name), std::to_string(value)};
+CanonicalValue Text(const std::string_view value) {
+  return CanonicalValue(std::string(value));
 }
 
 std::string SemanticDigest(
     const std::string_view domain,
-    const std::string& canonical_payload) {
-  std::string preimage;
-  preimage.reserve(
-      kDigestPrefix.size() + domain.size() + canonical_payload.size() + 2U);
-  preimage.append(kDigestPrefix);
-  preimage.push_back('\0');
-  preimage.append(domain);
-  preimage.push_back('\0');
-  preimage.append(canonical_payload);
-  return RawDigest(preimage);
+    CanonicalValue::Object members) {
+  return content_identity::framed_sha256(
+      domain, kDigestApiVersion, CanonicalValue(std::move(members)));
 }
 
 enum class TransactionKind {
@@ -567,41 +471,33 @@ std::string PublicationRequestDigest(
                  "stored compatibility retirement digest");
   return SemanticDigest(
       "publication-request",
-      JsonObject({
-          StringField(
-              "candidate_graph_revision",
-              request.candidate_graph_revision.value()),
-          StringField(
-              "candidate_retained_bundle_id",
-              request.candidate_retained_bundle_id.value()),
-          StringField(
-              "candidate_scene_content_hash",
-              request.candidate_projection_revision.scene_revision
-                  .content_hash.value()),
-          StringField(
-              "candidate_scene_id",
-              request.candidate_projection_revision.scene_revision.scene_id
-                  .value()),
-          IntegerField(
-              "candidate_scene_revision_id", encoded.scene_revision_id),
-          StringField("cell_id", cell_id.value()),
-          IntegerField(
-              "expected_previous_publication_generation",
-              encoded.expected_previous_generation),
-          StringField(
-              "obsolete_managed_command_surfaces_retired_evidence_digest",
-              compatibility_retirement_digest.value()),
-          StringField(
-              "private_materialization_content_digest",
-              request.private_materialization_content_digest.value()),
-          IntegerField(
-              "projection_stage_generation",
-              encoded.projection_stage_generation),
-          IntegerField(
-              "transaction_generation", encoded.transaction_generation),
-          StringField("transaction_id", encoded.transaction_id),
-          StringField("transaction_kind", ToString(encoded.kind)),
-      }));
+      {
+          {"candidate_graph_revision",
+           Text(request.candidate_graph_revision.value())},
+          {"candidate_retained_bundle_id",
+           Text(request.candidate_retained_bundle_id.value())},
+          {"candidate_scene_content_hash",
+           Text(request.candidate_projection_revision.scene_revision
+                    .content_hash.value())},
+          {"candidate_scene_id",
+           Text(request.candidate_projection_revision.scene_revision.scene_id
+                    .value())},
+          {"candidate_scene_revision_id",
+           nonnegative_int64_value(encoded.scene_revision_id)},
+          {"cell_id", Text(cell_id.value())},
+          {"expected_previous_publication_generation",
+           nonnegative_int64_value(encoded.expected_previous_generation)},
+          {"obsolete_managed_command_surfaces_retired_evidence_digest",
+           Text(compatibility_retirement_digest.value())},
+          {"private_materialization_content_digest",
+           Text(request.private_materialization_content_digest.value())},
+          {"projection_stage_generation",
+           nonnegative_int64_value(encoded.projection_stage_generation)},
+          {"transaction_generation",
+           nonnegative_int64_value(encoded.transaction_generation)},
+          {"transaction_id", Text(encoded.transaction_id)},
+          {"transaction_kind", Text(ToString(encoded.kind))},
+      });
 }
 
 std::string PublicPointerDigest(
@@ -610,11 +506,12 @@ std::string PublicPointerDigest(
     const std::string_view request_digest) {
   return SemanticDigest(
       "public-pointer",
-      JsonObject({
-          StringField("cell_id", cell_id.value()),
-          IntegerField("publication_generation", publication_generation),
-          StringField("request_digest", request_digest),
-      }));
+      {
+          {"cell_id", Text(cell_id.value())},
+          {"publication_generation",
+           nonnegative_int64_value(publication_generation)},
+          {"request_digest", Text(request_digest)},
+      });
 }
 
 std::filesystem::path ValidateDatabasePath(std::filesystem::path path) {
@@ -670,7 +567,8 @@ void ValidatePublicationStoreMetadata(
       row.Text(1) != kActiveBundlePublicationStoreSchemaId ||
       row.Integer(2) != kActiveBundlePublicationStoreSchemaVersion ||
       row.Text(3) !=
-          RawDigest(detail::kEmbeddedActiveBundlePublicationSchema)) {
+          content_identity::sha256_digest(
+              detail::kEmbeddedActiveBundlePublicationSchema)) {
     throw ActiveBundlePublicationIntegrityError(
         "publication-store metadata mismatch");
   }
@@ -760,7 +658,8 @@ class SqliteActiveBundlePublicationStore::Impl final {
       : database_path_(ValidateDatabasePath(std::move(database_path))),
         cell_id_(std::move(cell_id)),
         schema_artifact_digest_(
-            RawDigest(detail::kEmbeddedActiveBundlePublicationSchema)) {
+            content_identity::sha256_digest(
+              detail::kEmbeddedActiveBundlePublicationSchema)) {
     ValidateBoundedIdentity(cell_id_.value(), "cell_id");
     if (sqlite3_libversion_number() < 3037000) {
       throw ActiveBundlePublicationStoreError(
@@ -973,7 +872,8 @@ class SqliteActiveBundlePublicationStore::Impl final {
       metadata.Bind(1, kActiveBundlePublicationStoreSchemaId);
       metadata.Bind(2, kActiveBundlePublicationStoreSchemaVersion);
       metadata.Bind(
-          3, RawDigest(detail::kEmbeddedActiveBundlePublicationSchema));
+          3, content_identity::sha256_digest(
+              detail::kEmbeddedActiveBundlePublicationSchema));
       metadata.Bind(4, cell_id_.value());
       metadata.Bind(5, kMaximumActiveBundlePublicationReceipts);
       metadata.Bind(
@@ -1269,7 +1169,8 @@ class SqliteActiveBundlePublicationStore::Impl final {
         cell_id_,
         std::string(kActiveBundlePublicationStoreSchemaId),
         kActiveBundlePublicationStoreSchemaVersion,
-        RawDigest(detail::kEmbeddedActiveBundlePublicationSchema),
+        content_identity::sha256_digest(
+              detail::kEmbeddedActiveBundlePublicationSchema),
         count,
         ActiveBundlePublicationGeneration{
             static_cast<std::uint64_t>(head.generation)},

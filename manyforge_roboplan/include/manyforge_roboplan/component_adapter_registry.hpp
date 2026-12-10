@@ -3,6 +3,7 @@
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/ports/icomponent_adapter_port.hpp>
 #include <manyforge_core/time/iclock.hpp>
+#include <manyforge_core/time/ischeduler.hpp>
 #include <manyforge_core/types/error_code.hpp>
 #include <manyforge_core/types/strong_id.hpp>
 #include <manyforge_roboplan/component_process.hpp>
@@ -93,6 +94,9 @@ struct ComponentAdapterContext final {
   /// here, never by itself.
   ComponentProcessLauncher start_process;
   std::shared_ptr<ros2_control_execution::Ros2TransportResources> ros_entity_owner{};
+  /// The host scheduler: an I/O device's device tick runs on its
+  /// controller-command lane (OD-498 (h)).
+  std::shared_ptr<core::IScheduler> scheduler{};
 };
 
 /// What one sample of a display joint source is good for, by the family's

@@ -160,6 +160,9 @@
 #include "managed_projection_registry.hpp"
 #include "committed_tool_payload_follower.hpp"
 #include "manager_liveness_rpc_internal.hpp"
+#include <manyforge_link_schema/host_liveness_generated.h>
+#include <manyforge_link_schema/host_management_encode.generated.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
 #include "native_projection_rpc_internal.hpp"
 #include "product_backed_runtime_participant_resolver.hpp"
 #include "retained_execution_host_internal.hpp"
@@ -196,6 +199,47 @@ struct TimingSpan final {
   DiagnosticTime start{DiagnosticClock::now()};
   ~TimingSpan() { total += DiagnosticClock::now() - start; }
 };
+
+// --- fd 3, the management channel (host_management.fbs, OD-470 (aa)): the
+// host's answers. One encoder for the main loop's thread (OD-470 (ax)), cold.
+
+[[nodiscard]] std::string ManagementAnswer(const link::UnionIn<link::HostManagementMessage> message) {
+  thread_local link::Encoder encoder(link::catalog::kHostManagementFrameAnswerBytes,
+                                     link::catalog::kHostManagementFrameAnswerOffsets,
+                                     link::catalog::kHostManagementFrameReservedUpFront);
+  encoder.Begin();
+  link::HostManagementFrameIn frame;
+  frame.message = message;
+  const auto root = link::Encode(encoder, frame);
+  const auto bytes = encoder.Finish(root, link::HostManagementFrameIdentifier());
+  Require(!encoder.failed() && !bytes.empty(), "management answer cannot be encoded");
+  return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+}
+
+/// The answer to the Manager's Hello: the host's Hello and its identities.
+[[nodiscard]] std::string EncodeHostReady(const std::string_view application_start_id,
+                                          const std::string_view runtime_unit_id,
+                                          const std::string_view offer_digest,
+                                          const std::string_view product_identity,
+                                          const std::string_view configuration_identity) {
+  link::HelloIn hello;
+  hello.role = link::Role::execution_host;
+  hello.application_start_id = application_start_id;
+  hello.schema_version = link::catalog::kHostManagementFrameSchemaVersion;
+  link::HostReadyIn ready;
+  ready.hello = &hello;
+  ready.runtime_unit_id = runtime_unit_id;
+  ready.runtime_contract_offer_digest = offer_digest;
+  ready.product_identity = product_identity;
+  ready.configuration_identity = configuration_identity;
+  return ManagementAnswer({link::HostManagementMessage::ready, &ready});
+}
+
+[[nodiscard]] std::string ManagementReply(const link::HostManagementResult kind, const void *value) {
+  link::HostManagementReplyFrameIn reply;
+  reply.body = {kind, value};
+  return ManagementAnswer({link::HostManagementMessage::reply, &reply});
+}
 
 // One line per kind per second. The diagnostic never changes the RPC outcome.
 void LogSlowRpc(const std::string_view kind, const RpcTiming &timing,
@@ -3222,11 +3266,13 @@ CaptureMockResetPositionComponents(Composition& composition,
   return Result::Ok(std::move(captured));
 }
 
-core::Result<void> RunMockResetPosition(
+// The reset's admission, under the composition lock: the selected Deployment
+// is the request's, the authorization holds, and every arm is ready; it
+// captures what the reset moves (each arm's shared handle and runtime).
+core::Result<std::vector<MockResetPositionComponent>> AdmitMockResetPosition(
     Composition& composition, const std::vector<core::ComponentState>& states,
-    const ProgramResetPositionRequest& request,
-    const core::ApplicationStartId application_start_id, const std::stop_token stop_token) {
-  using Result = core::Result<void>;
+    const ProgramResetPositionRequest& request, const core::ApplicationStartId application_start_id) {
+  using Result = core::Result<std::vector<MockResetPositionComponent>>;
   if (!composition.bundle || request.application_start_id != application_start_id ||
       request.active_publication_generation != composition.publication_generation ||
       request.retained_bundle_id != composition.bundle->retained_bundle_id() ||
@@ -3239,10 +3285,16 @@ core::Result<void> RunMockResetPosition(
     error.details["effect_disposition"] = "known_no_effect";
     return Result::Err(std::move(error));
   }
-  auto captured = CaptureMockResetPositionComponents(composition, states, true);
-  if (!captured.ok()) return Result::Err(captured.error());
+  return CaptureMockResetPositionComponents(composition, states, true);
+}
+
+// The reset's effect, with the composition lock released: it uses only the
+// captured components.
+core::Result<void> RunMockResetPosition(const std::vector<MockResetPositionComponent>& captured,
+                                        const std::stop_token stop_token) {
+  using Result = core::Result<void>;
   const auto effect_possible = std::make_shared<bool>(false);
-  for (const auto& component : captured.value()) {
+  for (const auto& component : captured) {
     const auto switched = component.handle->ResetMockPosition(
         stop_token, MockResetPhase(component, effect_possible, stop_token));
     if (switched.outcome != RetainedRos2ControlSwitchOutcome::kSucceeded) {
@@ -3357,6 +3409,9 @@ struct ComponentBuildHost final {
   std::function<core::Result<std::shared_ptr<void>>(const std::string &)>
       enter_transport_effect;
   std::shared_ptr<RetainedObservationWake> observation_wake;
+  /// The host scheduler: the device tick lane of the families' I/O devices
+  /// (OD-498 (h)).
+  std::shared_ptr<SimpleScheduler> shared_scheduler;
 };
 
 /// Everything a component build function (launch, adapters,
@@ -3415,7 +3470,7 @@ struct ComponentBuildInput final {
       input.controller_request_context,
       LaunchSettleBound(input),
       input.managed_component_delta.has_value(),
-      {}, {}, input.observation_wake};
+      {}, {}, input.observation_wake, input.shared_scheduler};
   host.provider_manifest = [manifests = std::make_shared<
                                 const deployment::FilesystemVerifiedRetainedProviderManifestSource>(
                                 input.package_root),
@@ -3538,7 +3593,7 @@ void AdoptRos2ControlComponentAdapters(Composition &composition,
                                   false,
                                   lifecycle_timeout,
                                   spec.cell_id.value(),
-                                  {}, input.adapter_owner};
+                                  {}, input.adapter_owner, input.shared_scheduler};
   Ros2ControlComponentAdapters result;
   const auto *profile = deployment::ros2_control_execution_runtime_contract::
       find_controller_profile(spec.host_configuration, component);
@@ -3702,7 +3757,7 @@ void AdoptRos2ControlComponentAdapters(Composition &composition,
                                   false,
                                   std::chrono::nanoseconds(device.lifecycle_command_timeout_ns),
                                   {},
-                                  {}, input.adapter_owner};
+                                  {}, input.adapter_owner, input.shared_scheduler};
   Require(input.adapter_registry != nullptr, "the host has no adapter registry");
   auto made = input.adapter_registry->Make(context);
   if (!made.ok()) throw core::TypedError(made.error(), "execution_host");
@@ -3833,7 +3888,7 @@ struct RobotControllerOwnerProcess final {
                                   true,
                                   timeout,
                                   spec.cell_id.value(),
-                                  {}, input.adapter_owner};
+                                  {}, input.adapter_owner, input.shared_scheduler};
   auto owner = input.adapter_registry->Make(context);
   if (!owner.ok()) throw core::TypedError(owner.error(), "execution_host");
   Require(owner.value().owner_handle != nullptr,
@@ -3973,7 +4028,7 @@ class HostComponentProcess final : public IComponentProcess {
                                   HostComponentProcessLauncher(
                                       id, input.execution_run_root /
                                               "controller-launch-artifacts" / id),
-                                  input.adapter_owner};
+                                  input.adapter_owner, input.shared_scheduler};
   Require(input.adapter_registry != nullptr, "the host has no adapter registry");
   auto made = input.adapter_registry->Make(context);
   if (!made.ok()) throw core::TypedError(made.error(), "execution_host");
@@ -6952,15 +7007,25 @@ void ConfigureProgramResetPositionAccess(ExecutionCompositionAccess& access,
     }
   };
   access.reset_robot_position = [application_start_id, &access](Composition& composition,
-      const ProgramResetPositionRequest& request, std::stop_token stop_token) {
-    // The reset writer's state changes while this runs; the command's
+      const ProgramResetPositionRequest& request)
+      -> core::Result<ExecutionCompositionAccess::ResetRobotPositionEffect> {
+    using Result = core::Result<ExecutionCompositionAccess::ResetRobotPositionEffect>;
+    // The reset writer's state changes while the effect runs; the command's
     // caller marks F19 once the composition lock is released (OD-456,
     // ResetCapabilityMarkAfterUnlock).
     try {
-      return RunMockResetPosition(composition, access.component_runtime->Read().states,
-                                  request, application_start_id, stop_token);
+      auto captured = AdmitMockResetPosition(composition, access.component_runtime->Read().states,
+                                             request, application_start_id);
+      if (!captured.ok()) return Result::Err(captured.error());
+      return Result::Ok([captured = std::move(captured.value())](const std::stop_token stop_token) {
+        try {
+          return RunMockResetPosition(captured, stop_token);
+        } catch (const std::exception& error) {
+          return core::Result<void>::Err(ResetPositionError("reset_position_effect_exception", error.what(), true));
+        }
+      });
     } catch (const std::exception& error) {
-      return core::Result<void>::Err(ResetPositionError("reset_position_effect_exception", error.what(), true));
+      return Result::Err(ResetPositionError("reset_position_effect_exception", error.what(), true));
     }
   };
 }
@@ -7447,9 +7512,8 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       manager_liveness_lane};
   const auto offer_digest = SelectedExecutionOfferDigest();
   const std::string ready_packet =
-      "manyforge.execution-host-ready.v2 " + config.runtime_unit_id + " " +
-      ApplicationStartIdText(config.application_start_id) + " " + offer_digest + " " +
-      config.product_identity + " " + config.configuration_identity;
+      EncodeHostReady(ApplicationStartIdText(config.application_start_id), config.runtime_unit_id,
+                      offer_digest, config.product_identity, config.configuration_identity);
   std::uint64_t source_report_sequence = 0U;
   ManagedKernelAdmissionGate admission_gate;
   // Set once to the main-scope cell owner before managed requests are served.
@@ -7504,7 +7568,9 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       });
   NativeShutdownOwnerPhase projection_destructor_phase{
       shutdown_projection, ShutdownPhase::kProjectionDestruction, projections};
-  std::mutex managed_composition_mutex;
+  // Counted in the thread's lock depth: a mark raised under it is posted
+  // after its release (OD-470 (bg)).
+  ManagedCompositionMutex managed_composition_mutex;
   // A failed fenced installation may already have re-rooted retained
   // participants toward the private candidate. Keep that candidate alive
   // until after the old active/retired views are destroyed; discarding it
@@ -7570,8 +7636,17 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
   detached_owner_scheduler = std::make_shared<SimpleScheduler>();
   // Keep the existing stable scheduling substrate through product exchanges.
   // Its workers, Background included, started with its construction.
-  const auto controller_cleanup_scheduler = detached_owner_scheduler;
-  const auto controller_cleanup_clock = detached_owner_clock;
+  // OD-470 (bh): a controller launch's unexpected exit is cleaned up at the
+  // exit itself (its pidfd, on the supervisor's spawner thread), on this
+  // scheduler's Background lane; reading status causes no effect. Cleared
+  // before the scheduler goes.
+  host_controller_launch_supervisor().install_exit_cleanup(detached_owner_scheduler,
+                                                           detached_owner_clock);
+  struct ClearExitCleanup final {
+    ~ClearExitCleanup() {
+      host_controller_launch_supervisor().install_exit_cleanup(nullptr, nullptr);
+    }
+  } clear_exit_cleanup;
   struct GenericIoTransportQuiescence final {
     std::shared_ptr<ros2_control_execution::Ros2TransportResources> &resources;
     ~GenericIoTransportQuiescence() {
@@ -7953,8 +8028,14 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
           },
           [generic_io_fault, adapter_transport_fault, &installed_generic_io_membership,
            &installed_adapter_transport_membership, &installed_retained_transport_membership,
-           line_stalls = execution_composition.engine_line_stalls](const std::string &id)
+           line_stalls = execution_composition.engine_line_stalls,
+           &execution_composition](const std::string &id)
               -> std::optional<core::Fault> {
+            // V-H1a: an execution socket that can no longer accept is every
+            // component's fault (the cell latches; the host keeps running).
+            if (const auto accept = execution_composition.command_accept_fault.load(
+                    std::memory_order_acquire))
+              return *accept;
             // O10: a device whose engine-link line is full counts as stalled.
             if (auto fault = line_stalls->Fault(id)) return fault;
             // Stall snapshots are published independently of owner-held locks.
@@ -8057,16 +8138,24 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
             return core::ErrorDTO{"ros_transport_executor_failed", "The ROS transport executor has failed",
                                   {{"component_id", component_id}, {"effect", "none"}}};
           },
-          [refresh_generic_recovery, &installed_retained_transport_membership] {
+          [refresh_generic_recovery, &installed_retained_transport_membership,
+           clock = detached_owner_clock]() -> std::optional<std::int64_t> {
             if (*refresh_generic_recovery) (*refresh_generic_recovery)();
+            // OD-499 (57) F11: a pending gripper owner recovery's rest
+            // evidence can only be sampled: the host reads again within its
+            // period while one is pending, never otherwise.
+            bool pending = false;
             const auto membership = installed_retained_transport_membership.load();
             if (membership)
               for (const auto &entry : membership->entries)
                 for (const auto &gripper : entry.grippers)
                   if (gripper->participant_engine()) {
-                    try { gripper->participant_engine()->AdvanceGripperOwnerRecovery(); }
-                    catch (...) { /* The existing tick retries pending evidence. */ }
+                    try { pending = gripper->participant_engine()->AdvanceGripperOwnerRecovery() || pending; }
+                    catch (...) { pending = true; /* Sampled again at the period. */ }
                   }
+            if (!pending) return std::nullopt;
+            return clock->now() +
+                   std::chrono::nanoseconds(core::kGripperOwnerRecoveryEvidencePeriod).count();
           },
           [&installed_generic_io_membership, &installed_adapter_transport_membership,
            &installed_retained_transport_membership](const std::string &id) {
@@ -8503,6 +8592,8 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       config.execution_run_root, &execution_composition,
       &manager_liveness_admission,
       config.application_start_id);
+  // OD-506 (77) S1: the host keeps its own free text in the Manager's History.
+  execution_surface_control.manager_run_root = config.manager_run_root;
   std::jthread execution_surface([&](const std::stop_token stop_token) {
     static_cast<void>(::pthread_setname_np(::pthread_self(), "mf_cmd_lane"));
     RunManagedExecutionCommandSurface(execution_surface_control, stop_token);
@@ -9361,15 +9452,33 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
                                       const char *const detail) {
     if (!condition) throw ForeignLivenessPacket(detail);
   };
-  const auto handle_manager_liveness = [&](const std::string_view packet) {
-    const auto decoded = [&] {
+  const auto handle_manager_liveness =
+      [&](const link::HostLivenessRenewalRequest &request) {
+    auto decoded = [&] {
       try {
-        return component_manager::detail::DecodeManagerLivenessRpcRequest(
-            packet);
+        return component_manager::detail::ReadManagerLivenessRenewal(request);
       } catch (const std::exception &error) {
         throw ForeignLivenessPacket(error.what());
       }
     }();
+    // OD-499 (46), C8: a delta carries only this host's own row; the whole
+    // set is the full one installed last, named by the equal digest. With
+    // another digest the installed set stays and its digest is reported, so
+    // the Manager sends the full set next.
+    if (request.required_set()->required_rows() == link::HostLivenessRequiredRows::own_row) {
+      require_well_formed(manager_liveness_required_set.has_value() &&
+                              manager_liveness_receiver.get() != nullptr,
+                          "Manager liveness delta before any full required set");
+      if (decoded.required_set.required_runtime_set_digest !=
+          manager_liveness_required_set->required_runtime_set_digest)
+        return component_manager::detail::EncodeManagerLivenessRenewalReply(
+            core::ManagerLivenessObservationDTO{
+                manager_liveness_receiver.get()->status(),
+                manager_liveness_required_set->active_bundle_id,
+                manager_liveness_required_set->required_runtime_set_digest});
+      decoded.required_set.required_receivers =
+          manager_liveness_required_set->required_receivers;
+    }
     const auto required = std::find_if(
         decoded.required_set.required_receivers.begin(),
         decoded.required_set.required_receivers.end(), [&](const auto &row) {
@@ -9403,8 +9512,8 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         decoded.required_set.required_runtime_set_digest};
     if (manager_liveness_receiver.get() == nullptr) {
       if (!require_durable_current_publication().has_value()) {
-        return component_manager::detail::EncodeManagerLivenessRpcRejection(
-            "superseded_active_publication");
+        return component_manager::detail::EncodeManagerLivenessRejection(
+            link::HostLivenessRejectionReason::superseded_active_publication);
       }
       // Initial construction and exact claim settlement own attachment.
       // Their Kernel barrier remains closed through controller readback;
@@ -9431,8 +9540,8 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       if (publication_changed) {
         const auto successor = require_durable_current_publication();
         if (!successor.has_value()) {
-          return component_manager::detail::EncodeManagerLivenessRpcRejection(
-              "superseded_active_publication");
+          return component_manager::detail::EncodeManagerLivenessRejection(
+              link::HostLivenessRejectionReason::superseded_active_publication);
         }
         const auto installed_request =
             installed_liveness_handoff.load(std::memory_order_acquire);
@@ -9455,9 +9564,20 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
                     successor->publication_generation.value(),
             "Manager liveness successor lacks exact installed composition "
             "evidence");
-        // The exact installed handoff authorizes this lease rebind. The
-        // subsequent Apply/authoring claim settlement owns attachment, with
-        // ordinary execution closed by the Kernel's route-recovery barrier.
+        manager_liveness_publication_generation =
+            decoded.active_publication.publication_generation;
+        manager_liveness_public_pointer_digest =
+            decoded.active_publication.durable_public_pointer_content_digest;
+      }
+      // The exact installed handoff authorizes a successor's lease rebind;
+      // within one publication a full set with a new digest (a receiver's
+      // new epoch, for example the Runner's) is installed the same way
+      // (OD-506 (80)). The subsequent Apply/authoring claim settlement or the
+      // Manager's reconciliation owns attachment, with ordinary execution
+      // closed by the Kernel's route-recovery barrier.
+      if (publication_changed ||
+          decoded.required_set.required_runtime_set_digest !=
+              manager_liveness_required_set->required_runtime_set_digest) {
         manager_liveness_admission.CloseForRequiredSetRebind();
         const auto installed =
             stable_kernel_owner->ReplaceManagerLivenessRequiredSet(
@@ -9471,10 +9591,6 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
                 "Manager-liveness receiver rejected the successor required-set "
                 "rebind");
         manager_liveness_required_set = decoded.required_set;
-        manager_liveness_publication_generation =
-            decoded.active_publication.publication_generation;
-        manager_liveness_public_pointer_digest =
-            decoded.active_publication.durable_public_pointer_content_digest;
       }
     }
     const auto renewed =
@@ -9492,10 +9608,12 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
         !status.command_fenced) {
       manager_liveness_admission.Open();
     }
-    return component_manager::detail::EncodeManagerLivenessRpcResponse(
+    // The set installed into the Kernel guard (OD-499 (46)): its digest
+    // decides the Manager's next renewal rows.
+    return component_manager::detail::EncodeManagerLivenessRenewalReply(
         core::ManagerLivenessObservationDTO{
-            status, decoded.required_set.active_bundle_id,
-            decoded.required_set.required_runtime_set_digest});
+            status, manager_liveness_required_set->active_bundle_id,
+            manager_liveness_required_set->required_runtime_set_digest});
   };
 
   const auto rethrow_manager_liveness_failure = [&] {
@@ -9508,6 +9626,7 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
     static_cast<void>(::pthread_setname_np(::pthread_self(), "mf_mgr_liveness"));
     try {
       bool ordinary_status_available = true;
+      bool liveness_hello_received = false;
       while (!stop_token.stop_requested()) {
         std::array<pollfd, 2> descriptors{
             {{config.manager_liveness_channel_fd, POLLIN | POLLHUP, 0},
@@ -9547,15 +9666,20 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
                 ordinary_status_available = false;
                 continue;
               }
-              Require(
-                  component_manager::detail::IsNativeShutdownRpcPacket(
-                      *packet) &&
-                      component_manager::detail::DecodeNativeShutdownRpcRequest(
-                          *packet) == ApplicationStartIdText(config.application_start_id),
-                  "shutdown progress request names a foreign protocol or "
-                  "epoch");
+              const auto *frame =
+                  component_manager::detail::VerifiedHostManagementFrame(*packet);
+              const auto *request =
+                  frame == nullptr ? nullptr : frame->message_as_request();
+              const auto *query =
+                  request == nullptr ? nullptr
+                                     : request->body_as_shutdown_progress();
+              Require(query != nullptr &&
+                          query->runtime_epoch()->string_view() ==
+                              ApplicationStartIdText(config.application_start_id),
+                      "shutdown progress request names a foreign protocol or "
+                      "epoch");
               const auto response =
-                  component_manager::detail::EncodeNativeShutdownRpcResponse(
+                  component_manager::detail::EncodeShutdownProgressReply(
                       shutdown_projection.Read());
               // Status is optional observation. Never spend the ordinary 750ms
               // send wait on this same lane while heartbeat renewal is due.
@@ -9590,19 +9714,50 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
               // No borrowed Kernel/runtime access after the exclusion transition.
               SendManagedRuntimePacket(
                   config.manager_liveness_channel_fd,
-                  component_manager::detail::EncodeManagerLivenessRpcRejection(
-                      "runtime_shutting_down"));
+                  component_manager::detail::EncodeManagerLivenessRejection(
+                      link::HostLivenessRejectionReason::runtime_shutting_down));
               continue;
             }
             const auto refuse = [&](const std::exception &error) {
               refusal_cause = error.what();
-              return component_manager::detail::
-                  EncodeManagerLivenessRpcRejection("packet_refused");
+              return component_manager::detail::EncodeManagerLivenessRejection(
+                  link::HostLivenessRejectionReason::packet_refused);
             };
-            if (component_manager::detail::IsManagerLivenessRpcPacket(*packet)) {
+            // One typed frame per packet (host_liveness.fbs, OD-470 (j)):
+            // the Manager's Hello first, answered with the host's; then its
+            // requests. The version is checked once, at the Hello (OD-487).
+            const auto *frame =
+                component_manager::detail::VerifiedHostLivenessFrame(*packet);
+            const auto *hello =
+                frame == nullptr ? nullptr : frame->message_as_hello();
+            const auto *request =
+                frame == nullptr || !liveness_hello_received
+                    ? nullptr
+                    : frame->message_as_request();
+            if (hello != nullptr && !liveness_hello_received) {
+              const auto epoch = ApplicationStartIdText(config.application_start_id);
+              if (component_manager::detail::HelloMatches(
+                      *hello, link::Role::manager, epoch,
+                      link::catalog::kHostLivenessFrameSchemaVersion)) {
+                liveness_hello_received = true;
+                SendManagedRuntimePacket(
+                    config.manager_liveness_channel_fd,
+                    component_manager::detail::EncodeHostLivenessHello(
+                        link::Role::execution_host, epoch));
+                continue;
+              }
+              SendManagedRuntimePacket(
+                  config.manager_liveness_channel_fd,
+                  refuse(std::invalid_argument(
+                      "Manager liveness Hello names a foreign role, start or "
+                      "schema version")));
+            } else if (const auto *renewal =
+                           request == nullptr
+                               ? nullptr
+                               : request->body_as_manager_liveness_renewal()) {
               std::string reply;
               try {
-                reply = handle_manager_liveness(*packet);
+                reply = handle_manager_liveness(*renewal);
               } catch (const ForeignLivenessPacket &error) {
                 reply = refuse(error);
               }
@@ -9618,28 +9773,29 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
                   decoded;
               bool publish_liveness = false;
               try {
-                Require(
-                    component_manager::detail::IsKernelCellAdmissionRpcPacket(
-                        *packet),
-                    "dedicated Manager-liveness channel received another "
-                    "protocol");
-                decoded = component_manager::detail::
-                    DecodeKernelCellAdmissionRpcRequest(*packet);
-                publish_liveness =
-                    decoded->command == "cell_admission_publish_liveness" &&
-                    std::holds_alternative<core::ManagerLivenessObservationDTO>(
-                        decoded->request);
-                const bool update_readiness =
-                    decoded->command == "cell_admission_update_readiness" &&
-                    std::holds_alternative<
-                        core::CellAdmissionReadinessSnapshotDTO>(
-                        decoded->request);
-                // Only the ordered fail-closed stream belongs on this channel.
-                // All user/authoring admission commands remain on the
-                // ordinary channel.
-                Require(publish_liveness || update_readiness,
-                        "dedicated Manager-liveness channel received an "
-                        "ordinary cell-admission command");
+                // Only the ordered fail-closed stream belongs on this channel:
+                // its two cell-admission commands. All user/authoring
+                // admission commands remain on the ordinary channel.
+                if (const auto *readiness =
+                        request == nullptr
+                            ? nullptr
+                            : request->body_as_cell_admission_update_readiness()) {
+                  decoded = component_manager::detail::KernelCellAdmissionRpcPacket{
+                      "cell_admission_update_readiness",
+                      component_manager::detail::ReadCellAdmissionReadiness(*readiness)};
+                } else if (const auto *observation =
+                               request == nullptr
+                                   ? nullptr
+                                   : request->body_as_cell_admission_publish_liveness()) {
+                  publish_liveness = true;
+                  decoded = component_manager::detail::KernelCellAdmissionRpcPacket{
+                      "cell_admission_publish_liveness",
+                      component_manager::detail::ReadManagerLivenessObservation(*observation)};
+                } else {
+                  throw std::invalid_argument(
+                      "dedicated Manager-liveness channel received another "
+                      "protocol or a request before its Hello");
+                }
               } catch (const std::exception &error) {
                 SendManagedRuntimePacket(config.manager_liveness_channel_fd,
                                          refuse(error));
@@ -9649,14 +9805,23 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
                 timing_kind = publish_liveness
                                   ? "cell_admission_publish_liveness"
                                   : "cell_admission_update_readiness";
-                component_manager::detail::KernelCellAdmissionRpcResponse
-                    response;
+                component_manager::detail::LivenessAdmissionReply response;
                 std::shared_ptr<core::IIoSignalService> actual_retired_service;
                 try {
-                  response =
+                  response = std::visit(
+                      [](auto &&result) -> component_manager::detail::LivenessAdmissionReply {
+                        using T = std::decay_t<decltype(result)>;
+                        if constexpr (std::is_same_v<T, std::monostate> ||
+                                      std::is_same_v<T, core::AuthoringAdmissionDTO> ||
+                                      std::is_same_v<T, core::ErrorDTO>)
+                          return result;
+                        else
+                          throw std::logic_error(
+                              "cell-admission liveness command answered another "
+                              "command's result");
+                      },
                       component_manager::detail::DispatchKernelCellAdmissionRpc(
-                          *stable_kernel_owner, *decoded,
-                          &actual_retired_service);
+                          *stable_kernel_owner, *decoded, &actual_retired_service));
                 } catch (const std::exception &error) {
                   response = core::ErrorDTO{
                       "cell_admission_request_failed", error.what(), {}};
@@ -9675,9 +9840,11 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
                 timing.handler_end = DiagnosticClock::now();
                 SendManagedRuntimePacket(
                     config.manager_liveness_channel_fd,
-                    component_manager::detail::
-                        EncodeKernelCellAdmissionRpcResponse(decoded->command,
-                                                             response));
+                    component_manager::detail::EncodeLivenessAdmissionReply(
+                        publish_liveness
+                            ? link::HostLivenessAdmissionCommand::cell_admission_publish_liveness
+                            : link::HostLivenessAdmissionCommand::cell_admission_update_readiness,
+                        response));
                 reply_sent = DiagnosticClock::now();
               }
             }
@@ -10172,65 +10339,45 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       return 0;
     }
     const std::string_view request(*packet);
-    if (request == "hello") {
+    // host_management.fbs: the Hello, `status` and `shutdown`; the Apply and
+    // projection requests keep their own framing (below).
+    const auto *management = component_manager::detail::VerifiedHostManagementFrame(request);
+    const auto *management_request = management == nullptr ? nullptr : management->message_as_request();
+    if (management != nullptr && management->message_as_hello() != nullptr) {
+      // The Manager compares the answer's Hello and identities with its own.
       SendManagedRuntimePacket(config.manager_channel_fd, ready_packet);
       continue;
     }
-    if (request == "status") {
+    if (management_request != nullptr && management_request->body_as_status() != nullptr) {
       RpcTiming timing{.received = rpc_received, .dispatch = DiagnosticClock::now()};
       DiagnosticTime reply_sent{};
       {
-        struct InstalledControllerOccurrence final {
-          std::shared_ptr<ControllerLaunchProcess> process;
-          std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle;
-        };
-        std::vector<InstalledControllerOccurrence> controller_occurrences;
-        {
-          const auto lock_start = DiagnosticClock::now();
-          std::lock_guard lock(managed_composition_mutex);
-          timing.composition_wait += DiagnosticClock::now() - lock_start;
-          // Every installed occurrence, including inactive/no-target components.
-          // A changing composition does not erase the predecessor's actual owner.
-          if (active_managed_composition) {
-            const auto retain = [&](const Composition &component) {
-              if (component.controller_process)
-                controller_occurrences.push_back(
-                    {component.controller_process,
-                     component.ros2_control_runtime_handle});
-            };
-            retain(*active_managed_composition);
-            for (const auto &peer :
-                 active_managed_composition->participant_compositions)
-              retain(*peer);
-          }
-        }
-        // Only cached installed-handle readiness, waitid(WNOHANG), a short
-        // evidence lock and an already-started lane enqueue run here. Group
-        // waits/scan/reap execute off this 750ms RPC lane.
-        for (const auto &occurrence : controller_occurrences)
-          static_cast<void>(
-              host_controller_launch_supervisor().request_unexpected_exit_cleanup(
-                  occurrence.process, *controller_cleanup_scheduler,
-                  controller_cleanup_clock->now(),
-                  CachedControllerLaunchReadinessSource(occurrence.handle)));
+        // OD-470 (bh): a read only. A controller launch's exit is cleaned up
+        // at the exit itself (ControllerLaunchSupervisor::install_exit_cleanup).
         Require(source_report_sequence !=
                     std::numeric_limits<std::uint64_t>::max(),
                 "managed runtime source sequence is exhausted");
         ++source_report_sequence;
-        auto source_status =
-            "manyforge.execution-host-status.v2 " + config.runtime_unit_id +
-            " " + ApplicationStartIdText(config.application_start_id) + " " +
-            std::to_string(source_report_sequence) + " 1 serving healthy " +
-            offer_digest + " " + config.product_identity + " " +
-            config.configuration_identity + " " +
-            std::string(SelectedExecutionRuntimeRole()) +
-            " closed_no_active_effect";
         const auto host_counts =
             host_controller_launch_supervisor().host_output_counters();
-        source_status += " dropped_host_notice_lines=" +
-                         std::to_string(host_counts.dropped_forward_lines) +
-                         " dropped_host_notice_bytes=" +
-                         std::to_string(host_counts.dropped_forward_bytes);
+        const auto epoch = ApplicationStartIdText(config.application_start_id);
+        link::HostNoticeDropsIn drops;
+        drops.dropped_host_notice_lines = host_counts.dropped_forward_lines;
+        drops.dropped_host_notice_bytes = host_counts.dropped_forward_bytes;
+        link::HostStatusIn status;
+        status.runtime_unit_id = config.runtime_unit_id;
+        status.runtime_epoch = epoch;
+        status.source_report_sequence = source_report_sequence;
+        status.critical_progress_sequence = 1U;
+        status.local_phase = link::RuntimeSourcePhase::serving;
+        status.source_health = link::RuntimeSourceHealth::healthy;
+        status.runtime_contract_offer_digest = offer_digest;
+        status.product_identity = config.product_identity;
+        status.configuration_identity = config.configuration_identity;
+        status.ready_runtime_role_id = SelectedExecutionRuntimeRole();
+        status.command_surface_state = link::CommandSurfaceState::closed_no_active_effect;
+        status.notice_drops = &drops;
+        const auto source_status = ManagementReply(link::HostManagementResult::status, &status);
         timing.handler_end = DiagnosticClock::now();
 #if defined(MANYFORGE_ENABLE_NATIVE_PROJECTION_CONSTRUCTION_TEST_BOUNDARY)
         // Process-fixture synchronization, absent from ordinary hosts: when
@@ -10263,11 +10410,13 @@ RunManagedRuntimeChild(const ManagedRuntimeChildConfig &config) {
       LogSlowRpc("status", timing, reply_sent);
       continue;
     }
-    if (request == "shutdown") {
-      SendManagedRuntimePacket(config.manager_channel_fd, "shutdown-accepted");
+    if (management_request != nullptr && management_request->body_as_shutdown() != nullptr) {
+      const link::HostShutdownAcceptedIn accepted{};
+      SendManagedRuntimePacket(config.manager_channel_fd,
+                               ManagementReply(link::HostManagementResult::shutdown, &accepted));
       return 0;
     }
-    if (component_manager::detail::IsManagerLivenessRpcPacket(request)) {
+    if (component_manager::detail::VerifiedHostLivenessFrame(request) != nullptr) {
       Fail("Manager-liveness protocol is forbidden on the ordinary managed "
            "runtime channel");
     }

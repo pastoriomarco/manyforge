@@ -792,7 +792,6 @@ ManagerNamedApplyCoordinator::ManagerNamedApplyCoordinator(
     const deployment::IVerifiedRetainedProductArtifactSource &artifact_source,
     core::IActiveBundlePublicationStore &publication_store,
     core::IManagerSceneProjectionMaintenancePort &scene_owner,
-    core::IManagerSceneProjectionBootstrapPort *bootstrap_scene_owner,
     core::IManagerKernelApplyFencePort &kernel_fence,
     core::IKernelCellAdmissionPort &cell_admission,
     IManagerSelectedRuntimeCompositionPort &runtime_composition,
@@ -802,7 +801,6 @@ ManagerNamedApplyCoordinator::ManagerNamedApplyCoordinator(
     std::string operating_system,
     std::vector<std::string> launch_environment_contracts,
     RuntimeObservationReducer::Clock clock_ns, ApplyIdFactory apply_id_factory,
-    InitialSceneSource initial_scene_source,
     RuntimePreStartGuard pre_start_guard,
     ApplyProgressObserver apply_progress_observer,
     SuccessfulSettlementPreparation successful_settlement_preparation,
@@ -814,14 +812,11 @@ ManagerNamedApplyCoordinator::ManagerNamedApplyCoordinator(
       cell_admission_(cell_admission),
       runtime_composition_port_(runtime_composition),
       apply_id_factory_(std::move(apply_id_factory)),
-      initial_scene_source_(std::move(initial_scene_source)),
       apply_progress_observer_(std::move(apply_progress_observer)),
       successful_settlement_preparation_(std::move(successful_settlement_preparation)),
       site_facts_(std::move(site_facts)),
       fence_coordinator_(apply_journal_, kernel_fence_, site_facts_),
       planned_maintenance_(planned_maintenance),
-      active_runtime_coordinator_(active_plan_source, process_port,
-                                  progress_port, clock_ns, pre_start_guard),
       runtime_coordinator_(apply_journal_, publication_store, artifact_source,
                            process_port, progress_port,
                            std::move(operating_system),
@@ -831,10 +826,7 @@ ManagerNamedApplyCoordinator::ManagerNamedApplyCoordinator(
       selected_bundle_coordinator_(apply_journal_, publication_store,
                                    scene_owner),
       fence_release_coordinator_(apply_journal_, kernel_fence_, scene_owner) {
-  static_cast<void>(bootstrap_scene_owner);
   Require(static_cast<bool>(apply_id_factory_), "Apply ID factory is required");
-  Require(static_cast<bool>(initial_scene_source_),
-          "Apply initial-Scene source is required");
 }
 
 ManagerNamedApplyResult ManagerNamedApplyCoordinator::PendingSettlementResult(

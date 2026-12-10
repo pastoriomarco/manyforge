@@ -6,9 +6,12 @@
 // from its bound target (`_derived_active_tcp_key`) is the captured node's
 // (S2.7, LeafCapture); here the key is given.
 
+#include "link_frame_support.hpp"
 #include "value_test_support.hpp"
 
 #include "manyforge_program_engine/attempt_inputs.hpp"
+
+#include <manyforge_deployment/program_value_path.hpp>
 
 namespace manyforge::program_engine::test {
 namespace {
@@ -28,20 +31,43 @@ CanonicalValue TargetValue() {
   return CanonicalValue(Object{{"component_id", Text("robot")}, {"command_target_id", Text("arm")}});
 }
 
-/// Set TCP's catalog parameters; every check passes.
-class SetTcpCatalog final : public NodeParameterRules {
- public:
-  const std::vector<CatalogParameter> *Parameters(const std::string_view node_id) const override {
-    return node_id == "motion.set_tcp" ? &parameters_ : nullptr;
-  }
-  std::optional<Problem> Check(std::string_view, const Object &, const ValueStore &) const override {
-    return std::nullopt;
-  }
+/// OD-493: the rules are the build's own catalog; the parameters are typed:
+/// the catalog defaults, then `literals`, as the captured Program reads them.
+AttemptInputRequest Request(const std::string &node_id, std::string instance, Object literals = {}) {
+  AttemptInputRequest request;
+  request.kind = params::KindOf(node_id).value_or(link::NodeParameters::NONE);
+  request.node_instance_id = std::move(instance);
+  if (const auto problem =
+          params::FromCanonicalValue(request.kind, CanonicalValue(std::move(literals)), request.parameters))
+    ADD_FAILURE() << node_id << " parameters refused at `" << problem->member << "`";
+  return request;
+}
 
- private:
-  std::vector<CatalogParameter> parameters_{CatalogParameter{"target", true, std::nullopt},
-                                            CatalogParameter{"tcp", true, std::nullopt}};
-};
+/// A `blackboard_key` value source of `request`, its path compiled as at
+/// capture (CaptureAttemptInputs) with the key's declared type.
+SourcedParameter FromKey(const AttemptInputRequest &request, const std::string &path, std::string key,
+                         const std::optional<link::ProgramValueType> type = std::nullopt) {
+  const auto segments = deployment::parse_value_path(path);
+  SourcedParameter source;
+  source.path = path;
+  if (auto compiled = CompileValuePath(request.kind, segments))
+    source.target = std::move(*compiled);
+  else
+    ADD_FAILURE() << "the path " << path << " names no parameter member";
+  source.parameter = ParameterIndex(request.kind, std::get<std::string>(segments.front())).value_or(0U);
+  source.kind = SourceKind::kBlackboardKey;
+  source.reference = std::move(key);
+  source.value_type = type;
+  return source;
+}
+
+/// The Active TCP mirror's write of `entry` (F7 carries it typed).
+std::variant<InputWrite, TypedError> WriteEntry(ValueStore &store, const std::string_view component,
+                                                const std::string_view target, const CanonicalValue &entry,
+                                                bool &declared) {
+  const OwnedTable typed("TcpEntryReference", entry);
+  return store.WriteActiveTcp(component, target, typed.as<link::TcpEntryReference>(), declared);
+}
 
 std::unique_ptr<ValueStore> ActiveTcpStore() { return OpenStore(Program({Key(kKey, "tcp_entry", KeyAccess::kRead)})); }
 
@@ -52,9 +78,9 @@ TEST(ActiveTcpValuesReference, ActiveTcpIsReadOnlyAndCopied) {
   auto store = ActiveTcpStore();
   bool declared = true;
   CanonicalValue entry = Entry();
-  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteActiveTcp("robot", "other", entry, declared)));
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(WriteEntry(*store, "robot", "other", entry, declared)));
   EXPECT_FALSE(declared);
-  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteActiveTcp("robot", "arm", entry, declared)));
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(WriteEntry(*store, "robot", "arm", entry, declared)));
   EXPECT_TRUE(declared);
   // The store keeps its own copy: changing the written value changes nothing.
   entry = Entry("changed");
@@ -70,20 +96,18 @@ TEST(ActiveTcpValuesReference, ActiveTcpIsReadOnlyAndCopied) {
 // KEEP-AS-REFERENCE test_active_tcp_values.py::test_set_tcp_current_captures_the_bound_target_value
 TEST(ActiveTcpValuesReference, SetTcpCurrentCapturesTheBoundTargetValue) {
   auto store = ActiveTcpStore();
-  const SetTcpCatalog catalog;
-  AttemptInputRequest request;
-  request.node_id = "motion.set_tcp";
-  request.node_instance_id = "choose_tcp";
-  request.parameters = {{"target", TargetValue()}, {"tcp", CanonicalValue(Object{{"kind", Text("current")}})}};
+  const CatalogParameterRules &catalog = CatalogParameterRules::Build();
+  AttemptInputRequest request = Request("motion.set_tcp", "choose_tcp",
+                                        {{"target", TargetValue()}, {"tcp", CanonicalValue(Object{{"kind", Text("current")}})}});
   request.derived_active_tcp_key = kKey;
   auto missing = ResolveAttemptInputs(*store, catalog, request);
   ASSERT_TRUE(std::holds_alternative<NodeFailure>(missing));
-  EXPECT_EQ(Member(std::get<NodeFailure>(missing).details, "source_reference"), Text(kKey));
+  EXPECT_EQ(Member(PresentedDetails(std::get<NodeFailure>(missing)), "source_reference"), Text(kKey));
   bool declared = false;
-  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteActiveTcp("robot", "arm", Entry(), declared)));
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(WriteEntry(*store, "robot", "arm", Entry(), declared)));
   auto resolved = ResolveAttemptInputs(*store, catalog, request);
   ASSERT_TRUE(std::holds_alternative<AttemptInputs>(resolved));
-  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteActiveTcp("robot", "arm", Entry("tip"), declared)));
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(WriteEntry(*store, "robot", "arm", Entry("tip"), declared)));
   // The attempt keeps the value it captured.
   EXPECT_EQ(std::get<AttemptInputs>(resolved).blackboard.at("active_tcp"), Entry());
 }
@@ -91,17 +115,19 @@ TEST(ActiveTcpValuesReference, SetTcpCurrentCapturesTheBoundTargetValue) {
 // KEEP-AS-REFERENCE test_active_tcp_values.py::test_set_tcp_accepts_a_tcp_entry_from_a_blackboard_key
 TEST(ActiveTcpValuesReference, SetTcpAcceptsATcpEntryFromABlackboardKey) {
   auto store = ActiveTcpStore();
-  const SetTcpCatalog catalog;
+  const CatalogParameterRules &catalog = CatalogParameterRules::Build();
   bool declared = false;
-  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteActiveTcp("robot", "arm", Entry(), declared)));
-  AttemptInputRequest request;
-  request.node_id = "motion.set_tcp";
-  request.node_instance_id = "choose_tcp";
-  request.parameters = {{"target", TargetValue()}};
-  request.value_sources.emplace_back("tcp", ValueSourceSpec{"blackboard_key", kKey, std::nullopt, std::nullopt});
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(WriteEntry(*store, "robot", "arm", Entry(), declared)));
+  AttemptInputRequest request = Request("motion.set_tcp", "choose_tcp", {{"target", TargetValue()}});
+  request.value_sources.push_back(FromKey(request, "tcp", kKey, link::ProgramValueType::tcp_entry));
   auto resolved = ResolveAttemptInputs(*store, catalog, request);
-  ASSERT_TRUE(std::holds_alternative<AttemptInputs>(resolved));
-  EXPECT_EQ(Member(std::get<AttemptInputs>(resolved).parameters, "tcp"), Entry());
+  ASSERT_TRUE(std::holds_alternative<AttemptInputs>(resolved))
+      << std::get<NodeFailure>(resolved).code() << ": " << std::get<NodeFailure>(resolved).message();
+  // OD-499 (62) B4: the entry converts typed to the selector's `kind: entry`.
+  Object selector = Entry().as_object();
+  selector.emplace_back("kind", Text("entry"));
+  EXPECT_EQ(Member(params::ToCanonicalValue(std::get<AttemptInputs>(resolved).parameters).as_object(), "tcp"),
+            CanonicalValue(std::move(selector)));
 }
 
 }  // namespace

@@ -3,10 +3,12 @@
 // The captured Program, compiled for a run start (slice S2.7 part A: the
 // Program-compile part of RunStarter::Describe).
 //
-// Input: the Applied Program artifact (`applied.program`, format
-// `manyforge.program.v5`, already validated and normalized by the Program
-// validators at Apply) and the node catalog (format v4) the run's node
-// environment names. Output: what the run owner and the tree need of each
+// Input: the Applied Program artifact (the verified L2 ProgramDocument,
+// format `manyforge.program.v5`, already validated and normalized by the
+// Program validators at Apply) and the build's node catalog (OD-493:
+// CatalogParameterRules::Build; the node environment carries only its
+// identity). Node kinds are the generated parameter kinds (C6), and node
+// parameters are read typed (link::params). Output: what the run owner and the tree need of each
 // node, with every inherited setting resolved:
 //
 // - node order: the binding's execution-table order (the sorted instance ids,
@@ -37,6 +39,8 @@
 #include "manyforge_program_engine/run_owner.hpp"
 #include "manyforge_program_engine/types.hpp"
 
+#include <manyforge_link_schema/l2_generated.h>
+
 #include <cstdint>
 #include <map>
 #include <optional>
@@ -56,6 +60,8 @@ inline constexpr double kMinBackgroundCycleSDefault = 0.01;
 
 struct CapturedNode {
   std::string instance_id;
+  /// The node kind (index identity, C6) and its catalog id.
+  link::NodeParameters kind{link::NodeParameters::NONE};
   std::string node_id;
   /// The catalog entry's `execution.owner_api` (for failure origin).
   std::string owner_api;
@@ -122,11 +128,11 @@ struct CapturedProgram {
 
 /// Compiles the Applied Program artifact against the catalog rules.
 /// `deployment_rule_keys`: the keys the Applied Deployment's rules read (a
-/// value write of one of them defaults to `blocking`). A format other than v5
-/// is refused `program_format_unsupported`; a node kind the catalog lacks, or
-/// a malformed member, `program_capture_resolution_failed`.
+/// value write of one of them defaults to `blocking`). A format other than v5,
+/// or a Program naming another catalog than the build's, is refused
+/// `program_format_unsupported`.
 [[nodiscard]] std::variant<CapturedProgram, TypedError> CompileCapturedProgram(
-    const CanonicalValue &program, const CatalogParameterRules &catalog,
+    const link::ProgramDocument &program, const CatalogParameterRules &catalog,
     const std::vector<std::string> &deployment_rule_keys = {});
 
 /// `rule_unknown` (details `rule_id`, the first in order) when the Program

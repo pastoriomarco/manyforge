@@ -1,5 +1,6 @@
 #include <gtest/gtest.h>
 
+#include "manager_liveness_rpc_internal.hpp"
 #include <manyforge_component_manager/kernel_cell_admission_rpc_internal.hpp>
 #include <manyforge_core/io_signal_subsystem.hpp>
 #include <manyforge_core/time/fake_clock.hpp>
@@ -112,15 +113,36 @@ class RecordingKernel final : public core::IKernelCellAdmissionPort {
       manager_apply_released;
 };
 
+// The two liveness-lane commands travel typed on the liveness channel
+// (host_liveness.fbs); the request read back is what Dispatch receives.
+const manyforge::link::HostLivenessRequestFrame &LivenessRequestOf(const std::string &bytes) {
+  const auto *frame = component_manager::detail::VerifiedHostLivenessFrame(bytes);
+  EXPECT_NE(frame, nullptr);
+  const auto *request = frame->message_as_request();
+  EXPECT_NE(request, nullptr);
+  return *request;
+}
+
+core::CellAdmissionReadinessSnapshotDTO ReadinessRoundTrip(
+    const core::CellAdmissionReadinessSnapshotDTO &readiness) {
+  const auto bytes =
+      component_manager::detail::EncodeCellAdmissionReadinessUpdate(readiness);
+  const auto *snapshot =
+      LivenessRequestOf(bytes).body_as_cell_admission_update_readiness();
+  EXPECT_NE(snapshot, nullptr);
+  return component_manager::detail::ReadCellAdmissionReadiness(*snapshot);
+}
+
 TEST(KernelCellAdmissionRpcInternal,
      LivenessObservationRoundTripsExactlyAndDispatchesTypedPublish) {
-  const component_manager::detail::KernelCellAdmissionRpcPacket request{
-      "cell_admission_publish_liveness", Observation()};
-  const auto decoded =
-      component_manager::detail::DecodeKernelCellAdmissionRpcRequest(
-          component_manager::detail::EncodeKernelCellAdmissionRpcRequest(
-              request));
-  ASSERT_EQ(decoded.command, request.command);
+  const auto bytes =
+      component_manager::detail::EncodeCellAdmissionLivenessPublication(Observation());
+  const auto *observation =
+      LivenessRequestOf(bytes).body_as_cell_admission_publish_liveness();
+  ASSERT_NE(observation, nullptr);
+  const component_manager::detail::KernelCellAdmissionRpcPacket decoded{
+      "cell_admission_publish_liveness",
+      component_manager::detail::ReadManagerLivenessObservation(*observation)};
   ASSERT_EQ(std::get<core::ManagerLivenessObservationDTO>(decoded.request),
             Observation());
 
@@ -130,31 +152,31 @@ TEST(KernelCellAdmissionRpcInternal,
   ASSERT_TRUE(kernel.published.has_value());
   EXPECT_EQ(*kernel.published, Observation());
   EXPECT_TRUE(std::holds_alternative<std::monostate>(response));
-  const auto response_packet =
-      component_manager::detail::DecodeKernelCellAdmissionRpcResponse(
-          component_manager::detail::EncodeKernelCellAdmissionRpcResponse(
-              decoded.command, response));
-  EXPECT_EQ(response_packet.command, decoded.command);
-  EXPECT_TRUE(
-      std::holds_alternative<std::monostate>(response_packet.response));
+  constexpr auto kPublish =
+      manyforge::link::HostLivenessAdmissionCommand::cell_admission_publish_liveness;
+  EXPECT_TRUE(std::holds_alternative<std::monostate>(
+      component_manager::detail::DecodeLivenessAdmissionReply(
+          component_manager::detail::EncodeLivenessAdmissionReply(
+              kPublish, std::monostate{}),
+          kPublish)));
 }
 
 TEST(KernelCellAdmissionRpcInternal,
      LivenessObservationRequestRejectsMalformedDigestAndWrongDto) {
-  const component_manager::detail::KernelCellAdmissionRpcPacket request{
-      "cell_admission_publish_liveness", Observation()};
-  auto malformed =
-      component_manager::detail::EncodeKernelCellAdmissionRpcRequest(request);
-  // The packet ends with the required-runtime-set digest; a non-hex last
-  // character (same length) is not a sha256 digest and is refused.
-  ASSERT_EQ(malformed.back(), 'a');
-  malformed.back() = 'G';
+  auto malformed = Observation();
+  // A non-hex last character (same length) is not a sha256 digest.
+  auto digest = malformed.required_runtime_set_digest.value();
+  ASSERT_EQ(digest.back(), 'a');
+  digest.back() = 'G';
+  malformed.required_runtime_set_digest = core::ContentDigest(digest);
   EXPECT_THROW(
-      component_manager::detail::DecodeKernelCellAdmissionRpcRequest(malformed),
+      static_cast<void>(
+          component_manager::detail::EncodeCellAdmissionLivenessPublication(malformed)),
       std::invalid_argument);
+  // The binary channel no longer carries the liveness-lane commands.
   EXPECT_THROW(
       component_manager::detail::EncodeKernelCellAdmissionRpcRequest(
-          {"cell_admission_publish_liveness", std::monostate{}}),
+          {"cell_admission_publish_liveness", Observation()}),
       std::invalid_argument);
 }
 
@@ -220,11 +242,7 @@ TEST(KernelCellAdmissionRpcInternal, SelectedIdleResetStatusAndAuthorizationRoun
   readiness.program_cycle_status = core::ProgramCycleStatusDTO{
       3U, core::ProgramCycleStateDTO::kResetting,
       std::nullopt, std::nullopt, std::nullopt, accepted};
-  const component_manager::detail::KernelCellAdmissionRpcPacket request{
-      "cell_admission_update_readiness", readiness};
-  const auto decoded = component_manager::detail::DecodeKernelCellAdmissionRpcRequest(
-      component_manager::detail::EncodeKernelCellAdmissionRpcRequest(request));
-  EXPECT_EQ(std::get<core::CellAdmissionReadinessSnapshotDTO>(decoded.request), readiness);
+  EXPECT_EQ(ReadinessRoundTrip(readiness), readiness);
 
   const core::ProgramResetSceneAuthorizationDTO authorization{
       core::ProgramRunNumber(0U),
@@ -497,27 +515,16 @@ core::CellAdmissionReadinessSnapshotDTO ReadinessWithRunnerLoss() {
   return readiness;
 }
 
-TEST(KernelCellAdmissionRpcInternal,
-     ReadinessWithoutRunnerLossPreservesLegacyPacketBytes) {
+TEST(KernelCellAdmissionRpcInternal, ReadinessWithoutRunnerLossRoundTrips) {
   const core::CellAdmissionReadinessSnapshotDTO readiness;
-  const auto encoded =
-      component_manager::detail::EncodeKernelCellAdmissionRpcRequest(
-          {"cell_admission_update_readiness", readiness});
-  std::string hex;
-  for (const unsigned char byte : encoded) {
-    constexpr char digits[] = "0123456789abcdef";
-    hex.push_back(digits[byte >> 4U]);
-    hex.push_back(digits[byte & 15U]);
-  }
-  EXPECT_EQ(
-      hex,
-      "4d46434133000000000000001f63656c6c5f61646d697373696f6e5f7570646174655f"
-      "72656164696e6573730000000000000000000000000000000000000000000000000000"
-      "00000000000000000000000000000000000000");
-  const auto decoded =
-      component_manager::detail::DecodeKernelCellAdmissionRpcRequest(encoded);
-  EXPECT_EQ(std::get<core::CellAdmissionReadinessSnapshotDTO>(decoded.request),
-            readiness);
+  EXPECT_EQ(ReadinessRoundTrip(readiness), readiness);
+  const auto bytes =
+      component_manager::detail::EncodeCellAdmissionReadinessUpdate(readiness);
+  const auto *snapshot =
+      LivenessRequestOf(bytes).body_as_cell_admission_update_readiness();
+  ASSERT_NE(snapshot, nullptr);
+  EXPECT_EQ(snapshot->program_runner_loss(), nullptr);
+  EXPECT_EQ(snapshot->program_cycle_status(), nullptr);
 }
 
 TEST(KernelCellAdmissionRpcInternal,
@@ -529,17 +536,11 @@ TEST(KernelCellAdmissionRpcInternal,
     readiness.program_runner_loss->failure_predicate = predicate;
     if (std::string_view(predicate) == "program_runner_fault")
       readiness.program_runner_loss->fault_code = "program_tick_worker_failed";
-    const auto encoded =
-        component_manager::detail::EncodeKernelCellAdmissionRpcRequest(
-            {"cell_admission_update_readiness", readiness});
-    const auto decoded =
-        component_manager::detail::DecodeKernelCellAdmissionRpcRequest(encoded);
+    const component_manager::detail::KernelCellAdmissionRpcPacket decoded{
+        "cell_admission_update_readiness", ReadinessRoundTrip(readiness)};
     EXPECT_EQ(
         std::get<core::CellAdmissionReadinessSnapshotDTO>(decoded.request),
         readiness);
-    EXPECT_EQ(
-        component_manager::detail::EncodeKernelCellAdmissionRpcRequest(decoded),
-        encoded);
     RecordingKernel kernel;
     const auto response =
         component_manager::detail::DispatchKernelCellAdmissionRpc(kernel,
@@ -569,52 +570,19 @@ TEST(KernelCellAdmissionRpcInternal,
           core::ProgramCycleStateDTO::kTerminalAwaitingReset;
     if (malformed == 8)
       loss.fault_code = "program_tick_worker_failed";
-    EXPECT_THROW(component_manager::detail::EncodeKernelCellAdmissionRpcRequest(
-                     {"cell_admission_update_readiness", readiness}),
+    EXPECT_THROW(static_cast<void>(
+                     component_manager::detail::EncodeCellAdmissionReadinessUpdate(
+                         readiness)),
                  std::invalid_argument);
   }
-  const auto readiness = ReadinessWithRunnerLoss();
-  const auto encoded =
-      component_manager::detail::EncodeKernelCellAdmissionRpcRequest(
-          {"cell_admission_update_readiness", readiness});
-  auto malformed_predicate = encoded;
-  const auto predicate_offset =
-      malformed_predicate.find("program_runner_liveness_probe");
-  ASSERT_NE(predicate_offset, std::string::npos);
-  malformed_predicate[predicate_offset] = 'X';
-  EXPECT_THROW(component_manager::detail::DecodeKernelCellAdmissionRpcRequest(
-                   malformed_predicate),
-               std::invalid_argument);
-  const auto base =
-      component_manager::detail::EncodeKernelCellAdmissionRpcRequest(
-          {"cell_admission_update_readiness",
-           core::CellAdmissionReadinessSnapshotDTO{}});
-  EXPECT_EQ(encoded.substr(0U, base.size()), base);
-  ASSERT_GT(encoded.size(), base.size());
-  EXPECT_EQ(encoded[base.size()], '\1');
-  for (const char marker : {'\0', '\2'}) {
-    auto malformed_marker = encoded;
-    malformed_marker[base.size()] = marker;
-    EXPECT_THROW(component_manager::detail::DecodeKernelCellAdmissionRpcRequest(
-                     malformed_marker),
-                 std::invalid_argument);
-  }
-  for (std::size_t size = base.size() + 1U; size < encoded.size(); ++size) {
-    EXPECT_THROW(component_manager::detail::DecodeKernelCellAdmissionRpcRequest(
-                     encoded.substr(0U, size)),
-                 std::invalid_argument)
+  // A truncated frame does not verify.
+  const auto encoded = component_manager::detail::EncodeCellAdmissionReadinessUpdate(
+      ReadinessWithRunnerLoss());
+  for (const std::size_t size : {std::size_t{0U}, encoded.size() / 4U, encoded.size() / 2U})
+    EXPECT_EQ(component_manager::detail::VerifiedHostLivenessFrame(
+                  std::string_view(encoded).substr(0U, size)),
+              nullptr)
         << size;
-  }
-  EXPECT_THROW(component_manager::detail::DecodeKernelCellAdmissionRpcRequest(
-                   encoded + "x"),
-               std::invalid_argument);
-  auto malformed_bool = encoded;
-  const auto predicate = malformed_bool.find("program_runner_liveness_probe");
-  ASSERT_GT(predicate, sizeof(std::uint64_t));
-  malformed_bool[predicate - sizeof(std::uint64_t) - 1U] = '\2';
-  EXPECT_THROW(component_manager::detail::DecodeKernelCellAdmissionRpcRequest(
-                   malformed_bool),
-               std::invalid_argument);
 }
 
 TEST(KernelCellAdmissionRpcInternal,
@@ -629,8 +597,8 @@ TEST(KernelCellAdmissionRpcInternal,
   kernel.retired_service = service;
   const component_manager::detail::KernelCellAdmissionRpcPacket request{
       "cell_admission_update_readiness", ReadinessWithRunnerLoss()};
-  const auto wire =
-      component_manager::detail::EncodeKernelCellAdmissionRpcRequest(request);
+  const auto wire = component_manager::detail::EncodeCellAdmissionReadinessUpdate(
+      std::get<core::CellAdmissionReadinessSnapshotDTO>(request.request));
   for (const bool fails_after_mutation : {false, true}) {
     if (fails_after_mutation)
       kernel.failure = core::ErrorDTO{"journal_failed", "retained failure", {}};
@@ -639,7 +607,9 @@ TEST(KernelCellAdmissionRpcInternal,
         kernel, request, &affected);
     EXPECT_EQ(affected, service);
     EXPECT_EQ(std::holds_alternative<core::ErrorDTO>(response), fails_after_mutation);
-    EXPECT_EQ(component_manager::detail::EncodeKernelCellAdmissionRpcRequest(request), wire);
+    EXPECT_EQ(component_manager::detail::EncodeCellAdmissionReadinessUpdate(
+                  std::get<core::CellAdmissionReadinessSnapshotDTO>(request.request)),
+              wire);
   }
   // A later unchanged heartbeat must not reuse an earlier notification.
   kernel.retired_service.reset();

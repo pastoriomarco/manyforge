@@ -307,8 +307,8 @@ TEST_F(PersistentKeysReference, AProjectPathIsBoundedTo4096Bytes) {
   ASSERT_FALSE(registry->Commit(longest, *index.program->Find("index"), Int(1), Operator()));
   const auto refused = registry->Commit(longest + "p", *index.program->Find("index"), Int(1), Operator());
   ASSERT_TRUE(refused.has_value());
-  EXPECT_EQ(refused->code, codes::kPersistentKeyStorageUnavailable);
-  EXPECT_NE(refused->message.find("project_path"), std::string::npos);
+  EXPECT_EQ(refused->code(), codes::kPersistentKeyStorageUnavailable);
+  EXPECT_NE(refused->message().find("project_path"), std::string::npos);
 }
 
 // KEEP-AS-REFERENCE test_persistent_keys.py::test_a_v4_register_is_refused_by_name_and_left_untouched
@@ -320,7 +320,7 @@ TEST_F(PersistentKeysReference, AV4RegisterIsRefusedByNameAndLeftUntouched) {
   WriteFile(earlier);
   auto opened = PersistentRegister::Open(directory_, std::string(kStartA), log_);
   ASSERT_TRUE(std::holds_alternative<TypedError>(opened));
-  EXPECT_EQ(std::get<TypedError>(opened).code, codes::kPersistentKeyRegisterVersionUnsupported);
+  EXPECT_EQ(std::get<TypedError>(opened).code(), codes::kPersistentKeyRegisterVersionUnsupported);
   EXPECT_EQ(ReadFile(), earlier);
 }
 

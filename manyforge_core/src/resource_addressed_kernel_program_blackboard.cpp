@@ -367,15 +367,16 @@ ResourceAddressedExecutionKernel::admit_program_blackboard_frame(
       return Reply::Err({"bb_source_not_ready",
                          "Program cycle readiness is closed for a transition",
                          {{"reason", "program_bb_cycle_status_closed"}}});
-    // An update refused while the Runner cannot be heard loses its source at
-    // once; the sender gets the typed loss proof its declaration waits for.
-    if (publication.kind == IoBlackboardPublicationKind::kUpdate) {
+    // An update or loss declaration refused while the Runner cannot be heard
+    // loses its source at once; the sender gets the typed loss proof its
+    // declaration waits for.
+    if (publication.kind != IoBlackboardPublicationKind::kBaseline) {
       std::lock_guard state_lock(state_mutex_);
       if (program_runner_loss_ && program_blackboard_source_ &&
           program_blackboard_source_->scope == publication.scope) {
         const auto retired = retire_program_blackboard_source_locked();
         if (!retired.ok()) return Reply::Err(retired.error());
-        return Reply::Err(bb_error("program_bb_sequence_gap"));
+        return Reply::Err(bb_error("program_bb_source_lost"));
       }
     }
     return Reply::Err(owner.error());
@@ -424,7 +425,7 @@ ResourceAddressedExecutionKernel::admit_program_blackboard_frame(
     if (publication.kind != IoBlackboardPublicationKind::kBaseline) {
       // An update to this exact retired source gets the typed loss proof.
       if (program_blackboard_source_ && program_blackboard_source_->scope == scope)
-        return Reply::Err(bb_error("program_bb_sequence_gap"));
+        return Reply::Err(bb_error("program_bb_source_lost"));
       return Reply::Err(bb_error("program_bb_baseline_required", true));
     }
     IoProgramBlackboardSourceBindingDTO binding{scope, InterruptSourceId("program.blackboard"),

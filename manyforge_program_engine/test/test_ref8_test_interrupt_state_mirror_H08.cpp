@@ -28,22 +28,11 @@ namespace {
                                      {"children", CanonicalValue(CanonicalValue::Array{})}})}});
 }
 
-[[nodiscard]] CanonicalValue SequenceCatalog() {
-  return CanonicalValue(Object{
-      {"api_version", Text("manyforge.node_catalog.v4")},
-      {"entries", CanonicalValue(CanonicalValue::Array{CanonicalValue(Object{
-                      {"id", Text("sequence")},
-                      {"parameters", CanonicalValue(CanonicalValue::Array{})},
-                      {"execution", CanonicalValue(Object{{"awaits_result", CanonicalValue(true)},
-                                                          {"cancellable", CanonicalValue(false)},
-                                                          {"owner_api", Text("orchestration.control_flow")}})}})})}});
-}
-
 // The between-runs Program declares `count` (persistent, initial 0).
 class OneKeyApplied final : public AppliedValueSource {
  public:
-  std::variant<AppliedValues, TypedError> FromApplied(const Object &applied) override {
-    seen.push_back(applied);
+  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &applied) override {
+    seen.push_back(cycle_rig::AppliedJson(applied));
     ProgramValuesInput input;
     KeyDeclaration key;
     key.key = "count";
@@ -64,29 +53,26 @@ class OneKeyApplied final : public AppliedValueSource {
   std::vector<Object> seen;
 };
 
-[[nodiscard]] const Object &FrameRequest(const el::Request &request) {
+[[nodiscard]] const Object &FrameRequest(const SentRequest &request) {
   return Member(request.members, "request").as_object();
 }
 
-[[nodiscard]] bool FrameCarriesRow(const el::Request &frame, const std::string &name) {
+[[nodiscard]] bool FrameCarriesRow(const SentRequest &frame, const std::string &name) {
   for (const auto &row : Member(FrameRequest(frame), "values").as_array())
     if (Member(row.as_object(), "name") == Text(name))
       return true;
   return false;
 }
 
-// ENGINE DIVERGENCE. KEEP-AS-REFERENCE test_interrupt_state_mirror.py::test_catalog_arriving_after_the_publication_starts_the_baseline
+// KEEP-AS-REFERENCE test_interrupt_state_mirror.py::test_catalog_arriving_after_the_publication_starts_the_baseline
 // (first half): a publication whose rule catalog was not yet known waits, and
-// the baseline starts with the keys once the catalog arrives. The engine
-// computes a between-runs source's keys once, at Follow
-// (cell_value_source.cpp:229-234, from CellContext.rule_keys built at
-// cycle_owner.cpp:2344-2350). A rule fact arriving later only updates
-// rule_catalog_ and the rule's state (cycle_owner.cpp:1772-1800, OnGlobalFact),
-// without a new Follow, so the source with no keys sends nothing until the next
-// publication. This test keeps the runner's expectation; it is expected to fail
-// on the engine until a catalog arrival re-follows the publication.
-// DX 2026-11-27: disabled, restore pending (ledger H08).
-TEST(Ref8H08InterruptStateMirror, DISABLED_ACatalogArrivingAfterThePublicationStartsItsBaseline) {
+// the baseline starts with the keys once the catalog arrives. Restored in
+// 0.4.2 (OD-470 (ba)): the between-runs source installed with no key starts
+// its baseline when a rule fact names a Program key
+// (cell_value_source.cpp CellValueSource::OnRuleState). The second half (a
+// source retired meanwhile is never started) holds by construction: a
+// retired source is no longer the current one.
+TEST(Ref8H08InterruptStateMirror, ACatalogArrivingAfterThePublicationStartsItsBaseline) {
   CycleRig rig;
   const auto directory = std::filesystem::temp_directory_path() /
                          ("program-engine-ref8-h08-catalog-" + std::to_string(::getpid()));
@@ -102,10 +88,10 @@ TEST(Ref8H08InterruptStateMirror, DISABLED_ACatalogArrivingAfterThePublicationSt
     rig.Post(1U, "reconcile_persistent_values", {});
     rig.AnswerAppliedArtifacts();
     ASSERT_EQ(rig.manager.sent.back().command, "applied_selection");
-    rig.AnswerBetweenRunsReads(SequenceProgram(), SequenceCatalog());
+    rig.AnswerBetweenRunsReads(SequenceProgram());
     EXPECT_TRUE(rig.Sent("publish_program_bbkeys").empty());
     // The catalog arrives: an installed rule reads `count`.
-    rig.engine.PostFact(std::string(el::kFactRuleState), {{"rule_id", Text("door")}},
+    rig.PostFact("rule_state", {{"rule_id", Text("door")}},
                         {{"installed", CanonicalValue(true)},
                          {"read_keys", CanonicalValue(CanonicalValue::Array{Text("count")})}});
     rig.engine.Settle();

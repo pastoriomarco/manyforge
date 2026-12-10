@@ -1050,7 +1050,7 @@ void validate_plan(const ResolvedStopBasePlanDTO& plan) {
     fields.emplace_back("resolved_stop_base_plan_id",
                         CanonicalValue(plan.resolved_stop_base_plan_id.value()));
   }
-  return detail::stop_fallback_wire_fields(CanonicalValue(std::move(fields)), false);
+  return detail::stop_fallback_wire_fields(CanonicalValue(std::move(fields)));
 }
 
 [[nodiscard]] ResolvedStopBasePlanId computed_id(const ResolvedStopBasePlanDTO& plan) {
@@ -1059,23 +1059,9 @@ void validate_plan(const ResolvedStopBasePlanDTO& plan) {
                                                                 plan_value(plan, false)));
 }
 
-[[nodiscard]] bool legacy_identity(const ResolvedStopBasePlanDTO& plan) {
-  try {
-    const auto legacy = detail::stop_fallback_wire_fields(plan_value(plan, false), true);
-    const auto id = content_identity::framed_sha256(kResolvedStopBasePlanIdentityDomain,
-                                                    kResolvedStopBasePlanApiVersion, legacy);
-    return content_identity::digest_equal(id, plan.resolved_stop_base_plan_id.value());
-  } catch (const std::invalid_argument&) {
-    return false;
-  }
-}
-
-[[nodiscard]] std::string checked_encoded_bytes(const ResolvedStopBasePlanDTO& plan) {
-  auto wire = plan_value(plan, true);
-  if (!content_identity::digest_equal(computed_id(plan).value(),
-                                      plan.resolved_stop_base_plan_id.value()) &&
-      legacy_identity(plan))
-    wire = detail::stop_fallback_wire_fields(wire, true);
+/// The canonical bytes of a plan whose own ID was already checked.
+[[nodiscard]] std::string encoded_bytes(const ResolvedStopBasePlanDTO& plan) {
+  const auto wire = plan_value(plan, true);
   auto bytes = content_identity::canonical_json(wire);
   if (bytes.size() > content_identity::kMaximumCanonicalJsonBytes) {
     fail("resolved Stop base-plan bytes exceed the canonical parser ceiling");
@@ -1084,17 +1070,45 @@ void validate_plan(const ResolvedStopBasePlanDTO& plan) {
   return bytes;
 }
 
+/// One pass of every check: closed shape, own ID (one hash) and the canonical
+/// bytes, which it returns.
+[[nodiscard]] Result<std::string> verified_bytes(const ResolvedStopBasePlanDTO& plan) {
+  try {
+    validate_plan(plan);
+    if (!content_identity::is_sha256_digest(plan.resolved_stop_base_plan_id.value())) {
+      return Result<std::string>::Err(
+          ErrorDTO{"resolved_stop_base_plan_id_mismatch",
+                   "the resolved Stop base-plan ID does not match its canonical content",
+                   {{"reason", "resolved_stop_base_plan_id_mismatch"}}});
+    }
+    if (!content_identity::digest_equal(computed_id(plan).value(),
+                                        plan.resolved_stop_base_plan_id.value())) {
+      return Result<std::string>::Err(
+          ErrorDTO{"resolved_stop_base_plan_id_mismatch",
+                   "the resolved Stop base-plan ID does not match its canonical content",
+                   {{"reason", "resolved_stop_base_plan_id_mismatch"}}});
+    }
+    return Result<std::string>::Ok(encoded_bytes(plan));
+  } catch (const ValidationError& error) {
+    return Result<std::string>::Err(
+        ErrorDTO{"resolved_stop_base_plan_invalid",
+                 "the resolved Stop base plan is not closed and internally consistent",
+                 {{"reason", error.what()}}});
+  } catch (const std::exception&) {
+    return Result<std::string>::Err(
+        ErrorDTO{"resolved_stop_base_plan_not_canonical",
+                 "the resolved Stop base plan cannot be represented canonically",
+                 {{"reason", "canonicalization_failed"}}});
+  }
+}
+
 }  // namespace
 
 Result<ResolvedStopBasePlanDTO> MakeResolvedStopBasePlan(ResolvedStopBasePlanDTO plan) {
   try {
-    for (auto& stage : plan.escalation_stages) {
-      if (stage.default_contract_parameters)
-        detail::normalize_stop_fallback_parameters(*stage.default_contract_parameters);
-    }
     validate_plan(plan);
     plan.resolved_stop_base_plan_id = computed_id(plan);
-    static_cast<void>(checked_encoded_bytes(plan));
+    static_cast<void>(encoded_bytes(plan));
     return Result<ResolvedStopBasePlanDTO>::Ok(std::move(plan));
   } catch (const ValidationError& error) {
     return reject<ResolvedStopBasePlanDTO>(
@@ -1108,44 +1122,15 @@ Result<ResolvedStopBasePlanDTO> MakeResolvedStopBasePlan(ResolvedStopBasePlanDTO
 }
 
 Result<void> VerifyResolvedStopBasePlan(const ResolvedStopBasePlanDTO& plan) {
-  try {
-    validate_plan(plan);
-    if (!content_identity::is_sha256_digest(plan.resolved_stop_base_plan_id.value()) ||
-        (!content_identity::digest_equal(computed_id(plan).value(),
-                                         plan.resolved_stop_base_plan_id.value()) &&
-         !legacy_identity(plan))) {
-      return Result<void>::Err(
-          ErrorDTO{"resolved_stop_base_plan_id_mismatch",
-                   "the resolved Stop base-plan ID does not match its canonical content",
-                   {{"reason", "resolved_stop_base_plan_id_mismatch"}}});
-    }
-    static_cast<void>(checked_encoded_bytes(plan));
-    return Result<void>::Ok();
-  } catch (const ValidationError& error) {
-    return Result<void>::Err(
-        ErrorDTO{"resolved_stop_base_plan_invalid",
-                 "the resolved Stop base plan is not closed and internally consistent",
-                 {{"reason", error.what()}}});
-  } catch (const std::exception&) {
-    return Result<void>::Err(
-        ErrorDTO{"resolved_stop_base_plan_not_canonical",
-                 "the resolved Stop base plan cannot be represented canonically",
-                 {{"reason", "canonicalization_failed"}}});
+  auto bytes = verified_bytes(plan);
+  if (!bytes.ok()) {
+    return Result<void>::Err(bytes.error());
   }
+  return Result<void>::Ok();
 }
 
 Result<std::string> EncodeResolvedStopBasePlan(const ResolvedStopBasePlanDTO& plan) {
-  const auto verified = VerifyResolvedStopBasePlan(plan);
-  if (!verified.ok()) {
-    return Result<std::string>::Err(verified.error());
-  }
-  try {
-    return Result<std::string>::Ok(checked_encoded_bytes(plan));
-  } catch (const std::exception&) {
-    return reject<std::string>("resolved_stop_base_plan_not_canonical",
-                               "the resolved Stop base plan cannot be encoded canonically",
-                               "canonical_encoding_failed");
-  }
+  return verified_bytes(plan);
 }
 
 }  // namespace manyforge::core

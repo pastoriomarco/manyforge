@@ -190,24 +190,27 @@ public:
 /// Direct source-attested runtime progress adapter.
 ///
 /// Absence means the exact process has not produced a current report. The
-/// adapter does not derive freshness, dependency epochs, or convergence. It
-/// must return a newly received direct report for this observation or absence;
-/// replaying cached bytes as a fresh receipt is forbidden.
+/// adapter does not derive freshness, dependency epochs, or convergence.
 class IRuntimeUnitProgressPort {
 public:
   virtual ~IRuntimeUnitProgressPort() = default;
 
-  /// `answering_after` (OD-295 (1)(a)): only a report answering a progress
-  /// request numbered above it counts; an older one is consumed and absence
-  /// is returned. 0 accepts any report.
+  /// The steady-state observation (ManagerActiveRuntimeCoordinator): a newly
+  /// received direct report for this observation, or absence; replaying
+  /// cached bytes as a fresh receipt is forbidden.
   [[nodiscard]] virtual std::optional<RuntimeUnitSourceReport>
   ObserveProgress(const RuntimeUnitConvergenceQueryDTO &query,
-                  const manyforge::core::RuntimeEpoch &runtime_epoch,
-                  std::uint64_t answering_after) = 0;
+                  const manyforge::core::RuntimeEpoch &runtime_epoch) = 0;
 
-  /// The number of the last progress request sent so far: a request sent
-  /// after this call is numbered above it (OD-295 (1)(a)).
-  [[nodiscard]] virtual std::uint64_t ProgressRequestMark() = 0;
+  /// An Apply's evidence (OD-470 (bh) 115): the readiness the present exact
+  /// process proved when it was ensured running, as a report of its own
+  /// epoch: its launch ready handshake and, for a process that was already
+  /// running, the exact-echo Prepare replies of its EnsureRunning (with no
+  /// bindings, its presence and the identity sealed at its launch). Absence
+  /// when no such process is present. Exchanges nothing with the process;
+  /// it is an Apply's evidence only after that Apply's own EnsureRunning.
+  [[nodiscard]] virtual std::optional<RuntimeUnitSourceReport>
+  EnsuredReadiness(const RuntimeUnitConvergenceQueryDTO &query) = 0;
 };
 
 struct RuntimeUnitDependencyEpochDTO final {

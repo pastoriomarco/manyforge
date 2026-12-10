@@ -30,10 +30,8 @@ using manyforge::content_identity::CanonicalValue;
 using manyforge::content_identity::canonical_json;
 using manyforge::content_identity::parse_canonical_json;
 using manyforge::private_stream::AcceptSubscribers;
-using manyforge::private_stream::ErrorFrame;
 using manyforge::private_stream::Fd;
 using manyforge::private_stream::PeerIsSameUser;
-using manyforge::private_stream::SendFrame;
 using manyforge::private_stream::SendFrameBytes;
 using manyforge::private_stream::SubscriberPool;
 using manyforge::private_stream::SubscriberPoolOptions;
@@ -73,29 +71,17 @@ void Fill(const int fd) {
   }
 }
 
-TEST(SendFrame, AppliesTheBoundPassedIn) {
-  auto pair = MakePair();
-  const auto frame = Frame(std::string(100U, 'a'));
-  const auto size = canonical_json(frame).size();
-  EXPECT_FALSE(SendFrame(pair.server.get(), frame, size - 1U, 1000ms, {}));
-  EXPECT_TRUE(SendFrame(pair.server.get(), frame, size, 1000ms, {}));
-  const auto received = Receive(pair.client.get());
-  ASSERT_TRUE(received.has_value());
-  EXPECT_EQ(canonical_json(*received), canonical_json(frame));  // Only the one in bound.
-  EXPECT_FALSE(Receive(pair.client.get(), 100ms).has_value());
-}
-
-TEST(SendFrame, GivesUpAtTheDeadlinePassedIn) {
+TEST(SendFrameBytes, GivesUpAtTheDeadlinePassedIn) {
   auto pair = MakePair();
   Fill(pair.server.get());
   const auto started = std::chrono::steady_clock::now();
-  EXPECT_FALSE(SendFrame(pair.server.get(), Frame("late"), 1U << 20U, 300ms, {}));
+  EXPECT_FALSE(SendFrameBytes(pair.server.get(), canonical_json(Frame("late")), 1U << 20U, 300ms, {}));
   const auto waited = std::chrono::steady_clock::now() - started;
   EXPECT_GE(waited, 300ms);
   EXPECT_LT(waited, 300ms + 100ms + 200ms);  // One poll slice + slack.
 }
 
-TEST(SendFrame, StopEndsAWaitWithinOneSlice) {
+TEST(SendFrameBytes, StopEndsAWaitWithinOneSlice) {
   auto pair = MakePair();
   Fill(pair.server.get());
   std::stop_source stop;
@@ -104,15 +90,15 @@ TEST(SendFrame, StopEndsAWaitWithinOneSlice) {
     stop.request_stop();
   });
   const auto started = std::chrono::steady_clock::now();
-  EXPECT_FALSE(SendFrame(pair.server.get(), Frame("stopped"), 1U << 20U, 5000ms,
+  EXPECT_FALSE(SendFrameBytes(pair.server.get(), canonical_json(Frame("stopped")), 1U << 20U, 5000ms,
                          stop.get_token()));
   EXPECT_LT(std::chrono::steady_clock::now() - started, 50ms + 100ms + 200ms);
 }
 
-TEST(SendFrame, AClosedPeerEndsAtOnce) {
+TEST(SendFrameBytes, AClosedPeerEndsAtOnce) {
   auto pair = MakePair();
   { Fd closed(std::move(pair.client)); }
-  EXPECT_FALSE(SendFrame(pair.server.get(), Frame("gone"), 1U << 20U, 5000ms, {}));
+  EXPECT_FALSE(SendFrameBytes(pair.server.get(), canonical_json(Frame("gone")), 1U << 20U, 5000ms, {}));
 }
 
 TEST(SendFrameBytes, SendsTheEncodedFrameWithinTheBoundPassedIn) {
@@ -127,17 +113,6 @@ TEST(SendFrameBytes, SendsTheEncodedFrameWithinTheBoundPassedIn) {
   EXPECT_FALSE(Receive(pair.client.get(), 100ms).has_value());
 }
 
-TEST(ErrorFrame, CarriesTheVersionCodeAndCutMessage) {
-  const auto frame = ErrorFrame("example.stream.v1", "example_code", std::string(2000U, 'm'));
-  EXPECT_EQ(frame.find_object_member("api_version")->as_string(), "example.stream.v1");
-  EXPECT_EQ(frame.find_object_member("type")->as_string(), "error");
-  const auto *error = frame.find_object_member("error");
-  ASSERT_NE(error, nullptr);
-  EXPECT_EQ(error->find_object_member("code")->as_string(), "example_code");
-  EXPECT_EQ(error->find_object_member("message")->as_string().size(), 1024U);
-  EXPECT_TRUE(error->find_object_member("details")->as_object().empty());
-}
-
 TEST(PeerIsSameUser, AcceptsAPeerOfThisUser) {
   auto pair = MakePair();
   EXPECT_TRUE(PeerIsSameUser(pair.server.get()));
@@ -147,7 +122,7 @@ TEST(PeerIsSameUser, AcceptsAPeerOfThisUser) {
 /// Serves until the client hangs up or `stop`; counts finished writers.
 SubscriberPool::Serve Holding(std::atomic<int> &finished) {
   return [&finished](const int client, const std::stop_token stop) {
-    static_cast<void>(SendFrame(client, Frame("served"), 1U << 20U, 1000ms, stop));
+    static_cast<void>(SendFrameBytes(client, canonical_json(Frame("served")), 1U << 20U, 1000ms, stop));
     while (!stop.stop_requested()) {
       pollfd hangup{client, 0, 0};
       if (::poll(&hangup, 1, 10) > 0) break;
@@ -156,10 +131,17 @@ SubscriberPool::Serve Holding(std::atomic<int> &finished) {
   };
 }
 
+/// The pool sends its stream's "full" frame as given (each stream encodes it
+/// in its own schema); this example is the shape the old JSON helper made.
 SubscriberPoolOptions Options(const std::size_t cap) {
-  return SubscriberPoolOptions{cap, "example.stream.v1", "example_subscribers_full",
-                               "the example serves its bounded number of subscriptions",
-                               1U << 20U, 1000ms};
+  const std::string full = canonical_json(CanonicalValue(CanonicalValue::Object{
+      {"api_version", CanonicalValue("example.stream.v1")},
+      {"error", CanonicalValue(CanonicalValue::Object{
+                    {"code", CanonicalValue("example_subscribers_full")},
+                    {"details", CanonicalValue(CanonicalValue::Object{})},
+                    {"message", CanonicalValue("the example serves its bounded number of subscriptions")}})},
+      {"type", CanonicalValue("error")}}));
+  return SubscriberPoolOptions{cap, full, 1U << 20U, 1000ms};
 }
 
 TEST(SubscriberPool, RefusesAboveTheCapWithTheCodePassedIn) {
@@ -185,9 +167,11 @@ TEST(SubscriberPool, RefusesAboveTheCapWithTheCodePassedIn) {
 }
 
 SubscriberPoolOptions Options(const std::size_t cap,
-                              const std::chrono::milliseconds refusal_read_deadline) {
+                              const std::chrono::milliseconds refusal_read_deadline,
+                              const std::size_t refusal_opening_packets = 1U) {
   auto options = Options(cap);
   options.refusal_read_deadline = refusal_read_deadline;
+  options.refusal_opening_packets = refusal_opening_packets;
   return options;
 }
 
@@ -209,6 +193,54 @@ TEST(SubscriberPool, ARefusedClientsQueuedPacketIsReadSoTheFullErrorArrives) {
             "example_subscribers_full");
   EXPECT_FALSE(Receive(refused.client.get(), 200ms).has_value());  // Closed.
   EXPECT_EQ(finished.load(), 0);
+}
+
+// OD-499 (54): the event stream's client sends hello and subscribe at once;
+// both are read before the "full" error, or the unread second packet resets
+// the connection and the error is lost.
+TEST(SubscriberPool, BothOpeningPacketsOfARefusedClientAreReadSoTheFullErrorArrives) {
+  std::atomic<int> finished{0};
+  SubscriberPool pool(Options(0, 1000ms, 2U));
+  auto refused = MakePair();
+  SendSubscribe(refused.client.get());
+  SendSubscribe(refused.client.get());
+  const auto started = std::chrono::steady_clock::now();
+  pool.Admit(std::move(refused.server), Holding(finished), {});
+  EXPECT_LT(std::chrono::steady_clock::now() - started, 500ms);  // No wait once both arrived.
+  const auto error = Receive(refused.client.get());
+  ASSERT_TRUE(error.has_value());  // Not a reset.
+  EXPECT_EQ(error->find_object_member("error")->find_object_member("code")->as_string(),
+            "example_subscribers_full");
+  EXPECT_FALSE(Receive(refused.client.get(), 200ms).has_value());  // Closed.
+}
+
+TEST(SubscriberPool, ReadingOnlyOneOfTwoOpeningPacketsLosesTheFullError) {
+  std::atomic<int> finished{0};
+  SubscriberPool pool(Options(0, 1000ms, 1U));
+  auto refused = MakePair();
+  SendSubscribe(refused.client.get());
+  SendSubscribe(refused.client.get());
+  pool.Admit(std::move(refused.server), Holding(finished), {});
+  char buffer[256];
+  errno = 0;
+  EXPECT_LT(::recv(refused.client.get(), buffer, sizeof(buffer), MSG_DONTWAIT), 0);
+  EXPECT_EQ(errno, ECONNRESET);  // The defect (54) fixed: the count must cover the opening.
+}
+
+TEST(SubscriberPool, TheOpeningPacketsShareOneDeadline) {
+  std::atomic<int> finished{0};
+  SubscriberPool pool(Options(0, 300ms, 2U));
+  auto refused = MakePair();
+  SendSubscribe(refused.client.get());  // Only one of two arrives.
+  const auto started = std::chrono::steady_clock::now();
+  pool.Admit(std::move(refused.server), Holding(finished), {});
+  const auto waited = std::chrono::steady_clock::now() - started;
+  EXPECT_GE(waited, 290ms);
+  EXPECT_LT(waited, 300ms + 200ms);
+  const auto error = Receive(refused.client.get());
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(error->find_object_member("error")->find_object_member("code")->as_string(),
+            "example_subscribers_full");
 }
 
 TEST(SubscriberPool, TheRefusalReadWaitsAtMostItsDeadlineForASilentClient) {

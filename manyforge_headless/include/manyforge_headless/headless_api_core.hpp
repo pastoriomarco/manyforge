@@ -192,6 +192,9 @@ struct HeadlessApiCoreClocks final {
 /// HTTP and CLI layers consume canonical values and cannot instantiate an
 /// alternate alarm reducer or historian.
 class HeadlessApiCore final {
+  // Tests wait for the History writer to be idle before reading History.
+  friend class HeadlessApiCoreTestAccess;
+
 public:
   explicit HeadlessApiCore(
       HeadlessApiCoreConfig config,
@@ -393,6 +396,9 @@ private:
   };
 
   [[nodiscard]] HeadlessRuntimeSnapshot RefreshLocked();
+  /// OD-529: raises the Manager's fault alarm once its status section
+  /// carries `fault` (follower thread; memory work under the core lock).
+  void ObserveManagerFault();
   [[nodiscard]] std::shared_ptr<const manyforge::deployment::RetainedBundle>
   VerifiedActiveBundleLocked(std::string_view retained_bundle_id,
                              std::string_view graph_revision,
@@ -550,6 +556,8 @@ private:
   /// OD-215: "the disk cannot keep ManyForge's records", raised and cleared
   /// by the Headless disk check.
   AdapterCursor disk_records_adapter_;
+  /// OD-529: the Manager's own fault, raised once from its status section.
+  AdapterCursor manager_fault_adapter_;
   std::optional<std::string> workbench_previous_session_id_;
   std::uint64_t operation_native_sequence_{};
   std::string operation_native_record_digest_;

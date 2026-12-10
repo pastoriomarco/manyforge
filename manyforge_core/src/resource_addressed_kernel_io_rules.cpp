@@ -40,7 +40,7 @@ std::optional<bool> natural_completion_evidence(const StopParticipantWork& work,
 struct RuleStopCandidate final {
   IoRuleRegistrationDTO registration;
   IoRuleEvidenceDTO evidence;
-  const PreparedParticipantStopPlanDTO* plan{};
+  const VerifiedParticipantStopPlan* plan{};
   InterruptPreemptionAction action{InterruptPreemptionAction::kCompleteMoveOnSignal};
   int priority{};
   IoRuleStopScopeDTO stop_scope{};
@@ -138,10 +138,10 @@ Result<void> ResourceAddressedExecutionKernel::arm_io_rules_locked(ActiveOperati
         return Result<void>::Err(
             rule_error(kErrorMotionInterruptArmFailed, "io_rule_policy_not_installed"));
       const auto expected_entry =
-          ResolvePreparedIoRuleStopEntry(scope.stop_plan, policy->stop_entry_stage_id);
+          ResolvePreparedIoRuleStopEntry(*scope.stop_plan, policy->stop_entry_stage_id);
       const auto expected_success =
           expected_entry.ok()
-              ? ResolvePreparedIoRuleSuccessThrough(scope.stop_plan, expected_entry.value(),
+              ? ResolvePreparedIoRuleSuccessThrough(*scope.stop_plan, expected_entry.value(),
                                                     policy->success_through_stage_id)
               : Result<IoRulePreparedStopEntryDTO>::Err(expected_entry.error());
       if (!expected_entry.ok() || !expected_success.ok() || !scope.stop_entry ||
@@ -292,6 +292,12 @@ Result<std::optional<TimePoint>> ResourceAddressedExecutionKernel::NextIoRuleExp
 }
 
 Result<void> ResourceAddressedExecutionKernel::ProcessIoRuleEvidence() {
+  // OD-515 (A1): rule states changed since the last pass reach the node
+  // conditions before this pass evaluates them; those this pass changes
+  // are owed after its last unlock and schedule the next pass.
+  const auto handed = hand_over_rule_states();
+  if (!handed.ok()) return handed;
+  const ScopeExit rule_states_after([this] { notify_rule_states_owed(); });
   // Obtained before the Kernel lock (it may allocate on this thread's first
   // Stop); completed after each step's unlock.
   StopHandoff& handoff = thread_stop_handoff();
@@ -397,7 +403,7 @@ Result<void> ResourceAddressedExecutionKernel::process_io_rule_evidence_locked(
         if (!policy->semantics)
           return Result<void>::Err(rule_error(kErrorInternalError, "io_rule_policy_unqualified"));
         if (!scope->stop_entry || !scope->success_through ||
-            !VerifyPreparedIoRuleSuccessThrough(scope->stop_plan, *scope->stop_entry,
+            !VerifyPreparedIoRuleSuccessThrough(*scope->stop_plan, *scope->stop_entry,
                                                 *scope->success_through)
                  .ok())
           return Result<void>::Err(
@@ -704,7 +710,7 @@ void ResourceAddressedExecutionKernel::finalize_io_rule_outcomes_locked(
   }
   const auto winner_action = winner ? winner_policy->semantics->preemption_action
                                     : InterruptPreemptionAction::kCompleteMoveOnSignal;
-  const PreparedParticipantStopPlanDTO* winner_plan =
+  const VerifiedParticipantStopPlan* winner_plan =
       !winner ? nullptr
       : winner_action == InterruptPreemptionAction::kCompleteMoveOnSignal
           ? &winner_scope->stop_plan
@@ -819,22 +825,22 @@ void ResourceAddressedExecutionKernel::finalize_io_rule_outcomes_locked(
           stop.plan != nullptr && (stop.plan == winner_plan || *stop.plan == *winner_plan);
       const std::optional<std::uint64_t> successful =
           executed_winner_plan && stop.containing_stage != kNoStopStage &&
-                  stop.containing_stage < winner_plan->stage_commands.size()
+                  stop.containing_stage < (*winner_plan)->stage_commands.size()
               ? std::optional<std::uint64_t>(stop.containing_stage)
               : std::nullopt;
       const auto& stop_entry = *winner_scope->stop_entry;
       const auto& success_through = *winner_scope->success_through;
       const bool no_effect = row->terminal_fact->effect == ParticipantEffectKnowledge::kNoEffect;
-      const bool entry_proved = VerifyPreparedIoRuleStopEntry(*winner_plan, stop_entry).ok();
+      const bool entry_proved = VerifyPreparedIoRuleStopEntry(**winner_plan, stop_entry).ok();
       const bool threshold_proved =
-          VerifyPreparedIoRuleSuccessThrough(*winner_plan, stop_entry, success_through).ok();
+          VerifyPreparedIoRuleSuccessThrough(**winner_plan, stop_entry, success_through).ok();
       const bool response_proved =
           entry_proved && ((successful && *successful >= stop_entry.stage_index) || no_effect);
       const bool within_success_threshold =
           threshold_proved && (!successful || *successful <= success_through.stage_index);
       const auto actual_index = successful.value_or(stop_entry.stage_index);
-      const bool controlled_row = actual_index < winner_plan->stage_commands.size() &&
-                                  winner_plan->stage_commands[actual_index]
+      const bool controlled_row = actual_index < (*winner_plan)->stage_commands.size() &&
+                                  (*winner_plan)->stage_commands[actual_index]
                                           .resolved_stage.containment_command.command_kind ==
                                       StopContainmentCommandKind::kMotionControlledStop;
       const auto natural = controlled_row

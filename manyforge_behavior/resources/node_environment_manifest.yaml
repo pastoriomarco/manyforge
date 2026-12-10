@@ -2,14 +2,14 @@
   "api_version": "manyforge.node_environment_manifest.v1",
   "catalog": {
     "api_version": "manyforge.node_catalog.v4",
-    "catalog_digest": "sha256:eca00404ba0e96fe1b701b37c920627eb9cfa6e75014cae88da526b816aa0799",
+    "catalog_digest": "sha256:6de06067234d7800bb542a64beb267640e8f1a43d2b3d0839e2db31cffc77061",
     "catalog_id": "manyforge_builtin",
-    "content_version": "5.1.0"
+    "content_version": "5.2.0"
   },
-  "environment_digest": "sha256:d0d2a46704c5b6017e6357ba857a07bb97a9297714f2f2d6c12e94d4fd61d546",
+  "environment_digest": "sha256:bd14d7b059ce468988f07b7a47b51b8a7490fa1885a7d129ed1bc5313e3ce284",
   "executable_packages": [
     {
-      "content_digest": "sha256:a9faef501ed0f5e9cf7fdafa1c84b6b53f3e0a6ab013fce6c77f2e559e53838a",
+      "content_digest": "sha256:145f692c871111ceda3c3ed97a12f9889d0295664c45dcbcbf5097b1f82779af",
       "executable_package_id": "manyforge_behavior",
       "package_format": "manyforge.python-source-package.v1",
       "package_version": "0.4.2"
@@ -357,12 +357,12 @@
       "source_id": "python-module:manyforge_behavior.canonical_artifact"
     },
     {
-      "content_digest": "sha256:89a6a5887d52adc642ce4e21f3348e5166f340b7eceadb6ccaa6d38180efe2db",
+      "content_digest": "sha256:65304477e350f6958ab529b580803dc3657b822a494fc5ee0e8a2446d754eb87",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.catalog"
     },
     {
-      "content_digest": "sha256:072c021abf75c3b23873185f88e021a0f09d547dfb50b0bcafd5f9a1613116b0",
+      "content_digest": "sha256:024c05dec436f96c4fdacead1cc2db4361f806c5b7171bfe5f488c9f6b2b6616",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.catalog_schema"
     },
@@ -442,7 +442,7 @@
       "source_id": "python-module:manyforge_behavior.pick_place_templates"
     },
     {
-      "content_digest": "sha256:4147bf140a786bc14c41c2097a0c24de9dd9b600e5aa26a1671ebfcfabfa8de2",
+      "content_digest": "sha256:d79ed753a393d9244883db8c2a4ad5b191e2a023def19eb22d87ebfc3a40b6f6",
       "executable_package_id": "manyforge_behavior",
       "source_id": "python-module:manyforge_behavior.program"
     },

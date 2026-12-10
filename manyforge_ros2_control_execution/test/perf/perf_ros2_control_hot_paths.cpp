@@ -274,7 +274,8 @@ struct IdleRig {
         config.late_cycle_margin_s = 0.5;
         return std::make_shared<core::ExecutionPortParticipant>(
           binding, std::move(port), clock, scheduler,
-          [](core::TimePoint, const std::stop_token&) { std::this_thread::sleep_for(1ms); },
+          core::StopStageWaiter{[] { return core::WakeGeneration{}; },
+        [](core::WakeGeneration, core::TimePoint, const std::stop_token &) { std::this_thread::sleep_for(1ms); }, {}},
           core::ExecutionPortParticipantStateAuthority{
             &publication, [] { return core::Result<void>::Ok(); }}, std::move(config));
       }, nullptr, binding, std::nullopt, clock_owner);

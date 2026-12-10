@@ -43,7 +43,7 @@ void RunRetainedMotionLeafShutdown(ShutdownCase scenario) {
   ASSERT_TRUE(handle->Bind(owner, clock, scheduler, arm,
       [&](std::shared_ptr<core::IExecutionPort> port) {
         return std::make_shared<core::ExecutionPortParticipant>(
-            binding, std::move(port), clock, scheduler, SamplePeriodWaiter(clock),
+            binding, std::move(port), clock, scheduler, ControllerReportWaiter(clock, arm.adapter.change_signal),
             core::ExecutionPortParticipantStateAuthority{&publication, [] { return core::Result<void>::Ok(); }},
             ParticipantConfig());
       }, nullptr, binding, std::nullopt, clock_owner).ok());

@@ -1,7 +1,10 @@
 #include "cell_admission_command_codec.hpp"
+#include "json_view.hpp"
 
+#include <flatbuffers/flatbuffers.h>
 #include <gtest/gtest.h>
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -9,6 +12,7 @@
 #include <array>
 #include <optional>
 #include <cerrno>
+#include <stdexcept>
 #include <string>
 #include <variant>
 #include <vector>
@@ -18,14 +22,65 @@ namespace {
 namespace cm = manyforge::component_manager::detail;
 namespace ci = manyforge::content_identity;
 namespace core = manyforge::core;
+namespace fb = flatbuffers;
 using Value = ci::CanonicalValue;
+using link::json_view::ViewError;
 
+constexpr std::string_view kCommandApiVersion = "manyforge.execution_command.v5";
 constexpr std::string_view kDigest =
     "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 
+// The typed frame of a canonical JSON command (strict schema, OD-470 (s)):
+// shape errors throw ViewError here, before any decoder. The root
+// `schema_version` (OD-470 (j)) is added when the JSON has none.
+std::vector<std::uint8_t> Frame(const Value &command) {
+  auto members = command.as_object();
+  if (command.find_object_member("schema_version") == nullptr)
+    members.emplace_back("schema_version",
+                         Value(static_cast<double>(link::catalog::kExecutionCommandSchemaVersion)));
+  auto bytes = link::json_view::MessageFromJson(
+      "ExecutionCommand", ci::canonical_json(Value(std::move(members))));
+  fb::Verifier verifier(bytes.data(), bytes.size());
+  EXPECT_TRUE(link::VerifyExecutionCommandBuffer(verifier));
+  return bytes;
+}
+std::vector<std::uint8_t> FrameText(std::string_view json) {
+  return Frame(ci::parse_canonical_json(json, {ci::kMaximumArtifactMessageBytes, 65U}));
+}
+// The cell-admission arm of a verified frame, decoded.
+cm::KernelCellAdmissionRpcPacket Decode(const Value &command) {
+  const auto bytes = Frame(command);
+  const auto &root = *link::GetExecutionCommand(bytes.data());
+  switch (root.command_type()) {
+  case link::Command::cell_admission_get:
+    return DecodeCellAdmissionBody(*root.command_as_cell_admission_get());
+  case link::Command::cell_admission_acquire:
+    return DecodeCellAdmissionBody(*root.command_as_cell_admission_acquire());
+  case link::Command::cell_admission_update_readiness:
+    return DecodeCellAdmissionBody(*root.command_as_cell_admission_update_readiness());
+  case link::Command::cell_admission_release:
+    return DecodeCellAdmissionBody(*root.command_as_cell_admission_release());
+  case link::Command::cell_admission_recovery_receipt:
+    return DecodeCellAdmissionBody(*root.command_as_cell_admission_recovery_receipt());
+  case link::Command::cell_admission_publish_operator_alarm_attention:
+    return DecodeCellAdmissionBody(
+        *root.command_as_cell_admission_publish_operator_alarm_attention());
+  default:
+    throw std::logic_error("not a cell-admission command");
+  }
+}
+// A claim as the response JSON spells it, through the strict schema.
+core::CellAdmissionClaimDTO DecodeWireClaim(const Value &claim) {
+  fb::FlatBufferBuilder builder;
+  builder.Finish(link::json_view::FromJson(
+      builder, link::json_view::TableIndex("CellAdmissionClaim"), claim));
+  return DecodeCellAdmissionClaim(
+      *fb::GetRoot<link::CellAdmissionClaim>(builder.GetBufferPointer()));
+}
+
 Value Envelope(std::string command, Value request) {
   return Value(Value::Object{
-      {"api_version", Value(std::string(kCellAdmissionCommandApiVersion))},
+      {"api_version", Value(std::string(kCommandApiVersion))},
       {"command", Value(std::move(command))},
       {"request", std::move(request)}});
 }
@@ -173,19 +228,16 @@ TEST(CellAdmissionCommandCodec, DecodesAllFiveStrictCommands) {
   RecordingKernel kernel;
   const std::array<Value, 5> commands{
       Value(Value::Object{
-          {"api_version",
-           Value(std::string(kCellAdmissionCommandApiVersion))},
+          {"api_version", Value(std::string(kCommandApiVersion))},
           {"command", Value("cell_admission_get")}}),
       Envelope("cell_admission_update_readiness", Readiness()),
       Envelope("cell_admission_acquire", Intent()),
       Envelope("cell_admission_release", Release()),
       Envelope("cell_admission_recovery_receipt", RecoveryQuery())};
   for (const auto &command : commands) {
-    const auto decoded =
-        TryDecodeCellAdmissionCommand(ci::canonical_json(command));
-    ASSERT_TRUE(decoded.has_value());
+    const auto decoded = Decode(command);
     const auto response =
-        cm::DispatchKernelCellAdmissionRpc(kernel, *decoded);
+        cm::DispatchKernelCellAdmissionRpc(kernel, decoded);
     EXPECT_FALSE(std::holds_alternative<core::ErrorDTO>(response));
   }
   EXPECT_EQ(kernel.calls, 5U);
@@ -194,12 +246,11 @@ TEST(CellAdmissionCommandCodec, DecodesAllFiveStrictCommands) {
 TEST(CellAdmissionCommandCodec,
      OperatorAlarmAttentionReachesTheKernelPortOnlyOverJson) {
   RecordingKernel kernel;
-  const auto decoded = TryDecodeCellAdmissionCommand(ci::canonical_json(
+  const auto decoded = Decode(
       Envelope(std::string(cm::kPublishOperatorAlarmAttentionCommand),
                Attention(AttentionMember({Value("robot.joint_1")}, "operation",
-                                         "operation.1")))));
-  ASSERT_TRUE(decoded.has_value());
-  const auto response = cm::DispatchKernelCellAdmissionRpc(kernel, *decoded);
+                                         "operation.1"))));
+  const auto response = cm::DispatchKernelCellAdmissionRpc(kernel, decoded);
   ASSERT_TRUE(kernel.attention.has_value());
   EXPECT_EQ(kernel.attention->owner_host_boot_id, "boot.test");
   EXPECT_EQ(kernel.attention->generation, 5U);
@@ -213,22 +264,21 @@ TEST(CellAdmissionCommandCodec,
   EXPECT_EQ(kernel.attention->active_configuration->graph_revision.value(),
             "graph.1");
   // Before the owner observed a configuration it publishes null.
-  const auto unobserved = TryDecodeCellAdmissionCommand(ci::canonical_json(
+  const auto unobserved = Decode(
       Envelope(std::string(cm::kPublishOperatorAlarmAttentionCommand),
                Attention(AttentionMember({Value("robot.joint_1")}, "operation",
                                          "operation.1"),
-                         Value(nullptr)))));
-  ASSERT_TRUE(unobserved.has_value());
+                         Value(nullptr))));
   EXPECT_FALSE(std::get<core::OperatorAlarmAttentionSnapshotDTO>(
-                   unobserved->request)
+                   unobserved.request)
                    .active_configuration.has_value());
-  EXPECT_EQ(ci::canonical_json(CellAdmissionResponseValue(decoded->command,
+  EXPECT_EQ(ci::canonical_json(CellAdmissionResponseValue(decoded.command,
                                                           response)),
             "{\"api_version\":\"manyforge.execution_command_response.v5\","
             "\"command\":\"cell_admission_publish_operator_alarm_attention\","
             "\"ok\":true,\"operator_alarm_attention\":{\"generation\":5}}");
   // The Manager-child binary channel never forwards this publication.
-  EXPECT_THROW(static_cast<void>(cm::EncodeKernelCellAdmissionRpcRequest(*decoded)),
+  EXPECT_THROW(static_cast<void>(cm::EncodeKernelCellAdmissionRpcRequest(decoded)),
                std::exception);
   // Closed shape: an extra member field (e.g. the deleted `gate`) is rejected
   // before the Kernel sees it.
@@ -236,10 +286,10 @@ TEST(CellAdmissionCommandCodec,
   auto extra_fields = extra.as_object();
   extra_fields.emplace(extra_fields.begin() + 2, "gate", Value("acknowledgement"));
   EXPECT_THROW(
-      static_cast<void>(TryDecodeCellAdmissionCommand(ci::canonical_json(
+      static_cast<void>(Frame(
           Envelope(std::string(cm::kPublishOperatorAlarmAttentionCommand),
-                   Attention(Value(std::move(extra_fields))))))),
-      std::exception);
+                   Attention(Value(std::move(extra_fields)))))),
+      ViewError);
 }
 
 TEST(CellAdmissionCommandCodec, ProgramNodeEvidenceIsExactAcrossBothTransports) {
@@ -254,96 +304,171 @@ TEST(CellAdmissionCommandCodec, ProgramNodeEvidenceIsExactAcrossBothTransports) 
       {"node_instance_id", Value("attach")},
       {"node_attempt_id", Value(9007199254740991.0)},
       {"owner_api", Value("scene.carried_attachment")}}));
-  const auto packet = TryDecodeCellAdmissionCommand(ci::canonical_json(
-      Envelope("cell_admission_acquire", Value(fields))));
-  ASSERT_TRUE(packet.has_value());
-  const auto binary = cm::EncodeKernelCellAdmissionRpcRequest(*packet);
-  EXPECT_EQ(cm::DecodeKernelCellAdmissionRpcRequest(binary).request, packet->request);
+  const auto packet = Decode(Envelope("cell_admission_acquire", Value(fields)));
+  const auto binary = cm::EncodeKernelCellAdmissionRpcRequest(packet);
+  EXPECT_EQ(cm::DecodeKernelCellAdmissionRpcRequest(binary).request, packet.request);
   auto old_version = binary;
   old_version[4] = '1';
   EXPECT_THROW(cm::DecodeKernelCellAdmissionRpcRequest(old_version), std::invalid_argument);
   RecordingKernel kernel;
-  const auto response = cm::DispatchKernelCellAdmissionRpc(kernel, *packet);
-  const auto json = CellAdmissionResponseValue(packet->command, response);
-  EXPECT_EQ(DecodeCellAdmissionClaim(ci::canonical_json(*json.find_object_member("claim"))),
+  const auto response = cm::DispatchKernelCellAdmissionRpc(kernel, packet);
+  const auto json = CellAdmissionResponseValue(packet.command, response);
+  EXPECT_EQ(DecodeWireClaim(*json.find_object_member("claim")),
             std::get<core::CellAdmissionClaimDTO>(response));
   fields.back().second = Value(nullptr);
-  EXPECT_THROW(TryDecodeCellAdmissionCommand(ci::canonical_json(
-      Envelope("cell_admission_acquire", Value(fields)))), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(Frame(Envelope("cell_admission_acquire", Value(fields)))),
+               ViewError);
 }
 
 TEST(CellAdmissionCommandCodec, RejectsUnknownExtraTypeRangeEnumAndOversize) {
-  EXPECT_THROW(TryDecodeCellAdmissionCommand(
-                   R"({"api_version":"manyforge.execution_command.v2","command":"cell_admission_get"})"),
-               std::invalid_argument);
-  EXPECT_FALSE(TryDecodeCellAdmissionCommand(
-                   R"({"api_version":"manyforge.execution_command.v5","command":"status"})")
-                   .has_value());
+  EXPECT_THROW(static_cast<void>(FrameText(
+                   R"({"api_version":"manyforge.execution_command.v2","command":"cell_admission_get"})")),
+               ViewError);
+  // Another command is another arm of the union, not a cell-admission body.
+  EXPECT_EQ(link::GetExecutionCommand(
+                FrameText(R"({"api_version":"manyforge.execution_command.v5","command":"status"})")
+                    .data())
+                ->command_type(),
+            link::Command::status);
   auto extra = Readiness().as_object();
   extra.emplace_back("unknown", Value(false));
-  EXPECT_THROW(TryDecodeCellAdmissionCommand(ci::canonical_json(
-                   Envelope("cell_admission_update_readiness",
-                            Value(std::move(extra))))),
-               std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(Frame(Envelope("cell_admission_update_readiness",
+                                                Value(std::move(extra))))),
+               ViewError);
   auto wrong_type = Readiness().as_object();
   for (auto &[key, value] : wrong_type)
     if (key == "program_cycle_status_current")
       value = Value("true");
-  EXPECT_THROW(TryDecodeCellAdmissionCommand(ci::canonical_json(
-                   Envelope("cell_admission_update_readiness",
-                            Value(std::move(wrong_type))))),
-               std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(Frame(Envelope("cell_admission_update_readiness",
+                                                Value(std::move(wrong_type))))),
+               ViewError);
   for (const auto *old_field :
        {"manager_current", "manager_status_current"}) {
     auto old_shape = Readiness().as_object();
     old_shape.emplace_back(old_field, Value(true));
-    EXPECT_THROW(TryDecodeCellAdmissionCommand(ci::canonical_json(
-                     Envelope("cell_admission_update_readiness",
-                              Value(std::move(old_shape))))),
-                 std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(Frame(Envelope("cell_admission_update_readiness",
+                                                  Value(std::move(old_shape))))),
+                 ViewError);
   }
   auto range = Readiness().as_object();
   for (auto &[key, value] : range)
     if (key == "required_component_total")
       value = Value(4294967296.0);
-  EXPECT_THROW(TryDecodeCellAdmissionCommand(ci::canonical_json(
-                   Envelope("cell_admission_update_readiness",
-                            Value(std::move(range))))),
+  EXPECT_THROW(Decode(Envelope("cell_admission_update_readiness",
+                               Value(std::move(range)))),
                std::invalid_argument);
   auto bad_enum = Intent().as_object();
   for (auto &[key, value] : bad_enum)
     if (key == "owner_role")
       value = Value("AUTHORING_OWNER");
-  EXPECT_THROW(TryDecodeCellAdmissionCommand(ci::canonical_json(
-                   Envelope("cell_admission_acquire",
-                            Value(std::move(bad_enum))))),
-               std::invalid_argument);
-  EXPECT_THROW(TryDecodeCellAdmissionCommand(
-                   std::string("{\"command\":\"cell_admission_") +
-                   std::string(1024U * 1024U + 1U, 'x')),
+  EXPECT_THROW(static_cast<void>(Frame(Envelope("cell_admission_acquire",
+                                                Value(std::move(bad_enum))))),
+               ViewError);
+  // A role of the schema that owns no claim is a value refusal.
+  auto foreign_role = Intent().as_object();
+  for (auto &[key, value] : foreign_role)
+    if (key == "owner_role")
+      value = Value("logical_scene");
+  EXPECT_THROW(Decode(Envelope("cell_admission_acquire",
+                               Value(std::move(foreign_role)))),
                std::invalid_argument);
   auto incomplete_query = RecoveryQuery().as_object();
   for (auto &[key, value] : incomplete_query)
     if (key == "expected_release")
       value = Release();
-  EXPECT_THROW(TryDecodeCellAdmissionCommand(ci::canonical_json(
-                   Envelope("cell_admission_recovery_receipt",
-                            Value(std::move(incomplete_query))))),
+  EXPECT_THROW(Decode(Envelope("cell_admission_recovery_receipt",
+                               Value(std::move(incomplete_query)))),
                std::invalid_argument);
+}
+
+// The verifier does not check enum ranges: a value outside the schema's enum
+// is refused with the message an unknown name had.
+template <class Body, class Build> std::string Refusal(Build build) {
+  fb::FlatBufferBuilder builder;
+  builder.Finish(build(builder));
+  try {
+    static_cast<void>(DecodeCellAdmissionBody(
+        *fb::GetRoot<Body>(builder.GetBufferPointer())));
+  } catch (const std::invalid_argument &error) {
+    return error.what();
+  }
+  return "accepted";
+}
+
+TEST(CellAdmissionCommandCodec, RefusesEnumValuesOutsideTheSchema) {
+  const auto intent = [](fb::FlatBufferBuilder &b, link::CellAdmissionClaimKind kind,
+                         link::ApplicationRole role) {
+    const auto key = b.CreateString("c0000000000000000000000000000a01");
+    const auto scope = link::CreateCellAdmissionScope(
+        b, b.CreateVector(std::vector<fb::Offset<link::ActiveConfigurationReference>>{}),
+        b.CreateVector(std::vector<fb::Offset<fb::String>>{}));
+    return link::CreateCellAdmissionAcquireCommand(
+        b, link::CreateCellAdmissionClaimIntent(b, kind, 1U, 0, role, fb::nullopt, 0,
+                                                key, scope));
+  };
+  EXPECT_EQ(Refusal<link::CellAdmissionAcquireCommand>([&](auto &b) {
+              return intent(b, static_cast<link::CellAdmissionClaimKind>(7U),
+                            link::ApplicationRole::authoring_owner);
+            }),
+            "unknown cell-admission claim_kind");
+  EXPECT_EQ(Refusal<link::CellAdmissionAcquireCommand>([&](auto &b) {
+              return intent(b, link::CellAdmissionClaimKind::authoring_mutation,
+                            static_cast<link::ApplicationRole>(17U));
+            }),
+            "unknown cell-admission owner_role");
+  EXPECT_EQ(Refusal<link::CellAdmissionReleaseCommand>([](auto &b) {
+              const auto key = b.CreateString("c0000000000000000000000000000a02");
+              const auto settlement = link::CreateCellAdmissionSettlement(
+                  b, b.CreateString(std::string(kDigest)),
+                  static_cast<link::CellAdmissionSettlementKind>(4U));
+              return link::CreateCellAdmissionReleaseCommand(
+                  b, link::CreateCellAdmissionClaimRelease(
+                         b, link::ApplicationRole::authoring_owner, fb::nullopt, key, 1U,
+                         1U, settlement));
+            }),
+            "unknown cell-admission settlement_kind");
+  EXPECT_EQ(Refusal<link::CellAdmissionUpdateReadinessCommand>([](auto &b) {
+              const auto status = link::CreateProgramCycleStatus(
+                  b, 3U, static_cast<link::ProgramCycleState>(8U));
+              return link::CreateCellAdmissionUpdateReadinessCommand(
+                  b, link::CreateCellAdmissionReadinessSnapshot(b, true, status, 0, true,
+                                                                1U, 1U, true, true));
+            }),
+            "unknown cell-admission program-cycle state");
+  EXPECT_EQ(Refusal<link::CellAdmissionUpdateReadinessCommand>([](auto &b) {
+              const auto cycle = link::CreateProgramCycleStatus(
+                  b, 3U, link::ProgramCycleState::running, 1U, 7U);
+              const auto message = b.CreateString("Runner contact failed");
+              const auto loss = link::CreateProgramRunnerContactLoss(
+                  b, cycle, static_cast<link::ProgramRunnerLossPredicate>(4U), message);
+              return link::CreateCellAdmissionUpdateReadinessCommand(
+                  b, link::CreateCellAdmissionReadinessSnapshot(b, true, 0, loss, true,
+                                                                1U, 1U, true, true));
+            }),
+            "Program Runner loss predicate is unsupported");
+  EXPECT_EQ(Refusal<link::CellAdmissionPublishOperatorAlarmAttentionCommand>([](auto &b) {
+              const auto cell = b.CreateString("cell.test");
+              const auto boot = b.CreateString("boot.test");
+              const auto members =
+                  b.CreateVector(std::vector<fb::Offset<link::OperatorAlarmAttentionMember>>{});
+              return link::CreateCellAdmissionPublishOperatorAlarmAttentionCommand(
+                  b, link::CreateOperatorAlarmAttentionSnapshot(
+                         b, static_cast<link::OperatorAlarmAttentionSchema>(1U), 0, cell,
+                         boot, 5U, true, false, members));
+            }),
+            "operator-alarm attention schema is unsupported");
 }
 
 TEST(CellAdmissionCommandCodec,
      PrivateAndJsonTransportsDispatchToOneOwnerAndPreserveIdentityAndError) {
   RecordingKernel kernel;
-  const auto json_packet = TryDecodeCellAdmissionCommand(ci::canonical_json(
-      Envelope("cell_admission_acquire", Intent())));
-  ASSERT_TRUE(json_packet.has_value());
-  const auto private_bytes = cm::EncodeKernelCellAdmissionRpcRequest(*json_packet);
+  const auto json_packet = Decode(Envelope("cell_admission_acquire", Intent()));
+  const auto private_bytes = cm::EncodeKernelCellAdmissionRpcRequest(json_packet);
   const auto private_packet =
       cm::DecodeKernelCellAdmissionRpcRequest(private_bytes);
-  EXPECT_EQ(private_packet.request, json_packet->request);
+  EXPECT_EQ(private_packet.request, json_packet.request);
 
-  const auto first = cm::DispatchKernelCellAdmissionRpc(kernel, *json_packet);
+  const auto first = cm::DispatchKernelCellAdmissionRpc(kernel, json_packet);
   ASSERT_TRUE(std::holds_alternative<core::CellAdmissionClaimDTO>(first));
   const auto replay = cm::DispatchKernelCellAdmissionRpc(kernel, private_packet);
   ASSERT_TRUE(std::holds_alternative<core::CellAdmissionClaimDTO>(replay));
@@ -367,17 +492,16 @@ TEST(CellAdmissionCommandCodec,
 }
 
 TEST(CellAdmissionCommandCodec, PrivateDtoAndResponseRoundTripsAreLossless) {
+  // Readiness travels on the typed liveness channel (host_liveness.fbs), not
+  // on this private request channel.
   for (const auto &command :
        {Value(Value::Object{
-            {"api_version",
-             Value(std::string(kCellAdmissionCommandApiVersion))},
+            {"api_version", Value(std::string(kCommandApiVersion))},
             {"command", Value("cell_admission_get")}}),
-        Envelope("cell_admission_update_readiness", Readiness()),
         Envelope("cell_admission_acquire", Intent()),
         Envelope("cell_admission_release", Release()),
         Envelope("cell_admission_recovery_receipt", RecoveryQuery())}) {
-    const auto packet =
-        *TryDecodeCellAdmissionCommand(ci::canonical_json(command));
+    const auto packet = Decode(command);
     EXPECT_EQ(cm::DecodeKernelCellAdmissionRpcRequest(
                   cm::EncodeKernelCellAdmissionRpcRequest(packet))
                   .request,
@@ -391,8 +515,8 @@ TEST(CellAdmissionCommandCodec, PrivateDtoAndResponseRoundTripsAreLossless) {
   EXPECT_EQ(std::get<core::ErrorDTO>(decoded.response), error);
 
   RecordingKernel kernel;
-  const auto query = *TryDecodeCellAdmissionCommand(ci::canonical_json(
-      Envelope("cell_admission_recovery_receipt", RecoveryQuery())));
+  const auto query = Decode(
+      Envelope("cell_admission_recovery_receipt", RecoveryQuery()));
   const auto receipt =
       cm::DispatchKernelCellAdmissionRpc(kernel, query);
   const auto receipt_bytes = cm::EncodeKernelCellAdmissionRpcResponse(
@@ -411,8 +535,7 @@ TEST(CellAdmissionCommandCodec, PrivateDtoAndResponseRoundTripsAreLossless) {
 // Acquire and release end with a presence byte for the Manager-Apply facts;
 // a packet without it (the previous shape) is refused.
 TEST(CellAdmissionCommandCodec, ClaimFactsFollowAPresenceByteOnThePrivateChannel) {
-  const auto acquire = *TryDecodeCellAdmissionCommand(ci::canonical_json(
-      Envelope("cell_admission_acquire", Intent())));
+  const auto acquire = Decode(Envelope("cell_admission_acquire", Intent()));
   auto acquire_bytes = cm::EncodeKernelCellAdmissionRpcRequest(acquire);
   EXPECT_EQ(cm::DecodeKernelCellAdmissionRpcRequest(acquire_bytes).request,
             acquire.request);
@@ -430,8 +553,7 @@ TEST(CellAdmissionCommandCodec, ClaimFactsFollowAPresenceByteOnThePrivateChannel
                    cm::EncodeKernelCellAdmissionRpcRequest(foreign_candidate)),
                std::invalid_argument);
 
-  const auto release = *TryDecodeCellAdmissionCommand(ci::canonical_json(
-      Envelope("cell_admission_release", Release())));
+  const auto release = Decode(Envelope("cell_admission_release", Release()));
   auto release_bytes = cm::EncodeKernelCellAdmissionRpcRequest(release);
   EXPECT_EQ(cm::DecodeKernelCellAdmissionRpcRequest(release_bytes).request,
             release.request);
@@ -451,8 +573,7 @@ TEST(CellAdmissionCommandCodec, ClaimFactsFollowAPresenceByteOnThePrivateChannel
 }
 
 TEST(CellAdmissionCommandCodec, LongServiceClaimSurvivesJsonAndPrivateOwnerTransport) {
-  const auto packet = *TryDecodeCellAdmissionCommand(ci::canonical_json(
-      Envelope("cell_admission_acquire", Intent())));
+  const auto packet = Decode(Envelope("cell_admission_acquire", Intent()));
   RecordingKernel kernel;
   auto response = cm::DispatchKernelCellAdmissionRpc(kernel, packet);
   auto &claim = std::get<core::CellAdmissionClaimDTO>(response);
@@ -461,9 +582,56 @@ TEST(CellAdmissionCommandCodec, LongServiceClaimSurvivesJsonAndPrivateOwnerTrans
   const auto &wire_claim = *json.find_object_member("claim");
   EXPECT_EQ(wire_claim.find_object_member("accepted_at_ns")->as_string(),
             std::to_string(claim.accepted_at_ns));
-  EXPECT_EQ(DecodeCellAdmissionClaim(ci::canonical_json(wire_claim)), claim);
+  EXPECT_EQ(DecodeWireClaim(wire_claim), claim);
   const auto private_bytes = cm::EncodeKernelCellAdmissionRpcResponse(packet.command, response);
   EXPECT_EQ(cm::DecodeKernelCellAdmissionRpcResponse(private_bytes).response, response);
+}
+
+// W2c: the typed answer (ExecutionReply arm, api v5) of each command.
+template <class T>
+const T *FinishedValue(fb::FlatBufferBuilder &fbb, const host_detail::ReplyOutcome &outcome, link::Reply type) {
+  const auto *value = std::get_if<host_detail::ReplyValue>(&outcome);
+  EXPECT_NE(value, nullptr);
+  EXPECT_EQ(value->type, type);
+  fbb.Finish(fb::Offset<T>(value->value.o));
+  return fb::GetRoot<T>(fbb.GetBufferPointer());
+}
+
+TEST(CellAdmissionCommandCodec, WritesTheTypedAnswerOfEachCommand) {
+  fb::FlatBufferBuilder fbb;
+  const auto *release = FinishedValue<link::CellAdmissionReleaseReply>(
+      fbb,
+      CellAdmissionReply(fbb, "cell_admission_release",
+                         core::AuthoringAdmissionDTO{true, core::AdmissionGeneration(9U)}),
+      link::Reply::cell_admission_release);
+  EXPECT_EQ(release->authoring_admission()->admission_generation(), 9U);
+  EXPECT_TRUE(release->authoring_admission()->authoring_allowed());
+
+  const auto packet = Decode(Envelope("cell_admission_acquire", Intent()));
+  RecordingKernel kernel;
+  const auto response = cm::DispatchKernelCellAdmissionRpc(kernel, packet);
+  const auto &dto = std::get<core::CellAdmissionClaimDTO>(response);
+  fbb.Clear();
+  const auto *acquire = FinishedValue<link::CellAdmissionAcquireReply>(
+      fbb, CellAdmissionReply(fbb, "cell_admission_acquire", response), link::Reply::cell_admission_acquire);
+  // The claim reads back as the Kernel's (the strict decoder of the reply).
+  EXPECT_EQ(DecodeCellAdmissionClaim(*acquire->claim()), dto);
+
+  fbb.Clear();
+  const auto refused = CellAdmissionReply(
+      fbb, "cell_admission_acquire", core::ErrorDTO{"stale_generation", "stale", {{"admission_generation", "9"}}});
+  const auto *refusal = std::get_if<host_detail::ReplyRefusal>(&refused);
+  ASSERT_NE(refusal, nullptr);
+  EXPECT_EQ(refusal->error.code, "stale_generation");
+  EXPECT_EQ(refusal->producer, "kernel");
+  EXPECT_EQ(refusal->refused_command, std::optional(link::RefusedCommand::cell_admission_acquire));
+  EXPECT_EQ(CellAdmissionRefusedCommand(cm::kPublishOperatorAlarmAttentionCommand),
+            link::RefusedCommand::cell_admission_publish_operator_alarm_attention);
+  EXPECT_THROW(static_cast<void>(CellAdmissionRefusedCommand("status")), std::invalid_argument);
+  // The wrong value for its command is refused, never answered.
+  EXPECT_THROW(static_cast<void>(CellAdmissionReply(fbb, "cell_admission_acquire",
+                                                    core::AuthoringAdmissionDTO{true, core::AdmissionGeneration(9U)})),
+               std::invalid_argument);
 }
 
 TEST(CellAdmissionCommandCodec, FreezesExactCommandSpecificJsonShapes) {
@@ -474,8 +642,7 @@ TEST(CellAdmissionCommandCodec, FreezesExactCommandSpecificJsonShapes) {
       admission,
       R"({"api_version":"manyforge.execution_command_response.v5","authoring_admission":{"admission_generation":9,"authoring_allowed":true},"command":"cell_admission_release","ok":true})");
 
-  const auto packet = *TryDecodeCellAdmissionCommand(ci::canonical_json(
-      Envelope("cell_admission_acquire", Intent())));
+  const auto packet = Decode(Envelope("cell_admission_acquire", Intent()));
   RecordingKernel kernel;
   const auto claim =
       cm::DispatchKernelCellAdmissionRpc(kernel, packet);
@@ -498,9 +665,7 @@ TEST(CellAdmissionCommandCodec, FreezesExactCommandSpecificJsonShapes) {
       key = "payload";
     }
   }
-  EXPECT_THROW(
-      TryDecodeCellAdmissionCommand(ci::canonical_json(Value(std::move(payload)))),
-      std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(Frame(Value(std::move(payload)))), ViewError);
 }
 
 TEST(CellAdmissionCommandCodec,
@@ -525,8 +690,7 @@ TEST(CellAdmissionCommandCodec,
   EXPECT_THROW(cm::DecodeKernelCellAdmissionRpcResponse(malformed),
                std::invalid_argument);
 
-  auto claim_packet = *TryDecodeCellAdmissionCommand(ci::canonical_json(
-      Envelope("cell_admission_acquire", Intent())));
+  auto claim_packet = Decode(Envelope("cell_admission_acquire", Intent()));
   auto &intent =
       std::get<core::CellAdmissionClaimIntentDTO>(claim_packet.request);
   const auto empty_claim_size =
@@ -560,8 +724,7 @@ TEST(CellAdmissionCommandCodec,
 
 TEST(CellAdmissionCommandCodec,
      BothCodecsRejectEveryOversizedScopeIdentity) {
-  auto packet = *TryDecodeCellAdmissionCommand(ci::canonical_json(
-      Envelope("cell_admission_acquire", Intent())));
+  auto packet = Decode(Envelope("cell_admission_acquire", Intent()));
   auto& intent =
       std::get<core::CellAdmissionClaimIntentDTO>(packet.request);
   const auto oversized =
@@ -587,6 +750,8 @@ TEST(CellAdmissionCommandCodec,
   EXPECT_THROW(cm::DecodeKernelCellAdmissionRpcRequest(binary_configuration),
                std::invalid_argument);
 
+  // Over JSON the strict schema refuses an identity over its capacity
+  // ("identity", OD-491) while the frame is built, before the decoder.
   auto json_resource = Intent().as_object();
   for (auto& [key, value] : json_resource) {
     if (key == "scope") {
@@ -595,10 +760,9 @@ TEST(CellAdmissionCommandCodec,
           {"resources", Value(Value::Array{Value(oversized)})}});
     }
   }
-  EXPECT_THROW(TryDecodeCellAdmissionCommand(ci::canonical_json(
-                   Envelope("cell_admission_acquire",
-                            Value(std::move(json_resource))))),
-               std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(Frame(Envelope("cell_admission_acquire",
+                                                Value(std::move(json_resource))))),
+               ViewError);
   auto json_configuration = Intent().as_object();
   for (auto& [key, value] : json_configuration) {
     if (key == "scope") {
@@ -611,10 +775,9 @@ TEST(CellAdmissionCommandCodec,
           {"resources", Value(Value::Array{})}});
     }
   }
-  EXPECT_THROW(TryDecodeCellAdmissionCommand(ci::canonical_json(
-                   Envelope("cell_admission_acquire",
-                            Value(std::move(json_configuration))))),
-               std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(Frame(Envelope("cell_admission_acquire",
+                                                Value(std::move(json_configuration))))),
+               ViewError);
   auto json_domain = Intent().as_object();
   for (auto& [key, value] : json_domain) {
     if (key == "scope") {
@@ -627,10 +790,9 @@ TEST(CellAdmissionCommandCodec,
           {"resources", Value(Value::Array{})}});
     }
   }
-  EXPECT_THROW(TryDecodeCellAdmissionCommand(ci::canonical_json(
-                   Envelope("cell_admission_acquire",
-                            Value(std::move(json_domain))))),
-               std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(Frame(Envelope("cell_admission_acquire",
+                                                Value(std::move(json_domain))))),
+               ViewError);
 }
 
 TEST(CellAdmissionCommandCodec,
@@ -693,35 +855,35 @@ TEST(CellAdmissionCommandCodec, RunnerContactLossSharesTheClosedCycleCodec) {
   std::erase_if(loss_fields, [](const auto& member) {
     return member.first == "application_start_id";
   });
-  const auto decode = [&](Value fault) {
+  const auto with_loss = [&](Value fault) {
     auto readiness = Readiness().as_object();
     readiness.emplace_back("program_runner_loss", std::move(fault));
-    return TryDecodeCellAdmissionCommand(ci::canonical_json(
-        Envelope("cell_admission_update_readiness", Value(std::move(readiness)))));
+    return Envelope("cell_admission_update_readiness", Value(std::move(readiness)));
   };
-  const auto decoded = decode(Value(loss_fields));
-  ASSERT_TRUE(decoded);
-  EXPECT_EQ(std::get<core::CellAdmissionReadinessSnapshotDTO>(decoded->request)
+  const auto decoded = Decode(with_loss(Value(loss_fields)));
+  EXPECT_EQ(std::get<core::CellAdmissionReadinessSnapshotDTO>(decoded.request)
                 .program_runner_loss, loss);
-  const auto legacy = TryDecodeCellAdmissionCommand(ci::canonical_json(
-      Envelope("cell_admission_update_readiness", Readiness())));
-  ASSERT_TRUE(legacy);
-  EXPECT_FALSE(std::get<core::CellAdmissionReadinessSnapshotDTO>(legacy->request)
+  const auto legacy = Decode(Envelope("cell_admission_update_readiness", Readiness()));
+  EXPECT_FALSE(std::get<core::CellAdmissionReadinessSnapshotDTO>(legacy.request)
                    .program_runner_loss);
   for (const auto& name :
        {"failure_predicate", "established_cycle", "message", "fault_code"}) {
     auto malformed = loss_fields;
     for (auto& [key, value] : malformed)
       if (key == name) value = Value(false);
-    EXPECT_THROW(decode(Value(std::move(malformed))), std::invalid_argument);
+    EXPECT_THROW(static_cast<void>(Frame(with_loss(Value(std::move(malformed))))),
+                 ViewError);
   }
   auto unknown = loss_fields;
   unknown.emplace_back("future", Value(true));
-  EXPECT_THROW(decode(Value(std::move(unknown))), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(Frame(with_loss(Value(std::move(unknown))))), ViewError);
+  // A predicate outside the schema's closed set is a shape error here; the
+  // decoder's own refusal of it is RefusesEnumValuesOutsideTheSchema.
   auto ineligible = loss_fields;
   for (auto& [key, value] : ineligible)
     if (key == "failure_predicate") value = Value("readiness_closed");
-  EXPECT_THROW(decode(Value(std::move(ineligible))), std::invalid_argument);
+  EXPECT_THROW(static_cast<void>(Frame(with_loss(Value(std::move(ineligible))))),
+               ViewError);
   // A Runner fault carries its typed code as its own field.
   auto fault = loss;
   fault.failure_predicate = "program_runner_fault";
@@ -732,14 +894,13 @@ TEST(CellAdmissionCommandCodec, RunnerContactLossSharesTheClosedCycleCodec) {
   std::erase_if(fault_fields, [](const auto& member) {
     return member.first == "application_start_id";
   });
-  const auto typed = decode(Value(fault_fields));
-  ASSERT_TRUE(typed);
-  EXPECT_EQ(std::get<core::CellAdmissionReadinessSnapshotDTO>(typed->request)
+  const auto typed = Decode(with_loss(Value(fault_fields)));
+  EXPECT_EQ(std::get<core::CellAdmissionReadinessSnapshotDTO>(typed.request)
                 .program_runner_loss, fault);
   auto misattributed = loss_fields;
   for (auto& [key, value] : misattributed)
     if (key == "fault_code") value = Value("program_bbkey_publication_failed");
-  EXPECT_THROW(decode(Value(std::move(misattributed))), std::invalid_argument);
+  EXPECT_THROW(Decode(with_loss(Value(std::move(misattributed)))), std::invalid_argument);
 }
 
 TEST(CellAdmissionCommandCodec, SelectedIdleResetHasClosedAcceptedContext) {
@@ -748,25 +909,25 @@ TEST(CellAdmissionCommandCodec, SelectedIdleResetHasClosedAcceptedContext) {
       {"request_payload_digest", Value(std::string(kDigest))},
       {"reload_initial_scene", Value(true)}, {"reset_robot_position", Value(false)},
       {"reset_claim_generation", Value(5.0)}});
-  const auto decoded = TryDecodeCellAdmissionCommand(ci::canonical_json(
-      Envelope("cell_admission_update_readiness", ResetReadiness(accepted))));
-  ASSERT_TRUE(decoded.has_value());
-  const auto& readiness = std::get<core::CellAdmissionReadinessSnapshotDTO>(decoded->request);
+  const auto decoded = Decode(
+      Envelope("cell_admission_update_readiness", ResetReadiness(accepted)));
+  const auto& readiness = std::get<core::CellAdmissionReadinessSnapshotDTO>(decoded.request);
   ASSERT_TRUE(readiness.program_cycle_status->accepted_reset);
   EXPECT_FALSE(readiness.program_cycle_status->program_run_id);
   EXPECT_EQ(readiness.program_cycle_status->accepted_reset->request_key,
             *core::ParseRequestKey("c0000000000000000000000000000a03"));
-  for (const auto name : {"reload_initial_scene", "reset_claim_generation"}) {
+  const auto with = [&](std::string_view name) {
     auto fields = accepted.as_object();
     for (auto& [key, value] : fields) {
       if (key == name) value = Value(0.0);
     }
-    EXPECT_THROW(TryDecodeCellAdmissionCommand(ci::canonical_json(
-        Envelope("cell_admission_update_readiness", ResetReadiness(Value(std::move(fields)))))),
-        std::invalid_argument);
-  }
-  EXPECT_THROW(TryDecodeCellAdmissionCommand(ci::canonical_json(
-      Envelope("cell_admission_update_readiness", ResetReadiness(Value(nullptr))))),
+    return Envelope("cell_admission_update_readiness", ResetReadiness(Value(std::move(fields))));
+  };
+  // A number for the boolean is a shape error; generation 0 a value error.
+  EXPECT_THROW(static_cast<void>(Frame(with("reload_initial_scene"))), ViewError);
+  EXPECT_THROW(Decode(with("reset_claim_generation")), std::invalid_argument);
+  EXPECT_THROW(Decode(
+      Envelope("cell_admission_update_readiness", ResetReadiness(Value(nullptr)))),
       std::invalid_argument);
 }
 
@@ -791,22 +952,20 @@ TEST(CellAdmissionCommandCodec, ProgramResetAcquireCarriesTheRunnerStatusBesideI
   const Value reset_intent(std::move(intent_fields));
   auto with_status = Envelope("cell_admission_acquire", reset_intent).as_object();
   with_status.emplace_back("program_cycle_status", status);
-  const auto decoded = TryDecodeCellAdmissionCommand(ci::canonical_json(Value(with_status)));
-  ASSERT_TRUE(decoded.has_value());
+  const auto decoded = Decode(Value(with_status));
   const auto& request =
-      std::get<component_manager::detail::ProgramResetClaimAcquireRequest>(decoded->request);
+      std::get<component_manager::detail::ProgramResetClaimAcquireRequest>(decoded.request);
   EXPECT_EQ(request.intent.claim_kind, core::CellAdmissionClaimKindDTO::kProgramReset);
   EXPECT_EQ(request.program_cycle_status.state, core::ProgramCycleStateDTO::kResetting);
   EXPECT_EQ(request.program_cycle_status.cycle_generation, 3U);
   ASSERT_TRUE(request.program_cycle_status.accepted_reset);
   EXPECT_TRUE(request.program_cycle_status.accepted_reset->reload_initial_scene);
   // The status is required for a Reset claim and refused for any other.
-  EXPECT_THROW(TryDecodeCellAdmissionCommand(ci::canonical_json(
-      Envelope("cell_admission_acquire", reset_intent))), std::invalid_argument);
+  EXPECT_THROW(Decode(Envelope("cell_admission_acquire", reset_intent)),
+               std::invalid_argument);
   auto foreign = Envelope("cell_admission_acquire", Intent()).as_object();
   foreign.emplace_back("program_cycle_status", status);
-  EXPECT_THROW(TryDecodeCellAdmissionCommand(ci::canonical_json(Value(std::move(foreign)))),
-               std::invalid_argument);
+  EXPECT_THROW(Decode(Value(std::move(foreign))), std::invalid_argument);
 }
 
 Value WithMember(Value object, std::string_view name, Value replacement) {
@@ -863,20 +1022,19 @@ TEST(CellAdmissionCommandCodec, TypedTransactionIdRoundTripsPerRole) {
   for (const auto& test : cases) {
     const auto label = std::string(core::to_string(test.kind));
     const Value wire_id = test.id ? Value(7.0) : Value(nullptr);
-    const auto packet = TryDecodeCellAdmissionCommand(ci::canonical_json(
-        Envelope("cell_admission_acquire", TypedIntent(test.kind, test.role, wire_id))));
-    ASSERT_TRUE(packet.has_value()) << label;
-    const auto& intent = std::get<core::CellAdmissionClaimIntentDTO>(packet->request);
+    const auto packet = Decode(
+        Envelope("cell_admission_acquire", TypedIntent(test.kind, test.role, wire_id)));
+    const auto& intent = std::get<core::CellAdmissionClaimIntentDTO>(packet.request);
     EXPECT_EQ(intent.owner_transaction_id, test.id) << label;
     EXPECT_EQ(cm::DecodeKernelCellAdmissionRpcRequest(
-                  cm::EncodeKernelCellAdmissionRpcRequest(*packet))
+                  cm::EncodeKernelCellAdmissionRpcRequest(packet))
                   .request,
-              packet->request)
+              packet.request)
         << label;
     RecordingKernel kernel;
-    const auto response = cm::DispatchKernelCellAdmissionRpc(kernel, *packet);
+    const auto response = cm::DispatchKernelCellAdmissionRpc(kernel, packet);
     ASSERT_TRUE(std::holds_alternative<core::CellAdmissionClaimDTO>(response)) << label;
-    const auto json = CellAdmissionResponseValue(packet->command, response);
+    const auto json = CellAdmissionResponseValue(packet.command, response);
     const auto& wire_claim = *json.find_object_member("claim");
     EXPECT_EQ(*wire_claim.find_object_member("intent")->find_object_member(
                   "owner_transaction_id"),
@@ -886,20 +1044,19 @@ TEST(CellAdmissionCommandCodec, TypedTransactionIdRoundTripsPerRole) {
                   "request_payload_digest"),
               nullptr)
         << label;
-    EXPECT_EQ(DecodeCellAdmissionClaim(ci::canonical_json(wire_claim)),
+    EXPECT_EQ(DecodeWireClaim(wire_claim),
               std::get<core::CellAdmissionClaimDTO>(response))
         << label;
 
-    const auto release = TryDecodeCellAdmissionCommand(ci::canonical_json(
-        Envelope("cell_admission_release", TypedRelease(test.role, wire_id))));
-    ASSERT_TRUE(release.has_value()) << label;
-    EXPECT_EQ(std::get<core::CellAdmissionClaimReleaseDTO>(release->request).owner_transaction_id,
+    const auto release = Decode(
+        Envelope("cell_admission_release", TypedRelease(test.role, wire_id)));
+    EXPECT_EQ(std::get<core::CellAdmissionClaimReleaseDTO>(release.request).owner_transaction_id,
               test.id)
         << label;
     EXPECT_EQ(cm::DecodeKernelCellAdmissionRpcRequest(
-                  cm::EncodeKernelCellAdmissionRpcRequest(*release))
+                  cm::EncodeKernelCellAdmissionRpcRequest(release))
                   .request,
-              release->request)
+              release.request)
         << label;
   }
 }
@@ -907,28 +1064,33 @@ TEST(CellAdmissionCommandCodec, TypedTransactionIdRoundTripsPerRole) {
 // The decoders refuse a request digest, a text transaction id, an id for a
 // role without one, and a missing id for a kind that needs one.
 TEST(CellAdmissionCommandCodec, RefusesTheRetiredClaimIdentityShapes) {
+  // A value the decoder refuses, in a well-formed frame.
   const auto refused = [](std::string command, Value request) {
-    EXPECT_THROW(static_cast<void>(TryDecodeCellAdmissionCommand(
-                     ci::canonical_json(Envelope(std::move(command), std::move(request))))),
+    EXPECT_THROW(static_cast<void>(Decode(Envelope(std::move(command), std::move(request)))),
                  std::invalid_argument);
+  };
+  // A shape the strict schema refuses (OD-470 (s)).
+  const auto malformed = [](std::string command, Value request) {
+    EXPECT_THROW(static_cast<void>(Frame(Envelope(std::move(command), std::move(request)))),
+                 ViewError);
   };
   const auto apply = core::CellAdmissionClaimKindDTO::kManagerApply;
   const auto manager = core::ApplicationRole::kManager;
   // The baselines decode.
-  ASSERT_TRUE(TryDecodeCellAdmissionCommand(ci::canonical_json(
-      Envelope("cell_admission_acquire", TypedIntent(apply, manager, Value(3.0))))));
-  ASSERT_TRUE(TryDecodeCellAdmissionCommand(ci::canonical_json(
-      Envelope("cell_admission_release", TypedRelease(manager, Value(3.0))))));
+  ASSERT_NO_THROW(static_cast<void>(
+      Decode(Envelope("cell_admission_acquire", TypedIntent(apply, manager, Value(3.0))))));
+  ASSERT_NO_THROW(static_cast<void>(
+      Decode(Envelope("cell_admission_release", TypedRelease(manager, Value(3.0))))));
 
-  refused("cell_admission_acquire", WithExtraDigest(Intent()));
-  refused("cell_admission_acquire",
-          WithExtraDigest(TypedIntent(apply, manager, Value(3.0))));
-  refused("cell_admission_release", WithExtraDigest(Release()));
-  refused("cell_admission_release", WithExtraDigest(TypedRelease(manager, Value(3.0))));
+  malformed("cell_admission_acquire", WithExtraDigest(Intent()));
+  malformed("cell_admission_acquire",
+            WithExtraDigest(TypedIntent(apply, manager, Value(3.0))));
+  malformed("cell_admission_release", WithExtraDigest(Release()));
+  malformed("cell_admission_release", WithExtraDigest(TypedRelease(manager, Value(3.0))));
 
-  refused("cell_admission_acquire", TypedIntent(apply, manager, Value("3")));
-  refused("cell_admission_acquire", TypedIntent(apply, manager, Value("apply.3")));
-  refused("cell_admission_release", TypedRelease(manager, Value("3")));
+  malformed("cell_admission_acquire", TypedIntent(apply, manager, Value("3")));
+  malformed("cell_admission_acquire", TypedIntent(apply, manager, Value("apply.3")));
+  malformed("cell_admission_release", TypedRelease(manager, Value("3")));
 
   refused("cell_admission_acquire", WithMember(Intent(), "owner_transaction_id", Value(1.0)));
   refused("cell_admission_release", WithMember(Release(), "owner_transaction_id", Value(1.0)));
@@ -940,7 +1102,7 @@ TEST(CellAdmissionCommandCodec, RefusesTheRetiredClaimIdentityShapes) {
   refused("cell_admission_acquire", TypedIntent(apply, manager, Value(0.0)));
   auto missing = Intent().as_object();
   std::erase_if(missing, [](const auto& member) { return member.first == "owner_transaction_id"; });
-  refused("cell_admission_acquire", Value(std::move(missing)));
+  malformed("cell_admission_acquire", Value(std::move(missing)));
 
   // The offer id is typed by the offering role in the same way.
   const auto intervention = [](Value offer_id) {
@@ -955,13 +1117,12 @@ TEST(CellAdmissionCommandCodec, RefusesTheRetiredClaimIdentityShapes) {
                                  core::ApplicationRole::kProgramRunner)))},
                             {"parent_program_cycle_claim_generation", Value(nullptr)}}));
   };
-  const auto offered = TryDecodeCellAdmissionCommand(
-      ci::canonical_json(Envelope("cell_admission_acquire", intervention(Value(4.0)))));
-  ASSERT_TRUE(offered.has_value());
-  EXPECT_EQ(std::get<core::CellAdmissionClaimIntentDTO>(offered->request)
+  const auto offered =
+      Decode(Envelope("cell_admission_acquire", intervention(Value(4.0))));
+  EXPECT_EQ(std::get<core::CellAdmissionClaimIntentDTO>(offered.request)
                 .intervention_evidence->offer_transaction_id,
             core::CellAdmissionOwnerTransactionId(core::ProgramRunNumber(4U)));
-  refused("cell_admission_acquire", intervention(Value("4")));
+  malformed("cell_admission_acquire", intervention(Value("4")));
 }
 
 } // namespace

@@ -5,6 +5,7 @@
 #include <manyforge_core/io_condition_evaluator.hpp>
 #include <manyforge_core/io_signal_descriptor.hpp>
 #include <manyforge_core/io_signal_subsystem.hpp>
+#include <manyforge_core/types/io_rule_state.hpp>
 #include <map>
 #include <mutex>
 #include <set>
@@ -44,6 +45,17 @@ ErrorDTO exhausted() {
   return {"invariant_violation",
           "I/O signal sequence space is exhausted",
           {{"reason", "io_sequence_exhausted"}}};
+}
+
+/// A known rule state as a node condition reads it (OD-515 (A1)): constant
+/// values, so evaluation borrows them and never copies or allocates.
+const IoConditionValueDTO& rule_state_value(IoGlobalRuleState state) {
+  static const IoConditionValueDTO inactive{std::in_place_type<std::string>, "inactive"};
+  static const IoConditionValueDTO clear{std::in_place_type<std::string>, "clear"};
+  static const IoConditionValueDTO tripped{std::in_place_type<std::string>, "tripped"};
+  return state == IoGlobalRuleState::kInactive ? inactive
+         : state == IoGlobalRuleState::kClear  ? clear
+                                               : tripped;
 }
 
 bool text_valid(const std::string& text, std::size_t maximum) {
@@ -127,6 +139,23 @@ struct IoSignalSubsystem::State final {
     IoSourceIncarnation incarnation;
     std::size_t value_index;
   };
+  /// One global rule's latest state from the Kernel (OD-515 (A1)): reserved
+  /// at Apply, written only by UpdateRuleStates, read by node conditions.
+  struct RuleStateSlot final {
+    InterruptPolicyId rule_id;
+    /// The rule id as the source of a failed node evaluation's evidence.
+    InterruptSourceId source_id;
+    IoGlobalRuleState state{IoGlobalRuleState::kUnknown};
+    std::uint64_t state_sequence{};
+    bool received{};
+    std::optional<ErrorDTO> unavailable_reason;
+  };
+  /// A node condition input reading slot `slot`; its source loss is
+  /// `losses[loss_index]` (after the required sources' losses).
+  struct RuleStateInput final {
+    std::size_t slot;
+    std::size_t loss_index;
+  };
   struct Rule final {
     IoRuleRegistrationDTO registration;
     std::shared_ptr<const CheckedIoCondition> condition;
@@ -136,6 +165,7 @@ struct IoSignalSubsystem::State final {
     std::vector<IoConditionValueDTO> values;
     std::vector<const IoConditionValueDTO*> borrowed_values;
     std::vector<std::optional<BlackboardInput>> blackboard_inputs;
+    std::vector<std::optional<RuleStateInput>> rule_state_inputs;
     std::vector<std::uint8_t> workspace;
     IoRuleTripEvidenceDTO trip;
     bool tripped{};
@@ -369,6 +399,29 @@ struct IoSignalSubsystem::State final {
                        [](const auto& loss) { return loss.has_value(); });
   }
 
+  /// A rule-state slot's position (OD-515 (A1)): this catalog generation
+  /// (the installed rule catalog's, checked at the Kernel's install), the
+  /// rule id, and the F6 sequence of the state change it holds.
+  IoSourceCursorDTO RuleStateCursor(const RuleStateSlot& slot) const {
+    return {generation, slot.source_id, slot.state_sequence};
+  }
+
+  /// The failed evaluation of a node condition reading a rule whose state is
+  /// `unknown` (OD-515 (A1)): the existing source-loss row, `source_id` the
+  /// rule id, `source_loss.error` the rule's own `unavailable_reason`.
+  IoRuleSourceLossEvidenceDTO RuleStateLoss(const IoRuleRegistrationDTO& registration,
+                                            const RuleStateSlot& slot, TimePoint now) const {
+    return {registration,
+            slot.source_id,
+            rule_state_epoch,
+            RuleStateCursor(slot),
+            IoRuleSourceFailureKind::kUnavailable,
+            IoSourceLossDTO{IoSourceLossReason::kDisconnected, slot.state_sequence, std::nullopt,
+                            std::nullopt, slot.unavailable_reason, std::nullopt},
+            std::nullopt,
+            now};
+  }
+
   std::optional<IoBlackboardSourceLossEvidenceDTO> BlackboardLoss(
       const Source& source, std::optional<std::string> key = std::nullopt) const {
     if (!source.blackboard_snapshot) return std::nullopt;
@@ -406,6 +459,20 @@ struct IoSignalSubsystem::State final {
     bool qualified = true;
     std::size_t index = 0;
     for (const auto& input : rule.condition->inputs()) {
+      if (const auto& reading = rule.rule_state_inputs[index]) {
+        // OD-515 (A1): a known state is a value; `unknown` fails the
+        // evaluation with the rule's own typed cause (OD-511 (a)).
+        const auto& slot = rule_states[reading->slot];
+        if (slot.received && slot.state != IoGlobalRuleState::kUnknown) {
+          rule.borrowed_values[index++] = &rule_state_value(slot.state);
+          continue;
+        }
+        rule.borrowed_values[index++] = nullptr;
+        qualified = false;
+        auto& loss = rule.losses[reading->loss_index];
+        if (!loss) loss = RuleStateLoss(rule.registration, slot, now);
+        continue;
+      }
       if (const auto& captured = rule.blackboard_inputs[index]) {
         const auto& source = sources.at(captured->source_id);
         const bool current = source.blackboard_binding && source.available &&
@@ -473,6 +540,10 @@ struct IoSignalSubsystem::State final {
     if (rule.trip.blackboard) rule.trip.blackboard->values.clear();
     std::size_t index = 0;
     for (const auto& input : rule.condition->inputs()) {
+      if (rule.rule_state_inputs[index]) {
+        ++index;  // Its cursor follows the required sources' below.
+        continue;
+      }
       if (const auto& captured = rule.blackboard_inputs[index++]) {
         const auto& snapshot = sources.at(captured->source_id).blackboard_snapshot;
         auto& evidence = *rule.trip.blackboard;
@@ -492,6 +563,8 @@ struct IoSignalSubsystem::State final {
                 [](const auto& left, const auto& right) { return left->name < right->name; });
     for (const auto& id : rule.required_sources)
       rule.trip.source_cursors.push_back(Cursor(id, sources.at(id)));
+    for (const auto& reading : rule.rule_state_inputs)
+      if (reading) rule.trip.source_cursors.push_back(RuleStateCursor(rule_states[reading->slot]));
     rule.tripped = true;
   }
 
@@ -624,8 +697,7 @@ struct IoSignalSubsystem::State final {
         return Result<void>::Err(invalid("program_bb_key_invalid"));
     // Reuse the one typed shape/type/byte-capacity validator. This temporary
     // unknown baseline is validation only and is never installed as actual data.
-    IoProgramBlackboardPublicationDTO shape{scope, IoBlackboardPublicationKind::kBaseline, 1U, 0U, {},
-                                            0};
+    IoProgramBlackboardPublicationDTO shape{scope, IoBlackboardPublicationKind::kBaseline, 1U, {}, 0};
     shape.values.reserve(binding.keys.size());
     for (const auto& key : binding.keys)
       shape.values.push_back({key.name, key.value_kind, std::nullopt});
@@ -642,6 +714,10 @@ struct IoSignalSubsystem::State final {
   std::map<InterruptSourceId, Source> sources;
   std::map<std::uint64_t, Registration> watches;
   std::uint64_t last_watch_id{};
+  /// One slot per installed global rule, sorted by rule id (OD-515 (A1)).
+  std::vector<RuleStateSlot> rule_states;
+  /// The rule-state slots' epoch: this catalog generation as text.
+  IoSourceIncarnation rule_state_epoch{std::to_string(generation)};
   /// What `signal_samples` last showed of each signal: value, source and
   /// freshness (`SignalSample` without its age).
   using PublishedSample =
@@ -928,17 +1004,14 @@ Result<IoProgramBlackboardAcknowledgementDTO> IoSignalSubsystem::PublishProgramB
   if (source.last_received_at_ns &&
       publication.trusted_received_at_ns < *source.last_received_at_ns)
     return Reply::Err(stale("io_receiver_timestamp_regressed"));
-  if (publication.message_sequence <= source.last_source_sequence)
-    return Reply::Err(stale("program_bb_sequence_stale"));
-  // Sequence loss belongs to this exact installed sender, never to an obsolete
-  // frame. Do not apply a partial update to knowledge that lost continuity.
-  if (source.last_source_sequence == UINT64_MAX ||
-      publication.message_sequence != source.last_source_sequence + 1U ||
-      publication.previous_sequence != source.last_source_sequence) {
+  // Frames come in link order from this exact installed sender (model §8.1,
+  // C22): no sequence is compared. The sender's own loss declaration loses
+  // the source and answers with the typed loss proof.
+  if (publication.kind == IoBlackboardPublicationKind::kLost) {
     const auto lost = state_->LoseSource(found->first, *source.incarnation,
-                                         IoSourceLossReason::kSequenceGap, std::nullopt);
+                                         IoSourceLossReason::kSenderDeclaredLost, std::nullopt);
     if (!lost.ok()) return Reply::Err(lost.error());
-    return Reply::Err(stale("program_bb_sequence_gap"));
+    return Reply::Err(stale("program_bb_source_lost"));
   }
   if (source.blackboard_continuity_lost) return Reply::Err(stale("program_bb_source_unavailable"));
   if (!state_->CanRecord(source, 1U)) return Reply::Err(exhausted());
@@ -1182,12 +1255,20 @@ Result<IoRuleRegistrationDTO> IoSignalSubsystem::ArmRule(const IoRuleArmRequestD
                                           IoConditionValueDTO{false});
   std::vector<const IoConditionValueDTO*> borrowed_values(values.size());
   std::vector<std::optional<State::BlackboardInput>> blackboard_inputs(values.size());
+  std::vector<std::optional<State::RuleStateInput>> rule_state_inputs(values.size());
   std::vector<std::uint8_t> workspace(request.condition->workspace_size());
-  std::vector<std::optional<IoRuleSourceLossEvidenceDTO>> losses(request.required_sources.size());
+  // One loss per required source, then one per rule-state input.
+  const auto rule_state_count = static_cast<std::size_t>(
+      std::count_if(request.condition->inputs().begin(), request.condition->inputs().end(),
+                    [](const auto& input) {
+                      return std::holds_alternative<IoConditionRuleStateDTO>(input.source);
+                    }));
+  std::vector<std::optional<IoRuleSourceLossEvidenceDTO>> losses(request.required_sources.size() +
+                                                                 rule_state_count);
   std::vector<IoSignalSampleDTO> samples;
   samples.reserve(values.size());
   std::vector<IoSourceCursorDTO> cursors;
-  cursors.reserve(request.required_sources.size());
+  cursors.reserve(request.required_sources.size() + rule_state_count);
   auto required_sources = request.required_sources;
   std::vector<InterruptSourceId> referenced_sources;
   referenced_sources.reserve(values.size());
@@ -1195,7 +1276,25 @@ Result<IoRuleRegistrationDTO> IoSignalSubsystem::ArmRule(const IoRuleArmRequestD
   std::lock_guard lock(state_->mutex);
   const auto now = state_->clock.now();
   std::size_t index = 0;
+  std::size_t rule_state_loss = request.required_sources.size();
   for (const auto& input : request.condition->inputs()) {
+    if (const auto* rule = std::get_if<IoConditionRuleStateDTO>(&input.source)) {
+      // OD-515 (A1): the rule's slot, reserved at Apply. No slot (no such
+      // installed rule) or no known state yet: the input is unavailable, as
+      // an unpublished key was.
+      const auto slot = std::lower_bound(
+          state_->rule_states.begin(), state_->rule_states.end(), rule->rule_id,
+          [](const auto& row, const auto& id) { return row.rule_id < id; });
+      if (slot == state_->rule_states.end() || slot->rule_id != rule->rule_id ||
+          !slot->received || slot->state == IoGlobalRuleState::kUnknown)
+        return Reply::Err({kErrorMotionInterruptArmFailed,
+                           "Rule state is unavailable",
+                           {{"reason", "io_rule_baseline_unavailable"}}});
+      rule_state_inputs[index] = State::RuleStateInput{
+          static_cast<std::size_t>(slot - state_->rule_states.begin()), rule_state_loss++};
+      borrowed_values[index++] = &rule_state_value(slot->state);
+      continue;
+    }
     const auto* id = std::get_if<IoSignalId>(&input.source);
     if (!id) {
       const auto& key = std::get<IoConditionBlackboardKeyDTO>(input.source).name;
@@ -1263,6 +1362,7 @@ Result<IoRuleRegistrationDTO> IoSignalSubsystem::ArmRule(const IoRuleArmRequestD
                    std::move(values),
                    std::move(borrowed_values),
                    std::move(blackboard_inputs),
+                   std::move(rule_state_inputs),
                    std::move(workspace),
                    {registration, std::move(samples), std::move(cursors), now},
                    false,
@@ -1349,6 +1449,50 @@ Result<void> IoSignalSubsystem::EvaluateRules() {
   return Result<void>::Ok();
 }
 
+Result<void> IoSignalSubsystem::ReserveRuleStates(std::span<const InterruptPolicyId> rules) {
+  if (!std::is_sorted(rules.begin(), rules.end()) ||
+      std::adjacent_find(rules.begin(), rules.end()) != rules.end() ||
+      std::any_of(rules.begin(), rules.end(), [&](const auto& id) {
+        return !text_valid(id.value(), state_->limits.maximum_identity_bytes);
+      }))
+    return Result<void>::Err(invalid("io_rule_state_context_invalid"));
+  // Allocated before the lock; Apply time, never on evaluation.
+  std::vector<State::RuleStateSlot> slots;
+  slots.reserve(rules.size());
+  for (const auto& id : rules)
+    slots.push_back(
+        {id, InterruptSourceId(id.value()), IoGlobalRuleState::kUnknown, 0U, false, std::nullopt});
+  std::lock_guard lock(state_->mutex);
+  const auto& current = state_->rule_states;
+  if (std::equal(current.begin(), current.end(), rules.begin(), rules.end(),
+                 [](const auto& slot, const auto& id) { return slot.rule_id == id; }))
+    return Result<void>::Ok();
+  // One rule table per catalog generation: a second, different one is a
+  // caller defect.
+  if (!current.empty()) return Result<void>::Err(invalid("io_rule_state_context_invalid"));
+  state_->rule_states = std::move(slots);
+  return Result<void>::Ok();
+}
+
+Result<void> IoSignalSubsystem::UpdateRuleStates(std::span<IoRuleStateSlotDTO> states) {
+  std::lock_guard lock(state_->mutex);
+  auto& slots = state_->rule_states;
+  // Validation precedes mutation.
+  for (const auto& state : states)
+    if (state.rule_index >= slots.size() ||
+        (state.state == IoGlobalRuleState::kUnknown) != state.unavailable_reason.has_value())
+      return Result<void>::Err(invalid("io_rule_state_row_invalid"));
+  for (auto& state : states) {
+    auto& slot = slots[state.rule_index];
+    if (slot.received && state.state_sequence <= slot.state_sequence) continue;
+    slot.state = state.state;
+    slot.state_sequence = state.state_sequence;
+    slot.received = true;
+    slot.unavailable_reason = std::move(state.unavailable_reason);
+  }
+  return Result<void>::Ok();
+}
+
 Result<std::optional<TimePoint>> IoSignalSubsystem::NextRuleExpiry() const {
   std::lock_guard lock(state_->mutex);
   std::optional<TimePoint> next;
@@ -1358,7 +1502,8 @@ Result<std::optional<TimePoint>> IoSignalSubsystem::NextRuleExpiry() const {
     const auto* rule = std::get_if<State::Rule>(&registration);
     if (!rule) continue;
     for (const auto& input : rule->condition->inputs()) {
-      if (std::holds_alternative<IoConditionBlackboardKeyDTO>(input.source)) continue;
+      // Program values and rule states have no sample age.
+      if (!std::holds_alternative<IoSignalId>(input.source)) continue;
       const auto& signal = state_->signals.at(std::get<IoSignalId>(input.source));
       const auto required =
           std::lower_bound(rule->required_sources.begin(), rule->required_sources.end(),

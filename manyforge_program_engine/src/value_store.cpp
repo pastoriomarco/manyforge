@@ -31,11 +31,8 @@ constexpr std::size_t kDisplayValueBytes = 16U * 1024U;
   return text + "...";
 }
 
-[[nodiscard]] TypedError WriteRefused(std::string message) {
-  TypedError error;
-  error.code = std::string(codes::kBlackboardWriteFailed);
-  error.message = std::move(message);
-  return error;
+[[nodiscard]] TypedError WriteRefused(const std::string &message) {
+  return TypedError::Plain(codes::kBlackboardWriteFailed, message);
 }
 
 [[nodiscard]] bool PublishedType(const std::string_view type) noexcept {
@@ -76,8 +73,26 @@ constexpr std::size_t kDisplayValueBytes = 16U * 1024U;
   return content_identity::canonical_json(entry).size() <= kDisplayValueBytes;
 }
 
-[[nodiscard]] CanonicalValue OptionalText(const std::optional<std::string> &text) {
-  return text.has_value() ? CanonicalValue(*text) : CanonicalValue();
+[[nodiscard]] std::optional<std::string_view> OptionalView(const std::optional<std::string> &text) {
+  return text.has_value() ? std::optional<std::string_view>(*text) : std::nullopt;
+}
+
+/// orchestration_values.py `describe_input_failure`, bounded to 4 KiB.
+[[nodiscard]] std::string InputMessage(const std::string_view cause, const bool missing,
+                                       const std::optional<std::string> &path,
+                                       const std::string_view source_kind,
+                                       const std::optional<std::string> &reference) {
+  std::string source(source_kind);
+  if (reference.has_value())
+    source += " " + Quoted(*reference);
+  return Bounded(std::string(missing ? "missing" : "invalid") + " input " + path.value_or("(node inputs)") +
+                     " from " + source + ": " + std::string(cause),
+                 kMaximumInputMessageBytes);
+}
+
+[[nodiscard]] link::HistErrorDetailsNodeInputUnavailableInputProblem InputProblem(const bool missing) {
+  return missing ? link::HistErrorDetailsNodeInputUnavailableInputProblem::missing
+                 : link::HistErrorDetailsNodeInputUnavailableInputProblem::invalid;
 }
 
 }  // namespace
@@ -89,34 +104,50 @@ constexpr std::size_t kDisplayValueBytes = 16U * 1024U;
 NodeFailure InputFailure(const std::string_view cause, const bool missing,
                          const std::optional<std::string> &path,
                          const std::string_view source_kind,
-                         const std::optional<std::string> &reference) {
-  std::string source(source_kind);
-  if (reference.has_value())
-    source += " " + Quoted(*reference);
-  NodeFailure failure;
-  failure.code = std::string(codes::kNodeInputUnavailable);
-  failure.message = Bounded(std::string(missing ? "missing" : "invalid") +
-                                " input " + path.value_or("(node inputs)") +
-                                " from " + source + ": " + std::string(cause),
-                            kMaximumInputMessageBytes);
-  failure.details = {
-      {"input_problem", CanonicalValue(missing ? "missing" : "invalid")},
-      {"path", OptionalText(path)},
-      {"source_kind", CanonicalValue(std::string(source_kind))},
-      {"source_reference", OptionalText(reference)},
-  };
-  return failure;
+                         const std::optional<std::string> &reference, const FrameRefusal *frame) {
+  link::HistErrorDetailsNodeInputUnavailableIn details;
+  details.input_problem = InputProblem(missing);
+  details.path = OptionalView(path);
+  details.source_kind = source_kind;
+  details.source_reference = OptionalView(reference);
+  if (frame != nullptr) {
+    details.component_id = frame->component_id;
+    details.reason = frame->ambiguous ? link::HistErrorDetailsNodeInputUnavailableReason::reference_ambiguous
+                                      : link::HistErrorDetailsNodeInputUnavailableReason::frame_missing;
+    details.reference_id = frame->frame_id;
+    details.reference_type = link::HistErrorDetailsNodeInputUnavailableReferenceType::component_frame;
+  }
+  return TypedError::Encode(codes::kNodeInputUnavailable,
+                            InputMessage(cause, missing, path, source_kind, reference), details);
+}
+
+NodeFailure LimitFailure(const std::string_view cause, const std::optional<std::string> &path,
+                         const std::string_view source_kind, const std::optional<std::string> &reference) {
+  link::HistErrorDetailsMotionValueAboveProgramLimitIn details;
+  details.input_problem = InputProblem(false);
+  details.path = OptionalView(path);
+  details.source_kind = source_kind;
+  details.source_reference = OptionalView(reference);
+  return TypedError::Encode(codes::kMotionValueAboveProgramLimit,
+                            InputMessage(cause, false, path, source_kind, reference), details);
 }
 
 NodeFailure ExpressionInputFailure(const ExpressionFailure &expression,
                                    const std::optional<std::string> &path,
                                    const std::string_view source_kind,
                                    const std::optional<std::string> &reference) {
-  NodeFailure failure =
-      InputFailure(expression.message, expression.missing(), path, source_kind,
-                   reference);
-  failure.code = std::string(codes::kExpressionEvaluationFailed);
-  return failure;
+  const bool missing = expression.missing();
+  link::HistNullableStringTextIn path_in;
+  path_in.value = OptionalView(path);
+  link::HistNullableStringIdentityIn reference_in;
+  reference_in.value = OptionalView(reference);
+  link::HistErrorDetailsExpressionEvaluationFailedIn details;
+  details.input_problem = InputProblem(missing);
+  details.path = &path_in;
+  details.source_kind = source_kind;
+  details.source_reference = &reference_in;
+  return TypedError::Encode(codes::kExpressionEvaluationFailed,
+                            InputMessage(expression.message, missing, path, source_kind, reference), details);
 }
 
 ExpressionFailure WithDependency(
@@ -137,17 +168,14 @@ ExpressionFailure WithDependency(
 }
 
 NodeFailure ReadFailureOf(const ReadFailure &failure) {
-  NodeFailure node;
-  if (failure.problem == ReadProblem::kExpression &&
-      failure.expression.has_value()) {
-    node.code = std::string(codes::kExpressionEvaluationFailed);
-    node.message = failure.expression->message;
-  } else {
-    node.code = std::string(codes::kBlackboardReadFailed);
-    node.message = failure.message;
+  if (failure.problem == ReadProblem::kExpression && failure.expression.has_value()) {
+    link::HistErrorDetailsExpressionEvaluationFailedIn details;
+    details.key = failure.key;
+    return TypedError::Encode(codes::kExpressionEvaluationFailed, failure.expression->message, details);
   }
-  node.details = {{"key", CanonicalValue(failure.key)}};
-  return node;
+  link::HistErrorDetailsBlackboardReadFailedIn details;
+  details.key = failure.key;
+  return TypedError::Encode(codes::kBlackboardReadFailed, failure.message, details);
 }
 
 // ---------------------------------------------------------------------------
@@ -179,21 +207,18 @@ std::variant<std::unique_ptr<ValueStore>, TypedError> ValueStore::Open(
         any_persistent || declaration.persistence == KeyPersistence::kPersistent;
   }
   if (any_persistent && persistent == nullptr) {
-    TypedError error;
-    error.code = std::string(codes::kPersistentKeyRegisterUnavailable);
-    error.message = "persistent blackboard keys require the persistent-key register";
-    return error;
+    return TypedError::Plain(codes::kPersistentKeyRegisterUnavailable,
+                             "persistent blackboard keys require the persistent-key register");
   }
   for (const auto &[key, value] : restored) {
     static_cast<void>(value);
     const auto *declaration = program->Find(key);
     if (declaration == nullptr ||
         declaration->persistence != KeyPersistence::kPersistent) {
-      TypedError error;
-      error.code = std::string(codes::kPersistentKeyValueInvalid);
-      error.message = "restored values are valid only for persistent blackboard keys";
-      error.details = {{"key", CanonicalValue(key)}};
-      return error;
+      link::HistErrorDetailsPersistentKeyValueInvalidIn details;
+      details.key = key;
+      return TypedError::Encode(codes::kPersistentKeyValueInvalid,
+                                "restored values are valid only for persistent blackboard keys", details);
     }
   }
   std::unique_ptr<ValueStore> store(
@@ -219,13 +244,13 @@ std::variant<std::unique_ptr<ValueStore>, TypedError> ValueStore::Open(
     if (declaration.initial.has_value()) {
       const std::string label = "blackboard key " + Quoted(key) + " (initial)";
       if (auto refusal = program->Check(declaration, *declaration.initial, label)) {
-        TypedError error;
-        error.code = std::string(codes::kProgramCaptureResolutionFailed);
-        error.message = std::move(*refusal);
-        error.details = {{"key", CanonicalValue(key)},
-                         {"problem", CanonicalValue("initial_value_invalid")}};
-        return error;
+        link::HistErrorDetailsProgramCaptureResolutionFailedIn details;
+        details.key = key;
+        details.problem = "initial_value_invalid";
+        return TypedError::Encode(codes::kProgramCaptureResolutionFailed, *refusal, details);
       }
+      if (auto refusal = program->CheckCapacity(declaration, *declaration.initial))
+        return std::move(*refusal);
       store->Load(declaration, *declaration.initial, "initial");
     }
   }
@@ -259,7 +284,7 @@ std::variant<const KeyDeclaration *, ReadFailure> ValueStore::Readable(
 }
 
 void ValueStore::EvaluateComputed(
-    const std::set<std::string, std::less<>> &keys, const KeyValues *overlay,
+    const std::set<std::string, std::less<>> &keys, const HostOverlay *overlay,
     KeyValues &results,
     std::map<std::string, ExpressionFailure, std::less<>> &failures) const {
   // `_evaluate_computed_locked`: the computed keys needed, dependencies
@@ -290,12 +315,9 @@ void ValueStore::EvaluateComputed(
         continue;
       }
       if (overlay != nullptr) {
-        if (const auto over = overlay->find(name); over != overlay->end()) {
-          inputs.emplace(name, over->second);
-          continue;
-        }
-        if (program_->Computed(name) == nullptr)
-          continue;  // The overlay is the whole stored view.
+        if (const CanonicalValue *value = HostValue(name, *overlay); value != nullptr)
+          inputs.emplace(name, *value);
+        continue;
       }
       if (const auto stored = values_.find(name); stored != values_.end())
         inputs.emplace(name, stored->second.value);
@@ -436,26 +458,21 @@ bool ValueStore::Published(const std::string_view key) const {
                      });
 }
 
-KeyValues ValueStore::HostView(const std::vector<KeyWrite> &extra,
-                               const std::set<std::string> &unset) const {
-  KeyValues view;
-  for (const auto &[key, record] : values_)
-    view.emplace(key, record.value);
-  for (const auto &[id, writes] : pending_) {
-    static_cast<void>(id);
-    for (const auto &write : writes)
-      view[write.key] = write.value;
-  }
-  for (const auto &write : extra)
-    view[write.key] = write.value;
-  for (const auto &key : unset)
-    view.erase(key);
-  return view;
+const CanonicalValue *ValueStore::HostValue(const std::string_view key,
+                                            const HostOverlay &overlay) const {
+  for (auto edit = overlay.rbegin(); edit != overlay.rend(); ++edit)
+    if (edit->key == key)
+      return edit->value;
+  for (auto pending = pending_.rbegin(); pending != pending_.rend(); ++pending)
+    for (auto write = pending->second.rbegin(); write != pending->second.rend(); ++write)
+      if (write->key == key)
+        return &write->value;
+  const auto stored = values_.find(key);
+  return stored == values_.end() ? nullptr : &stored->second.value;
 }
 
 std::vector<PublishedChange> ValueStore::PublishedChanges(
-    const std::set<std::string, std::less<>> &changed, const KeyValues &before,
-    const KeyValues &after) {
+    const std::set<std::string, std::less<>> &changed, const HostOverlay &after) {
   std::vector<PublishedChange> changes;
   if (publisher_ == nullptr)
     return changes;
@@ -463,22 +480,28 @@ std::vector<PublishedChange> ValueStore::PublishedChanges(
   for (const auto &key : changed) {
     const auto *declaration = program_->Find(key);
     if (published_.count(key) != 0U && declaration != nullptr) {
-      const auto old_value = before.find(key);
-      const auto new_value = after.find(key);
-      const bool was = old_value != before.end();
-      const bool is = new_value != after.end();
-      if (was != is || (is && !(old_value->second == new_value->second)))
+      const CanonicalValue *old_value = HostValue(key, {});
+      const CanonicalValue *new_value = HostValue(key, after);
+      const bool was = old_value != nullptr;
+      const bool is = new_value != nullptr;
+      if (was != is || (is && !(*old_value == *new_value)))
         changes.push_back(PublishedChange{
             key, declaration->type,
-            is ? std::optional<CanonicalValue>(new_value->second) : std::nullopt});
+            is ? std::optional<CanonicalValue>(*new_value) : std::nullopt});
     }
     if (const auto readers = dependents_.find(key); readers != dependents_.end())
       for (const auto &computed : readers->second)
         if (published_.count(computed) != 0U)
           dependents.insert(computed);
   }
+  PublishedComputed(dependents, after, changes);
+  return changes;
+}
+
+void ValueStore::PublishedComputed(const std::set<std::string, std::less<>> &dependents,
+                                   const HostOverlay &after, std::vector<PublishedChange> &changes) {
   if (dependents.empty())
-    return changes;
+    return;
   KeyValues results;
   std::map<std::string, ExpressionFailure, std::less<>> failures;
   EvaluateComputed(dependents, &after, results, failures);
@@ -494,11 +517,44 @@ std::vector<PublishedChange> ValueStore::PublishedChanges(
     changes.push_back(
         PublishedChange{computed, program_->Find(computed)->type, std::move(value)});
   }
-  return changes;
+}
+
+void ValueStore::SendLevel() {
+  if (level_in_flight_ || level_changed_.empty() || publisher_ == nullptr)
+    return;
+  std::set<std::string, std::less<>> changed;
+  changed.swap(level_changed_);
+  if (!publisher_->capturing())
+    return;  // the source's baseline carries the values now
+  // The latest values; CaptureLevel keeps the rows that differ from the
+  // last published ones.
+  std::vector<PublishedChange> changes;
+  std::set<std::string, std::less<>> dependents;
+  for (const auto &key : changed) {
+    if (published_.count(key) != 0U) {
+      const auto stored = values_.find(key);
+      changes.push_back(PublishedChange{key, program_->Find(key)->type,
+                                        stored != values_.end() ? std::optional<CanonicalValue>(stored->second.value)
+                                                                : std::nullopt});
+    }
+    if (const auto readers = dependents_.find(key); readers != dependents_.end())
+      for (const auto &computed : readers->second)
+        if (published_.count(computed) != 0U)
+          dependents.insert(computed);
+  }
+  PublishedComputed(dependents, {}, changes);
+  auto frames = publisher_->CaptureLevel(changes);
+  level_in_flight_ = !frames.empty() && frames.front().level;
+  SendOwnerFrames(std::move(frames), nullptr);
+}
+
+void ValueStore::LevelAnswered() {
+  level_in_flight_ = false;
+  SendLevel();
 }
 
 std::vector<PublishedChange> ValueStore::Baseline() {
-  const KeyValues view = HostView({}, {});
+  const HostOverlay view;
   KeyValues computed;
   std::map<std::string, ExpressionFailure, std::less<>> failures;
   std::set<std::string, std::less<>> computed_keys;
@@ -513,8 +569,8 @@ std::vector<PublishedChange> ValueStore::Baseline() {
       if (const auto found = computed.find(key); found != computed.end())
         value = found->second;
       published_computed_[key] = value;
-    } else if (const auto found = view.find(key); found != view.end()) {
-      value = found->second;
+    } else if (const CanonicalValue *found = HostValue(key, view); found != nullptr) {
+      value = *found;
     }
     rows.push_back(PublishedChange{key, program_->Find(key)->type, std::move(value)});
   }
@@ -524,7 +580,7 @@ std::vector<PublishedChange> ValueStore::Baseline() {
 void ValueStore::SendOwnerFrames(std::vector<PublicationFrame> frames,
                                  std::vector<std::uint64_t> *sequences) {
   for (auto &frame : frames) {
-    if (sequences != nullptr && !frame.loss_declaration)
+    if (sequences != nullptr && frame.kind != link::ProgramBlackboardPublicationBody::lost)
       sequences->push_back(frame.sequence);
     if (frames_ != nullptr && publisher_ != nullptr)
       frames_->SendFrame(*publisher_, std::move(frame));
@@ -534,23 +590,23 @@ void ValueStore::SendOwnerFrames(std::vector<PublicationFrame> frames,
 std::optional<TypedError> ValueStore::Subscribe(
     const std::set<std::string, std::less<>> &keys, ValuePublisher &publisher) {
   if (publisher_ != nullptr) {
-    TypedError error;
-    error.code = std::string(codes::kProgramCaptureResolutionFailed);
-    error.message = "the Run's published blackboard keys are already fixed";
-    return error;
+    // No details (value_store.cpp 0.4.2: none written; the shape's members are all omittable).
+    return TypedError::Encode(codes::kProgramCaptureResolutionFailed,
+                              "the Run's published blackboard keys are already fixed",
+                              link::HistErrorDetailsProgramCaptureResolutionFailedIn{});
   }
   for (const auto &key : keys) {
     const auto *declaration = program_->Find(key);
     if (declaration == nullptr || !PublishedType(declaration->type)) {
-      TypedError error;
-      error.code = std::string(codes::kProgramCaptureResolutionFailed);
-      error.message = declaration == nullptr
-                          ? "blackboard key " + Quoted(key) + " is undeclared"
-                          : "blackboard key " + Quoted(key) + " of type " +
-                                Quoted(declaration->type) + " cannot be published";
-      error.details = {{"key", CanonicalValue(key)},
-                       {"problem", CanonicalValue("not_publishable")}};
-      return error;
+      link::HistErrorDetailsProgramCaptureResolutionFailedIn details;
+      details.key = key;
+      details.problem = "not_publishable";
+      return TypedError::Encode(codes::kProgramCaptureResolutionFailed,
+                                declaration == nullptr
+                                    ? "blackboard key " + Quoted(key) + " is undeclared"
+                                    : "blackboard key " + Quoted(key) + " of type " +
+                                          Quoted(declaration->type) + " cannot be published",
+                                details);
     }
   }
   published_ = keys;
@@ -595,6 +651,8 @@ std::variant<PreparedWrite, NodeFailure> ValueStore::PrepareResultWrite(
     if (auto refusal = program_->Check(*declaration, write.value,
                                        "blackboard key " + Quoted(write.key)))
       return NodeFailure(WriteRefused(std::move(*refusal)));
+    if (auto refusal = program_->CheckCapacity(*declaration, write.value))
+      return NodeFailure(std::move(*refusal));
     if (declaration->persistence == KeyPersistence::kPersistent) {
       if (auto refusal = persistent_->CheckStorable(*declaration, write.value))
         return NodeFailure(std::move(*refusal));
@@ -604,14 +662,18 @@ std::variant<PreparedWrite, NodeFailure> ValueStore::PrepareResultWrite(
   PreparedWrite prepared;
   prepared.origin = std::move(origin);
   prepared.write_id = next_write_++;
+  HostOverlay after;
+  if (publisher_ != nullptr) {
+    after.reserve(writes.size());
+    for (const auto &write : writes)
+      after.push_back(HostEdit{write.key, &write.value});
+  }
   if (publisher_ != nullptr && publisher_->capturing()) {
-    const KeyValues before = HostView({}, {});
-    const KeyValues after = HostView(writes, {});
-    auto changes = PublishedChanges(changed, before, after);
+    auto changes = PublishedChanges(changed, after);
     if (!changes.empty()) {
       auto frames = publisher_->CaptureUpdate(changes);
       for (auto &frame : frames) {
-        if (frame.loss_declaration)
+        if (frame.kind == link::ProgramBlackboardPublicationBody::lost)
           SendOwnerFrames({std::move(frame)}, nullptr);
         else
           prepared.frame = std::move(frame);
@@ -621,9 +683,7 @@ std::variant<PreparedWrite, NodeFailure> ValueStore::PrepareResultWrite(
     }
   } else if (publisher_ != nullptr) {
     // The source does not exist yet: its rows follow, the write only commits.
-    const KeyValues before = HostView({}, {});
-    const KeyValues after = HostView(writes, {});
-    auto changes = PublishedChanges(changed, before, after);
+    auto changes = PublishedChanges(changed, after);
     if (!changes.empty())
       SendOwnerFrames(publisher_->CaptureUpdate(changes), nullptr);
   }
@@ -673,65 +733,105 @@ void ValueStore::Abandon(const PreparedWrite &write) {
 InputWrite ValueStore::CommitInput(const KeyDeclaration &declaration,
                                    std::optional<CanonicalValue> value,
                                    WriteOrigin origin) {
+  std::vector<CommittedInput> inputs;
+  inputs.push_back(CommittedInput{&declaration, std::move(value), std::move(origin), false});
+  return CommitInputs(std::move(inputs));
+}
+
+InputWrite ValueStore::CommitInputs(std::vector<CommittedInput> inputs) {
   InputWrite input;
-  const std::set<std::string, std::less<>> changed{declaration.key};
+  std::set<std::string, std::less<>> changed;
+  for (const auto &committed : inputs)
+    changed.insert(committed.declaration->key);
   if (publisher_ != nullptr) {
-    const KeyValues before = HostView({}, {});
-    const KeyValues after =
-        value.has_value()
-            ? HostView({KeyWrite{declaration.key, *value}}, {})
-            : HostView({}, std::set<std::string>{declaration.key});
-    auto changes = PublishedChanges(changed, before, after);
+    // One update for every key of the write (OD-494 (4)); only the changed
+    // keys are looked at (F3).
+    HostOverlay after;
+    after.reserve(inputs.size());
+    for (const auto &committed : inputs)
+      after.push_back(HostEdit{committed.declaration->key,
+                               committed.value.has_value() ? &*committed.value : nullptr});
+    auto changes = PublishedChanges(changed, after);
     if (!changes.empty())
       SendOwnerFrames(publisher_->CaptureUpdate(changes), &input.sequences);
   }
-  if (value.has_value())
-    values_[declaration.key] = ValueRecord{std::move(*value), std::move(origin)};
-  else
-    values_.erase(declaration.key);
+  for (auto &committed : inputs) {
+    if (committed.value.has_value())
+      values_[committed.declaration->key] =
+          ValueRecord{std::move(*committed.value), std::move(committed.origin)};
+    else
+      values_.erase(committed.declaration->key);
+  }
   Changed(changed);
   return input;
 }
 
 std::variant<InputWrite, TypedError> ValueStore::WriteInput(
     const std::string_view key, CanonicalValue value, WriteOrigin origin) {
-  const auto *declaration = program_->Find(key);
-  if (declaration == nullptr)
-    return WriteRefused("blackboard key " + Quoted(key) + " is undeclared");
-  if (declaration->expression.has_value())
-    return WriteRefused("blackboard key " + Quoted(key) +
-                        " is computed from its expression and cannot be written");
-  if (!Writable(declaration->access))
-    return WriteRefused("blackboard key " + Quoted(key) + " is not writable");
-  if (auto refusal =
-          program_->Check(*declaration, value, "blackboard key " + Quoted(key)))
-    return WriteRefused(std::move(*refusal));
-  if (declaration->persistence == KeyPersistence::kPersistent) {
-    const auto current = values_.find(key);
-    if (current == values_.end() || !(current->second.value == value)) {
-      if (auto refusal = persistent_->Commit(*declaration, value, origin))
-        return std::move(*refusal);
-    }
-  }
-  return CommitInput(*declaration, std::move(value), std::move(origin));
+  std::vector<InputEdit> edits;
+  edits.push_back(InputEdit{std::string(key), std::move(value)});
+  return WriteInputs(std::move(edits), origin);
 }
 
 std::variant<InputWrite, TypedError> ValueStore::ResetToInitial(
     const std::string_view key, WriteOrigin origin) {
-  const auto *declaration = program_->Find(key);
-  if (declaration == nullptr)
-    return WriteRefused("blackboard key " + Quoted(key) + " is undeclared");
-  if (declaration->persistence != KeyPersistence::kPersistent)
-    return WriteRefused("blackboard key " + Quoted(key) + " is not persistent");
-  if (!Writable(declaration->access))
-    return WriteRefused("blackboard key " + Quoted(key) + " is not writable");
-  // The stored row is removed before the visible value changes; a failed
-  // removal leaves both intact.
-  if (auto refusal = persistent_->Forget(*declaration, origin))
-    return std::move(*refusal);
-  std::optional<CanonicalValue> initial = declaration->initial;
-  origin.value_source = "initial";
-  return CommitInput(*declaration, std::move(initial), std::move(origin));
+  std::vector<InputEdit> edits;
+  edits.push_back(InputEdit{std::string(key), std::nullopt});
+  return WriteInputs(std::move(edits), origin);
+}
+
+std::variant<InputWrite, TypedError> ValueStore::WriteInputs(
+    std::vector<InputEdit> edits, const WriteOrigin &origin) {
+  // Every edit is checked before anything changes.
+  std::vector<CommittedInput> inputs;
+  inputs.reserve(edits.size());
+  for (auto &edit : edits) {
+    const std::string_view key = edit.key;
+    const auto *declaration = program_->Find(key);
+    if (declaration == nullptr)
+      return WriteRefused("blackboard key " + Quoted(key) + " is undeclared");
+    if (edit.value.has_value()) {
+      if (declaration->expression.has_value())
+        return WriteRefused("blackboard key " + Quoted(key) +
+                            " is computed from its expression and cannot be written");
+      if (!Writable(declaration->access))
+        return WriteRefused("blackboard key " + Quoted(key) + " is not writable");
+      if (auto refusal =
+              program_->Check(*declaration, *edit.value, "blackboard key " + Quoted(key)))
+        return WriteRefused(std::move(*refusal));
+      if (auto refusal = program_->CheckCapacity(*declaration, *edit.value))
+        return std::move(*refusal);
+      inputs.push_back(CommittedInput{declaration, std::move(edit.value), origin, false});
+    } else {
+      if (declaration->persistence != KeyPersistence::kPersistent)
+        return WriteRefused("blackboard key " + Quoted(key) + " is not persistent");
+      if (!Writable(declaration->access))
+        return WriteRefused("blackboard key " + Quoted(key) + " is not writable");
+      // A Reset starts again from `initial:` (or empty).
+      CommittedInput reset{declaration, declaration->initial, origin, true};
+      reset.origin.value_source = "initial";
+      inputs.push_back(std::move(reset));
+    }
+  }
+  // The stored rows change before the visible values: a refused row leaves
+  // the values intact.
+  for (const auto &input : inputs) {
+    const KeyDeclaration &declaration = *input.declaration;
+    if (declaration.persistence != KeyPersistence::kPersistent)
+      continue;
+    // The register's audit names the caller's origin (a Reset's too).
+    if (input.reset) {
+      if (auto refusal = persistent_->Forget(declaration, origin))
+        return std::move(*refusal);
+      continue;
+    }
+    const auto current = values_.find(declaration.key);
+    if (current == values_.end() || !(current->second.value == *input.value)) {
+      if (auto refusal = persistent_->Commit(declaration, *input.value, origin))
+        return std::move(*refusal);
+    }
+  }
+  return CommitInputs(std::move(inputs));
 }
 
 std::variant<InputWrite, TypedError> ValueStore::ResetNodeOutcome(
@@ -783,27 +883,42 @@ std::variant<InputWrite, TypedError> ValueStore::WriteInterruptState(
                                  std::nullopt, std::nullopt});
 }
 
-std::variant<InputWrite, TypedError> ValueStore::WriteMotionGroupState(
-    const std::string_view group_id, const std::string_view state) {
-  const std::string key = MotionGroupStateKey(group_id);
-  const auto *declaration = program_->Find(key);
-  if (declaration == nullptr)
-    return WriteRefused("blackboard key " + Quoted(key) + " is undeclared");
-  if (!Contains(kMotionGroupStateValues, state))
-    return WriteRefused(Quoted(state) + " is not a motion group state");
-  const auto current = values_.find(key);
-  if (current != values_.end() && current->second.value.is_string() &&
-      current->second.value.as_string() == state)
+std::variant<InputWrite, TypedError> ValueStore::WriteMotionGroupStates(
+    const std::span<const MotionGroupWrite> states) {
+  std::vector<std::pair<const KeyDeclaration *, std::string_view>> checked;
+  checked.reserve(states.size());
+  for (const MotionGroupWrite &write : states) {
+    const std::string key = MotionGroupStateKey(write.group);
+    const auto *declaration = program_->Find(key);
+    if (declaration == nullptr)
+      return WriteRefused("blackboard key " + Quoted(key) + " is undeclared");
+    if (!Contains(kMotionGroupStateValues, write.state))
+      return WriteRefused(Quoted(write.state) + " is not a motion group state");
+    checked.emplace_back(declaration, write.state);
+  }
+  std::set<std::string, std::less<>> changed;
+  for (const auto &[declaration, state] : checked) {
+    const auto current = values_.find(declaration->key);
+    if (current != values_.end() && current->second.value.is_string() &&
+        current->second.value.as_string() == state)
+      continue;
+    values_[declaration->key] =
+        ValueRecord{CanonicalValue(std::string(state)),
+                    WriteOrigin{"program_run_owner", program_run_id_, std::nullopt, std::nullopt,
+                                std::nullopt, std::nullopt, std::nullopt}};
+    changed.insert(declaration->key);
+  }
+  if (changed.empty())
     return InputWrite{};
-  return CommitInput(*declaration, CanonicalValue(std::string(state)),
-                     WriteOrigin{"program_run_owner", program_run_id_,
-                                 std::nullopt, std::nullopt, std::nullopt,
-                                 std::nullopt, std::nullopt});
+  level_changed_.insert(changed.begin(), changed.end());
+  SendLevel();
+  Changed(changed);
+  return InputWrite{};
 }
 
 std::variant<InputWrite, TypedError> ValueStore::WriteActiveTcp(
     const std::string_view component_id, const std::string_view command_target_id,
-    const std::optional<CanonicalValue> &entry, bool &declared) {
+    const link::TcpEntryReference *const typed, bool &declared) {
   const std::string key = ActiveTcpKey(component_id, command_target_id);
   const auto *declaration = program_->Find(key);
   declared = declaration != nullptr;
@@ -812,14 +927,23 @@ std::variant<InputWrite, TypedError> ValueStore::WriteActiveTcp(
   const WriteOrigin origin{"active_tcp_mirror", program_run_id_, std::nullopt,
                            std::nullopt, std::nullopt, std::nullopt, std::nullopt};
   const auto current = values_.find(key);
-  if (!entry.has_value()) {
+  if (typed == nullptr) {
     if (current == values_.end())
       return InputWrite{};
     return CommitInput(*declaration, std::nullopt, origin);
   }
+  // The Program value of the entry (the Active TCP key's declared shape).
+  using Object = CanonicalValue::Object;
+  const std::optional<CanonicalValue> entry = CanonicalValue(Object{
+      {"frame", CanonicalValue(Object{{"component_id", CanonicalValue(typed->frame()->component_id()->str())},
+                                      {"frame_id", CanonicalValue(typed->frame()->frame_id()->str())}})},
+      {"target", CanonicalValue(Object{{"command_target_id", CanonicalValue(typed->target()->command_target_id()->str())},
+                                       {"component_id", CanonicalValue(typed->target()->component_id()->str())}})}});
   if (auto refusal =
           program_->Check(*declaration, *entry, "blackboard key " + Quoted(key)))
     return WriteRefused(std::move(*refusal));
+  if (auto refusal = program_->CheckCapacity(*declaration, *entry))
+    return std::move(*refusal);
   if (current != values_.end() && current->second.value == *entry)
     return InputWrite{};
   return CommitInput(*declaration, *entry, origin);
@@ -893,6 +1017,7 @@ void ValueStore::Evaluate(const ValueWatchId id, Watched &watch) {
 }
 
 void ValueStore::Changed(const std::set<std::string, std::less<>> &keys) {
+  ++revision_;
   std::set<ValueWatchId> touched;
   for (const auto &key : keys) {
     if (const auto direct = watchers_.find(key); direct != watchers_.end())

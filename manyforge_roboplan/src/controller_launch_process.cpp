@@ -1,3 +1,4 @@
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_roboplan/controller_launch_process.hpp>
 #include <manyforge_content_identity/content_identity.hpp>
 
@@ -310,6 +311,8 @@ void prepare_upstream_log_directory(
 struct SpawnResult final {
   int pid{-1};
   int output_read_fd{-1};
+  /// The leader's pidfd (CLOEXEC): readable once it exits (OD-470 (bh)).
+  int exit_fd{-1};
 };
 
 struct SpawnRequest final {
@@ -426,7 +429,18 @@ spawn_now(const std::vector<std::string> &argv,
     fail("'" + *executable + "' could not be started: " +
          std::strerror(child_errno));
   }
-  return SpawnResult{child, output[0]};
+  // The leader is this thread's unreaped child, so its pid names it exactly.
+  const int exit_fd = static_cast<int>(::syscall(SYS_pidfd_open, child, 0));
+  if (exit_fd < 0) {
+    const int pidfd_errno = errno;
+    ::kill(-child, SIGKILL);
+    ::close(output[0]);
+    while (::waitpid(child, nullptr, 0) < 0 && errno == EINTR) {
+    }
+    fail("'" + *executable + "' could not be watched for its exit: " +
+         std::strerror(pidfd_errno));
+  }
+  return SpawnResult{child, output[0], exit_fd};
 }
 
 } // namespace
@@ -1137,9 +1151,17 @@ struct ControllerLaunchSupervisor::Spawner final {
     // process alive or running its destructor on the collector thread.
     std::shared_ptr<ControllerLaunchProcess::Output> output;
   };
+  /// A launch leader's pidfd and its occurrence (OD-470 (bh)); weak, so the
+  /// watch never keeps a process alive.
+  struct Exit final {
+    int fd{-1};
+    std::weak_ptr<ControllerLaunchProcess> process;
+  };
+  ControllerLaunchSupervisor &owner;
   std::mutex mutex;
   std::deque<SpawnRequest *> queue;
   std::vector<Stream> registrations;
+  std::vector<Exit> exit_registrations;
   bool closing{false};
   int wake_fd{-1};
   int forward_fd{-1};
@@ -1171,7 +1193,7 @@ struct ControllerLaunchSupervisor::Spawner final {
     // long-lived parent thread or introducing retries/fatal handling.
   }
 
-  Spawner() {
+  explicit Spawner(ControllerLaunchSupervisor &supervisor) : owner(supervisor) {
     wake_fd = ::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK);
     if (wake_fd < 0)
       fail("cannot prepare the spawner wake descriptor");
@@ -1226,6 +1248,7 @@ struct ControllerLaunchSupervisor::Spawner final {
     // Broken host sinks are diagnostic loss, never a host termination.
     static_cast<void>(::pthread_sigmask(SIG_BLOCK, &blocked, nullptr));
     std::vector<Stream> streams{{-1, host_output}};
+    std::vector<Exit> exits;
     std::size_t cursor = 0U;
     while (true) {
       SpawnRequest *request = nullptr;
@@ -1235,6 +1258,9 @@ struct ControllerLaunchSupervisor::Spawner final {
         for (auto &stream : registrations)
           streams.push_back(std::move(stream));
         registrations.clear();
+        for (auto &exit : exit_registrations)
+          exits.push_back(std::move(exit));
+        exit_registrations.clear();
         if (!queue.empty()) {
           request = queue.front();
           queue.pop_front();
@@ -1251,9 +1277,28 @@ struct ControllerLaunchSupervisor::Spawner final {
           std::any_of(streams.begin(), streams.end(), [](const auto &stream) {
             return stream.output->has_pending();
           });
+      // OD-470 (bh): each launch leader's exit wakes this poll too.
+      const auto first_exit = descriptors.size();
+      for (const auto &exit : exits)
+        descriptors.push_back({exit.fd, POLLIN, 0});
       static_cast<void>(::poll(descriptors.data(), descriptors.size(),
                                finish || request || pending ? 0 : -1));
       consume_wake();
+      // An exited leader: its unexpected-exit cleanup is requested now (no
+      // status read triggers it); the watch ends with the exit.
+      for (std::size_t index = 0U; index < exits.size(); ++index) {
+        if ((descriptors[first_exit + index].revents & (POLLIN | POLLHUP | POLLERR)) == 0)
+          continue;
+        ::close(exits[index].fd);
+        exits[index].fd = -1;
+        if (const auto process = exits[index].process.lock()) owner.exit_observed(process);
+        // OD-499 (57) F11: a component's process exit is its fault; the
+        // host's reconciliation lane reads its adapters (lock-free).
+        core::NotifyComponentChange();
+      }
+      exits.erase(std::remove_if(exits.begin(), exits.end(),
+                                 [](const Exit &exit) { return exit.fd < 0; }),
+                  exits.end());
       // Fair bounded turns: at most 64KiB overall and 16KiB per child before
       // the next queued spawn. Normal child writes may still backpressure if
       // the OS/fork/exec scheduler delays this existing thread.
@@ -1325,12 +1370,16 @@ struct ControllerLaunchSupervisor::Spawner final {
         ::close(stream.fd);
       stream.output->discard_pending();
     }
+    for (const auto &exit : exits) ::close(exit.fd);
     // Registrations queued while closing cannot leak their read descriptors.
     std::vector<Stream> remaining;
+    std::vector<Exit> remaining_exits;
     {
       std::lock_guard lock(mutex);
       remaining = std::move(registrations);
+      remaining_exits = std::move(exit_registrations);
     }
+    for (const auto &exit : remaining_exits) ::close(exit.fd);
     for (const auto &stream : remaining) {
       if (stream.fd >= 0)
         ::close(stream.fd);
@@ -1373,11 +1422,44 @@ struct ControllerLaunchSupervisor::Spawner final {
     }
     notify();
   }
+
+  /// OD-470 (bh): watch `process`'s leader pidfd (owned from here on).
+  void register_exit(const int fd, const std::shared_ptr<ControllerLaunchProcess> &process) {
+    {
+      std::lock_guard lock(mutex);
+      exit_registrations.push_back(Exit{fd, process});
+    }
+    notify();
+  }
 };
+
+void ControllerLaunchSupervisor::install_exit_cleanup(
+    std::shared_ptr<core::IScheduler> scheduler,
+    std::shared_ptr<const core::IClock> clock) noexcept {
+  exit_cleanup_.store(scheduler && clock ? std::make_shared<const ExitCleanup>(
+                                               ExitCleanup{std::move(scheduler), std::move(clock)})
+                                         : nullptr);
+}
+
+void ControllerLaunchSupervisor::exit_observed(
+    const std::shared_ptr<ControllerLaunchProcess> &process) noexcept {
+  const auto cleanup = exit_cleanup_.load();
+  if (!cleanup) return;
+  std::function<ControllerLaunchReadinessEvidence()> readiness;
+  {
+    std::lock_guard lock(process->mutex_);
+    readiness = process->exit_readiness_;
+  }
+  // Without an installed handle's source the evidence is "not known", as the
+  // status read's source for a composition without a handle was.
+  if (!readiness) readiness = [] { return ControllerLaunchReadinessEvidence{}; };
+  static_cast<void>(request_unexpected_exit_cleanup(process, *cleanup->scheduler,
+                                                    cleanup->clock->now(), std::move(readiness)));
+}
 
 ControllerLaunchSupervisor::ControllerLaunchSupervisor(
     const std::chrono::milliseconds stop_grace)
-    : stop_grace_(stop_grace), spawner_(std::make_unique<Spawner>()) {}
+    : stop_grace_(stop_grace), spawner_(std::make_unique<Spawner>(*this)) {}
 
 ControllerLaunchSupervisor::~ControllerLaunchSupervisor() {
   stop_all();
@@ -1472,6 +1554,7 @@ ControllerLaunchSupervisor::ensure(const ControllerLaunchCommand &command,
               command, spawned.pid, artifacts_root / "ros", std::move(context),
               counters));
     } catch (...) {
+      if (spawned.exit_fd >= 0) ::close(spawned.exit_fd);
       lock.lock();
       starting_.erase(component);
       start_done_.notify_all();
@@ -1485,6 +1568,7 @@ ControllerLaunchSupervisor::ensure(const ControllerLaunchCommand &command,
     lock.unlock();
     process->output_->attach_wake(spawner_->wake_fd);
     spawner_->register_output(spawned.output_read_fd, process->output_);
+    spawner_->register_exit(spawned.exit_fd, process);
     process->append_start_header();
     return {decision, std::move(process)};
   }
@@ -1727,6 +1811,11 @@ ControllerLaunchSupervisor::fault_source(
     std::function<ControllerLaunchReadinessEvidence()> readiness) {
   if (process == nullptr)
     fail("fault source has no process");
+  if (readiness) {
+    // The exit cleanup (requested at the exit itself) captures the same.
+    std::lock_guard lock(process->mutex_);
+    process->exit_readiness_ = readiness;
+  }
   return [process = std::move(process),
           readiness = std::move(readiness)]() -> std::optional<std::string> {
     const auto evidence = process->exit_evidence();

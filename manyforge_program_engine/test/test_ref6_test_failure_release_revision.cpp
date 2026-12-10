@@ -14,8 +14,15 @@ namespace {
 
 [[nodiscard]] CanonicalValue Policy(const std::string &node) {
   return CanonicalValue(Object{{"instance_id", Text(node)},
+                               {"operator_stop_policy", Text("inherit")},  // ProgramNodePolicy: every member
                                {"recovery_policy", CanonicalValue(Object{{"allow_intervention", CanonicalValue(true)},
                                                                         {"max_retries", IntegerValue(3)}})}});
+}
+
+/// The cycle's `execution_control_revision`, as the frame publishes it (no
+/// cycle journal: OD-498 (b)).
+[[nodiscard]] std::uint64_t ControlRevision(const CycleRig &rig) {
+  return static_cast<std::uint64_t>(Member(FrameOf(rig.owner), "execution_control_revision").as_number());
 }
 
 [[nodiscard]] std::vector<std::string> FailureRows(RunOwner &run) {
@@ -44,7 +51,9 @@ void StartParallelTwoHolds(CycleRig &rig) {
   rig.starter.absorb_a = true;
   rig.starter.capture = {{"node_policies", CanonicalValue(CanonicalValue::Array{Policy("a"), Policy("b")})}};
   LeafScript script;
-  script.kind = LeafScript::Kind::kWaitRequest;
+  // OD-499 (63) R1: each leaf's motion is a complete robot_submit (its F4
+  // may follow its result), as a motion node's.
+  script.kind = LeafScript::Kind::kWaitSubmit;
   rig.engine.leaves.scripts["a"] = script;
   rig.engine.leaves.scripts["b"] = script;
   rig.Start();
@@ -60,7 +69,7 @@ TEST(FailureReleaseRevisionRef6, ManualResultAdvancesOnceAndClearsOnlyItsOccurre
     SCOPED_TRACE(outcome);
     CycleRig rig;
     StartParallelTwoHolds(rig);
-    const auto commands = rig.Sent("test_command");
+    const auto commands = rig.Sent("submit");
     ASSERT_EQ(commands.size(), 2U);
     rig.FailOperations({commands[0]->request_id, commands[1]->request_id});
     ASSERT_NE(rig.owner.run_owner(), nullptr);
@@ -68,7 +77,7 @@ TEST(FailureReleaseRevisionRef6, ManualResultAdvancesOnceAndClearsOnlyItsOccurre
     ASSERT_EQ(run.state(), RunState::kInterventionRequired);
     ASSERT_EQ(FailureRows(run), (std::vector<std::string>{"a", "b"}));
 
-    const std::uint64_t activation = rig.journal.cycle().execution_control_revision;
+    const std::uint64_t activation = ControlRevision(rig);
     const RecoveryOffer a = OfferOf(run, "a");
     Object members{{"request_key", Text("0123456789abcdef0123456789abcd61")},
                    {"source_label", Text("test")},
@@ -84,7 +93,7 @@ TEST(FailureReleaseRevisionRef6, ManualResultAdvancesOnceAndClearsOnlyItsOccurre
     ASSERT_TRUE(rig.replies.refused.empty());
     ASSERT_GE(rig.replies.accepted.size(), 2U);
     EXPECT_EQ(rig.replies.accepted.back().first, 2U);
-    EXPECT_EQ(rig.journal.cycle().execution_control_revision, activation + 1U);
+    EXPECT_EQ(ControlRevision(rig), activation + 1U);
     EXPECT_EQ(rig.owner.state(), CycleState::kRunning);
     EXPECT_EQ(FailureRows(run), (std::vector<std::string>{"b"}));
     EXPECT_EQ(run.state(), RunState::kInterventionRequired);
@@ -114,7 +123,7 @@ TEST(FailureReleaseRevisionRef6, ManualResultAdvancesOnceAndClearsOnlyItsOccurre
 TEST(FailureReleaseRevisionRef6, ManualResultWithAFreshAtRestOwnerReleasesTheHold) {
   CycleRig rig;
   StartParallelTwoHolds(rig);
-  const auto commands = rig.Sent("test_command");
+  const auto commands = rig.Sent("submit");
   ASSERT_EQ(commands.size(), 2U);
   rig.FailOperations({commands[0]->request_id, commands[1]->request_id});
   ASSERT_NE(rig.owner.run_owner(), nullptr);
@@ -125,8 +134,8 @@ TEST(FailureReleaseRevisionRef6, ManualResultWithAFreshAtRestOwnerReleasesTheHol
                      {"resources", CanonicalValue(CanonicalValue::Array{Text("robot.arm")})},
                      {"terminal_fact", CanonicalValue(Object{{"kind", Text("local_failure")},
                                                              {"effect", Text("no_effect")}})}};
-  rig.engine.PostFact(
-      std::string(el::kFactOperationAssessment),
+  rig.PostFact(
+      "operation_assessment",
       {{"request_id", IntegerValue(static_cast<std::int64_t>(request))}},
       {{"operation", CanonicalValue(Object{{"state", Text("failed")},
                                            {"operation_id", IntegerValue(static_cast<std::int64_t>(request))},
@@ -137,7 +146,6 @@ TEST(FailureReleaseRevisionRef6, ManualResultWithAFreshAtRestOwnerReleasesTheHol
        {"recovery_assessment", CanonicalValue(Object{{"recovery_class", Text("failed_validation")},
                                                      {"status", Text("action_required")},
                                                      {"eligible_close", CanonicalValue(true)},
-                                                     {"acknowledged_non_moving", CanonicalValue(true)},
                                                      {"observed_state_available", CanonicalValue(true)},
                                                      {"observed_state_fresh", CanonicalValue(true)},
                                                      {"observed_state_at_rest", CanonicalValue(true)},
@@ -147,7 +155,7 @@ TEST(FailureReleaseRevisionRef6, ManualResultWithAFreshAtRestOwnerReleasesTheHol
   rig.engine.Settle();
 
   ASSERT_EQ(FailureRows(run), (std::vector<std::string>{"a", "b"}));
-  const std::uint64_t before = rig.journal.cycle().execution_control_revision;
+  const std::uint64_t before = ControlRevision(rig);
   const RecoveryOffer a = OfferOf(run, "a");
   rig.Post(2U, "stage_manual_result",
            {{"request_key", Text("0123456789abcdef0123456789abcd62")},
@@ -162,7 +170,7 @@ TEST(FailureReleaseRevisionRef6, ManualResultWithAFreshAtRestOwnerReleasesTheHol
   ASSERT_TRUE(rig.replies.refused.empty());
   ASSERT_GE(rig.replies.accepted.size(), 2U);
   EXPECT_EQ(rig.replies.accepted.back().first, 2U);
-  EXPECT_EQ(rig.journal.cycle().execution_control_revision, before + 1U);
+  EXPECT_EQ(ControlRevision(rig), before + 1U);
   EXPECT_EQ(FailureRows(run), (std::vector<std::string>{"b"}));
 }
 
@@ -194,7 +202,7 @@ TEST(FailureReleaseRevisionRef6, ManualResultRechecksTheObservedOwnerStateAtTheP
     SCOPED_TRACE(c.expected_reason + "#" + std::to_string(idx));
     CycleRig rig;
     StartParallelTwoHolds(rig);
-    const auto commands = rig.Sent("test_command");
+    const auto commands = rig.Sent("submit");
     ASSERT_EQ(commands.size(), 2U);
 
     const std::uint64_t request = commands[0]->request_id;
@@ -205,9 +213,9 @@ TEST(FailureReleaseRevisionRef6, ManualResultRechecksTheObservedOwnerStateAtTheP
                          {"terminal_fact", CanonicalValue(Object{{"kind", Text("local_failure")},
                                                                  {"effect", Text("no_effect")}})}};
       rig.engine.PostFact(
-          std::string(el::kFactOperationAssessment),
+          "operation_assessment",
           {{"request_id", IntegerValue(static_cast<std::int64_t>(request))}},
-          {{"operation", CanonicalValue(Object{{"state", Text("failed")},
+          cycle_rig::CompletedFact("operation_assessment", {{"operation", CanonicalValue(Object{{"state", Text("failed")},
                                                {"operation_id", IntegerValue(static_cast<std::int64_t>(request))},
                                                {"operation_revision", IntegerValue(1)},
                                                {"participants", CanonicalValue(CanonicalValue::Array{
@@ -217,57 +225,52 @@ TEST(FailureReleaseRevisionRef6, ManualResultRechecksTheObservedOwnerStateAtTheP
             CanonicalValue(Object{{"recovery_class", Text("failed_validation")},
                                   {"status", Text("action_required")},
                                   {"eligible_close", CanonicalValue(true)},
-                                  {"acknowledged_non_moving", CanonicalValue(true)},
                                   {"observed_state_available", CanonicalValue(available)},
                                   {"observed_state_fresh", CanonicalValue(fresh)},
                                   {"observed_state_at_rest", CanonicalValue(at_rest)},
                                   {"observed_state_valid_until_ns", IntegerValue(deadline)},
                                   {"assessment_revision", IntegerValue(rev)}})},
-           {"recovery_participants", CanonicalValue(CanonicalValue::Array{})}});
-      rig.engine.Settle();
+           {"recovery_participants", CanonicalValue(CanonicalValue::Array{})}}));
     };
 
-    // Establish that this hold had observed state initially, then update to the failing case
-    // before the ScriptedLeaf's result ends its route.
+    // Both requests are refused, then their F4 facts follow in the same
+    // turn (as CycleRig::FailOperations: an F4 of an open request before its
+    // `accepted` breaks the link rules, event_loop.cpp Admit; before S9b the
+    // F4 rows came first). `a`'s hold first had observed state, then the
+    // failing case's assessment.
+    const std::uint64_t req_b = commands[1]->request_id;
+    for (const std::uint64_t req : {request, req_b})
+      Deliver(rig.engine.loop, RefusalFrame(LinkId::kExecutionHost, req, "planning_failed", {}, "original failure"));
     post_obs(true, true, true, 0, 1);
     const std::int64_t deadline = c.positive_deadline ? (rig.engine.clock.Now() + c.valid_until_offset_ns) : 0;
     post_obs(c.available, c.fresh, c.at_rest, deadline, 2);
-
-    // Fail `b` with default assessment, then post both failed results in the same turn.
     {
-      const std::uint64_t req_b = commands[1]->request_id;
       Object participant{{"state", Text("failed")},
                          {"resources", CanonicalValue(CanonicalValue::Array{Text("robot.arm")})},
                          {"terminal_fact", CanonicalValue(Object{{"kind", Text("local_failure")},
                                                                  {"effect", Text("no_effect")}})}};
       rig.engine.PostFact(
-          std::string(el::kFactOperationAssessment),
+          "operation_assessment",
           {{"request_id", IntegerValue(static_cast<std::int64_t>(req_b))}},
-          {{"operation", CanonicalValue(Object{{"state", Text("failed")},
-                                               {"operation_id", IntegerValue(static_cast<std::int64_t>(req_b))},
-                                               {"operation_revision", IntegerValue(1)},
-                                               {"participants", CanonicalValue(CanonicalValue::Array{
-                                                                    CanonicalValue(std::move(participant))})}})},
-           {"operation_id", IntegerValue(static_cast<std::int64_t>(req_b))},
-           {"recovery_assessment", CanonicalValue(Object{{"recovery_class", Text("failed_validation")},
-                                                         {"status", Text("action_required")},
-                                                         {"eligible_close", CanonicalValue(true)},
-                                                         {"acknowledged_non_moving", CanonicalValue(true)},
-                                                         {"assessment_revision", IntegerValue(1)}})},
-           {"recovery_participants", CanonicalValue(CanonicalValue::Array{})}});
-      for (const std::uint64_t req : {request, req_b}) {
-        el::Result result;
-        result.seq = ++rig.engine.seq;
-        result.request_id = req;
-        result.outcome = el::LinkError{"planning_failed", "original failure", {}, "kernel"};
-        rig.engine.inbox.PostFrame(LinkId::kExecutionHost, result);
-      }
-      rig.engine.Settle();
+          cycle_rig::CompletedFact(
+              "operation_assessment",
+              {{"operation", CanonicalValue(Object{{"state", Text("failed")},
+                                                   {"operation_id", IntegerValue(static_cast<std::int64_t>(req_b))},
+                                                   {"operation_revision", IntegerValue(1)},
+                                                   {"participants", CanonicalValue(CanonicalValue::Array{
+                                                                        CanonicalValue(std::move(participant))})}})},
+               {"operation_id", IntegerValue(static_cast<std::int64_t>(req_b))},
+               {"recovery_assessment", CanonicalValue(Object{{"recovery_class", Text("failed_validation")},
+                                                             {"status", Text("action_required")},
+                                                             {"eligible_close", CanonicalValue(true)},
+                                                             {"assessment_revision", IntegerValue(1)}})},
+               {"recovery_participants", CanonicalValue(CanonicalValue::Array{})}}));
     }
+    rig.engine.Settle();
     ASSERT_NE(rig.owner.run_owner(), nullptr);
     RunOwner &run = *rig.owner.run_owner();
 
-    const std::uint64_t before = rig.journal.cycle().execution_control_revision;
+    const std::uint64_t before = ControlRevision(rig);
     const RecoveryOffer a = OfferOf(run, "a");
     rig.Post(2U, "stage_manual_result",
              {{"request_key", Text("0123456789abcdef0123456789abcd7" + std::to_string(idx))},
@@ -279,7 +282,7 @@ TEST(FailureReleaseRevisionRef6, ManualResultRechecksTheObservedOwnerStateAtTheP
               {"outcome", Text("succeeded")}},
              "0123456789abcdef0123456789abcd7" + std::to_string(idx));
 
-    EXPECT_EQ(rig.journal.cycle().execution_control_revision, before);
+    EXPECT_EQ(ControlRevision(rig), before);
     EXPECT_EQ(FailureRows(run), (std::vector<std::string>{"a", "b"}));
     const Object frame = FrameOf(rig.owner);
     const auto &ended = Member(Member(frame, "runner_commands").as_object(), "ended").as_array();

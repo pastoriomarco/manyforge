@@ -10,11 +10,6 @@
 
 namespace manyforge::core {
 
-/// Decode the existing closed profile value without granting a participant,
-/// resource scope or Stop authority. Prepare still qualifies all live context.
-[[nodiscard]] Result<MotionInterruptStopProfileDTO> DecodeMotionInterruptStopProfile(
-    std::string_view canonical_bytes);
-
 struct PreparedParticipantStopPlanContextDTO final {
   OperationNumber operation_id;
   OperationRevision operation_revision;
@@ -30,22 +25,12 @@ struct PreparedParticipantStopPlanContextDTO final {
   MotionInterruptNodeCategory node_category{MotionInterruptNodeCategory::kGeneric};
 };
 
-[[nodiscard]] Result<PreparedParticipantStopPlanDTO> MakePreparedParticipantStopPlan(
+/// Make and verify one participant Stop plan: the only place a plan is
+/// verified (OD-235, OD-497 (31) K3/K4). Every holder keeps the sealed result.
+[[nodiscard]] Result<VerifiedParticipantStopPlan> MakePreparedParticipantStopPlan(
     const ResolvedStopBasePlanDTO& verified_base_plan,
     PreparedParticipantStopPlanContextDTO context,
     std::span<const RuntimeResourceBindingDTO> resources,
     std::span<const HardStopResourceLimitDTO> retained_default_limits);
-
-[[nodiscard]] Result<void> VerifyPreparedParticipantStopPlan(
-    const ResolvedStopBasePlanDTO& verified_base_plan, const PreparedParticipantStopPlanDTO& plan,
-    std::span<const RuntimeResourceBindingDTO> resources,
-    std::span<const HardStopResourceLimitDTO> retained_default_limits,
-    MotionInterruptNodeCategory node_category);
-
-[[nodiscard]] Result<std::string> EncodePreparedParticipantStopPlan(
-    const ResolvedStopBasePlanDTO& verified_base_plan, const PreparedParticipantStopPlanDTO& plan,
-    std::span<const RuntimeResourceBindingDTO> resources,
-    std::span<const HardStopResourceLimitDTO> retained_default_limits,
-    MotionInterruptNodeCategory node_category);
 
 }  // namespace manyforge::core

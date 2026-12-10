@@ -11,7 +11,11 @@
 #include <manyforge_headless/history_records.hpp>
 #include <manyforge_program_engine/history_records.hpp>
 
+#include "p4_record_frame.hpp"
+
+#include <cstdint>
 #include <iostream>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -31,12 +35,15 @@ class Clock final : public engine::MonotonicClock {
   engine::Nanoseconds now{100 * kSecond};
 };
 
+// The engine hands each standalone record over as its encoded P4 frame.
 class Records final : public engine::RecordSubmitter {
  public:
-  void SubmitAttempt(CanonicalValue) noexcept override {}
-  void SubmitRunEvent(CanonicalValue) noexcept override {}
-  void SubmitRecord(CanonicalValue record) noexcept override { records.push_back(std::move(record)); }
-  std::vector<CanonicalValue> records;
+  void SubmitAttempt(const engine::AttemptRecordFacts &) noexcept override {}
+  void SubmitRunEvent(engine::RunEventFacts &&) noexcept override {}
+  void SubmitRecord(std::span<const std::uint8_t> frame) noexcept override {
+    records.emplace_back(frame.begin(), frame.end());
+  }
+  std::vector<std::vector<std::uint8_t>> records;
 };
 
 class Log final : public engine::LogSink {
@@ -48,8 +55,9 @@ class Log final : public engine::LogSink {
 };
 
 void Attempt(engine::HistoryRecorder &history, Clock &clock, const std::string &node,
-             const std::string &kind, const std::uint64_t attempt, const std::string &outcome,
-             const bool counted, std::optional<engine::TypedError> error = std::nullopt) {
+             const std::string &kind, const std::uint64_t attempt,
+             const manyforge::link::P4AttemptOutcome outcome, const bool counted,
+             std::optional<engine::TypedError> error = std::nullopt) {
   const engine::NodeAttempt identity{7U, node, attempt};
   history.AttemptStarted(identity);
   clock.now += kSecond / 10;
@@ -61,9 +69,9 @@ void Attempt(engine::HistoryRecorder &history, Clock &clock, const std::string &
   history.AttemptFinished(std::move(facts), counted);
 }
 
-void Emit(const std::string_view name, const CanonicalValue &record) {
+void Emit(const std::string_view name, const std::vector<std::uint8_t> &frame) {
   const auto events = manyforge::headless::ProgramRecordEvents(
-      record, kStart, 0, "2026-11-18T10:15:00.000000000Z",
+      manyforge::headless::test::P4RecordOf(frame), kStart, 0, "2026-11-18T10:15:00.000000000Z",
       [](const std::string &code, const std::string &message) {
         throw std::logic_error("the record was refused: " + code + ": " + message);
       });
@@ -86,17 +94,19 @@ int main() {
   // A paced loop of instant nodes, a failed check (counted, OD-455 Q1 B),
   // then a motion that is stopped.
   std::uint64_t attempt = 0U;
+  using manyforge::link::P4AttemptOutcome;
   for (int i = 0; i < 3; ++i) {
-    Attempt(history, clock, "count_up", "logic.set_value", ++attempt, "succeeded", true);
-    Attempt(history, clock, "check_ready", "logic.check_condition", ++attempt, "succeeded", true);
+    Attempt(history, clock, "count_up", "logic.set_value", ++attempt, P4AttemptOutcome::succeeded, true);
+    Attempt(history, clock, "check_ready", "logic.check_condition", ++attempt, P4AttemptOutcome::succeeded,
+            true);
   }
-  Attempt(history, clock, "check_ready", "logic.check_condition", ++attempt, "failed", true,
-          engine::TypedError{"program_node_failed", "condition is not true", {}, {}});
+  Attempt(history, clock, "check_ready", "logic.check_condition", ++attempt, P4AttemptOutcome::failed, true,
+          engine::TypedError::Plain("program_node_failed", "condition is not true"));
   clock.now += 5 * kSecond;
   history.FlushDueCounts();  // the count period ended: one count row
-  Attempt(history, clock, "count_up", "logic.set_value", ++attempt, "succeeded", true);
-  Attempt(history, clock, "move_pick", "motion.move_to_pose", ++attempt, "interrupted", false,
-          engine::TypedError{"program_node_interrupted", "the running attempt was stopped", {}, {}});
+  Attempt(history, clock, "count_up", "logic.set_value", ++attempt, P4AttemptOutcome::succeeded, true);
+  Attempt(history, clock, "move_pick", "motion.move_to_pose", ++attempt, P4AttemptOutcome::interrupted, false,
+          engine::TypedError::Plain("program_node_interrupted", "the running attempt was stopped"));
   history.SaveFlightRecorder(7U, engine::FlightRecorderTrigger{"stop", std::nullopt, std::nullopt, 12U,
                                                                std::nullopt});
   if (!log.lines.empty() || records.records.size() != 3U)

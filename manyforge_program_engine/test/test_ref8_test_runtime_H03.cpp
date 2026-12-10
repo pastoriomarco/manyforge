@@ -3,11 +3,14 @@
 // helper (`_simulation_context_requirement`) is the engine's
 // RequireSimulatorDependency (run_starter.cpp), answered per Manager graph.
 // These tests drive ProgramRunStarter::Describe with a captured Manager graph
-// and Program Binding. Where the engine differs from the runner's expectation,
+// and Program Binding, read as the engine reads them on L2 (AppliedProgram's
+// typed parts); the node catalog is the build's own (OD-493). Where the engine differs from the runner's expectation,
 // the runner's expectation is kept and the test is the divergence record
 // (see S2.8-HANDOFF report for H03).
 
 #include "node_action_test_support.hpp"
+#include "typed_command_support.hpp"
+#include "typed_values_support.hpp"
 
 #include "manyforge_program_engine/run_starter.hpp"
 
@@ -35,62 +38,8 @@ const std::string kRecord = "sha256:" + std::string(64, '1');
 const std::string kDocument = "sha256:" + std::string(64, '2');
 const std::string kStart = "3f9a00000000002a";
 
-/// The refusal text of a simulator the runner cannot supply (runtime.py).
-const std::string kUnavailable =
-    "Cannot start Program: required simulator is unavailable for the applied cell or configured owner";
 /// The runner's controller-profile refusal (`_simulation_lane_required`).
 const std::string kNoProfile = "no unique ROS controller profile";
-
-[[nodiscard]] CanonicalValue Requirement(const char *capability, const char *scope,
-                                         const char *target_parameter = nullptr) {
-  Object row{{"capability_id", Text(capability)}, {"scope", Text(scope)}};
-  if (target_parameter != nullptr)
-    row.emplace_back("target_parameter", Text(target_parameter));
-  return Obj(std::move(row));
-}
-
-[[nodiscard]] CanonicalValue Entry(const char *id, const char *owner_api,
-                                   CanonicalValue::Array requirements = {}) {
-  Object entry{{"id", Text(id)},
-               {"parameters", Arr({})},
-               {"execution", Obj({{"awaits_result", Flag(true)}, {"cancellable", Flag(false)},
-                                  {"owner_api", Text(owner_api)}})}};
-  if (!requirements.empty())
-    entry.emplace_back("required_capabilities", Arr(std::move(requirements)));
-  return Obj(std::move(entry));
-}
-
-/// The simulation.reset entry with the requirement a test varies.
-[[nodiscard]] CanonicalValue ResetEntry(const char *owner_api, const char *capability, const char *scope,
-                                        const char *target_parameter = nullptr) {
-  return Entry("simulation.reset", owner_api, {Requirement(capability, scope, target_parameter)});
-}
-
-/// The node catalog the tests author (the engine reads `entries` only).
-[[nodiscard]] CanonicalValue Catalog(const CanonicalValue &reset) {
-  CanonicalValue::Array entries{
-      Entry("sequence", "orchestration.control_flow"),
-      Entry("motion.move_to_joint_target", "kernel.operation",
-            {Requirement("execution.trajectory.execute", "target_binding", "target")})};
-  const auto io = [](const char *id, const char *capability) {
-    return Entry(id, "kernel.command_target", {Requirement(capability, "target_binding", "signal")});
-  };
-  entries.push_back(io("io.set_output", "io.gpio.set_output"));
-  entries.push_back(io("io.get_input", "io.gpio.read_input"));
-  entries.push_back(io("io.check_input", "io.gpio.read_input"));
-  entries.push_back(io("io.wait_for_input", "io.gpio.read_input"));
-  entries.push_back(reset);
-  entries.push_back(Entry("simulation.step", "simulator.control", {Requirement("simulator.control.step", "cell_global")}));
-  entries.push_back(Entry("simulation.set_entity_pose", "simulator.control",
-                          {Requirement("simulator.entity_state.set", "cell_global")}));
-  return Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"entries", Arr(std::move(entries))}});
-}
-
-[[nodiscard]] CanonicalValue DefaultReset() {
-  return ResetEntry("simulator.control", "simulator.control.reset", "cell_global");
-}
-
-[[nodiscard]] CanonicalValue DefaultCatalog() { return Catalog(DefaultReset()); }
 
 [[nodiscard]] CanonicalValue Node(const char *id, const char *kind, CanonicalValue::Array children = {},
                                   Object parameters = {}) {
@@ -102,8 +51,9 @@ const std::string kNoProfile = "no unique ROS controller profile";
 
 [[nodiscard]] CanonicalValue ProgramOf(const CanonicalValue &tree) {
   return Obj({{"api_version", Text("manyforge.program.v5")},
+              {"program_profile", Text("manyforge-cell-v1")},
               {"blackboard", Obj({{"keys", Arr({})}, {"namespaces", Arr({})}})},
-              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.1.0")}})},
+              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.2.0")}})},
               {"program_revision", Text(kRevision)},
               {"tree", tree}});
 }
@@ -146,12 +96,13 @@ const std::string kNoProfile = "no unique ROS controller profile";
 }
 
 /// The Program Binding rows Describe reads: the targets, the components and
-/// the station's signal (the runner's `_simulation_lane_fixture`).
-[[nodiscard]] Object Binding(const CanonicalValue &program) {
+/// the station's signal (the runner's `_simulation_lane_fixture`); its node
+/// environment names the build's catalog (OD-493, run_starter.cpp Describe).
+[[nodiscard]] Object Binding(const link::ProgramDocument &program) {
   return {{"graph_revision", Text(kGraph)},
           {"node_environment", Obj({{"catalog_digest", Text(kEnvironment)},
-                                    {"catalog_id", Text("manyforge_builtin")},
-                                    {"content_version", Text("5.1.0")},
+                                    {"catalog_id", Text(std::string(params::kCatalogId))},
+                                    {"content_version", Text(std::string(params::kContentVersion))},
                                     {"environment_digest", Text(kEnvironment)}})},
           {"node_policies", Arr(NodePolicies(program))},
           {"program_binding_id", Text(kBinding)},
@@ -164,30 +115,30 @@ const std::string kNoProfile = "no unique ROS controller profile";
                                    TargetRow("station_io", "io")})}};
 }
 
-[[nodiscard]] Object Applied(const CanonicalValue &program, const std::optional<CanonicalValue> &manager_graph) {
-  Object applied{{"assistant_mode", Text("optional")},
-                 {"assistant_projection", CanonicalValue()},
-                 {"graph_revision", Text(kGraph)},
-                 {"node_environment_digest", Text(kEnvironment)},
-                 {"owner_identities",
-                  Arr({Obj({{"application_start_id", Text(kStart)}, {"role", Text("manager")}}),
-                       Obj({{"application_start_id", Text(kStart)}, {"role", Text("headless_projection")}})})},
-                 {"program", program},
-                 {"program_binding", Obj(Binding(program))},
-                 {"program_binding_id", Text(kBinding)},
-                 {"program_revision", Text(kRevision)},
-                 {"project_path", Text("/projects/cell")},
-                 {"retained_bundle_id", Text(kBundle)},
-                 {"scenario_id", Text("cell")},
-                 {"source", Obj({{"record_digest", Text(kRecord)}, {"source_generation", Num(4)}})},
-                 {"source_document_digest", Text(kDocument)}};
-  if (manager_graph.has_value())
-    applied.emplace_back("manager_graph", *manager_graph);
-  return applied;
-}
-
-[[nodiscard]] Object Environment(const CanonicalValue &catalog) {
-  return {{"catalog", catalog}, {"catalog_id", Text("manyforge_builtin")}, {"content_version", Text("5.1.0")}};
+/// The Applied selection's identities (AppliedSelection).
+[[nodiscard]] Object Selection() {
+  return {{"assistant_mode", Text("optional")},
+          {"assistant_projection", CanonicalValue()},
+          {"graph_revision", Text(kGraph)},
+          {"node_environment_digest", Text(kEnvironment)},
+          {"owner_identities",
+           Arr({Obj({{"application_start_id", Text(kStart)}, {"role", Text("manager")}}),
+                Obj({{"application_start_id", Text(kStart)}, {"role", Text("headless_projection")}})})},
+          {"program", Text(kRevision)},
+          {"program_binding", Text(kBinding)},
+          {"program_frame_facts",
+           Obj({{"identities", Obj({{"graph_revision", Text(kGraph)}, {"program_binding_id", Text(kBinding)},
+                                     {"program_revision", Text(kRevision)}, {"record_digest", Text(kRecord)},
+                                     {"retained_bundle_id", Text(kBundle)}})}})},
+          {"program_binding_id", Text(kBinding)},
+          {"program_revision", Text(kRevision)},
+          {"project_path", Text("/projects/cell")},
+          {"retained_bundle_id", Text(kBundle)},
+          {"scenario_id", Text("cell")},
+          {"schema_version", Text("manyforge.applied_selection.v1")},
+          {"simulation_scene", CanonicalValue()},
+          {"source", Obj({{"record_digest", Text(kRecord)}, {"source_generation", Int(4)}})},
+          {"source_document_digest", Text(kDocument)}};
 }
 
 [[nodiscard]] Object Members() {
@@ -201,13 +152,31 @@ struct Outcome {
   std::string message;
 };
 
+/// Describe over the Applied Program as the engine reads it on L2: the
+/// selection, the Program and Binding artifacts and, when given, the Manager
+/// graph (ManagerGraphProjection). No Deployment rules.
 [[nodiscard]] Outcome DescribeProgram(const CanonicalValue &program,
-                                      const std::optional<CanonicalValue> &manager_graph = std::nullopt,
-                                      const CanonicalValue &catalog = DefaultCatalog()) {
+                                      const std::optional<CanonicalValue> &manager_graph = std::nullopt) {
+  AppliedProgram applied;
+  const OwnedTable selection = OwnedTable::Complete("AppliedSelection", Obj(Selection()));
+  applied.Keep(AppliedProgram::Part::kSelection, selection.bytes(), selection.as<link::AppliedSelection>());
+  const OwnedTable artifact =
+      OwnedTable::Complete("AppliedProgramArtifact", Obj({{"program", program}, {"program_revision", Text(kRevision)}}));
+  applied.Keep(AppliedProgram::Part::kProgram, artifact.bytes(), artifact.as<link::AppliedProgramArtifact>());
+  const OwnedTable binding = OwnedTable::Complete(
+      "AppliedBindingArtifact",
+      Obj({{"program_binding", Obj(Binding(*artifact.as<link::AppliedProgramArtifact>()->program()))},
+           {"program_binding_id", Text(kBinding)}}));
+  applied.Keep(AppliedProgram::Part::kBinding, binding.bytes(), binding.as<link::AppliedBindingArtifact>());
+  std::optional<OwnedTable> graph;
+  if (manager_graph.has_value()) {
+    graph.emplace(OwnedTable::Complete("ManagerGraphProjection", *manager_graph));
+    applied.Keep(AppliedProgram::Part::kManagerGraph, graph->bytes(), graph->as<link::ManagerGraphProjection>());
+  }
   ProgramRunStarter starter(RunStarterConfig{kStart, nullptr});
-  auto described = starter.Describe(5U, Members(), Applied(program, manager_graph), Environment(catalog));
+  auto described = starter.Describe(5U, TypedStart(Members()), applied, {});
   if (const auto *refused = std::get_if<TypedError>(&described))
-    return Outcome{refused->code, refused->message};
+    return Outcome{std::string(refused->code()), std::string(refused->message())};
   return Outcome{"described", {}};
 }
 
@@ -249,12 +218,12 @@ struct Cell {
   for (const auto &[component, lane] : members) {
     const std::string profile = component == "lite6_robot" ? cell.arm_profile_component : component;
     if (component != cell.dropped_profile)
-      profiles.push_back(Obj({{"controllable_component_id", Text(profile)}, {"lane", Text(lane)}}));
+      profiles.push_back(Obj({{"controllable_component_id", Text(profile)}}));
     if (component != "robot.other" || cell.other_simulator_row)
       simulators.push_back(SimulatorRow(component, lane));
   }
   if (cell.station_profile) {
-    profiles.push_back(Obj({{"controllable_component_id", Text("station_io")}, {"lane", Text("mock")}}));
+    profiles.push_back(Obj({{"controllable_component_id", Text("station_io")}}));
     simulators.push_back(SimulatorRow("station_io", "mock"));
   }
 
@@ -328,19 +297,16 @@ TEST(Ref8H03SimulatorDependency, AnIoProviderTargetNeedsNoControllerProfile) {
   }
 }
 
-// KEEP-AS-REFERENCE test_used_isaac_target_requires_but_cannot_supply_an_unconfigured_simulator_owner
-// ENGINE DIVERGENCE: an Isaac motion target with no configured simulator owner
-// is refused by the runner (required, unavailable). The engine admits it: a
-// target-bound Isaac component needs no simulator component (OD-427,
-// run_starter.cpp:1584-1586 discards `required`).
-// DX 2026-11-27: disabled, changed by OD-427: rewrite to admitted (ledger H03).
-TEST(Ref8H03SimulatorDependency, DISABLED_AUsedIsaacTargetWithoutAConfiguredSimulatorOwnerIsUnavailable) {
+// KEEP-AS-REFERENCE test_used_isaac_target_requires_but_cannot_supply_an_unconfigured_simulator_owner,
+// to OD-427: an Isaac motion target with no simulator component in the
+// Scenario is admitted (a target-bound Isaac component needs none;
+// run_starter.cpp RequireSimulatorDependency).
+TEST(Ref8H03SimulatorDependency, AUsedIsaacTargetWithoutAScenarioSimulatorIsAdmitted) {
   Cell cell;
   cell.arm_lane = "isaac";
-  const Outcome outcome = DescribeProgram(ProgramOf(Node("root", "sequence", {Motion("step.arm", "lite6_robot")})),
-                                          Graph(cell));
-  EXPECT_EQ(outcome.code, codes::kProgramRunAdmissionFailed);
-  EXPECT_EQ(outcome.message, kUnavailable);
+  EXPECT_EQ(DescribeProgram(ProgramOf(Node("root", "sequence", {Motion("step.arm", "lite6_robot")})), Graph(cell))
+                .code,
+            "described");
 }
 
 // KEEP-AS-REFERENCE test_mixed_motion_and_io_program_selects_only_the_controller_target
@@ -352,29 +318,21 @@ TEST(Ref8H03SimulatorDependency, AMixedProgramAdmitsAMockControllerTargetBesideI
   EXPECT_EQ(DescribeProgram(IoProgram({Motion("step.arm", "lite6_robot")}), Graph(cell)).code, "described");
 }
 
-// KEEP-AS-REFERENCE test_mixed_motion_and_io_program_selects_only_the_controller_target
-// ENGINE DIVERGENCE: an Isaac arm target with no Scenario simulator is refused
-// by the runner (required, unavailable). The engine computes `required` and
-// discards it (run_starter.cpp:1586, OD-427); only simulator nodes are refused
-// (run_starter.cpp:1468).
-// DX 2026-11-27: disabled, changed by OD-427: rewrite to admitted (ledger H03).
-TEST(Ref8H03SimulatorDependency, DISABLED_AnIsaacArmTargetWithoutAScenarioSimulatorIsUnavailable) {
+// KEEP-AS-REFERENCE test_mixed_motion_and_io_program_selects_only_the_controller_target,
+// to OD-427: an Isaac arm target beside an I/O provider, with no Scenario
+// simulator, is admitted; only simulator nodes need the simulator.
+TEST(Ref8H03SimulatorDependency, AnIsaacArmTargetWithoutAScenarioSimulatorIsAdmitted) {
   Cell cell;
   cell.arm_lane = "isaac";
-  const Outcome outcome = DescribeProgram(IoProgram({Motion("step.arm", "lite6_robot")}), Graph(cell));
-  EXPECT_EQ(outcome.code, codes::kProgramRunAdmissionFailed);
-  EXPECT_EQ(outcome.message, kUnavailable);
+  EXPECT_EQ(DescribeProgram(IoProgram({Motion("step.arm", "lite6_robot")}), Graph(cell)).code, "described");
 }
 
-// KEEP-AS-REFERENCE test_mixed_motion_and_io_program_selects_only_the_controller_target
-// ENGINE DIVERGENCE: the same for an Isaac other_arm target (robot.other).
-// DX 2026-11-27: disabled, changed by OD-427: rewrite to admitted (ledger H03).
-TEST(Ref8H03SimulatorDependency, DISABLED_AnIsaacOtherArmTargetWithoutAScenarioSimulatorIsUnavailable) {
+// KEEP-AS-REFERENCE test_mixed_motion_and_io_program_selects_only_the_controller_target,
+// to OD-427: the same for an Isaac other_arm target (robot.other).
+TEST(Ref8H03SimulatorDependency, AnIsaacOtherArmTargetWithoutAScenarioSimulatorIsAdmitted) {
   Cell cell;
   cell.other_lane = "isaac";
-  const Outcome outcome = DescribeProgram(IoProgram({Motion("step.other", "robot.other")}), Graph(cell));
-  EXPECT_EQ(outcome.code, codes::kProgramRunAdmissionFailed);
-  EXPECT_EQ(outcome.message, kUnavailable);
+  EXPECT_EQ(DescribeProgram(IoProgram({Motion("step.other", "robot.other")}), Graph(cell)).code, "described");
 }
 
 // KEEP-AS-REFERENCE test_mixed_motion_and_io_program_selects_only_the_controller_target
@@ -477,21 +435,22 @@ TEST(Ref8H03SimulatorDependency, ALaneFreePneumaticToolNeedsNoControllerProfile)
   const CanonicalValue program = ProgramOf(Node("root", "sequence", {Motion("step.arm", "lite6_robot"),
                                                                        Motion("step.other", "robot.other")}));
 
+  // L2's gripper target row (L2GripperTargetConfiguration): the I/O mapping
+  // is read as `pneumatic_io_present`.
   const CanonicalValue no_output =
-      Obj({{"controllable_component_id", Text("robot.other")}, {"command_target_id", Text("gripper")},
-           {"actuation_kind", Text("pneumatic")}, {"output_mode", Text("none")}});
+      Obj({{"controllable_component_id", Text("robot.other")}, {"actuation_kind", Text("pneumatic")},
+           {"output_mode", Text("none")}, {"pneumatic_io_present", Flag(false)}});
   const CanonicalValue io_mapped =
-      Obj({{"controllable_component_id", Text("robot.other")}, {"command_target_id", Text("gripper")},
-           {"actuation_kind", Text("pneumatic")}, {"output_mode", Text("commanded")},
-           {"pneumatic_io", Obj({{"inputs", Obj({})}, {"outputs", Arr({})}})}});
+      Obj({{"controllable_component_id", Text("robot.other")}, {"actuation_kind", Text("pneumatic")},
+           {"output_mode", Text("commanded")}, {"pneumatic_io_present", Flag(true)}});
   for (const CanonicalValue *tool : {&no_output, &io_mapped}) {
     cell.gripper_targets = {*tool};
     EXPECT_EQ(DescribeProgram(program, Graph(cell)).code, "described");
   }
 
   const CanonicalValue commanded =
-      Obj({{"controllable_component_id", Text("robot.other")}, {"command_target_id", Text("gripper")},
-           {"actuation_kind", Text("position_commanded")}, {"output_mode", Text("commanded")}});
+      Obj({{"controllable_component_id", Text("robot.other")}, {"actuation_kind", Text("position_commanded")},
+           {"output_mode", Text("commanded")}, {"pneumatic_io_present", Flag(false)}});
   cell.gripper_targets = {commanded};
   const Outcome refused = DescribeProgram(program, Graph(cell));
   EXPECT_EQ(refused.code, codes::kProgramRunAdmissionFailed);
@@ -542,36 +501,35 @@ TEST(Ref8H03SimulatorDependency, AMockSimulatorNodeIsRefusedAtDescribe) {
 }
 
 // KEEP-AS-REFERENCE test_simulator_dependency_uses_exact_catalog_scope_capability_and_configured_owner
-// The dependency follows the catalog entry's owner, scope and capability: a
-// simulation node whose owner is not the simulator is no dependency; a
-// cell-global capability the simulator does not declare is refused; a
-// target-bound simulator capability is judged per target.
+// The build catalog's scenario (OD-493: simulation.reset, owner
+// simulator.control, cell_global simulator.control.reset): the node is a
+// simulator dependency, judged against the applied cell and the configured
+// simulator owner. OD-505 (73) R3: the reference's variants moved with their
+// expectations. A cell-global capability the simulator does not declare (or
+// an unregistered one) is refused where the catalog is built
+// (manyforge_behavior/tests/test_od505_simulator_capabilities.py); another
+// owner's node is no dependency and a target-bound requirement is judged per
+// target (test_od505_catalog_sim.cpp, over synthetic entries).
 TEST(Ref8H03SimulatorDependency, ASimulatorDependencyUsesTheExactCatalogScopeCapabilityAndOwner) {
-  const CanonicalValue program =
-      ProgramOf(Node("reset", "simulation.reset", {}, {{"target", TargetRef("lite6_robot", "arm")}}));
+  const CanonicalValue program = ProgramOf(Node("reset", "simulation.reset"));
 
-  const Outcome not_simulator = DescribeProgram(
-      program, std::nullopt,
-      Catalog(ResetEntry("kernel.command_target", "simulator.control.reset", "cell_global")));
-  EXPECT_EQ(not_simulator.code, "described");
+  // Without the captured Manager graph a simulator node cannot be judged.
+  const Outcome no_graph = DescribeProgram(program, std::nullopt);
+  EXPECT_EQ(no_graph.code, codes::kProgramRunAdmissionFailed);
+  EXPECT_EQ(no_graph.message, "Program simulation dependency has no fresh captured Manager graph");
 
-  const Outcome unrelated = DescribeProgram(
-      program, Graph(Cell{}),
-      Catalog(ResetEntry("simulator.control", "unrelated.global.capability", "cell_global")));
-  EXPECT_EQ(unrelated.code, codes::kProgramRunAdmissionFailed);
-  ExpectMessage(unrelated, "capability");
+  // A mock cell with no Scenario simulator cannot supply it.
+  const Outcome mock = DescribeProgram(program, Graph(Cell{}));
+  EXPECT_EQ(mock.code, codes::kProgramRunAdmissionFailed);
+  ExpectMessage(mock, "simulator");
 
-  const Outcome future = DescribeProgram(
-      program, Graph(Cell{}),
-      Catalog(ResetEntry("simulator.control", "simulator.control.future", "cell_global")));
-  EXPECT_EQ(future.code, codes::kProgramRunAdmissionFailed);
-  ExpectMessage(future, "capability");
-
-  EXPECT_EQ(DescribeProgram(program, Graph(Cell{}),
-                            Catalog(ResetEntry("simulator.control", "simulator.control.reset", "target_binding",
-                                               "target")))
-                .code,
-            "described");
+  // An Isaac cell with the Scenario's simulator component supplies it.
+  Cell isaac;
+  isaac.arm_lane = "isaac";
+  isaac.other_lane = "isaac";
+  isaac.scenario_simulator = true;
+  const Outcome supplied = DescribeProgram(program, Graph(isaac));
+  EXPECT_EQ(supplied.code, "described") << supplied.message;
 }
 
 // KEEP-AS-REFERENCE test_context_bind_rechecks_current_source_and_unbinds_raw_owner

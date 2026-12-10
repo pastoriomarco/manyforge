@@ -106,13 +106,14 @@ _CONTRACT_FAILURE_DETAIL_KEYS = frozenset(
 def test_native_failure_detail_keys_match_the_runtime_constant() -> None:
     assert len(set(FAILURE_DETAIL_KEYS)) == len(FAILURE_DETAIL_KEYS)
     assert frozenset(FAILURE_DETAIL_KEYS) == _CONTRACT_FAILURE_DETAIL_KEYS
-    # The C++ copy: the engine's run status bounds its failure details with
-    # it (Headless's copy went with the Program diagnostic, OD-455).
+    # The C++ copy (run_owner.hpp BoundedFailureDetails::kKeys): the engine's
+    # run status bounds its failure details with it (Headless's copy went
+    # with the Program diagnostic, OD-455).
     source = (
         Path(__file__).resolve().parents[2]
-        / "manyforge_program_engine/src/run_owner.cpp"
+        / "manyforge_program_engine/include/manyforge_program_engine/run_owner.hpp"
     ).read_text(encoding="utf-8")
-    block = source.split("BoundedFailureDetails(const Object &details) {", maxsplit=1)[1]
+    block = source.split("class BoundedFailureDetails {", maxsplit=1)[1]
     block = block.split("kKeys{", maxsplit=1)[1].split("};", maxsplit=1)[0]
     assert frozenset(re.findall(r'"([a-z_]+)"', block)) == frozenset(FAILURE_DETAIL_KEYS)
     # The Composer parser rejects any other key, which closes the control

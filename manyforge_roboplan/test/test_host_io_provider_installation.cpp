@@ -432,7 +432,7 @@ TEST_F(HostIoProviderInstallationTest, ArmRecoveryRefusesAllMemberResetBeforeEff
   };
   auto recovery = access.TryTransportRecovery();
   ASSERT_TRUE(recovery);
-  const auto result = ResetCompositionActiveTcps(*current, access);
+  const auto result = AdmittedActiveTcpReset::Admit(*current, access);
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(result.error().code, "component_action_in_progress");
   EXPECT_EQ(result.error().details.at("effect_disposition"), "known_no_effect");
@@ -458,8 +458,13 @@ TEST_F(HostIoProviderInstallationTest, AdmittedResetDoesNotReenterTransportClaim
   access.enter_transport_effect = [&](const std::string &id) {
     return EnterInstalledTransportEffect(access, id, nullptr, nullptr, retained);
   };
-  EXPECT_TRUE(ResetCompositionActiveTcps(*current, access).ok());
+  {
+    const auto reset = AdmittedActiveTcpReset::Admit(*current, access);
+    ASSERT_TRUE(reset.ok());
+    EXPECT_TRUE(reset.value().Run().ok());
+  }
   EXPECT_EQ(claims, 0);
+  // The permits end with the admitted reset.
   EXPECT_TRUE(access.TryTransportRecovery());
 }
 
@@ -483,7 +488,9 @@ TEST_F(HostIoProviderInstallationTest, ResetMemberRefusalMapsToTypedApiError) {
   });
   current->participant_compositions.push_back(std::move(peer));
   ExecutionCompositionAccess access;
-  const auto result = ResetCompositionActiveTcps(*current, access);
+  const auto admitted = AdmittedActiveTcpReset::Admit(*current, access);
+  ASSERT_TRUE(admitted.ok());
+  const auto result = admitted.value().Run();
   ASSERT_FALSE(result.ok());
   EXPECT_EQ(first_claims, 1);
   const auto response = ErrorResponse(result.error().code, result.error().message, result.error().details);

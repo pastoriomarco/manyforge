@@ -8,6 +8,8 @@
 // (see the S2.8 report).
 
 #include "owner_rig_support.hpp"
+#include "real_producer_fixtures.hpp"
+#include "typed_values_support.hpp"
 
 #include <set>
 #include <string>
@@ -96,13 +98,41 @@ TEST(RuntimeControls, OneResetOwnerEventIncludesAttributionAndDeduplicatesPhaseR
   EXPECT_EQ(Member(event, "source_label"), Text("operator"));
 }
 
+/// The host's `accepted` of the rig's request `request` (its arm's value
+/// completed to the schema): the operation's F4 follows it (EventLoop::Admit).
+void Accept(OwnerRig &rig, const std::uint64_t request) {
+  const SentRequest *sent = rig.engine.host.Find(request);
+  ASSERT_NE(sent, nullptr);
+  const std::string arm = AnswerArm(sent->arm);
+  Deliver(rig.engine.loop,
+          AcceptedOf(RequestRef{LinkId::kExecutionHost, request}, arm,
+                     completion::Completed(completion::ArmTable(LinkPrefix(LinkId::kExecutionHost) + "Accepted", arm),
+                                           {})));
+  rig.engine.Settle();
+}
+
+/// The result `value` of the rig's request `request`, completed to its arm's
+/// schema shape, delivered and settled.
+void Answer(OwnerRig &rig, const std::uint64_t request, Object value) {
+  const SentRequest *sent = rig.engine.host.Find(request);
+  ASSERT_NE(sent, nullptr);
+  rig.Result(request, completion::Completed(
+                          completion::ArmTable(LinkPrefix(LinkId::kExecutionHost) + "Result", AnswerArm(sent->arm)),
+                          std::move(value)));
+}
+
 /// A failure hold of one node: the spec's owner assessment (F4 of a local
 /// failure with no effect) and its failed result; the pause's Stop is
 /// answered only when `answer_stop` (a containment still pending otherwise).
+/// `acknowledged`: the owner then acknowledged the operation as non-moving
+/// (the owner's answer to `acknowledge_and_continue`, whose resulting
+/// assessment the hold keeps; the Kernel's F4 has no such member).
 struct HoldSpec {
   std::string node{"tool_move"};
   CanonicalValue::Array allowed;
-  std::string recovery_class{"planning_failed"};
+  // A local planning failure with no effect: class `none` (shared.fbs
+  // RecoveryClass has no `planning_failed`).
+  std::string recovery_class{"none"};
   std::string status{"action_required"};
   bool eligible_close{true};
   bool acknowledged{false};
@@ -110,47 +140,81 @@ struct HoldSpec {
   bool answer_stop{true};
 };
 
-/// The owner assessment of a held operation, posted as the host posts it.
-void PostAssessment(OwnerRig &rig, const std::uint64_t submit, const HoldSpec &spec) {
-  const auto id = IntegerValue(static_cast<std::int64_t>(submit));
+/// The owner's recovery assessment of the spec.
+[[nodiscard]] Object AssessmentOf(const HoldSpec &spec) {
   Object assessment{{"recovery_class", Text(spec.recovery_class)},
                     {"status", Text(spec.status)},
                     {"execution_state", Text("Failed")},
                     {"eligible_close", Flag(spec.eligible_close)},
-                    {"acknowledged_non_moving", Flag(spec.acknowledged)},
                     {"assessment_revision", IntegerValue(4)},
                     {"control_command_epoch", IntegerValue(1)},
                     {"execution_id", IntegerValue(9)},
                     {"allowed_actions", CanonicalValue(spec.allowed)}};
   if (spec.observed_until.has_value())
     assessment.emplace_back("observed_state_valid_until_ns", IntegerValue(*spec.observed_until));
-  rig.engine.PostFact(
-      std::string(el::kFactOperationAssessment), {{"request_id", id}},
+  return assessment;
+}
+
+/// The owner assessment of a held operation, posted as the host posts it
+/// (the operation still bound: `resident`).
+void PostAssessment(OwnerRig &rig, const std::uint64_t submit, const HoldSpec &spec) {
+  const auto id = IntegerValue(static_cast<std::int64_t>(submit));
+  Object assessment = AssessmentOf(spec);
+  PostFact(rig.engine,
+      "operation_assessment", {{"request_id", id}},
       {{"operation", Obj({{"state", Text("failed")},
                           {"stop_event_id", IntegerValue(0)},
                           {"operation_id", id},
                           {"operation_revision", IntegerValue(2)},
                           {"participants", Arr({Obj({{"state", Text("failed")}, {"resources", Arr({Text("arm")})},
                                                      {"terminal_fact", Obj({{"kind", Text("local_failure")},
-                                                                            {"effect", Text("known_no_effect")}})}})})}})},
+                                                                            {"effect", Text("no_effect")}})}})})}})},
        {"operation_id", id},
        {"recovery_assessment", CanonicalValue(std::move(assessment))},
-       {"recovery_participants", Arr({})}});
+       {"recovery_participants", Arr({})},
+       {"resident", Flag(true)}});
   rig.engine.Settle();
+}
+
+/// The operator's `acknowledge_and_continue` on the node's current offer and
+/// the owner's accepted answer, whose resulting assessment is the spec's.
+void Acknowledge(OwnerRig &rig, const HoldSpec &spec) {
+  const auto offers = rig.owner->Offers();
+  ASSERT_EQ(offers.size(), 1U);
+  const std::size_t before = rig.Sent("apply_operation_recovery").size();
+  // The real producer's request (P1 fixture) for this offer and action.
+  rig.Command(90U + before, "apply_recovery_action",
+              test_fixtures::P1FixtureMembers(
+                  "apply_recovery_action",
+                  {{"source_label", Text("operator_ui")},
+                   {"offer_id", Text(offers[0].offer_id)},
+                   {"offer_revision", IntegerValue(static_cast<std::int64_t>(offers[0].offer_revision))},
+                   {"action_id", Text("acknowledge_and_continue")},
+                   {"reason", Text("operator acknowledges")}}));
+  const auto sent = rig.Sent("apply_operation_recovery");
+  ASSERT_EQ(sent.size(), before + 1U);
+  Answer(rig, sent.back()->request_id,
+         {{"result", Obj({{"accepted", Flag(true)},
+                          {"action", Text("acknowledge_and_continue")},
+                          {"request_key", Text("0123456789abcdef0123456789abcdef")},
+                          {"resulting_assessment", CanonicalValue(AssessmentOf(spec))}})}});
 }
 
 /// Holds the node: the assessment, then the failed result, then (optionally)
 /// the answer to the pause's Stop.
 void Hold(OwnerRig &rig, const HoldSpec &spec) {
   const std::uint64_t submit = rig.Submit(spec.node);
+  Accept(rig, submit);
   PostAssessment(rig, submit, spec);
-  rig.Result(submit, {{"outcome", Text("failed")},
-                      {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no path")},
-                                              {"details", Obj({})}})}});
+  Answer(rig, submit, {{"outcome", Text("failed")},
+                       {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no path")},
+                                               {"details", Obj({})}})}});
   if (spec.answer_stop)
     for (const auto *stop : rig.Sent("stop_program_selection"))
       rig.engine.Answer(stop->request_id);
   rig.engine.Settle();
+  if (spec.acknowledged)
+    Acknowledge(rig, spec);
 }
 
 /// The action row of an offer's wire, or nullptr.
@@ -291,8 +355,10 @@ TEST(RuntimeControls, NeverDispatchedOwnerFailureOffersRetryUnderCapturedPolicy)
 TEST(RuntimeControls, ManualResultRequiresPolicyAndNonMovingOwnerEvidence) {
   OwnerRig rig(RecoveryPolicy::kPauseForOperator);
   HoldSpec spec;
+  // The owner's acknowledgement is its answer to `acknowledge_and_continue`,
+  // which the owner offers.
+  spec.allowed = CanonicalValue::Array({Text("acknowledge_and_continue")});
   Hold(rig, spec);
-  const std::uint64_t submit = rig.Submit("tool_move");
   {
     const auto offers = rig.owner->Offers();
     ASSERT_EQ(offers.size(), 1U);
@@ -300,8 +366,7 @@ TEST(RuntimeControls, ManualResultRequiresPolicyAndNonMovingOwnerEvidence) {
     EXPECT_EQ(Member(manual, "enabled"), Flag(false));
     EXPECT_EQ(Member(manual, "disabled_reason_code"), Text("manual_result_owner_not_acknowledged"));
   }
-  spec.acknowledged = true;
-  PostAssessment(rig, submit, spec);
+  Acknowledge(rig, spec);
   {
     const auto offers = rig.owner->Offers();
     ASSERT_EQ(offers.size(), 1U);
@@ -309,8 +374,9 @@ TEST(RuntimeControls, ManualResultRequiresPolicyAndNonMovingOwnerEvidence) {
     EXPECT_EQ(Member(manual, "enabled"), Flag(true));
     EXPECT_TRUE(Member(manual, "disabled_reason_code").is_null());
   }
+  // The owner's assessment with a past observation deadline.
   spec.observed_until = 1;
-  PostAssessment(rig, submit, spec);
+  Acknowledge(rig, spec);
   {
     const auto offers = rig.owner->Offers();
     ASSERT_EQ(offers.size(), 1U);
@@ -331,9 +397,9 @@ TEST(RuntimeControls, PastOwnerObservationDeadlineKeepsEveryRecoveryAction) {
   Hold(rig, spec);
   const auto fresh = rig.owner->Offers();
   ASSERT_EQ(fresh.size(), 1U);
-  const std::uint64_t submit = rig.Submit("tool_move");
+  // The owner's next assessment differs only in its observation deadline.
   spec.observed_until = 1;
-  PostAssessment(rig, submit, spec);
+  Acknowledge(rig, spec);
   const auto offers = rig.owner->Offers();
   ASSERT_EQ(offers.size(), 1U);
   EXPECT_EQ(NamesOf(offers[0].wire).count("valid_until_ns"), 0U);

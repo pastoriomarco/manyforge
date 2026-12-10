@@ -6,9 +6,10 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include <atomic>
 #include <cstdint>
+#include <string>
 #include <thread>
+#include <utility>
 
 namespace manyforge::headless::detail {
 namespace {
@@ -45,9 +46,6 @@ struct Event final {
   }
   int fd;
 };
-
-std::atomic<bool> g_forced{false};
-bool Forced() noexcept { return g_forced.load(); }
 
 TEST(ManagerLocalExchange, EndsOnTheReplyAfterASlowPeer) {
   Pair pair;
@@ -94,30 +92,79 @@ TEST(ManagerLocalExchange, EndsOnTheApplicationStopSignal) {
   stopper.join();
 }
 
-TEST(ManagerLocalExchange, HaltWaitEndsOnlyOnTheForcedStopNotOnItsSlices) {
+TEST(ManagerLocalExchange, TheHaltWaitEndsOnTheReplyOrOnTheForcedStop) {
   Pair pair;
-  // The application-stop Halt: no stop fd (the abandon signal is already
-  // written), the forced stop is re-checked between slices. Slices pass
-  // without ending the wait until the reply comes.
-  g_forced.store(false);
+  // The application-stop Halt: the abandon signal is already written, so its
+  // wait's stop is the forced-stop eventfd (OD-497 (20) M15), with no poll
+  // slices. Unwritten, the wait ends on the reply.
+  Event forced;
   std::thread peer([&] {
     char request = 0;
     ASSERT_EQ(::recv(pair.peer, &request, 1U, 0), 1);
     ASSERT_EQ(::send(pair.peer, "r", 1U, MSG_NOSIGNAL), 1);
   });
   ASSERT_EQ(::send(pair.manager, "q", 1U, MSG_NOSIGNAL), 1);
-  EXPECT_EQ(WaitForLocalPeer(pair.manager, POLLIN, -1, &Forced),
+  EXPECT_EQ(WaitForLocalPeer(pair.manager, POLLIN, forced.fd),
             LocalPeerWaitEnd::kReady);
   peer.join();
   char reply = 0;
   ASSERT_EQ(::recv(pair.manager, &reply, 1U, 0), 1);  // The reply is consumed.
 
   // A second stop request forces the stop: the wait on a silent peer ends.
-  std::thread forcer([] { g_forced.store(true); });
-  EXPECT_EQ(WaitForLocalPeer(pair.manager, POLLIN, -1, &Forced),
+  std::thread forcer([&] { forced.Write(); });
+  EXPECT_EQ(WaitForLocalPeer(pair.manager, POLLIN, forced.fd),
             LocalPeerWaitEnd::kStopped);
   forcer.join();
-  g_forced.store(false);
+}
+
+// The Manager's P3, execution-socket and carrier-Stop exchanges are one raw
+// packet each way (their peers' framing): the request leaves exactly as
+// given, with no packet_framing.hpp marker, and the reply is read as the
+// peer sent it.
+TEST(ManagerLocalExchange, SendsAndReadsOneRawPacket) {
+  Pair pair;
+  const std::string request = "\x02request";
+  ASSERT_TRUE(SendLocalRequest(pair.manager, request, "test", 64U, [] { return false; }));
+  std::string seen(65U, '\0');
+  ASSERT_EQ(::recv(pair.peer, seen.data(), seen.size(), 0),
+            static_cast<ssize_t>(request.size()));
+  seen.resize(request.size());
+  EXPECT_EQ(seen, request);
+
+  std::string reply;
+  EXPECT_EQ(ReadLocalReply(pair.manager, 64U, reply), LocalReplyRead::kNotYet);
+  ASSERT_EQ(::send(pair.peer, "answer", 6U, MSG_NOSIGNAL), 6);
+  EXPECT_EQ(ReadLocalReply(pair.manager, 64U, reply), LocalReplyRead::kReply);
+  EXPECT_EQ(reply, "answer");
+
+  ASSERT_EQ(::send(pair.peer, "too long", 8U, MSG_NOSIGNAL), 8);
+  EXPECT_EQ(ReadLocalReply(pair.manager, 4U, reply), LocalReplyRead::kOversized);
+  ::close(pair.peer);
+  pair.peer = -1;
+  EXPECT_EQ(ReadLocalReply(pair.manager, 64U, reply), LocalReplyRead::kClosed);
+  // A request to a closed peer is not sent, and is no failure: its answer,
+  // if any, is already queued.
+  EXPECT_FALSE(SendLocalRequest(pair.manager, request, "test", 64U, [] { return false; }));
+}
+
+TEST(ManagerLocalExchange, RefusesARequestLargerThanOnePacket) {
+  Pair pair;
+  EXPECT_THROW(static_cast<void>(SendLocalRequest(pair.manager, std::string(65U, 'x'), "test",
+                                                  64U, [] { return false; })),
+               std::runtime_error);
+}
+
+// C21: a host lane at its capacity answers busy and closes with the request
+// unread, which resets the connection; the reset is reported before that
+// answer, and the answer is read.
+TEST(ManagerLocalExchange, ReadsTheAnswerSentBeforeTheReset) {
+  Pair pair;
+  ASSERT_EQ(::send(pair.manager, "q", 1U, MSG_NOSIGNAL), 1);
+  ASSERT_EQ(::send(pair.peer, "busy", 4U, MSG_NOSIGNAL), 4);
+  ::close(std::exchange(pair.peer, -1));
+  std::string reply;
+  EXPECT_EQ(ReadLocalReply(pair.manager, 16U, reply), LocalReplyRead::kReply);
+  EXPECT_EQ(reply, "busy");
 }
 
 }  // namespace

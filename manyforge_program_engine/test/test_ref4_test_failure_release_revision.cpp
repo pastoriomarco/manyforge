@@ -16,6 +16,7 @@ namespace {
 
 [[nodiscard]] CanonicalValue Policy(const std::string &node) {
   return CanonicalValue(Object{{"instance_id", Text(node)},
+                               {"operator_stop_policy", Text("inherit")},  // ProgramNodePolicy: every member
                                {"recovery_policy", CanonicalValue(Object{{"allow_intervention", CanonicalValue(true)},
                                                                         {"max_retries", IntegerValue(3)}})}});
 }
@@ -28,7 +29,9 @@ struct TwoHolds {
     rig.starter.two_leaves = true;
     rig.starter.capture = {{"node_policies", CanonicalValue(CanonicalValue::Array{Policy("a"), Policy("b")})}};
     LeafScript script;
-    script.kind = LeafScript::Kind::kWaitRequest;
+    // OD-499 (63) R1: each leaf's motion is a complete robot_submit (its F4
+    // may follow its result), as a motion node's.
+    script.kind = LeafScript::Kind::kWaitSubmit;
     rig.engine.leaves.scripts["a"] = script;
     rig.engine.leaves.scripts["b"] = script;
     rig.Start();
@@ -36,35 +39,19 @@ struct TwoHolds {
   }
   /// The host pushes the running leaf's failed operation facts, then refuses it.
   void FailTheLeaf() {
-    const std::uint64_t request = rig.Last("test_command")->request_id;
-    Object participant{{"state", Text("failed")},
-                       {"resources", CanonicalValue(CanonicalValue::Array{Text("robot.arm")})},
-                       {"terminal_fact", CanonicalValue(Object{{"kind", Text("local_failure")},
-                                                               {"effect", Text("no_effect")}})}};
-    rig.engine.PostFact(std::string(el::kFactOperationAssessment),
-                        {{"request_id", IntegerValue(static_cast<std::int64_t>(request))}},
-                        {{"operation", CanonicalValue(Object{
-                                           {"state", Text("failed")},
-                                           {"operation_id", IntegerValue(static_cast<std::int64_t>(request))},
-                                           {"operation_revision", IntegerValue(1)},
-                                           {"participants", CanonicalValue(CanonicalValue::Array{
-                                                                CanonicalValue(std::move(participant))})}})},
-                         {"operation_id", IntegerValue(static_cast<std::int64_t>(request))},
-                         {"recovery_assessment", CanonicalValue(Object{{"recovery_class", Text("failed_validation")},
-                                                                       {"status", Text("action_required")},
-                                                                       {"eligible_close", CanonicalValue(true)},
-                                                                       {"acknowledged_non_moving", CanonicalValue(true)},
-                                                                       {"assessment_revision", IntegerValue(1)}})},
-                         {"recovery_participants", CanonicalValue(CanonicalValue::Array{})}});
-    rig.engine.Settle();
-    el::Result result;
-    result.seq = ++rig.engine.seq;
-    result.request_id = request;
-    result.outcome = el::LinkError{"planning_failed", "original failure", {}, "kernel"};
-    rig.engine.inbox.PostFrame(LinkId::kExecutionHost, result);
-    rig.engine.Settle();
+    // The host refuses the request, then pushes its failed operation's F4
+    // (CycleRig::FailOperations: an F4 of an open request before its
+    // `accepted` breaks the link rules, event_loop.cpp Admit). The closed
+    // RecoveryAssessment has no `acknowledged_non_moving` (test input).
+    // OD-499 (63) R1: the Kernel still holds the failed operation
+    // (`resident`), so Continue closes it (`apply_operation_recovery`).
+    rig.FailOperations({rig.Last("submit")->request_id}, "planning_failed", true);
   }
-  [[nodiscard]] std::uint64_t Revision() const { return rig.journal.cycle().execution_control_revision; }
+  /// The cycle's `execution_control_revision`, as the frame publishes it
+  /// (no cycle journal: OD-498 (b)).
+  [[nodiscard]] std::uint64_t Revision() const {
+    return static_cast<std::uint64_t>(Member(FrameOf(rig.owner), "execution_control_revision").as_number());
+  }
   [[nodiscard]] RunOwner &Run() { return *rig.owner.run_owner(); }
   /// The offer of the node `node`, as it is now.
   [[nodiscard]] RecoveryOffer OfferOf(const std::string &node) {
@@ -110,7 +97,7 @@ TEST(FailureReleaseRevisionReference, ANewReleaseOfAnAlreadyReleasedHoldDoesNotA
                   {"action_id", Text("continue_with_failure")}},
                  "0123456789abcdef0123456789abcd42");
   ASSERT_FALSE(holds.rig.replies.refused.empty());
-  EXPECT_EQ(holds.rig.replies.refused.back().second.code, "cycle_recovery_offer_stale");
+  EXPECT_EQ(holds.rig.replies.refused.back().second.code(), "cycle_recovery_offer_stale");
   EXPECT_EQ(holds.Revision(), after_release);
   ASSERT_EQ(holds.Run().Offers().size(), 1U);
   EXPECT_EQ(holds.Run().Offers().at(0).node_instance_id, "b");

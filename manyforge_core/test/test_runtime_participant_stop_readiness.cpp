@@ -1,11 +1,9 @@
 #include <gtest/gtest.h>
 
 #include <algorithm>
-#include <filesystem>
-#include <fstream>
-#include <iterator>
 #include <manyforge_core/resolved_stop_base_plan_codec.hpp>
 #include <manyforge_core/runtime_participant_stop_readiness.hpp>
+#include "resolved_stop_base_plan_fixture.hpp"
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -14,18 +12,7 @@ namespace manyforge::core {
 namespace {
 
 [[nodiscard]] ResolvedStopBasePlanDTO BasePlan() {
-  const auto path =
-      std::filesystem::path(MANYFORGE_CORE_TEST_GOLDEN_DIR) / "resolved_stop_base_plan.v1.json";
-  std::ifstream stream(path, std::ios::binary);
-  std::string bytes{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
-  if (bytes.ends_with('\n')) {
-    bytes.pop_back();
-  }
-  auto decoded = DecodeResolvedStopBasePlan(bytes);
-  if (!decoded.ok()) {
-    throw std::logic_error(decoded.error().message);
-  }
-  return std::move(decoded.value());
+  return stop_base_plan_fixture::GoldenResolvedStopBasePlan();
 }
 
 [[nodiscard]] RuntimeParticipantBinding Binding(const ResolvedStopBasePlanDTO& base) {

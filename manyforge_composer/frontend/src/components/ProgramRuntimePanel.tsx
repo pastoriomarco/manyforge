@@ -654,8 +654,8 @@ export function runKeyValueText(row: ProgramRunKeyValue): string {
 
 /**
  * The run's declared keys with their current values. Read while mounted,
- * again whenever the run's projection (its revision or node statuses)
- * changes; no timer.
+ * again whenever the run's projection (its revision, node statuses or values
+ * revision: every value change, OD-470 (z) W13) changes; no timer.
  */
 export function ProgramRunKeyValuesSection({
   runId,
@@ -912,6 +912,7 @@ export function ProgramKeysPanel({
           projectPath={state.applied.projectPath}
           appliedRevision={state.applied.programRevision}
           runId={state.run?.capture.programRunId ?? null}
+          valuesRevision={state.run?.valuesRevision ?? null}
           applicationStartId={controller.applicationStartId}
           sceneResourceIds={sceneResourceIds}
           frameProgram={{

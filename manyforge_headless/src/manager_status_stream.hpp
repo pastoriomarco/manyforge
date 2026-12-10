@@ -242,11 +242,8 @@ public:
   void Run(const int socket, const std::stop_token stop) const noexcept {
     private_stream::AcceptSubscribers(
         socket,
-        private_stream::SubscriberPoolOptions{
-            kMaximumSubscribers, std::string(kManagerStatusStreamApiVersion),
-            "manager_status_subscribers_full",
-            "the Manager serves its bounded number of status subscriptions",
-            kMaximumFrameBytes, kSendDeadline},
+        private_stream::SubscriberPoolOptions{kMaximumSubscribers, FullFrame(),
+                                              kMaximumFrameBytes, kSendDeadline},
         [this](const int subscriber, const std::stop_token writer_stop) {
           Serve(subscriber, writer_stop);
         },
@@ -300,6 +297,21 @@ public:
   }
 
 private:
+  /// The stream's "full" error frame, encoded once at configuration in its
+  /// own (JSON) form: `{api_version, error: {code, details: {}, message},
+  /// type: "error"}`, today's bytes.
+  [[nodiscard]] static std::string FullFrame() {
+    using Value = content_identity::CanonicalValue;
+    return content_identity::canonical_json(Value(Value::Object{
+        {"api_version", Value(std::string(kManagerStatusStreamApiVersion))},
+        {"error", Value(Value::Object{
+                      {"code", Value("manager_status_subscribers_full")},
+                      {"details", Value(Value::Object{})},
+                      {"message",
+                       Value("the Manager serves its bounded number of status subscriptions")}})},
+        {"type", Value("error")}}));
+  }
+
   [[nodiscard]] static std::string Text(const std::string_view value) {
     return content_identity::canonical_json(
         content_identity::CanonicalValue(std::string(value)));

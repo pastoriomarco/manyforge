@@ -363,7 +363,7 @@ TEST(Ros2GripperCommandBackendTest,
   EXPECT_FALSE(result.accepted);
   ASSERT_TRUE(result.error.has_value());
   EXPECT_EQ(result.error->code,
-            ros2_control_fault_reason::kGripperNotConfigured);
+            core::error_codes::kGripperNotConfigured);
   const auto reads = sink->reads();
   ASSERT_EQ(reads.size(), 1u);
   EXPECT_EQ(reads.front().group_id, "gripper");
@@ -587,7 +587,7 @@ TEST(Ros2GripperCommandBackendTest,
   EXPECT_EQ(rejected.error().code,
             core::to_string(core::ErrorCode::kInvalidRequest));
   EXPECT_EQ(rejected.error().details.at("reason"),
-            ros2_control_fault_reason::kInvalidGripperSemantics);
+            core::error_codes::kInvalidGripperSemantics);
   EXPECT_EQ(backend.get_gripper_status("tool").state,
             core::GripperCommandState::kIdle);
   EXPECT_TRUE(sink->single_updates().empty());
@@ -636,7 +636,7 @@ TEST(Ros2GripperCommandBackendTest,
   const auto unavailable = backend.validate_gripper_command(request);
   ASSERT_FALSE(unavailable.ok());
   EXPECT_EQ(unavailable.error().details.at("reason"),
-            ros2_control_fault_reason::kGripperNotConfigured);
+            core::error_codes::kGripperNotConfigured);
 
   sink->set_joint_position("gripper", "finger_joint", 0.7);
   backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kReset);
@@ -670,7 +670,7 @@ TEST(Ros2GripperCommandBackendTest,
   ASSERT_FALSE(result.accepted);
   ASSERT_TRUE(result.error.has_value());
   EXPECT_EQ(result.error->code,
-            ros2_control_fault_reason::kGripperStateNotFinite);
+            core::error_codes::kGripperStateNotFinite);
   EXPECT_TRUE(sink->single_updates().empty());
   EXPECT_EQ(backend.get_gripper_status("tool").state,
             core::GripperCommandState::kIdle);
@@ -834,7 +834,7 @@ TEST(Ros2GripperCommandBackendTest,
   EXPECT_EQ(status.state, core::GripperCommandState::kFailed);
   ASSERT_TRUE(status.error.has_value());
   EXPECT_EQ(status.error->code,
-            ros2_control_fault_reason::kGripperRequestFailed);
+            core::error_codes::kGripperRequestFailed);
 }
 
 TEST(Ros2GripperCommandBackendTest,
@@ -942,7 +942,7 @@ TEST(Ros2GripperCommandBackendTest,
       0.7, 0.0, 0.0, "isaac_joint_state_effort", "dwell_elapsed"));
   EXPECT_FALSE(while_pending.accepted);
   ASSERT_TRUE(while_pending.error.has_value());
-  EXPECT_EQ(while_pending.error->code, ros2_control_fault_reason::kGripperBusy);
+  EXPECT_EQ(while_pending.error->code, core::error_codes::kGripperBusy);
 
   sink->release_single_update();
   ASSERT_TRUE(Ros2GripperCommandBackendTestPeer::worker(backend).drain_for(1s));
@@ -1478,7 +1478,7 @@ TEST(Ros2GripperCommandBackendTest, FaultBetweenAdmissionAndSendIsKnownNoEffect)
       0.0, 0.0, 1.0, "ros_gripper_command", "driver_result"));
   EXPECT_FALSE(result.accepted);
   ASSERT_TRUE(result.error.has_value());
-  EXPECT_EQ(result.error->code, ros2_control_fault_reason::kGripperGoalDispatchFailed);
+  EXPECT_EQ(result.error->code, core::error_codes::kGripperGoalDispatchFailed);
   EXPECT_EQ(server.requests.load(), 0U);
   const auto status = backend.get_gripper_status("tool");
   EXPECT_EQ(status.command_id, result.command_id);
@@ -2732,7 +2732,7 @@ TEST(Ros2GripperCommandBackendTest,
   ASSERT_EQ(failed.state, core::GripperCommandState::kFailed);
   ASSERT_TRUE(failed.error);
   EXPECT_EQ(failed.error->code,
-            ros2_control_fault_reason::kGripperResultTimeout);
+            core::error_codes::kGripperResultTimeout);
   EXPECT_TRUE(has_gripper_fact(failed, "ros_gripper_command_enqueued"));
   EXPECT_TRUE(
       has_gripper_fact(failed, "pneumatic_output_delivery_unconfirmed"));
@@ -2790,7 +2790,7 @@ TEST(Ros2GripperCommandBackendTest,
   const auto rejected = backend.get_gripper_status("tool");
   ASSERT_TRUE(rejected.error);
   EXPECT_EQ(rejected.error->code,
-            ros2_control_fault_reason::kGripperGoalRejected);
+            core::error_codes::kGripperGoalRejected);
   EXPECT_TRUE(has_gripper_fact(rejected, "ros_gripper_command_goal_rejected"));
   server.reject = false;
   ASSERT_TRUE(backend
@@ -2807,7 +2807,7 @@ TEST(Ros2GripperCommandBackendTest,
   const auto aborted = backend.get_gripper_status("tool");
   ASSERT_TRUE(aborted.error);
   EXPECT_EQ(aborted.error->code,
-            ros2_control_fault_reason::kGripperGoalAborted);
+            core::error_codes::kGripperGoalAborted);
   EXPECT_FALSE(aborted.admission_closed);
   EXPECT_FALSE(
       has_gripper_fact(aborted, "pneumatic_output_delivery_confirmed"));
@@ -3400,7 +3400,7 @@ TEST(
   EXPECT_FALSE(rejected.accepted);
   ASSERT_TRUE(rejected.error);
   EXPECT_EQ(rejected.error->code,
-            ros2_control_fault_reason::kGripperActionServerUnavailable);
+            core::error_codes::kGripperActionServerUnavailable);
   backend.invalidate_gripper_target_commands("tool", core::GripperInvalidationReason::kStop);
   server = std::make_unique<ControlledPneumaticServer>(*resources, endpoint);
   ASSERT_TRUE(wait_for_gripper_fact(
@@ -3948,7 +3948,7 @@ TEST(
   EXPECT_FALSE(rejected.accepted);
   ASSERT_TRUE(rejected.error.has_value());
   EXPECT_EQ(rejected.error->code,
-            ros2_control_fault_reason::kGripperActionServerUnavailable);
+            core::error_codes::kGripperActionServerUnavailable);
 }
 
 core::Result<core::RuntimeParticipantBinding> producer_gripper_binding() {
@@ -4118,7 +4118,7 @@ TEST(
       const auto failed = backend.get_gripper_status("tool");
       ASSERT_TRUE(failed.error.has_value());
       EXPECT_EQ(failed.error->code,
-                ros2_control_fault_reason::kGripperStateNotFinite);
+                core::error_codes::kGripperStateNotFinite);
       EXPECT_EQ(request.completion_policy, "goal_fenced_target_reached");
       EXPECT_EQ(request.grasp_confirmation_policy, "binding_feedback_required");
     }
@@ -4263,7 +4263,7 @@ TEST(
     EXPECT_EQ(failed.state, core::GripperCommandState::kFailed);
     ASSERT_TRUE(failed.error);
     EXPECT_EQ(failed.error->code,
-              ros2_control_fault_reason::kGripperResultTimeout);
+              core::error_codes::kGripperResultTimeout);
     EXPECT_EQ(server.cancels.load(), 0U);
     server.result(0, true);
     ASSERT_TRUE(wait_for_gripper_fact([&] {
@@ -4342,7 +4342,7 @@ TEST(
     EXPECT_EQ(failed.state, core::GripperCommandState::kFailed);
     ASSERT_TRUE(failed.error);
     EXPECT_EQ(failed.error->code,
-              ros2_control_fault_reason::kGripperResultTimeout);
+              core::error_codes::kGripperResultTimeout);
     EXPECT_EQ(server.cancels.load(), 0U);
     // The late acceptance only cancels that goal; the timeout failure stays.
     server.release_goal_response = true;
@@ -4355,7 +4355,7 @@ TEST(
     EXPECT_EQ(still_failed.state, core::GripperCommandState::kFailed);
     ASSERT_TRUE(still_failed.error);
     EXPECT_EQ(still_failed.error->code,
-              ros2_control_fault_reason::kGripperResultTimeout);
+              core::error_codes::kGripperResultTimeout);
   }
 }
 

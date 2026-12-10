@@ -11,14 +11,15 @@
 
 namespace manyforge::core {
 
-inline constexpr std::int64_t kExecutionPollNs = 10'000'000;  // 10 ms
-inline constexpr int kExecutionDrainMaxPolls = 100;  // bounded 1 s drain
-inline constexpr double kExecutionDrainTimeoutS =
-    static_cast<double>(kExecutionPollNs * kExecutionDrainMaxPolls) / 1e9;
+/// The bound of the quiesce after certified containment (1 s).
+inline constexpr std::int64_t kCertifiedContainmentDrainNs = 1'000'000'000;
 
 const char* stop_mode_string(MotionInterruptStopMode mode);
 const char* stop_command_source_string(MotionInterruptStopCommandSource source);
 
+/// Retirement after certified containment only: lets the contained handle
+/// quiesce until it ends or `kCertifiedContainmentDrainNs` passed; each wait
+/// ends at the controller's next report (no period). Decides no outcome.
 bool drain_execution_handle_bounded(ExecutionHandle& handle);
 ErrorDTO operator_intervention_error(ErrorCode code,
                                      std::string message,

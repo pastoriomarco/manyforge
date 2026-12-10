@@ -7,10 +7,10 @@
 
 #include "manyforge_program_engine/cell_value_source.hpp"
 #include "manyforge_program_engine/engine_liveness.hpp"
-#include "manyforge_program_engine/json_text.hpp"
 #include "manyforge_program_engine/persistent_register.hpp"
 
-#include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/p3_encode.generated.hpp>
 
 #include <unistd.h>
 
@@ -31,43 +31,60 @@ using Object = CanonicalValue::Object;
 
 constexpr std::string_view kStart = "3f9a00000000002a";
 const std::string kProject = "/projects/cell";
-const std::string kLossSequence = std::to_string(std::numeric_limits<std::uint64_t>::max());
 
 class QuietLog final : public LogSink {
  public:
   void Line(core::LogSeverity, std::string_view, std::string) noexcept override {}
 };
 
+[[nodiscard]] Object Accepted(const Object &frame);
+
+
 class ScriptedRequests final : public OwnerRequests {
  public:
   struct Sent {
     RequestRef ref;
     RunId run{};
-    LinkId link{};
-    OutgoingRequest request;
+    SentRequest request;
     OwnerAnswerSink *sink{nullptr};
     bool answered{false};
   };
-  std::variant<RequestRef, TypedError> Send(const RunId run, const LinkId link, OutgoingRequest request,
+  std::variant<RequestRef, TypedError> Send(const RunId run, const OutgoingRequest &request,
                                             OwnerAnswerSink &sink) override {
-    const RequestRef ref{link, next++};
-    sent.push_back(Sent{ref, run, link, std::move(request), &sink, false});
+    const RequestRef ref{request.link(), next++};
+    sent.push_back(Sent{ref, run, Recorded(request, ref.request_id), &sink, false});
     return ref;
   }
+  /// The publication frames sent (their `request` members), in order.
   [[nodiscard]] std::vector<std::size_t> Frames() const {
     std::vector<std::size_t> frames;
     for (std::size_t i = 0U; i < sent.size(); ++i)
-      if (sent[i].request.command == kPublicationCommand)
+      if (sent[i].request.command == "publish_program_bbkeys")
         frames.push_back(i);
     return frames;
   }
   [[nodiscard]] const Object &FrameMembers(const std::size_t index) const {
     return Member(sent.at(index).request.members, "request").as_object();
   }
-  void Answer(const std::size_t index, el::Result result) {
+  /// Answers request `index` with its result `value` (its arm's table).
+  void Answer(const std::size_t index, Object value) {
+    const Sent &row = sent.at(index);
+    Answer(index, ResultFrame(row.ref.link, row.ref.request_id, row.request.arm, std::move(value)));
+  }
+  void Answer(const std::size_t index, const HeldEvent &answer) {
     Sent &row = sent.at(index);
     row.answered = true;
-    row.sink->OnAnswer(row.ref, ReceiverAnswer(std::move(result)));
+    row.sink->OnAnswer(row.ref, answer.frame());
+  }
+  /// The host accepts publication frame `index`.
+  void Accept(const std::size_t index) { Answer(index, Accepted(FrameMembers(index))); }
+  /// The publication's refusal: `code`, `reason` as its fallback detail.
+  void Refuse(const std::size_t index, std::string code, const std::string &reason = {}) {
+    const Sent &row = sent.at(index);
+    Object details;
+    if (!reason.empty())
+      details.emplace_back("reason", Text(reason));
+    Answer(index, RefusalFrame(row.ref.link, row.ref.request_id, std::move(code), std::move(details)));
   }
   std::vector<Sent> sent;
   std::uint64_t next{1U};
@@ -75,7 +92,7 @@ class ScriptedRequests final : public OwnerRequests {
 
 class Applied final : public AppliedValueSource {
  public:
-  std::variant<AppliedValues, TypedError> FromApplied(const Object &) override {
+  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &) override {
     AppliedValues values;
     values.activation.record_digest = "sha256:applied";
     values.activation.project_path = kProject;
@@ -90,86 +107,106 @@ class Applied final : public AppliedValueSource {
                Persistent("total", "int64", Int(1)), Key("count", "int64")});
 };
 
-[[nodiscard]] el::Result Ok(Object value) {
-  el::Result result;
-  result.outcome = std::move(value);
-  return result;
+/// The host's publication reply (accepted, naming the frame's sequence).
+[[nodiscard]] Object Accepted(const Object &frame) {
+  return {{"status", Text("accepted")},
+          {"program_binding_id", Member(frame, "program_binding_id")},
+          {"active_publication_generation", Member(frame, "active_publication_generation")},
+          {"cycle_generation", Member(frame, "cycle_generation")},
+          {"program_run_id", CanonicalValue()},
+          {"source_epoch", Text("epoch-1")},
+          {"accepted_sequence", Member(frame, "message_sequence")}};
 }
 
-[[nodiscard]] CanonicalValue Catalog() {
-  const auto entry = [](const char *id, const char *owner_api) {
-    return Obj({{"id", Text(id)},
-                {"parameters", Arr({})},
-                {"execution", Obj({{"awaits_result", Flag(true)}, {"cancellable", Flag(true)},
-                                   {"owner_api", Text(owner_api)}})}});
-  };
-  return Obj({{"api_version", Text("manyforge.node_catalog.v4")},
-              {"entries", Arr({entry("sequence", "orchestration.control_flow"),
-                               entry("motion.move_until_signal", "kernel.operation")})}});
-}
+const std::string kRevision = "sha256:" + std::string(64U, 'e');
 
-[[nodiscard]] CanonicalValue ProgramDocument() {
+/// A Program whose interrupt move's condition reads `door` (or none), in
+/// the typed L2 form (OD-493: the condition is `{compare {operand, op, value}}`).
+[[nodiscard]] CanonicalValue ProgramDocument(const bool condition) {
   Object parameters;
-  parameters.emplace_back(
-      "interrupt_condition",
-      Obj({{"kind", Text("compare")}, {"operand", Obj({{"key", Text("door")}})}, {"equals", Flag(true)}}));
+  if (condition)
+    parameters.emplace_back(
+        "interrupt_condition",
+        Obj({{"compare", Obj({{"operand", Obj({{"key", Text("door")}})}, {"op", Text("==")}, {"value", Flag(true)}})}}));
   const CanonicalValue move = Obj({{"node_id", Text("motion.move_until_signal")},
                                    {"instance_id", Text("probe")},
                                    {"parameters", Obj(std::move(parameters))},
                                    {"children", Arr({})}});
   return Obj({{"api_version", Text("manyforge.program.v5")},
-              {"program_revision", Text("sha256:" + std::string(64U, 'e'))},
-              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}})},
+              {"program_revision", Text(kRevision)},
+              {"program_profile", Text("standard")},
+              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")},
+                               {"content_version", Text(std::string(params::kContentVersion))}})},
               {"tree", Obj({{"node_id", Text("sequence")},
                             {"instance_id", Text("root")},
                             {"parameters", Obj({})},
                             {"children", Arr({move})}})}});
 }
 
-[[nodiscard]] std::shared_ptr<const CycleFrame> IdleCycleFrame(const std::uint64_t generation) {
-  Object kernel{{"cycle_generation", Num(static_cast<double>(generation))},
-                {"state", Text("idle_after_reset")},
-                {"program_run_id", CanonicalValue()},
-                {"cycle_claim_generation", CanonicalValue()},
-                {"terminal_or_settlement_reference", CanonicalValue()},
-                {"accepted_reset", CanonicalValue()}};
-  Object frame{{"cycle_generation", Num(static_cast<double>(generation))},
-               {"state", Text("idle_after_reset")},
-               {"program_run_id", CanonicalValue()},
-               {"cycle_claim_generation", CanonicalValue()},
-               {"terminal_or_settlement_reference", CanonicalValue()},
-               {"run", CanonicalValue()}};
-  return std::make_shared<const CycleFrame>(CycleFrame{CanonicalValue(std::move(frame)), std::move(kernel)});
+[[nodiscard]] CanonicalValue Environment() {
+  return Obj({{"catalog_digest", Text(std::string(params::kCatalogDigest))},
+              {"catalog_id", Text(std::string(params::kCatalogId))},
+              {"content_version", Text(std::string(params::kContentVersion))},
+              {"environment_digest", Text("sha256:environment")}});
 }
 
-[[nodiscard]] CanonicalValue SendHeartbeat(EngineLiveness &liveness, const std::uint64_t sequence) {
-  const CanonicalValue packet = Obj({
-      {"active_bundle_id", Text("sha256:" + std::string(64U, 'a'))},
-      {"api_version", Text(std::string(kLivenessApiVersion))},
-      {"cell_id", Text("cell")},
-      {"heartbeat_sequence", Num(static_cast<double>(sequence))},
-      {"kind", Text("heartbeat")},
-      {"manager_runtime_unit_id", Text("component-manager.cell")},
-      {"receiver_runtime_epoch", Text(std::string(kStart))},
-      {"receiver_runtime_unit_id", Text(std::string(kEngineOwnerId))},
-      {"reconciliation_digest", Text("sha256:" + std::string(64U, 'b'))},
-      {"required_runtime_set_digest", Text("sha256:" + std::string(64U, 'c'))},
-      {"runtime_policy_id", Text(std::string(kLivenessPolicyId))},
-      {"runtime_policy_revision", Text(std::string(kLivenessPolicyRevision))},
-  });
-  const auto reply = liveness.Handle(content_identity::canonical_json(packet));
-  EXPECT_TRUE(reply.has_value());
-  if (!reply.has_value())
-    return CanonicalValue();
-  auto parsed = json_text::Parse(*reply, 16U * 1024U);
-  EXPECT_TRUE(std::holds_alternative<CanonicalValue>(parsed));
-  return std::holds_alternative<CanonicalValue>(parsed) ? std::get<CanonicalValue>(parsed) : CanonicalValue();
+/// A Program binding document with these target bindings.
+[[nodiscard]] CanonicalValue BindingDocument(const std::string &binding, CanonicalValue::Array targets) {
+  return Obj({{"api_version", Text("manyforge.program_binding.v4")},
+              {"collision_body_bindings", Arr({})},
+              {"collision_rule_bodies", Arr({})},
+              {"component_bindings", Arr({})},
+              {"frame_bindings", Arr({})},
+              {"graph_revision", Text("graph-1")},
+              {"node_environment", Environment()},
+              {"node_policies", Arr({})},
+              {"program_binding_id", Text(binding)},
+              {"program_revision", Text(kRevision)},
+              {"provenance", Obj({{"binding_compiler_contract_digest", Text("sha256:compiler")},
+                                  {"resolved_output_records", Arr({})},
+                                  {"source_records", Arr({})}})},
+              {"retained_bundle_id", Text("bundle-1")},
+              {"signal_bindings", Arr({})},
+              {"target_bindings", Arr(std::move(targets))}});
 }
 
-[[nodiscard]] const CanonicalValue &Field(const CanonicalValue &value, const std::string_view name) {
-  static const CanonicalValue kMissing;
-  const CanonicalValue *member = value.is_object() ? value.find_object_member(name) : nullptr;
-  return member != nullptr ? *member : kMissing;
+/// A P3 heartbeat `sequence` (manager_daemon.cpp EncodeP3) handed to
+/// `liveness`; the verified acknowledgement (its bytes kept in `reply`).
+[[nodiscard]] const link::P3HeartbeatAck *SendHeartbeat(EngineLiveness &liveness, const std::uint64_t sequence,
+                                                         std::string &reply) {
+  namespace catalog = link::catalog;
+  const std::string active = "sha256:" + std::string(64U, 'a');
+  const std::string digest = "sha256:" + std::string(64U, 'b');
+  const std::string required = "sha256:" + std::string(64U, 'c');
+  link::P3HeartbeatIn heartbeat;
+  heartbeat.active_bundle_id = active;
+  heartbeat.cell_id = "cell";
+  heartbeat.heartbeat_sequence = sequence;
+  heartbeat.manager_runtime_unit_id = "component-manager.cell";
+  heartbeat.receiver_runtime_epoch = kStart;
+  heartbeat.receiver_runtime_unit_id = kEngineOwnerId;
+  heartbeat.reconciliation_digest = digest;
+  heartbeat.required_runtime_set_digest = required;
+  heartbeat.runtime_policy_id = link::P3PolicyId::manager_presence_v1;
+  heartbeat.runtime_policy_revision = link::P3PolicyRevision::r1;
+  link::Encoder encoder(catalog::kP3FrameRequestBytes, catalog::kP3FrameRequestOffsets, false);
+  link::P3FrameIn root;
+  root.schema_version = catalog::kP3FrameSchemaVersion;
+  root.message = {link::P3Message::heartbeat, &heartbeat};
+  encoder.Begin();
+  const auto bytes = encoder.Finish(link::Encode(encoder, root), link::P3FrameIdentifier());
+  auto answered = liveness.Handle(std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size()));
+  EXPECT_TRUE(answered.has_value());
+  if (!answered.has_value())
+    return nullptr;
+  reply = std::move(*answered);
+  const auto *data = reinterpret_cast<const std::uint8_t *>(reply.data());
+  flatbuffers::Verifier::Options options;
+  options.max_depth = catalog::kP3FrameVerifierMaxDepth;
+  options.max_tables = catalog::kP3FrameVerifierMaxTables;
+  flatbuffers::Verifier verifier(data, reply.size(), options);
+  EXPECT_TRUE(link::VerifyP3FrameBuffer(verifier));
+  return link::GetP3Frame(data)->message_as_heartbeat_ack();
 }
 
 class CellValueSourceLivenessRef6 : public ::testing::Test {
@@ -192,16 +229,17 @@ class CellValueSourceLivenessRef6 : public ::testing::Test {
     ASSERT_FALSE(register_->Commit(kProject, *applied_.program->Find("total"), Int(4), RegisterEditIdentity{})
                      .has_value());
 
-    surface_.SetFrame(IdleCycleFrame(7U));
     liveness_ = std::make_unique<EngineLiveness>(
-        LivenessIdentity{"cell", std::string(kEngineOwnerId), std::string(kStart)}, surface_, progress_, log_, true);
-    static_cast<void>(SendHeartbeat(*liveness_, 1U));
+        LivenessIdentity{"cell", std::string(kEngineOwnerId), std::string(kStart)}, progress_, log_, true);
+    std::string reply;
+    static_cast<void>(SendHeartbeat(*liveness_, 1U, reply));
     ASSERT_FALSE(liveness_->Refusal().has_value());
 
     source_ = std::make_unique<CellValueSource>(requests_, *register_, applied_, [this] { return context_; });
     source_->SetFaultLatch(liveness_.get());
     source_->SetLog(&log_);
     context_.cycle_generation = 7U;
+    context_.latest_fact = [](const FactKey &) -> const KeptFact * { return nullptr; };
   }
 
   void TearDown() override {
@@ -216,38 +254,114 @@ class CellValueSourceLivenessRef6 : public ::testing::Test {
       answered = false;
       for (std::size_t i = 0U; i < requests_.sent.size(); ++i) {
         auto &row = requests_.sent[i];
-        if (row.answered || row.request.command == kPublicationCommand)
+        if (row.answered || row.request.command == "publish_program_bbkeys")
           continue;
         const std::string command = row.request.command;
+        if (command == "applied_selection" && selection_refusal_.has_value()) {
+          requests_.Answer(i, RefusalFrame(row.ref.link, row.ref.request_id, *selection_refusal_, {}, "refused",
+                                           "manager"));
+          answered = true;
+          break;
+        }
         Object value;
         if (command == "applied_selection")
+          value = Object{{"read", Text(command)}, {"value", Selection()}};
+        else if (command == "applied_program")
           value = Object{{"read", Text(command)},
-                         {"value", Obj({{"program_revision", Text("sha256:" + std::string(64U, 'e'))},
+                         {"value", Obj({{"program", ProgramDocument(condition_)}, {"program_revision", Text(kRevision)}})}};
+        else if (command == "applied_binding")
+          value = Object{{"read", Text(command)},
+                         {"value", Obj({{"program_binding", BindingDocument(binding_, binding_targets_)},
+                                        {"program_binding_id", Text(binding_)}})}};
+        else if (command == "program_frame_facts")
+          value = Object{{"read", Text(command)},
+                         {"value", Obj({{"applied_record_digest", Text("sha256:applied")},
                                         {"program_binding_id", Text(binding_)},
+                                        {"program_revision", Text(kRevision)},
                                         {"retained_bundle_id", Text("bundle-1")},
                                         {"graph_revision", Text("graph-1")},
-                                        {"scenario_id", Text("cell")},
-                                        {"project_path", Text(kProject)}})}};
-        else if (command == "applied_program")
-          value = Object{{"program", ProgramDocument()}};
-        else if (command == "applied_binding")
-          value = Object{{"program_binding", Obj({})}};
-        else if (command == "retained_model_map")
-          value = Object{};
+                                        {"components", Arr({})},
+                                        {"frames", Arr({})}})}};
         else if (command == "node_environment")
-          value = Object{{"catalog", Catalog()}};
+          value = Object{{"read", Text(command)}, {"value", NodeEnvironment()}};
         else if (command == "targets")
-          value = Object{{"identity", Obj({{"active_publication_generation", Int(5)},
-                                           {"retained_bundle_id", Text("bundle-1")},
-                                           {"graph_revision", Text("graph-1")}})},
-                         {"targets", Obj({})}};
-        requests_.Answer(i, Ok(std::move(value)));
+          value = Object{{"identity", Obj({{"active_publication_generation", Int(generation_)},
+                                           {"application_start_id", Text(std::string(kStart))},
+                                           {"cell_id", Text("cell")},
+                                           {"control_management_mode", Text("component_lifecycle")},
+                                           {"graph_revision", Text("graph-1")},
+                                           {"retained_bundle_id", Text(host_bundle_)},
+                                           {"schema_version", Text("manyforge.execution_identity.v3")}})},
+                         {"targets", Obj({{"components", Arr({})},
+                                          {"schema_version", Text("manyforge.execution_targets.v1")}})}};
+        requests_.Answer(i, std::move(value));
         answered = true;
         break;
       }
     }
   }
-
+  /// The Applied selection's value (AppliedSelection).
+  [[nodiscard]] CanonicalValue Selection() const {
+    return Obj({{"assistant_mode", Text("forbidden")},
+                {"assistant_projection", CanonicalValue()},
+                {"baseline_program_binding_id", Text(binding_)},
+                {"deployment_revision", Text("deployment-1")},
+                {"graph_revision", Text("graph-1")},
+                {"node_environment_digest", Text("sha256:environment")},
+                {"owner_identities", Arr({})},
+                {"preparation_digest", Text("sha256:preparation")},
+                {"program", Text(kRevision)},
+                {"program_binding", Text(binding_)},
+                {"program_frame_facts",
+                 Obj({{"identities", Obj({{"graph_revision", Text("graph-1")},
+                                          {"program_binding_id", Text(binding_)},
+                                          {"program_revision", Text(kRevision)},
+                                          {"record_digest", Text("sha256:applied")},
+                                          {"retained_bundle_id", Text("bundle-1")}})}})},
+                {"program_binding_id", Text(binding_)},
+                {"program_revision", Text(kRevision)},
+                {"retained_bundle_id", Text("bundle-1")},
+                {"source_document_digest", Text("sha256:doc")},
+                {"scenario_id", Text("cell")},
+                {"project_path", Text(kProject)},
+                {"schema_version", Text("manyforge.applied_selection.v1")},
+                {"simulation_scene", CanonicalValue()},
+                {"source", Obj({{"record_digest", Text("sha256:applied")},
+                                {"semantic_content_digest", Text("sha256:semantic")},
+                                {"source_generation", Int(1)},
+                                {"source_owner_id", Text("manager")}})}});
+  }
+  /// The node environment (its identity; OD-493: no catalog on L2).
+  [[nodiscard]] static CanonicalValue NodeEnvironment() {
+    return Obj({{"availability", Obj({{"binding_context", Text("unselected")},
+                                      {"execution_available", Flag(true)},
+                                      {"implementations", Arr({})},
+                                      {"manager_runtime_converged", Flag(true)},
+                                      {"portable_authoring_available", Flag(true)},
+                                      {"reason_codes", Arr({})}})},
+                {"capability_offers", Arr({})},
+                {"catalog_digest", Text(std::string(params::kCatalogDigest))},
+                {"catalog_id", Text(std::string(params::kCatalogId))},
+                {"content_version", Text(std::string(params::kContentVersion))},
+                {"environment_digest", Text("sha256:environment")},
+                {"graph_revision", Text("graph-1")},
+                {"package_environment", Environment()},
+                {"retained_bundle_id", Text("bundle-1")},
+                {"schema_version", Text("manyforge.node_environment_projection.v1")},
+                {"source", Obj({{"available", Flag(true)},
+                                {"freshness", Text("fresh")},
+                                {"known_gaps", Arr({})},
+                                {"projection_generation", Int(1)},
+                                {"receiver_age_ns", CanonicalValue()},
+                                {"selection_projection_generation", Int(1)},
+                                {"selection_source_content_digest", Text("sha256:selection")},
+                                {"selection_source_generation", Int(1)},
+                                {"selection_source_owner_id", Text("manager")},
+                                {"source_content_digest", Text("sha256:source")},
+                                {"source_generation", Int(1)},
+                                {"source_owner_id", Text("manager")},
+                                {"source_owner_kind", Text("manager")}})}});
+  }
   void Follow() {
     source_->Follow();
     Pump();
@@ -256,7 +370,6 @@ class CellValueSourceLivenessRef6 : public ::testing::Test {
   std::filesystem::path directory_;
   QuietLog log_;
   ScriptedRequests requests_;
-  SurfaceState surface_;
   LoopProgress progress_;
   std::unique_ptr<EngineLiveness> liveness_;
   Applied applied_;
@@ -264,6 +377,11 @@ class CellValueSourceLivenessRef6 : public ::testing::Test {
   CellContext context_;
   std::unique_ptr<CellValueSource> source_;
   std::string binding_{"sha256:" + std::string(64U, 'd')};
+  std::string host_bundle_{"bundle-1"};
+  std::int64_t generation_{5};
+  bool condition_{true};
+  std::optional<std::string> selection_refusal_;
+  CanonicalValue::Array binding_targets_;
 };
 
 // KEEP-AS-REFERENCE test_bbkey_publication.py::test_late_ack_of_a_replaced_sender_leaves_the_newer_loss_open
@@ -276,18 +394,17 @@ TEST_F(CellValueSourceLivenessRef6, LateAckOfAReplacedSenderLeavesTheNewerLossOp
   ASSERT_EQ(frames.size(), 1U);
 
   context_.cycle_generation = 8U;
-  surface_.SetFrame(IdleCycleFrame(8U));
   Follow();  // Reset installs source B (cycle 8); its baseline is sent.
   frames = requests_.Frames();
   ASSERT_EQ(frames.size(), 2U);
 
   // B's baseline is refused: B latches the fault and sends its loss declaration.
-  requests_.Answer(frames[1], Refused("program_bb_sequence_stale"));
+  requests_.Refuse(frames[1], "program_bb_scope_stale");
   frames = requests_.Frames();
   ASSERT_EQ(frames.size(), 3U);
 
   // Only now is A's baseline ACKed: must not settle B's loss.
-  requests_.Answer(frames[0], Accepted());
+  requests_.Accept(frames[0]);
 
   std::vector<std::pair<CanonicalValue, CanonicalValue>> sent_frames;
   for (const std::size_t index : frames) {
@@ -297,25 +414,31 @@ TEST_F(CellValueSourceLivenessRef6, LateAckOfAReplacedSenderLeavesTheNewerLossOp
   const std::vector<std::pair<CanonicalValue, CanonicalValue>> expected_frames{
       {Int(7), Text("1")},
       {Int(8), Text("1")},
-      {Int(8), Text(kLossSequence)},
+      // OD-498 (c), C22: the loss is a `lost` frame with the next sequence.
+      {Int(8), Text("2")},
   };
   EXPECT_EQ(sent_frames, expected_frames);
   EXPECT_EQ(source_->open_losses(), 1U);
 
-  const CanonicalValue held = SendHeartbeat(*liveness_, 2U);
-  EXPECT_EQ(Field(Field(held, "runner_fault"), "code"), Text(std::string(kPublicationFaultCode)));
-  EXPECT_EQ(Field(held, "command_fenced"), CanonicalValue(true));
+  std::string reply;
+  const link::P3HeartbeatAck *held = SendHeartbeat(*liveness_, 2U, reply);
+  ASSERT_NE(held, nullptr);
+  ASSERT_NE(held->runner_fault(), nullptr);
+  EXPECT_EQ(link::EnumNameP3RunnerFaultCode(held->runner_fault()->code()), kPublicationFaultCode);
+  EXPECT_TRUE(held->command_fenced());
   ASSERT_TRUE(liveness_->Refusal().has_value());
-  EXPECT_EQ(liveness_->Refusal()->code, kPublicationFaultCode);
+  EXPECT_EQ(liveness_->Refusal()->code(), kPublicationFaultCode);
 
   // B's gap reply is unavailable: the fence stays.
-  requests_.Answer(frames[2], Refused("program_bb_scope_stale"));
+  requests_.Refuse(frames[2], "program_bb_scope_stale");
   EXPECT_EQ(source_->open_losses(), 1U);
   ASSERT_TRUE(liveness_->Refusal().has_value());
-  EXPECT_EQ(liveness_->Refusal()->code, kPublicationFaultCode);
-  const CanonicalValue still_held = SendHeartbeat(*liveness_, 3U);
-  EXPECT_EQ(Field(Field(still_held, "runner_fault"), "code"), Text(std::string(kPublicationFaultCode)));
-  EXPECT_EQ(Field(still_held, "command_fenced"), CanonicalValue(true));
+  EXPECT_EQ(liveness_->Refusal()->code(), kPublicationFaultCode);
+  const link::P3HeartbeatAck *still_held = SendHeartbeat(*liveness_, 3U, reply);
+  ASSERT_NE(still_held, nullptr);
+  ASSERT_NE(still_held->runner_fault(), nullptr);
+  EXPECT_EQ(link::EnumNameP3RunnerFaultCode(still_held->runner_fault()->code()), kPublicationFaultCode);
+  EXPECT_TRUE(still_held->command_fenced());
 }
 
 }  // namespace

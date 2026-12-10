@@ -163,6 +163,11 @@ Result<CheckedIoCondition> CheckIoCondition(IoConditionDefinitionDTO definition,
           !text_valid(signal->name, limits.maximum_identity_bytes) ||
           input.value_kind != IoConditionValueKind::kBoolean)
         return reject<CheckedIoCondition>("io_condition_signal_input_invalid");
+    } else if (const auto* rule = std::get_if<IoConditionRuleStateDTO>(&input.source)) {
+      // A rule state is a string (`inactive | clear | tripped`).
+      if (!text_valid(rule->rule_id.value(), limits.maximum_identity_bytes) ||
+          input.value_kind != IoConditionValueKind::kString)
+        return reject<CheckedIoCondition>("io_condition_key_input_invalid");
     } else if (!text_valid(std::get<IoConditionBlackboardKeyDTO>(input.source).name,
                            limits.maximum_identity_bytes)) {
       return reject<CheckedIoCondition>("io_condition_key_input_invalid");

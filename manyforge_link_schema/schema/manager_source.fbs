@@ -1,0 +1,92 @@
+include "shared.fbs";
+include "runtime_configuration.fbs";
+
+namespace manyforge.link;
+// The FULL Manager source payload (manyforge.manager_source.v2) and the FULL
+// cell graph (manyforge.cell_graph.v2): the `manager` section of
+// manager-status.sock (manager_status.fbs) and the M3 `manager_status` /
+// `manager_graph` reads (manager_command_reply.fbs). Headless and Composer
+// keep the full status (OD-470 (y)); L2 carries its own reduced status and
+// cell graph (l2.fbs L2ManagerStatus / L2CellGraph).
+//
+// No root: a payload file. Field tables and producers:
+// worktrees/L2-DOCUMENTS-042.md §5.2 (status), §5.3 (cell graph). Every
+// sub-table (ActivePublication, ManagerRuntime, ManagerApply, ApplyRecord,
+// PlacementPose, ModelInstance, ControllableComponent, ControlDomain,
+// ControlBinding, ComponentAttachment, ComponentSimulatorDependency, ...) is
+// the S0b owner's, in shared.fbs;
+// this file references them by name.
+//
+// No identity digest is computed over these tables: graph_revision stays
+// computed by the deployment codec over its canonical JSON form
+// (cell_graph_codec.cpp:1816-1841), source_content_digest by Headless over the
+// payload's canonical bytes (runtime_snapshot.cpp:186-250) (OD-470 (i)).
+//
+// Producer paths are relative to the 0.4.1 tree (worktrees/e2e-fix-1203).
+
+/// manyforge.manager_source.v2 `active` (owner_publication.cpp:814-835).
+/// Kept beside CellGraph (not in shared.fbs): it holds the FULL cell graph.
+/// Consumers: Headless mirror runtime_snapshot.cpp:72-125 (cell_graph free-form
+/// to it today), headless_api_core.cpp, component_overview.py, control_state.py,
+/// Composer manager.ts.
+table ManagerActive {
+  canonical_empty:bool;
+  cell_graph:CellGraph (required);
+  /// Always written by the producer (owner_publication.cpp:832-835); the
+  /// reader tolerates its absence (runtime_snapshot.cpp:73-74, L2-DOCUMENTS
+  /// D11, maintainer decision pending).
+  component_simulator_dependencies:[ComponentSimulatorDependency] (omittable, capacity: 64);  // kMaximumQualifiedApplyFenceControllableComponentsPerCell (manyforge_component_manager apply_fence_qualification.hpp:14)
+  graph_revision:string (required);
+  publication:ActivePublication (required);
+  retained_bundle_id:string (required);
+}
+
+/// manyforge.manager_source.v2 (BuildManagerSourcePayload,
+/// owner_publication.cpp:697-840). Exactly 6 members (runtime_snapshot.cpp:
+/// 72-125 ValidateManagerPayload). `cell_id` must equal Headless's cell
+/// (runtime_snapshot.cpp:72-125); `manager_ready` equals runtime.converged.
+/// Wires: manager-status.sock section `manager` (MD:5826-5853, 5864-5918;
+/// MD = manyforge_headless/src/manager_daemon.cpp); M3 `manager_status`
+/// read (applied_program_projection.cpp:976-1012).
+table ManagerSourcePayload {
+  active:ManagerActive (required);
+  api_version:string (required);   // manyforge.manager_source.v2 (source_contract.hpp:8-9)
+  apply:ManagerApply (required);
+  cell_id:string (required);
+  manager_ready:bool;
+  runtime:ManagerRuntime (required);
+}
+
+/// One runtime unit of the full cell graph (runtime_unit_value,
+/// manyforge_deployment/src/cell_graph_codec.cpp:1045-1052).
+table RuntimeUnit {
+  runtime_unit_id:string (required);
+  runtime_profile_id:string (required);
+  runtime_profile_revision:string (required);
+  dependency_runtime_unit_ids:[string] (required, capacity: 32);   // kMaximumDependencies (manyforge_component_manager runtime_observation.hpp:17)
+  /// The configuration, normalized against the closed value schema that the
+  /// runtime profile (runtime_profile_id, runtime_profile_revision) selects
+  /// through its `configuration_schema_ref` (cell_graph_codec.cpp:1752-1785),
+  /// typed by runtime_configuration.fbs (generated from those schemas by
+  /// tools/generate_runtime_configuration.py, OD-470 (bb)). The encoder writes
+  /// that schema's arm. JSON: the arm's object alone (`json_bare`: the one arm
+  /// whose table accepts it; the arms' required members are disjoint, so the
+  /// view needs no discriminator and the JSON keeps today's members).
+  configuration:RuntimeConfiguration (required, json_bare);
+}
+
+/// manyforge.cell_graph.v2, full (graph_value cell_graph_codec.cpp:1279-1307;
+/// core::CellGraphDTO cell_graph.hpp:313-325; content-identified by
+/// graph_revision). Same members as L2's reduced graph except that every
+/// runtime unit keeps its whole configuration.
+table CellGraph {
+  api_version:string (required);                       // manyforge.cell_graph.v2
+  graph_revision:string (required);
+  cell_id:string (required);
+  runtime_units:[RuntimeUnit] (required, capacity: 64);                       // kMaximumRuntimeUnits (runtime_observation.hpp:16)
+  model_instances:[ModelInstance] (required);                                 // capacity: decision (L2-DOCUMENTS §8)
+  controllable_components:[ControllableComponent] (required, capacity: 64);   // apply_fence_qualification.hpp:14 (cell_compiler.cpp:79-81)
+  control_domains:[ControlDomain] (required, capacity: 32);                   // apply_fence_qualification.hpp:16
+  control_bindings:[ControlBinding] (required, capacity: 64);                 // apply_fence_qualification.hpp:18
+  component_attachments:[ComponentAttachment] (required);                     // capacity: decision (L2-DOCUMENTS §8)
+}

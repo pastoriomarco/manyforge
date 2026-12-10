@@ -1,0 +1,146 @@
+// Hand-written (the one owner of these declarations); copied verbatim into the
+// generated schema/error_details.fbs by tools/generate_history_schema.py.
+// Why there: the recovery offer and the typed error details refer to each
+// other (P2RecoveryOffer.details is HistErrorDetails by `reason_code`; an
+// error's details may carry a `recovery_offer`), and FlatBuffers allows no
+// include cycle, so both live in one file (OD-470 (bh), decision 8).
+// Moved unchanged from p2.fbs except `details` (was [Member], Value).
+// LinkError and ErrorFrame (moved from common.fbs) are here for the same
+// reason: their details are the same closed union; every root that carries
+// them includes error_details.fbs.
+// RO = manyforge_program_engine/src/run_owner.cpp (0.4.1 tree).
+
+/// RO:3424 (the offer's own schema and digest domain).
+enum P2RecoveryOfferSchema : ubyte { v6 (json: "manyforge.cycle_recovery_offer.v6") }
+
+/// The failure's origin (NodeFailureOrigin RO:3084-3095; the owner's own
+/// reason RO:3849-3851).
+enum P2FailureOriginKind : ubyte { program_runner, owner, program_node }
+table P2FailureOrigin {
+  kind:P2FailureOriginKind;
+  node_instance_id:string (nullable, capacity: "identity");
+  owner_api:string (nullable, capacity: "identity");
+}
+
+/// Fences (RO:3108-3116): the capture's, 0 when absent. Fixed per run.
+table P2RecoveryFences {
+  program_generation:ulong;
+  deployment_generation:ulong;
+  scene_admission_epoch:ulong;
+  pose_source_apply_generation:ulong;
+}
+
+/// The offer action ids (OwnerRecoveryAction RO:3060-3064 and RO:3211-3236).
+enum P2RecoveryOfferAction : ubyte {
+  retry_motion_from_current_state, acknowledge_and_continue, retry_after_scene_repair,
+  replan_from_stopped_state, retry_runtime_step, continue_with_failure, reset_cycle
+}
+/// RO:3215-3255.
+enum P2RecoveryActionDisabledReason : ubyte {
+  recovery_retry_limit_reached, recovery_action_forbidden_by_captured_policy,
+  recovery_close_not_eligible, operator_stop_not_physically_settled, cycle_not_terminal,
+  failure_pause_containment_unconfirmed
+}
+/// RO:3285-3296.
+enum P2ManualResultDisabledReason : ubyte {
+  operator_stop_requires_owner_recovery, manual_result_forbidden_by_captured_policy,
+  manual_result_owner_not_acknowledged
+}
+
+/// Action() (RO:3072-3079).
+table P2RecoveryOfferActionRow {
+  action_id:P2RecoveryOfferAction;
+  requires_confirmation:bool;
+  performs_backend_reset:bool;
+  enabled:bool;
+  disabled_reason_code:P2RecoveryActionDisabledReason = null (nullable);
+}
+/// manual_result_availability (RO:3285-3299).
+table P2ManualResultAvailability {
+  enabled:bool;
+  disabled_reason_code:P2ManualResultDisabledReason = null (nullable);
+}
+
+/// `manyforge.cycle_recovery_offer.v6` (OfferOf RO:3158-3376; wire built at
+/// RO:3410-3452 when the material's bytes change, OD-467 (h)). The bytes
+/// are re-encoded only when `offer_revision` moves (N§3.3).
+/// Its `details` hold no offer: a stale-offer refusal names the offer by
+/// P2RecoveryOfferReference (OD-511 (d)), so no error carries an offer.
+table P2RecoveryOffer {
+  schema_version:P2RecoveryOfferSchema;
+  /// sha256(domain + NUL + RFC 8785 material), RO:3044-3049, 3425.
+  offer_id:string (required, capacity: "identity");
+  offer_revision:ulong;
+  /// Monotonic ns (setup clock), a number (I-106).
+  generated_at_ns:ulong;
+  kernel_assessment_revision:ulong;
+  control_command_epoch:ulong;
+  /// The Kernel operation's number; null when retired or none (RO:3180-3194).
+  operation_id:ulong = null (nullable);
+  /// From F4's operation (RO:1980-1987); null when absent.
+  operation_revision:ulong = null (nullable);
+  program_run_id:ulong;
+  program_binding_id:string (required, capacity: "identity");
+  node_instance_id:string (required, capacity: "identity");
+  node_attempt_id:ulong;
+  /// F4's recovery_participants (RO:1982-1988): the operation's
+  /// participants, at most the Deployment's controllable components.
+  participants:[RecoveryParticipant] (required, capacity: "runtime:participants");
+  graph_revision:string (required, capacity: "identity");
+  retained_bundle_id:string (required, capacity: "identity");
+  cycle_generation:ulong;
+  fences:P2RecoveryFences (required, json_inline);
+  status:RecoveryAssessmentStatus;
+  recovery_class:RecoveryClass;
+  /// At most one row per P2RecoveryOfferAction (7 values; RO:3211-3236).
+  actions:[P2RecoveryOfferActionRow] (required, capacity: "7");
+  manual_result:P2ManualResultAvailability (required);
+  reason_code:string (required, capacity: "identity");
+  message:string (required, capacity: "message");
+  /// The held failure's own details (NodeFailure, any producer), typed by its
+  /// code `reason_code` (HistErrorDetails, generated below; OD-470 (bh),
+  /// decision 8); null for an operator Stop or none (RO:3270-3275).
+  details:HistErrorDetails (nullable, json_tag: "", json_discriminator: "reason_code");
+  origin:P2FailureOrigin (nullable);
+  /// The assessment's stop event id, decimal: at most one
+  /// (execution_recovery_support.cpp:508, :516, each then breaks;
+  /// gripper_participant_engine.cpp:1008).
+  evidence_refs:[string] (required, capacity: "1", string_capacity: "identity");
+  policy:NodeRecoveryPolicy (required);
+  retries_used:ulong;
+}
+
+/// The offer a refused recovery release came from (OD-498 (a) A4): a
+/// reference, not a copy; the whole offer is in the status (P2) and History.
+/// RunOwner::RecoveryOffer's typed members (run_owner.hpp).
+table P2RecoveryOfferReference {
+  offer_id:string (required, capacity: "identity");  // the offer id (sha256 hex, P2RecoveryOffer.offer_id)
+  offer_revision:ulong;
+  node_instance_id:string (required, capacity: "identity");  // OD-487 item 27: identity
+  node_attempt_id:ulong;
+}
+
+/// A typed failure on the wire: a refused request's result, or an error frame.
+/// `details` is closed by `code` (OD-470 decision 8): the code's own shape,
+/// else the fallback (string members plus the typed forwarded ones), the
+/// shapes History stores; the canonical JSON is today's. Bounded as
+/// ExecutionError (OD-491 (157)): a producer that cuts a text at its capacity
+/// or leaves out details entries sets `truncated` (absent when nothing was
+/// cut, so today's JSON is unchanged).
+table LinkError {
+  code:string (required, capacity: "identity");
+  message:string (required, capacity: "message");
+  details:HistErrorDetails (required, json_tag: "", json_discriminator: "code");
+  producer:string (required, capacity: "identity");
+  truncated:bool = null (omittable);
+  /// OD-501 (3): the History record (its `event_id`) that keeps this error's
+  /// whole free text, written by the producer where the text entered; set
+  /// only with `truncated` when that producer keeps a History, absent
+  /// otherwise.
+  history_event_id:string (omittable, capacity: "identity");
+}
+
+/// The last frame of a side that found a defect; it closes after it.
+table ErrorFrame {
+  error:LinkError (required);
+}

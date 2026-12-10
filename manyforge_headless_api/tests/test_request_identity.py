@@ -13,7 +13,7 @@ from typing import Any
 
 import pytest
 
-from manyforge_headless_api.control_dispatch import HeadlessExecutionControlDispatch
+from manyforge_headless_api.tests.ingress_fed_dispatch import IngressFedDispatch
 from manyforge_headless_api.control_protocol import (
     CONTROL_PROTOCOL_VERSION,
     EXECUTION_COMMAND_SCHEMA,
@@ -199,9 +199,9 @@ class _HostService:
         return {"ok": True, "command": "recognized_stop", "accepted": {}}
 
 
-def _dispatch() -> tuple[HeadlessExecutionControlDispatch, _HostService]:
+def _dispatch() -> tuple[IngressFedDispatch, _HostService]:
     service = _HostService()
-    return HeadlessExecutionControlDispatch(service, RequestAdmission(A)), service  # type: ignore[arg-type]
+    return IngressFedDispatch(service, RequestAdmission(A)), service  # type: ignore[arg-type]
 
 
 def test_each_stop_kind_goes_to_its_host_command_with_the_runner_silent() -> None:
@@ -343,7 +343,11 @@ def test_an_ordinary_command_naming_another_or_no_start_is_refused(
     with pytest.raises(HeadlessApiError) as refused:
         dispatch(_command("runtime_scale", payload), _STAMP)
     assert refused.value.code == code
-    assert service.calls == [] and service.cycle_reads == 0
+    # CHANGED-BY OD-470 (z) W5, decision 129 (execution_control.py:349-351
+    # ExecutionControlIngress._submit_sync): an ordinary command gets its one
+    # Program status read at the ingress, before the dispatch refuses its
+    # start identity; nothing reaches the host.
+    assert service.calls == [] and service.cycle_reads == 1
 
 
 @pytest.mark.parametrize(

@@ -511,48 +511,16 @@ FilesystemPreparedActivationRepository::FilesystemPreparedActivationRepository(
                                                  kTrustedRootMessages) /
             "prepared-activations") {}
 
-namespace {
-
-// Keep the most recently written prepared activations; `latest` (just
-// written or re-adopted) is never removed. A file another writer removed
-// first is simply gone; storage errors are not escalated.
-void trim_prepared_activations(const std::filesystem::path &root,
-                               const std::filesystem::path &latest) {
-  std::vector<std::pair<std::filesystem::file_time_type, std::filesystem::path>>
-      stored;
-  std::error_code error;
-  for (std::filesystem::directory_iterator entry(root, error), end;
-       !error && entry != end; entry.increment(error)) {
-    const auto name = entry->path().filename().string();
-    if (name.size() != 64U + 5U || !name.ends_with(".json") ||
-        entry->symlink_status(error).type() !=
-            std::filesystem::file_type::regular)
-      continue;
-    const auto written = entry->last_write_time(error);
-    if (!error)
-      stored.emplace_back(written, entry->path());
-  }
-  if (stored.size() <= kMaximumRetainedPreparedActivations)
-    return;
-  std::sort(stored.begin(), stored.end());
-  for (std::size_t index = 0U;
-       index + kMaximumRetainedPreparedActivations < stored.size(); ++index)
-    if (stored[index].second != latest)
-      std::filesystem::remove(stored[index].second, error);
-}
-
-} // namespace
-
 bool FilesystemPreparedActivationRepository::put_if_absent(
     const PreparedActivationInput &prepared) const {
   const auto path = prepared_path(root_, prepared.prepared_activation_id());
   const bool inserted = publish(prepared);
   // Stamp it explicitly: file-system timestamps are too coarse to order
-  // writes in quick succession, and re-adoption must count as recent.
+  // writes in quick succession, and re-adoption must count as recent (the
+  // Manager's trim keeps the most recently written value).
   std::error_code error;
   std::filesystem::last_write_time(
       path, std::filesystem::file_time_type::clock::now(), error);
-  trim_prepared_activations(root_, path);
   return inserted;
 }
 

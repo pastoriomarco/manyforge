@@ -10,6 +10,7 @@
 // the report names the engine source (divergence).
 
 #include "node_action_test_support.hpp"
+#include <manyforge_link_schema/schema_json.hpp>
 
 #include <algorithm>
 #include <string>
@@ -36,22 +37,15 @@ using Object = CanonicalValue::Object;
 }
 
 /// A refusal of `ref` with its code and reason (the Kernel's refusal shape).
-[[nodiscard]] RunEvent RefusedWith(const RequestRef ref, std::string code, std::string reason) {
-  el::Result result = Refused(std::move(code), std::move(reason));
-  result.request_id = ref.request_id;
-  return LinkFrame{ref.link, result};
+[[nodiscard]] HeldEvent RefusedWith(const RequestRef ref, std::string code, std::string reason) {
+  return RefusalFrame(ref.link, ref.request_id, std::move(code), {{"reason", Str(std::move(reason))}});
 }
 
-[[nodiscard]] const CanonicalValue &M(const OutgoingRequest &request, const std::string_view name) {
+[[nodiscard]] const CanonicalValue &M(const SentRequest &request, const std::string_view name) {
   return Field(request.members, name);
 }
 
-[[nodiscard]] const CanonicalValue *FindMember(const Object &object, const std::string_view name) {
-  for (const auto &[member, value] : object)
-    if (member == name)
-      return &value;
-  return nullptr;
-}
+using manyforge::link::schema_json::FindMember;
 
 /// production_ports.py `_move_pose` inputs (the motion's parameters as the
 /// engine's node receives them).
@@ -91,7 +85,7 @@ TEST(ControlRequestReference, ResetReplyDecidesTheNodeNotAnObservedState) {
     auto context = rig.Context("control");
     ASSERT_TRUE(action->Enter(context).running());
     ASSERT_EQ(context.sent.size(), 1U);
-    const LeafStep done = action->Resume(context, ResultOf(context.LastRef(), {{"outcome", CanonicalValue("succeeded")}, {"resident", Flag(false)}}));
+    const LeafStep done = JudgeAct(*action, context, ResultOf(context, context.LastRef(), {{"outcome", CanonicalValue("succeeded")}, {"resident", Flag(false)}}));
     EXPECT_TRUE(done.succeeded());
   }
   {
@@ -100,11 +94,12 @@ TEST(ControlRequestReference, ResetReplyDecidesTheNodeNotAnObservedState) {
     auto context = rig.Context("control");
     ASSERT_TRUE(action->Enter(context).running());
     ASSERT_EQ(context.sent.size(), 1U);
-    const LeafStep failed = action->Resume(context, ResultOf(context.LastRef(), {{"outcome", CanonicalValue("failed")},
+    const LeafStep failed = JudgeAct(*action, context, ResultOf(context, context.LastRef(), {{"outcome", CanonicalValue("failed")},
                                        {"error", CanonicalValue(Object{{"code", CanonicalValue("operation_reset_failed")},
-                                                                       {"message", CanonicalValue("still resident")}})}}));
+                                                                       {"message", CanonicalValue("still resident")},
+                                                                       {"details", CanonicalValue(Object{})}})}}));
     ASSERT_TRUE(failed.failed());
-    EXPECT_EQ(failed.failure()->code, "operation_reset_failed");
+    EXPECT_EQ(failed.failure()->code(), "operation_reset_failed");
     EXPECT_EQ(context.sent.size(), 1U);  // the reset is sent once
   }
 }
@@ -155,11 +150,11 @@ TEST(ControlRequestReference, ResetRefusedAsNotQuiescentKeepsItsReason) {
   auto action = rig.Make("kernel.reset_operation", {{"target", Target("robot.1", "arm.command")}}, "control");
   auto context = rig.Context("control");
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep step = action->Resume(
+  const LeafStep step = JudgeAct(*action,
       context, RefusedWith(context.LastRef(), "execution_rejected", "prepared_execution_not_quiescent"));
   ASSERT_TRUE(step.failed());
-  EXPECT_EQ(step.failure()->code, "execution_rejected");
-  EXPECT_EQ(step.failure()->details, (Object{{"reason", Str("prepared_execution_not_quiescent")}}));
+  EXPECT_EQ(step.failure()->code(), "execution_rejected");
+  EXPECT_EQ(PresentedDetails(*step.failure()), (Object{{"reason", Str("prepared_execution_not_quiescent")}}));
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
@@ -195,14 +190,28 @@ TEST(GripperStatusReference, StatusRowsMatchTheRunnersStates) {
     const Object &query = M(context.Last(), "query").as_object();
     EXPECT_EQ(Field(query, "kind"), Str("gripper_status"));
     EXPECT_EQ(Field(query, "target"), Target("tool.1", "gripper.command"));
+    // The status observation in its full form (shared.fbs
+    // GripperStatusTargetObservation, GripperStatusReport).
     const Object value{{"state", Str(row.owner_state)}, {"command_id", Int(1)}, {"generation", Int(2)},
-                       {"grasp_confirmed", CanonicalValue()}};
+                       {"grasp_confirmed", CanonicalValue()},
+                       {"active_control_configuration_generation", Int(1)},
+                       {"active_control_configuration_id", Str("config.1")},
+                       {"observed_position", CanonicalValue()}, {"revision", Int(1)},
+                       {"source_epoch", Str("epoch-1")}, {"source_id", Str("tool.1")},
+                       {"source_revision", Str("1")}};
+    const Object observation{{"kind", Str("gripper_status")},
+                             {"program_binding_id", Str("sha256:" + std::string(64, 'a'))},
+                             {"schema_version", Str("manyforge.target_observation.v3")},
+                             {"source_epoch", Str("epoch-1")},
+                             {"source_sequence", Int(1)},
+                             {"target", Target("tool.1", "gripper.command")},
+                             {"value", CanonicalValue(value)}};
     const LeafStep done =
-        action->Resume(context, ResultOf(context.LastRef(), {{"target_observation", Obj({{"value", CanonicalValue(value)}})}}));
+        JudgeAct(*action, context, ResultOf(context, context.LastRef(), {{"target_observation", Obj(observation)}}));
     EXPECT_EQ(done.succeeded(), row.succeeded) << row.expected << " against " << row.owner_state;
     if (!row.succeeded) {
       ASSERT_TRUE(done.failed());
-      EXPECT_EQ(done.failure()->code, "gripper_status_not_matched");
+      EXPECT_EQ(done.failure()->code(), "gripper_status_not_matched");
     }
   }
 }
@@ -224,9 +233,13 @@ TEST(MotionAdmissionReference, ALostAdmissionReplyFailsUnknownAndIsNeverResent) 
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_EQ(context.sent.size(), 1U);
-  const LeafStep step = action->Resume(context, RefusedWith(context.LastRef(), "execution_owner_unavailable", "lost"));
+  // The details' reason is the schema's closed enum (error_details.fbs
+  // HistErrorDetailsExecutionOwnerUnavailable: `limit_expired`, the
+  // gateway's only one; 0.4.1's `lost` text cannot be carried).
+  const LeafStep step =
+      JudgeAct(*action, context, RefusedWith(context.LastRef(), "execution_owner_unavailable", "limit_expired"));
   ASSERT_TRUE(step.failed());
-  EXPECT_EQ(step.failure()->code, "operation_admission_outcome_unknown");
+  EXPECT_EQ(step.failure()->code(), "operation_admission_outcome_unknown");
   EXPECT_EQ(context.sent.size(), 1U);
 }
 

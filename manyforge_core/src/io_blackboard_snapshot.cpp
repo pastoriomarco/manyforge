@@ -1,7 +1,6 @@
 #include "io_blackboard_snapshot.hpp"
 
 #include <cmath>
-#include <limits>
 #include <map>
 #include <set>
 #include <string_view>
@@ -116,7 +115,7 @@ Reply ValidateAndBuildProgramBlackboardSnapshot(
   Values candidate;
   if (!previous) {
     if (publication.kind != IoBlackboardPublicationKind::kBaseline ||
-        publication.message_sequence != 1U || publication.previous_sequence != 0U)
+        publication.message_sequence != 1U)
       return invalid("program_bb_baseline_required");
     if (publication.values.size() != binding.keys.size())
       return invalid("program_bb_key_union_mismatch");
@@ -128,11 +127,6 @@ Reply ValidateAndBuildProgramBlackboardSnapshot(
       return invalid("program_bb_previous_snapshot_invalid");
     if (publication.kind != IoBlackboardPublicationKind::kUpdate)
       return invalid("program_bb_update_required");
-    if (previous->message_sequence == std::numeric_limits<std::uint64_t>::max())
-      return invalid("program_bb_sequence_exhausted");
-    if (publication.previous_sequence != previous->message_sequence ||
-        publication.message_sequence != previous->message_sequence + 1U)
-      return invalid("program_bb_sequence_mismatch");
     if (publication.values.empty() || publication.values.size() > binding.keys.size() ||
         previous->values.size() != binding.keys.size())
       return invalid("program_bb_key_union_mismatch");

@@ -116,6 +116,8 @@ def _cycle(
         "tree_status": "failure" if run_state == "failed" else "running",
         "halt": None,
         "node_status_revision": run_revision,
+        # The Program values store revision (p2.fbs RunStatus.values_revision).
+        "values_revision": 0,
         "node_statuses": {"move": "held" if failed else "running"},
         "node_running_since_utc_ns": {},
         "node_wait_values": {},
@@ -191,8 +193,8 @@ class _Observer:
 
 def _ingress() -> ExecutionControlIngress:
     return ExecutionControlIngress(
-        projection=lambda: 4,
-        dispatch=lambda _request, _stamp: None,
+        projection=lambda: {"execution_control_revision": 4},
+        dispatch=lambda _request, _stamp, _cycle: None,
         application_start_id="3f9a0000000000a1",
         authority=ControlFreshnessAuthority(secret=b"x" * 32),
     )
@@ -391,6 +393,38 @@ def test_failed_run_stays_active_until_reset_completes(source_and_observer) -> N
     # Completed Reset retires the run; its last Run revision is retained.
     assert observer.calls[-1]["program_run_id"] == 1
     assert observer.calls[-1]["run_revision"] == 4
+
+
+def test_a_repeated_capture_is_not_re_encoded_for_its_node_policy_digest(
+    source_and_observer, monkeypatch
+) -> None:
+    """Workflow item (OD-470 (z)): the node-policy digest of a run capture is
+    computed once; a frame repeating the same policies reuses it, a changed
+    or wrong digest is still refused."""
+
+    import manyforge_headless_api.service as service_module
+
+    source, _observer = source_and_observer
+    encoded: list[Any] = []
+    dumps = service_module.rfc8785.dumps
+
+    def counting(value: Any) -> bytes:
+        if isinstance(value, list):  # node policies; conditions are objects
+            encoded.append(value)
+        return dumps(value)
+
+    monkeypatch.setattr(service_module.rfc8785, "dumps", counting)
+    _accept(source, _cycle(control=5, run_state="failed", rows=[_failure_row()]))
+    assert len(encoded) == 1
+    _accept(
+        source,
+        _cycle(control=6, run_state="failed", run_revision=3, rows=[_failure_row()]),
+    )
+    assert len(encoded) == 1
+    wrong = _cycle(control=7, run_state="failed", run_revision=4, rows=[_failure_row()])
+    wrong["run"]["capture"]["node_policy_digest"] = "sha256:" + "0" * 64
+    with pytest.raises(HeadlessApiError):
+        _accept(source, wrong)
 
 
 def test_stopped_run_with_unresolved_failure_is_active(source_and_observer) -> None:

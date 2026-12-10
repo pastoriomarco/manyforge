@@ -253,13 +253,6 @@ class ResourceSlotTable final {
       const std::vector<ResourceSlotReservationOwnerDTO>& owners,
       OperationRevision next_operation_revision);
 
-  /// Atomically advance slot state and owning operation revision. This is the
-  /// acceptance primitive for controls such as scoped Stop whose state and
-  /// CAS fence must never be observably split.
-  [[nodiscard]] Result<ResourceSlotOwnerDTO> transition_and_revise_owner(
-      const ResourceSlotOwnerDTO& owner, const std::vector<ResourceId>& resources,
-      ResourceSlotState next_state, OperationRevision next_operation_revision);
-
   /// E1: atomically fence the participant rows of one Stop event. Every
   /// precondition is checked before any slot changes: each row's owner matches
   /// its slots; a fenced row's slots are reserved, dispatched or terminal (a

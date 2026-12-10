@@ -14,8 +14,7 @@ it owns no planning, Stop policy, lifecycle action or recovery.
 | --- | --- |
 | `Ros2ControlExecutionBackend` | The kernel's execution port for one arm controller binding: sends, replaces and cancels `FollowJointTrajectory` goals, sets the speed scale, reads goal progress, controller state samples and readiness, and the controller's own goal activity (for the component's `activity`). |
 | `Ros2GripperCommandBackend` | Gripper commands (`control_msgs/ParallelGripperCommand` action of the stock `parallel_gripper_action_controller/GripperActionController`, ros2_controllers 6.10) and their progress; Stop policy stays with the kernel. |
-| `controller_binding` | The exact controller, action, topic and joint names compiled from the generated ros2_control artifacts; the backend never derives vendor prefixes, namespaces or controller names. |
-| `ros2_control_capability` | Backend configuration and the pure capability evaluation for ros2_control components (no ROS runtime dependency). |
+| `ros2_control_fault_reason` | The stable reason tokens the backends put in `details.reason_code` of their errors. |
 | `Ros2TransportResources` | The ROS node and executor shared by the arm and gripper backends of the host. |
 | `SelectedRosEndpointFacts` | Counts the publishers of each lane-owned, exclusive ROS topic: an action needs exactly one (0 not established, 2+ `duplicate_component_instance`). |
 | `VolatileMotionTrace` | A diagnostic in-memory trace of motion commands and feedback: the last 16 goals and the last 2,340 controller samples (about 15 s at 150 Hz for one arm, about 8 s for two); exports are capped at 5 MiB. |
@@ -40,6 +39,5 @@ lane or vendor adapter; see [`lane/README.md`](lane/README.md) for Mock,
 ## Tests
 
 `test/` holds the package tests (`test_ros2_control_execution_backend`,
-`test_ros2_gripper_command_backend`, `test_ros2_capability`,
-`test_volatile_motion_trace`, `test_ros2_control_execution_package`); they
+`test_ros2_gripper_command_backend`, `test_volatile_motion_trace`); they
 run in the ROS container with the rest of the colcon tests.

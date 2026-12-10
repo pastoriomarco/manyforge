@@ -85,6 +85,10 @@ public:
     executor_->remove_node(node_);
   }
   [[nodiscard]] rclcpp::Node::SharedPtr node() const { return node_; }
+  /// Ends spinning without joining (a callback may still run; `Stop`
+  /// joins later): a waiting executor thread drops its entity references,
+  /// so endpoints released by the peer leave the graph.
+  void CancelSpin() { executor_->cancel(); }
 
 private:
   std::shared_ptr<rclcpp::Context> context_;
@@ -483,6 +487,15 @@ public:
     list_controllers_.reset();
     list_hardware_.reset();
     activity_.reset();
+  }
+
+  /// The controller manager's process gone (OD-524 (3)): its endpoints
+  /// leave the graph, so the handle's activity subscription matches none,
+  /// while a paused switch callback still holds its request unanswered.
+  void Vanish() {
+    activity_publication_enabled_ = false;
+    activity_.reset();
+    CancelSpin();
   }
 
   /// Switch outside CCLC (an unrequested deactivation or restart).

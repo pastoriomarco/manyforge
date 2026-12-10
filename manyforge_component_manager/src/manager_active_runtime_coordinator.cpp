@@ -1,12 +1,11 @@
 #include "manyforge_component_manager/manager_active_runtime_coordinator.hpp"
 
 #include "manyforge_component_manager/manager_runtime_convergence_coordinator.hpp"
+#include "runtime_unit_steps_internal.hpp"
 #include <manyforge_core/types/typed_error.hpp>
 
 #include <algorithm>
 #include <exception>
-#include <map>
-#include <set>
 #include <string>
 #include <utility>
 
@@ -16,64 +15,10 @@ namespace {
 using manyforge::core::NamedApplyPublicationTransactionDTO;
 using manyforge::core::RuntimeEpoch;
 
-[[noreturn]] void Fail(const std::string &detail) {
-  throw ManagerActiveRuntimeCoordinatorError(detail);
-}
+using Error = ManagerActiveRuntimeCoordinatorError;
+constexpr std::string_view kScope = "active runtime";
 
-void RequireRuntimeContractAdmission(
-    const RuntimeUnitConvergencePlanRowDTO &plan) {
-  try {
-    VerifyRuntimeContractAdmission(plan);
-  } catch (const std::exception &error) {
-    Fail(error.what());
-  } catch (...) {
-    Fail("active runtime contract admission failed");
-  }
-}
-
-[[nodiscard]] std::vector<std::size_t>
-DependencyOrder(const std::vector<RuntimeUnitConvergencePlanRowDTO> &plans) {
-  std::map<std::string, std::size_t> indexes;
-  for (std::size_t index = 0U; index < plans.size(); ++index) {
-    if (!indexes.emplace(plans[index].runtime_unit_id.value(), index).second) {
-      Fail("active runtime plan contains a duplicate runtime-unit identity");
-    }
-  }
-  std::vector<std::size_t> indegree(plans.size(), 0U);
-  std::vector<std::vector<std::size_t>> dependents(plans.size());
-  for (std::size_t index = 0U; index < plans.size(); ++index) {
-    for (const auto &dependency : plans[index].dependency_runtime_unit_ids) {
-      const auto found = indexes.find(dependency.value());
-      if (found == indexes.end()) {
-        Fail("active runtime plan contains an undeclared dependency");
-      }
-      ++indegree[index];
-      dependents[found->second].push_back(index);
-    }
-  }
-  std::set<std::pair<std::string, std::size_t>> ready;
-  for (std::size_t index = 0U; index < plans.size(); ++index) {
-    if (indegree[index] == 0U) {
-      ready.emplace(plans[index].runtime_unit_id.value(), index);
-    }
-  }
-  std::vector<std::size_t> order;
-  order.reserve(plans.size());
-  while (!ready.empty()) {
-    const auto current = ready.begin()->second;
-    ready.erase(ready.begin());
-    order.push_back(current);
-    for (const auto dependent : dependents[current]) {
-      if (--indegree[dependent] == 0U) {
-        ready.emplace(plans[dependent].runtime_unit_id.value(), dependent);
-      }
-    }
-  }
-  if (order.size() != plans.size()) {
-    Fail("active runtime plan dependency graph is cyclic");
-  }
-  return order;
-}
+[[noreturn]] void Fail(const std::string &detail) { throw Error(detail); }
 
 [[nodiscard]] RuntimeUnitConvergenceQueryDTO
 MakeQuery(const ManagerActiveRuntimePlanDTO &plan,
@@ -113,84 +58,12 @@ MakeQuery(const ManagerActiveRuntimePlanDTO &plan,
   return query;
 }
 
-[[nodiscard]] RuntimeLifecycleControl ToObservationLifecycle(
-    const manyforge::core::RuntimeLifecycleControl lifecycle) {
-  switch (lifecycle) {
-  case manyforge::core::RuntimeLifecycleControl::kManagerManaged:
-    return RuntimeLifecycleControl::kManagerManaged;
-  case manyforge::core::RuntimeLifecycleControl::kExternallyManaged:
-    return RuntimeLifecycleControl::kExternallyManaged;
-  }
-  Fail("active runtime plan has an unknown lifecycle owner");
-}
-
-[[nodiscard]] RuntimeUnitExpectation
-MakeExpectation(const RuntimeUnitConvergencePlanRowDTO &row) {
-  std::vector<std::string> dependencies;
-  dependencies.reserve(row.dependency_runtime_unit_ids.size());
-  for (const auto &dependency : row.dependency_runtime_unit_ids) {
-    dependencies.push_back(dependency.value());
-  }
-  std::vector<std::string> roles;
-  roles.reserve(row.required_runtime_role_ids.size());
-  for (const auto &role : row.required_runtime_role_ids) {
-    roles.push_back(role.value());
-  }
-  return RuntimeUnitExpectation(
-      row.runtime_unit_id.value(),
-      ToObservationLifecycle(row.lifecycle_control),
-      row.product_identity.value(), row.configuration_identity.value(),
-      // OD-295 (1)(a): no report-age limit; a report's age is information.
-      kManagerRuntimeMaximumPresenceAgeNs, std::nullopt, std::nullopt,
-      std::move(dependencies), std::move(roles),
-      ManagedCommandSurfaceState::kClosedNoActiveEffect,
-      row.runtime_contract_offer_digest.value());
-}
-
-void IngestPresence(RuntimeObservationReducer &reducer,
-                    const RuntimeUnitConvergenceQueryDTO &query,
-                    const ProcessPresenceObservation &sample) {
-  if (sample.runtime_unit_id() != query.plan.runtime_unit_id.value() ||
-      !reducer.ObserveProcess(sample)) {
-    Fail("active process port returned rejected or foreign presence evidence");
-  }
-}
-
-void IngestEnsuredPresence(RuntimeObservationReducer &reducer,
-                           const RuntimeUnitConvergenceQueryDTO &query,
-                           const ProcessPresenceObservation &before,
-                           const ProcessPresenceObservation &after) {
-  if (after.runtime_unit_id() != query.plan.runtime_unit_id.value()) {
-    Fail("active process Ensure returned foreign presence evidence");
-  }
-  const bool accepted =
-      after.observer_instance_id() == before.observer_instance_id()
-          ? reducer.ObserveProcess(after)
-          : reducer.ReplaceProcessObserver(after);
-  if (!accepted) {
-    Fail("active process Ensure returned rejected presence evidence");
-  }
-}
-
-[[nodiscard]] ProcessPresenceObservation
-ObserveProcess(IRuntimeUnitProcessPort &port,
-               const RuntimeUnitConvergenceQueryDTO &query) {
-  try {
-    return port.ObserveProcess(query);
-  } catch (const std::exception &error) {
-    Fail("active runtime process observation failed: " +
-         std::string(error.what()));
-  } catch (...) {
-    Fail("active runtime process observation failed");
-  }
-}
-
 [[nodiscard]] std::optional<RuntimeUnitSourceReport>
 ObserveProgress(IRuntimeUnitProgressPort &port,
                 const RuntimeUnitConvergenceQueryDTO &query,
                 const RuntimeEpoch &runtime_epoch) {
   try {
-    return port.ObserveProgress(query, runtime_epoch, 0U);
+    return port.ObserveProgress(query, runtime_epoch);
   } catch (const std::exception &error) {
     Fail("active runtime progress observation failed: " +
          std::string(error.what()));
@@ -391,14 +264,14 @@ ManagerActiveRuntimeCoordinator::Converge(const ConvergenceMode mode) {
       !plan.valid()) {
     Fail("active runtime plan source returned an invalid plan");
   }
-  const auto order = DependencyOrder(plan.runtime_units);
+  const auto order = runtime_unit_steps::DependencyOrder<Error>(plan.runtime_units, kScope);
   std::vector<std::string> declared_ids;
   std::vector<RuntimeUnitExpectation> expectations;
   declared_ids.reserve(plan.runtime_units.size());
   expectations.reserve(plan.runtime_units.size());
   for (const auto &row : plan.runtime_units) {
     declared_ids.push_back(row.runtime_unit_id.value());
-    expectations.push_back(MakeExpectation(row));
+    expectations.push_back(runtime_unit_steps::MakeExpectation<Error>(row, kScope));
   }
   if (!observation_plan_.has_value() || *observation_plan_ != plan) {
     observation_reducer_.emplace(clock_ns_, std::move(declared_ids));
@@ -409,19 +282,20 @@ ManagerActiveRuntimeCoordinator::Converge(const ConvergenceMode mode) {
   for (const auto index : order) {
     const auto &row = plan.runtime_units[index];
     const auto query = MakeQuery(plan, row);
-    auto process = ObserveProcess(process_port_, query);
-    IngestPresence(reducer, query, process);
+    auto process = runtime_unit_steps::ObserveProcess<Error>(process_port_, query, kScope);
+    runtime_unit_steps::IngestPresence<Error>(reducer, query, process, kScope);
     if (mode == ConvergenceMode::kInitialize &&
         row.lifecycle_control ==
             manyforge::core::RuntimeLifecycleControl::kManagerManaged &&
         process.state() != ProcessPresenceState::kPresent) {
-      RequireRuntimeContractAdmission(query.plan);
+      runtime_unit_steps::RequireRuntimeContractAdmission<Error>(query.plan, kScope);
       // A generation replacement is certain and must not be translated into
       // an effect-uncertain EnsureRunning failure.
       pre_start_guard_();
       try {
         const auto ensured = process_port_.EnsureRunning(query);
-        IngestEnsuredPresence(reducer, query, process, ensured);
+        runtime_unit_steps::IngestEnsuredPresence<Error>(reducer, query, process,
+                                                  ensured, kScope);
         process = ensured;
       } catch (const manyforge::core::TypedError &error) {
         // A typed answer keeps its code and details (`effect` included).
@@ -469,14 +343,14 @@ ManagerActiveRuntimeShutdownResult ManagerActiveRuntimeCoordinator::Shutdown() {
   if (!plan.valid()) {
     Fail("active runtime plan source returned an invalid plan");
   }
-  auto order = DependencyOrder(plan.runtime_units);
+  auto order = runtime_unit_steps::DependencyOrder<Error>(plan.runtime_units, kScope);
   std::reverse(order.begin(), order.end());
   std::vector<ProcessPresenceObservation> final_observations;
   final_observations.reserve(order.size());
   for (const auto index : order) {
     const auto &row = plan.runtime_units[index];
     const auto query = MakeQuery(plan, row);
-    auto process = ObserveProcess(process_port_, query);
+    auto process = runtime_unit_steps::ObserveProcess<Error>(process_port_, query, kScope);
     if (row.lifecycle_control ==
             manyforge::core::RuntimeLifecycleControl::kManagerManaged &&
         process.state() != ProcessPresenceState::kAbsent) {

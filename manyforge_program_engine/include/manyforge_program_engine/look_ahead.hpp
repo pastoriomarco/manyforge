@@ -86,13 +86,22 @@ struct LookAheadEntry {
 [[nodiscard]] std::string LookAheadBranch(const CapturedProgram &program,
                                           std::string_view instance_id);
 
+/// One executing leaf's look-ahead: one entry per robot (unsorted); empty
+/// when `look_ahead_motions` is 0 or `leaf` is no leaf of the Program. It
+/// depends on the Program and the leaf only (OD-470 (w): the run owner keeps
+/// it per leaf).
+[[nodiscard]] std::vector<LookAheadEntry> LookAheadOfLeaf(const CapturedProgram &program,
+                                                          std::string_view leaf);
+
 /// The look-ahead of each branch's executing leaf (instance ids of the
-/// entered leaves), sorted by robot and branch; empty when
-/// `look_ahead_motions` is 0.
+/// entered leaves): each leaf's LookAheadOfLeaf, sorted by robot and branch.
 [[nodiscard]] std::vector<LookAheadEntry> WalkLookAhead(
     const CapturedProgram &program, const std::vector<std::string> &executing);
+/// The same order for entries kept elsewhere.
+void SortLookAhead(std::vector<const LookAheadEntry *> &entries);
 
 /// The run status v7 `look_ahead` member (contract §6).
 [[nodiscard]] CanonicalValue::Array LookAheadArray(const std::vector<LookAheadEntry> &entries);
+[[nodiscard]] CanonicalValue::Array LookAheadArray(const std::vector<const LookAheadEntry *> &entries);
 
 }  // namespace manyforge::program_engine

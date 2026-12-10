@@ -12,9 +12,14 @@
 #include <manyforge_core/types/program_io.hpp>
 #include <manyforge_core/types/program_mock_simulation.hpp>
 #include <manyforge_roboplan/program_reset_position.hpp>
+#include <manyforge_link_schema/execution_command_generated.h>
 #include <variant>
 
 namespace manyforge::roboplan_backend::host_detail {
+
+// --- JSON readers of the Manager's scene replies and the authored Program
+// (execution_host_scene_bridge.cpp, execution_host_surface.cpp); the
+// execution command itself is typed (DecodeCommand below, OD-470 (b)).
 
 void RequireExactObjectSize(const CanonicalValue &value, std::size_t size,
                             std::string_view label);
@@ -29,134 +34,36 @@ double Number(const CanonicalValue &root, std::string_view name);
 
 bool Boolean(const CanonicalValue &root, std::string_view name);
 
-/// A request key member: exactly 32 hex characters (contract 1.4).
-core::RequestKey RequestKeyMember(const CanonicalValue &root, std::string_view name);
-core::ApplicationStartId ApplicationStartIdMember(const CanonicalValue &root,
-                                                  std::string_view name);
 std::uint64_t Counter(const CanonicalValue &root, std::string_view name,
                       std::uint64_t minimum);
-
-std::optional<double> OptionalNumber(const CanonicalValue &root,
-                                     std::string_view name);
-
-std::optional<std::uint64_t> OptionalCounter(const CanonicalValue &root,
-                                             const std::string_view name,
-                                             const std::uint64_t minimum);
-
-std::optional<std::string> OptionalText(const CanonicalValue &root,
-                                        std::string_view name);
-
-std::optional<std::string> OptionalBoundedText(const CanonicalValue &root,
-                                               std::string_view name,
-                                               std::size_t maximum_bytes);
 
 const CanonicalValue::Array &Array(const CanonicalValue &root,
                                    std::string_view name);
 
-std::vector<std::string> TextArray(const CanonicalValue &root,
-                                   std::string_view name, std::size_t maximum);
-
-std::vector<double> NumberArray(const CanonicalValue &root,
-                                std::string_view name, std::size_t maximum);
-
-[[nodiscard]] core::Pose3DTO DecodePose(const CanonicalValue &value);
-
-/// Decode a direct component, scene, or inline-pose reference.
-[[nodiscard]] core::ReferenceDTO DecodeReference(const CanonicalValue &value);
-
-[[nodiscard]] std::optional<core::ReferenceDTO>
-DecodeOptionalReference(const CanonicalValue &root, const std::string_view name);
-
-[[nodiscard]] core::MotionSpecDTO
-DecodeMotionSpec(const CanonicalValue &value);
-
 [[nodiscard]] core::SceneRevision
 DecodeSceneRevision(const CanonicalValue &value);
 
-[[nodiscard]] core::ActionSpanDTO
-DecodeActionSpan(const CanonicalValue &value);
-
-[[nodiscard]] core::PublicRequestContextDTO
-DecodeRequestContext(const CanonicalValue &value);
-/// An I/O watch's `registration` (the `register_io_watch` reply's member).
+/// An I/O watch's `registration` as this host's `register_io_watch` reply
+/// writes it (the reply value; replies stay JSON until they are typed).
 [[nodiscard]] core::IoWatchRegistrationDTO
 DecodeIoWatchRegistration(const CanonicalValue &value);
 
+// --- The typed execution command (execution_command.fbs; the exec sockets
+// and the L1 rows served by today's command, OD-470 (b), (s)). The caller
+// verified the buffer with the generated verifier (VerifyExecutionCommand);
+// every value refusal keeps today's message (a std::runtime_error, answered
+// `execution_command_invalid`).
+
 [[nodiscard]] core::RequestAttributionDTO
-DecodeRequestAttribution(const CanonicalValue &value);
+DecodeRequestAttribution(const link::RequestAttribution &value);
 
-[[nodiscard]] core::JointDynamicsLimitDTO
-DecodeDynamicsLimit(const CanonicalValue &value);
-
-[[nodiscard]] core::MotionParticipantIntentDTO
-DecodeMotionPayload(const CanonicalValue &value);
-
-[[nodiscard]] core::CoordinatePositionDTO
-DecodeCoordinatePosition(const CanonicalValue &value);
-
-[[nodiscard]] core::CoordinateEffortDTO
-DecodeCoordinateEffort(const CanonicalValue &value);
-
-[[nodiscard]] core::CapabilityCommandIntentDTO
-DecodeCapabilityCommandPayload(const CanonicalValue &value);
-
-[[nodiscard]] core::OperationParticipantPayloadDTO
-DecodeParticipantPayload(const CanonicalValue &value);
-
-[[nodiscard]] std::optional<core::ProgramNodeExecutionScopeDTO>
-DecodeProgramExecutionScope(const CanonicalValue &value,
-                            const core::RequestAttributionDTO &attribution);
+/// An I/O watch's `registration` as the engine sends it back.
+[[nodiscard]] core::IoWatchRegistrationDTO
+DecodeIoWatchRegistration(const link::IoWatchRegistration &value);
 
 [[nodiscard]] core::OperationIntentDTO
-DecodeOperation(const CanonicalValue &value,
+DecodeOperation(const link::OperationIntent &value,
                 const core::RequestAttributionDTO &attribution);
-
-[[nodiscard]] std::array<double, 3U> DecodeTriple(const CanonicalValue &root,
-                                                  const std::string_view name);
-
-[[nodiscard]] core::PickOffsetEnvelopeDTO
-DecodePickEnvelope(const CanonicalValue &value);
-
-[[nodiscard]] core::PickCandidateSynthesisIntentDTO
-DecodePickSynthesis(const CanonicalValue &value);
-
-[[nodiscard]] core::PickSequencePlanningIntentDTO
-DecodePickPlanningIntent(const CanonicalValue &value,
-                         const core::RequestAttributionDTO &attribution);
-
-[[nodiscard]] core::PlaceSequencePlanningIntentDTO
-DecodePlacePlanningIntent(const CanonicalValue &value,
-                          const core::RequestAttributionDTO &attribution);
-
-[[nodiscard]] core::OperationControlRequestDTO
-DecodeOperationControlRequest(const CanonicalValue &value,
-                              const core::RequestAttributionDTO &attribution);
-
-[[nodiscard]] core::StopIntentDTO
-DecodeStopIntent(const CanonicalValue &value,
-                 const core::RequestAttributionDTO &attribution);
-
-[[nodiscard]] core::ProgramRunEndIntentDTO
-DecodeProgramRunEndIntent(const CanonicalValue &value,
-                          const core::RequestAttributionDTO &attribution);
-
-[[nodiscard]] core::FullStopIntentDTO
-DecodeFullStopIntent(const CanonicalValue &value,
-                     const core::RequestAttributionDTO &attribution);
-
-[[nodiscard]] core::RuntimeScaleControlSelectorDTO
-DecodeRuntimeScaleControlSelector(const CanonicalValue &value);
-
-[[nodiscard]] core::RuntimeScaleControlRequestDTO
-DecodeRuntimeScaleControlRequest(
-    const CanonicalValue &value,
-    const core::RequestAttributionDTO &attribution);
-
-[[nodiscard]] core::RecoveryAction
-DecodeRecoveryAction(const std::string_view value);
-
-[[nodiscard]] core::KernelRecoveryActionRequestDTO
-DecodeOperationRecoveryRequest(const CanonicalValue &value);
 
 enum class CommandKind {
   kStatus,
@@ -234,6 +141,8 @@ enum class CommandKind {
   /// Active TCP: reset every robot to its End-effector
   /// TCP (Program Reset with reload, `simulation.reset`, world reload).
   kResetActiveTcp,
+  /// One of the six `cell_admission_*` commands (`Command::cell_admission`).
+  kCellAdmission,
 };
 
 enum class CommandLane {
@@ -248,8 +157,9 @@ enum class CommandLane {
 /// ordering for its whole planning transaction, so these commands run on the
 /// submission-ordered lane, FIFO in host enqueue order, and never occupy the
 /// ordinary lane that serves Reset, events and cell admission.
-/// Shared closed row decoder, also used after normalizing actual sealed
-/// Program authoring omission/order. This never resolves/authorizes inputs.
+/// The authored Program's `mock_simulation` rows, after normalizing sealed
+/// authoring omission/order (the request's rows are typed). This never
+/// resolves/authorizes inputs.
 [[nodiscard]] std::vector<core::ProgramMockSimulationSignalDTO>
 DecodeProgramMockSimulationSignals(const CanonicalValue& rows);
 
@@ -308,8 +218,8 @@ struct RecognizedStopCommand final {
 };
 
 /// `frame_transform`: express `pose` (given in `source_frame`) in
-/// `target_frame` through the cell frame resolver. The canonical request
-/// members are retained verbatim for the response echo.
+/// `target_frame` through the cell frame resolver. The request members'
+/// canonical JSON (the schema's view of them) is kept for the response echo.
 struct FrameTransformQuery final {
   core::Pose3DTO pose;
   core::ReferenceDTO source_frame;
@@ -388,6 +298,9 @@ struct Command final {
   std::optional<core::ContentDigest> operation_digest;
   std::optional<core::OperationNumber> operation_id;
   std::optional<core::StopEventId> stop_event_id;
+  /// `read_stop`'s held read (OD-499 (48)): the state the client knows
+  /// (true: complete); absent: answered at once.
+  std::optional<bool> stop_known_complete;
   std::optional<core::ProgramRunNumber> program_run_id;
   std::optional<core::OperationControlRequestDTO> control;
   std::optional<core::OperationRevision> expected_operation_revision;
@@ -428,9 +341,22 @@ struct Command final {
   /// Host-internal, never decoded: the ticket of the planning job a
   /// submission-ordered lane entry runs.
   std::uint64_t planning_job_ticket{};
+  /// `kCellAdmission`: today's cell-admission packet.
+  std::optional<component_manager::detail::KernelCellAdmissionRpcPacket> cell_admission{};
 };
 
-[[nodiscard]] Command DecodeCommand(std::string_view bytes);
+/// The exec sockets' request: `bytes` verified as an `ExecutionCommand`
+/// (generated verifier, its depth and table bounds and file identifier), or
+/// nullptr (a shape refusal: `execution_command_invalid`, OD-470 (s)).
+[[nodiscard]] const link::ExecutionCommand *VerifiedExecutionCommand(std::string_view bytes) noexcept;
+
+/// One command table of the `Command` union (`type`, `body`), as the exec
+/// sockets and the L1 rows served by today's command carry it.
+[[nodiscard]] Command DecodeCommand(link::Command type, const void *body);
+
+[[nodiscard]] inline Command DecodeCommand(const link::ExecutionCommand &command) {
+  return DecodeCommand(command.command_type(), command.command());
+}
 
 [[nodiscard]] core::ProjectionRevisionDTO
 DecodeProjectionRevision(const CanonicalValue &value);

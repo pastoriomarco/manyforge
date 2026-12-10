@@ -3,7 +3,7 @@
 namespace manyforge::core {
 namespace {
 [[nodiscard]] bool sealed_spring_return_allowed(const ActiveOperationParticipant& participant) {
-  if (!participant.ordinary_stop_plan || participant.ordinary_stop_plan->stage_commands.empty())
+  if (participant.ordinary_stop_plan->stage_commands.empty())
     return false;
   const auto& command = participant.ordinary_stop_plan->stage_commands.front();
   if (command.resolved_stage.containment_command.command_kind !=
@@ -201,6 +201,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_fallback(
         auto& candidate = *source->pending_motion_takeover.mapped();
         auto& participant = candidate.participants.front();
         participant.prepare_in_flight = false;
+        NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
         if (retired.ok() && retired.value()) {
           // Publish the actual promoted identity even if operator Stop won
           // during I/O, so ordinary cleanup addresses the real remaining data.
@@ -277,9 +278,6 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_fallback(
   if (prepare) {
     auto prepared = [&]() -> Result<std::uint64_t> {
       try {
-        if (const auto verified = verify_retained_preparation_stop_plans(*prepare);
-            !verified.ok())
-          return Result<std::uint64_t>::Err(verified.error());
         return engine->PrepareMotion(std::move(*prepare));
       } catch (...) {
         return reject<std::uint64_t>("Spring successor preparation raised before dispatch",
@@ -298,6 +296,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_fallback(
       }
       auto& participant = source->pending_motion_takeover.mapped()->participants.front();
       participant.prepare_in_flight = false;
+      NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
       if (prepared.ok()) {
         participant.preparation_id = prepared.value();
         participant.subordinate_id = prepared.value();

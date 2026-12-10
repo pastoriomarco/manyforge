@@ -5,21 +5,21 @@
       "kind": "model_refusal",
       "link": "l3",
       "producer": "manyforge_model_receiver/receiver.py:ModelReceiver._answer_failure",
-      "sha256": "sha256:c8469df9c1289124517d7679524fd68ec4a436ce375e832d1a22cebb1ff2d8c2"
+      "sha256": "sha256:22ce5b2a47b7147ddcaa310c4f5ecaa8b39daa890c851363cd01f1e5bfc41620"
     },
     {
       "file": "l3/model_result_interrupted.json",
       "kind": "model_result_interrupted",
       "link": "l3",
-      "producer": "manyforge_model_receiver/receiver.py:ModelReceiver._run(cancelled)",
+      "producer": "manyforge_model_receiver/receiver.py:ModelReceiver._cancel",
       "sha256": "sha256:741f75c8ea593feb66ae6e04d8c012cd2b32ca4dc1288a1e34e80d15827f7acc"
     },
     {
       "file": "l3/model_result_ok.json",
       "kind": "model_result_ok",
       "link": "l3",
-      "producer": "manyforge_model_receiver/receiver.py:ModelReceiver._run(ok)",
-      "sha256": "sha256:bc12b4fdf4361bb38aa71eea1833760972864baea5438813d14680fc1f42ee44"
+      "producer": "manyforge_model_receiver/receiver.py:ModelReceiver._run(ok)/service.py:ModelNodeService._query_model",
+      "sha256": "sha256:872bf832997ff43da8624a70ec2f6851288177acd47c5f214742ef9b05f5cd89"
     }
   ],
   "link": "l3",

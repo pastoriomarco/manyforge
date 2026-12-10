@@ -7,6 +7,8 @@
 #include "execution_host_engine_routing.hpp"
 #include "execution_host_planning_jobs.hpp"
 #include "execution_host_posix.hpp"
+#include "execution_host_reply.hpp"
+#include "execution_host_typed_values.hpp"
 #include "ros_host_composition.hpp"
 #include "manager_liveness_rpc_internal.hpp"
 #include <manyforge_roboplan/io_output_writer.hpp>
@@ -16,11 +18,13 @@
 #include <atomic>
 #include <array>
 #include <condition_variable>
+#include <cstdint>
 #include <deque>
 #include <exception>
 #include <functional>
 #include <map>
 #include <mutex>
+#include <shared_mutex>
 #include <optional>
 #include <set>
 #include <stop_token>
@@ -48,6 +52,8 @@ struct ResetCapabilityMarkAfterUnlock final {
 
 struct ManagedExecutionSurfaceControl final {
   std::filesystem::path run_root;
+  /// The Manager run root (the host's History records, OD-506 (77) S1).
+  std::filesystem::path manager_run_root;
   ExecutionCompositionAccess *composition_access{};
   component_manager::detail::ManagerLivenessCommandAdmission
       *manager_liveness_admission{};
@@ -79,6 +85,40 @@ void PreemptManagedExecutionSurfacePlanning(
     const component_manager::detail::KernelCellAdmissionRpcPacket
         &packet) noexcept;
 
+/// `query_operation`'s reply for a declared target: its one resident
+/// operation of the run, with its runtime scale (the ordinary socket's
+/// QueryOperationResponse and the engine's stable query).
+[[nodiscard]] ReplyOutcome ResidentOperationReply(const ProgramOperationQuery &query,
+                                                  const core::ResourceAddressedExecutionKernel &kernel,
+                                                  flatbuffers::FlatBufferBuilder &fbb);
+
+/// OD-510 (6), amending OD-505 (72) A; C16: the host's capacities of one
+/// publication (shared.fbs HostRuntimeCapacities, carried by the L1 `cell`
+/// fact; each member's source as common.fbs RuntimeCapacity names it), and
+/// that publication (ExecutionIdentity.active_publication_generation, the
+/// physical or logical product's; 0 with none). Every capacity is 0 with no
+/// physical composition, as the logical `targets` reply has no target.
+struct HostCapacities final {
+  std::uint64_t publication_generation{};
+  std::size_t components{};
+  std::size_t participants{};
+  std::size_t participant_resources{};
+  std::size_t resources{};
+  std::size_t io_signals{};
+  std::size_t rules{};
+  std::size_t rule_read_keys{};
+  std::size_t rule_inputs{};
+  std::size_t stop_participants{};
+  std::size_t component_streams{};
+  std::size_t scene_resources{};
+  std::size_t component_targets{};
+  std::size_t program_bindings{};
+  std::size_t system_signals{};
+  std::size_t target_frames{};
+  std::size_t target_joints{};
+  std::size_t planning_capabilities{};
+  std::size_t control_domains{};
+};
 
 class ExecutionCommandSurface final {
   friend struct ExecutionHostControlEndTestAccess;
@@ -90,21 +130,23 @@ class ExecutionCommandSurface final {
           &packet) noexcept;
 
 public:
+  /// `manager_run_root`: empty without a Manager (no History).
   ExecutionCommandSurface(
       std::filesystem::path run_root,
       ExecutionCompositionAccess &composition_access,
       component_manager::detail::ManagerLivenessCommandAdmission
           &manager_liveness_admission,
-      core::ApplicationStartId application_start_id);
+      core::ApplicationStartId application_start_id,
+      std::filesystem::path manager_run_root);
 
   int Run(const std::stop_token stop_token = {});
 
 private:
   /// `response_capacity` is the client's AtomicResponseCapacity; it bounds an
   /// inline trace, never a disk snapshot.
-  [[nodiscard]] CanonicalValue
+  [[nodiscard]] ReplyOutcome
   ReadVolatileMotionTrace(const Command &command,
-                          std::size_t response_capacity) const;
+                          std::size_t response_capacity, flatbuffers::FlatBufferBuilder &fbb) const;
   [[nodiscard]] CanonicalValue
   DirectControlTargetValue(Composition &composition) const;
 
@@ -131,42 +173,46 @@ private:
       Composition &component,
       const core::RuntimeParticipantBinding &observation_binding) const;
 
-  [[nodiscard]] CanonicalValue
+  [[nodiscard]] ReplyOutcome
   FrameTransformResponse(const TargetObservationQuery &query,
-                         Composition &composition) const;
+                         Composition &composition, flatbuffers::FlatBufferBuilder &fbb) const;
 
-  [[nodiscard]] CanonicalValue IoSignalQueryResponse(
-      const TargetObservationQuery& query, Composition& composition) const;
+  [[nodiscard]] ReplyOutcome IoSignalQueryResponse(
+      const TargetObservationQuery& query, Composition& composition, flatbuffers::FlatBufferBuilder &fbb) const;
   [[nodiscard]] core::Result<core::IoSignalObservationDTO> ReadBoundIoSignal(
       const TargetObservationQuery& query, Composition& composition) const;
-  [[nodiscard]] CanonicalValue IoSignalResponse(
+  /// `query_target`'s io_signal arm; `set_mock_io_input` writes the same
+  /// observation (typed_values::WriteIoSignalTargetObservation).
+  [[nodiscard]] ReplyOutcome IoSignalResponse(
       const TargetObservationQuery& query,
-      const core::IoSignalObservationDTO& observation, std::string_view command) const;
-  [[nodiscard]] CanonicalValue MockIoInputResponse(
-      const MockIoInputSetRequest& request, Composition& composition) const;
+      const core::IoSignalObservationDTO& observation,
+      flatbuffers::FlatBufferBuilder &fbb) const;
+  [[nodiscard]] ReplyOutcome MockIoInputResponse(
+      const MockIoInputSetRequest& request, Composition& composition, flatbuffers::FlatBufferBuilder &fbb) const;
 
-  [[nodiscard]] CanonicalValue MockRunPauseResponse(
+  [[nodiscard]] ReplyOutcome MockRunPauseResponse(
       const core::ProgramRunMockSimulationPauseRequestDTO& request,
-      core::ResourceAddressedExecutionKernel& owner) const;
-  [[nodiscard]] CanonicalValue MockNodeSimulationResponse(
+      core::ResourceAddressedExecutionKernel& owner, flatbuffers::FlatBufferBuilder &fbb) const;
+  [[nodiscard]] ReplyOutcome MockNodeSimulationResponse(
       const core::ProgramNodeMockSimulationScopeDTO& requested_scope,
       const std::vector<core::ProgramMockSimulationSignalDTO>* requested_signals,
-      ExecutionProduct& product, core::ResourceAddressedExecutionKernel& owner) const;
+      ExecutionProduct& product, core::ResourceAddressedExecutionKernel& owner,
+      flatbuffers::FlatBufferBuilder &fbb) const;
 
-  [[nodiscard]] CanonicalValue
+  [[nodiscard]] ReplyOutcome
   IoWatchResponse(const Command &command,
-                  core::ResourceAddressedExecutionKernel &owner) const;
-  [[nodiscard]] CanonicalValue ProgramBlackboardResponse(
+                  core::ResourceAddressedExecutionKernel &owner, flatbuffers::FlatBufferBuilder &fbb) const;
+  [[nodiscard]] ReplyOutcome ProgramBlackboardResponse(
       const core::IoProgramBlackboardPublicationDTO &publication,
-      core::ResourceAddressedExecutionKernel &owner) const;
+      core::ResourceAddressedExecutionKernel &owner, flatbuffers::FlatBufferBuilder &fbb) const;
 
-  [[nodiscard]] CanonicalValue
+  [[nodiscard]] ReplyOutcome
   QueryTargetResponse(const TargetObservationQuery &query,
-                      Composition &composition) const;
+                      Composition &composition, flatbuffers::FlatBufferBuilder &fbb) const;
 
-  [[nodiscard]] CanonicalValue
+  [[nodiscard]] ReplyOutcome
   QueryOperationResponse(const ProgramOperationQuery &query,
-                         Composition &composition) const;
+                         Composition &composition, flatbuffers::FlatBufferBuilder &fbb) const;
 
   [[nodiscard]] CanonicalValue DirectControlObservedValue(
       Composition &composition,
@@ -202,39 +248,72 @@ private:
   [[nodiscard]] CanonicalValue
   IdentityValue(ExecutionProduct &composition,
                 const core::ProjectionRevisionDTO &projection) const;
+  /// The typed `ExecutionIdentity` of IdentityValue.
+  [[nodiscard]] flatbuffers::Offset<link::ExecutionIdentity>
+  WriteIdentity(ExecutionProduct &composition, const core::ProjectionRevisionDTO &projection,
+                flatbuffers::FlatBufferBuilder &fbb) const;
 
-  [[nodiscard]] std::optional<CanonicalValue>
+  [[nodiscard]] std::optional<ReplyOutcome>
   ExecuteProgramCommand(const Command &command, ExecutionProduct &product,
-                        core::ResourceAddressedExecutionKernel *owner);
+                        core::ResourceAddressedExecutionKernel *owner, flatbuffers::FlatBufferBuilder &fbb);
 
-  [[nodiscard]] CanonicalValue
-  ExecuteLogicalProduct(const Command &command, ExecutionProduct &product);
+  [[nodiscard]] ReplyOutcome
+  ExecuteLogicalProduct(const Command &command, ExecutionProduct &product, flatbuffers::FlatBufferBuilder &fbb);
 
-  [[nodiscard]] CanonicalValue
+  [[nodiscard]] ReplyOutcome
   StatusResponse(Composition &composition,
-                 const core::ProjectionRevisionDTO &projection) const;
+                 const core::ProjectionRevisionDTO &projection, flatbuffers::FlatBufferBuilder &fbb) const;
 
-  [[nodiscard]] CanonicalValue
+  [[nodiscard]] ReplyOutcome
   IdentityResponse(ExecutionProduct &composition,
-                   const core::ProjectionRevisionDTO &projection) const;
+                   const core::ProjectionRevisionDTO &projection, flatbuffers::FlatBufferBuilder &fbb) const;
 
-  [[nodiscard]] CanonicalValue ResetRobotPositionCapabilityResponse(
-      Composition &composition, const core::ProjectionRevisionDTO &projection) const;
+  [[nodiscard]] ReplyOutcome ResetRobotPositionCapabilityResponse(
+      Composition &composition, const core::ProjectionRevisionDTO &projection,
+      flatbuffers::FlatBufferBuilder &fbb) const;
 
-  [[nodiscard]] CanonicalValue ResetRobotPositionResponse(
-      Composition &composition, const ProgramResetPositionRequest &request,
-      std::stop_token stop_token) const;
+  /// `reset_robot_position` and `reset_active_tcp`, on a deferred lane
+  /// (OD-523): admitted under `composition_lock`, which is released while the
+  /// effect waits on ROS (the effect holds its handles and transport
+  /// permits) and taken again. The answer belongs to the publication the
+  /// reset was admitted for; after an Apply changed it, a typed refusal.
+  [[nodiscard]] ReplyOutcome ResetEffectResponse(const Command &command,
+                                                 std::shared_lock<CompositionMutex> &composition_lock,
+                                                 std::stop_token stop_token, flatbuffers::FlatBufferBuilder &fbb);
 
-  [[nodiscard]] CanonicalValue
+  [[nodiscard]] ReplyOutcome
   TargetsResponse(Composition &composition,
-                  const core::ProjectionRevisionDTO &projection) const;
+                  const core::ProjectionRevisionDTO &projection, flatbuffers::FlatBufferBuilder &fbb) const;
 
-  [[nodiscard]] CanonicalValue
+  [[nodiscard]] ReplyOutcome
   ControlStateResponse(Composition &composition,
-                       const core::ProjectionRevisionDTO &projection) const;
+                       const core::ProjectionRevisionDTO &projection, flatbuffers::FlatBufferBuilder &fbb) const;
+
+  /// One observed target row (`ObservationTargetRow`), keyed by
+  /// {component, command target, capability}.
+  struct ObservationRowValue final {
+    std::tuple<std::string, std::string, std::string> key;
+    std::vector<std::string> source_joint_names;
+    std::vector<std::string> compiled_joint_names;
+    std::vector<link::ObservedCoordinateKind> coordinate_kinds;
+    std::vector<double> positions_si;
+    std::string source_epoch;
+    std::uint64_t source_sequence{};
+  };
+
+  /// The cell observation (`ExecutionObservation`), written by
+  /// WriteObservation.
+  struct ObservationValue final {
+    std::string cell_id;
+    std::string graph_revision;
+    std::string retained_bundle_id;
+    std::vector<ObservationRowValue> targets;
+    std::vector<ObservationRowValue> measured_targets;
+    std::vector<core::SpringCompressionDTO> spring_compressions;
+  };
 
   struct ObservationProjection final {
-    CanonicalValue response;
+    ObservationValue observation;
     std::shared_ptr<IRetainedObservedStateChannel> channel;
     std::string source_epoch;
     std::uint64_t source_sequence{};
@@ -243,47 +322,120 @@ private:
 
   [[nodiscard]] ObservationProjection
   BuildObservationProjection(Composition &composition) const;
+  /// The typed `observation` reply of a projection.
+  [[nodiscard]] ReplyOutcome WriteObservation(const ObservationProjection &projection,
+                                              flatbuffers::FlatBufferBuilder &fbb) const;
 
-  [[nodiscard]] CanonicalValue
-  ObservationResponse(Composition &composition) const;
+  /// Typed `targets` / `control_state` values (TargetsResponse,
+  /// ControlStateResponse, StatusResponse) and their rows. `capacities`:
+  /// when given, the host's capacities of `composition`, counted from the
+  /// rows written (OD-510 (6): the `cell` fact carries them).
+  [[nodiscard]] flatbuffers::Offset<link::ExecutionTargets>
+  WriteTargets(Composition &composition, const core::ProjectionRevisionDTO &projection,
+               flatbuffers::FlatBufferBuilder &fbb, HostCapacities *capacities = nullptr) const;
+  [[nodiscard]] flatbuffers::Offset<link::TargetCommandDescriptor>
+  WriteMotionTargetCommand(Composition &composition, Composition &owner, flatbuffers::FlatBufferBuilder &fbb) const;
+  [[nodiscard]] flatbuffers::Offset<link::TargetCommandDescriptor>
+  WriteGripperTargetCommand(Composition &composition, flatbuffers::FlatBufferBuilder &fbb) const;
+  [[nodiscard]] flatbuffers::Offset<link::ExecutionControlState>
+  WriteControlState(Composition &composition, flatbuffers::FlatBufferBuilder &fbb) const;
+  [[nodiscard]] flatbuffers::Offset<link::JointPositionsObserved>
+  WriteMotionObserved(Composition &composition, const core::ObservedStateSnapshotDTO &observed_state,
+                      flatbuffers::FlatBufferBuilder &fbb) const;
+  /// Null for a component-local gripper without a state.
+  [[nodiscard]] flatbuffers::Offset<link::CoordinateObserved>
+  WriteGripperObserved(Composition &composition, const core::ObservedStateSnapshotDTO *observed_state,
+                       flatbuffers::FlatBufferBuilder &fbb) const;
+  /// Robot control's `active_tcp`; null without a ROS runtime handle.
+  [[nodiscard]] flatbuffers::Offset<link::ActiveTcpStatus>
+  WriteActiveTcpStatus(Composition &composition, flatbuffers::FlatBufferBuilder &fbb) const;
 
-  [[nodiscard]] CanonicalValue
+  [[nodiscard]] ReplyOutcome
+  ObservationResponse(Composition &composition, flatbuffers::FlatBufferBuilder &fbb) const;
+
+  [[nodiscard]] ReplyOutcome
   ObservationResponseAfter(const Command &command, const int client_fd,
-                           const std::stop_token stop_token) const;
+                           const std::stop_token stop_token, flatbuffers::FlatBufferBuilder &fbb) const;
 
-  [[nodiscard]] CanonicalValue
+  [[nodiscard]] ReplyOutcome
   ExecuteStop(const Command &command,
-              core::ResourceAddressedExecutionKernel &addressed_kernel);
+              core::ResourceAddressedExecutionKernel &addressed_kernel, flatbuffers::FlatBufferBuilder &fbb);
 
-  [[nodiscard]] CanonicalValue
+  /// `read_stop`: the Stop's status. A held read (OD-499 (48): the command
+  /// names the state the client knows) whose Stop is still in that state is
+  /// not answered here: `hold` is set and the caller hands the connection to
+  /// the held Stop reads (HoldStopRead).
+  [[nodiscard]] ReplyOutcome
   ReadStop(const Command &command,
-           core::ResourceAddressedExecutionKernel &addressed_kernel) const;
+           core::ResourceAddressedExecutionKernel &addressed_kernel, flatbuffers::FlatBufferBuilder &fbb,
+           bool &hold) const;
+
+  /// Held Stop reads (OD-499 (48), OD-214): a `read_stop` naming the state
+  /// its client knows is answered once the Stop's state differs from it,
+  /// woken by the Kernel's change signal, with no time limit; it ends when
+  /// its connection closes or the host stops. The Stop lane hands the
+  /// connection over (memory only, under `mutex`) and is free at once; the
+  /// held reads' own thread answers them. At most kStopLaneClientCapacity
+  /// are held (C3, C16: one per connection the Stop lane holds); a read
+  /// beyond is answered `execution_command_lane_busy`.
+  struct HeldStopRead final {
+    FileDescriptor client;
+    core::StopEventId event_id{0U};
+    bool known_complete{};
+  };
+  struct HeldStopReads final {
+    std::mutex mutex;
+    /// Handed over by the Stop lane, not yet taken by the held reads' thread.
+    std::vector<HeldStopRead> handed;
+    /// Handed and held; read by the change-signal waiter, which wakes the
+    /// held reads' thread only while one is held.
+    std::atomic<std::size_t> count{0U};
+    /// The held reads' thread's wake: a hand-over, a change, the host's stop.
+    FileDescriptor wake{::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)};
+  };
+  /// The Stop lane's hand-over; false when kStopLaneClientCapacity reads are
+  /// already held (the client is then still the caller's).
+  [[nodiscard]] bool HoldStopRead(FileDescriptor &client, core::StopEventId event_id, bool known_complete);
+  void WakeHeldStopReads() noexcept;
+  /// The held reads' own thread: answers each held read whose Stop changed
+  /// (or that can no longer be read), drops each whose connection closed.
+  void RunHeldStopReads(std::stop_token stop_token) noexcept;
+  /// Waits on the Kernel's change signal (no period) and wakes the held
+  /// reads' thread while one is held.
+  void RunStopChangeWaiter(std::stop_token stop_token) noexcept;
 
   /// `read_component_model` (component socket):
   /// `component_states`, `cell_latch`, `signal_samples`, `rule_holds` and
   /// `required_signal_ids` (the inputs the Applied Program reads).
-  [[nodiscard]] CanonicalValue ReadComponentModelResponse(
-      core::ResourceAddressedExecutionKernel &addressed_kernel) const;
+  [[nodiscard]] ReplyOutcome ReadComponentModelResponse(
+      core::ResourceAddressedExecutionKernel &addressed_kernel, flatbuffers::FlatBufferBuilder &fbb) const;
   /// Starts one component action (`component_action`).
-  [[nodiscard]] CanonicalValue ComponentActionResponse(const Command &command) const;
-  [[nodiscard]] CanonicalValue ComponentRecoveryPreflightResponse(const Command &command) const;
+  [[nodiscard]] ReplyOutcome ComponentActionResponse(const Command &command, flatbuffers::FlatBufferBuilder &fbb) const;
+  [[nodiscard]] ReplyOutcome ComponentRecoveryPreflightResponse(const Command &command,
+                                                                flatbuffers::FlatBufferBuilder &fbb) const;
   /// `set_runtime_scale_control` on the speed-scaling lane, from the stable
   /// Kernel without the composition lock, as Stop is served (OD-414):
   /// refused `apply_in_progress` during an Apply, `execution_owner_not_ready`
   /// with no physical cell; otherwise the Kernel records the latest value.
-  [[nodiscard]] CanonicalValue SetRuntimeScaleControlResponse(
-      const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel) const;
+  [[nodiscard]] ReplyOutcome SetRuntimeScaleControlResponse(
+      const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel,
+      flatbuffers::FlatBufferBuilder &fbb) const;
   /// `set_io_output`: the Kernel admits the write
   /// (`cell_latched`, `rule_holds`), then the component's adapter writes it.
   /// A refusal is an error reply; the write's outcome is `result`.
-  [[nodiscard]] CanonicalValue WriteOutputs(
+  /// OD-330 (a): `write` gets the component's Stop epoch token current at
+  /// admission; a Stop covering the component before the send prevents it.
+  [[nodiscard]] ReplyOutcome WriteOutputs(
       const std::vector<core::IoSignalId> &signals, bool manual,
       core::ResourceAddressedExecutionKernel &addressed_kernel,
-      const std::function<SetOutputResult(IIoOutputWriter &)> &write) const;
-  [[nodiscard]] CanonicalValue SetIoOutputsResponse(
-      const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel) const;
-  [[nodiscard]] CanonicalValue SetIoOutputResponse(
-      const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel) const;
+      const std::function<SetOutputResult(IIoOutputWriter &, std::stop_token)> &write, link::Reply type,
+      flatbuffers::FlatBufferBuilder &fbb) const;
+  [[nodiscard]] ReplyOutcome SetIoOutputsResponse(
+      const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel,
+      flatbuffers::FlatBufferBuilder &fbb) const;
+  [[nodiscard]] ReplyOutcome SetIoOutputResponse(
+      const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel,
+      flatbuffers::FlatBufferBuilder &fbb) const;
   /// Who reads the component model fields.
   enum class ComponentModelRead {
     /// `read_component_model` (component socket): every field, samples with
@@ -294,10 +446,13 @@ private:
     /// new state.
     kState,
   };
-  [[nodiscard]] CanonicalValue::Object ComponentModelFields(
+  [[nodiscard]] typed_values::ComponentModelFacts ReadComponentModel(
       core::ResourceAddressedExecutionKernel &addressed_kernel, ComponentModelRead read) const;
+  /// The `runtime_faults` inputs, read from the Kernel's memory.
+  [[nodiscard]] static typed_values::RuntimeFaultFacts ReadRuntimeFaults(
+      const core::ResourceAddressedExecutionKernel &owner);
 
-  [[nodiscard]] CanonicalValue EventsResponse(const Command &command) const;
+  [[nodiscard]] ReplyOutcome EventsResponse(const Command &command, flatbuffers::FlatBufferBuilder &fbb) const;
 
   /// Active TCP: each robot's `{component_id, entry | null,
   /// registration_generation, sequence}`, read under its owner's lock; a
@@ -305,35 +460,36 @@ private:
   /// `active_tcp_changed` rows.
   [[nodiscard]] CanonicalValue ActiveTcpBaselineValue() const;
   [[nodiscard]] static CanonicalValue ActiveTcpBaselineValue(Composition &composition);
-  /// `read_active_tcp` / `reset_active_tcp` (every robot; a reset always
-  /// completes) replies.
-  [[nodiscard]] CanonicalValue ActiveTcpResponse(Composition *composition,
-                                                bool reset) const;
+  /// The typed baseline (`[ActiveTcpRobot]`): no composition, no robots.
+  [[nodiscard]] static flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::ActiveTcpRobot>>>
+  WriteActiveTcpRobots(const Composition *composition, flatbuffers::FlatBufferBuilder &fbb);
+  /// `read_active_tcp` / `reset_active_tcp` replies: every robot's Active
+  /// TCP (after the reset, ResetEffectResponse).
+  [[nodiscard]] ReplyOutcome ActiveTcpResponse(const Composition *composition, link::Reply type,
+                                              flatbuffers::FlatBufferBuilder &fbb) const;
   /// Robot control's `active_tcp: {entry, display} | null`.
   [[nodiscard]] CanonicalValue ActiveTcpStatusValue(Composition &composition) const;
 
   /// Event stream reads: the `events` reply facts without
   /// page and progress, and one page of the same journal read.
-  [[nodiscard]] CanonicalValue EventStreamState() const;
-  [[nodiscard]] CanonicalValue EventStreamPage(std::uint64_t after) const;
+  [[nodiscard]] flatbuffers::Offset<link::ExecutionEventState>
+  WriteEventStreamState(flatbuffers::FlatBufferBuilder &fbb) const;
+  [[nodiscard]] core::OperationJournalEventPageDTO EventStreamPage(std::uint64_t after) const;
   /// The executing direct-control operations' progress rows, as in the
   /// `events` reply's `operation_progress`.
-  [[nodiscard]] CanonicalValue EventStreamProgress() const;
-  [[nodiscard]] CanonicalValue
-  OperationProgressValue(core::ResourceAddressedExecutionKernel &owner) const;
+  [[nodiscard]] ExecutionEventProgressRows WriteEventStreamProgress(flatbuffers::FlatBufferBuilder &fbb) const;
+  [[nodiscard]] std::vector<typed_values::OperationProgressRow>
+  OperationProgressRows(core::ResourceAddressedExecutionKernel &owner) const;
 
   /// `latched_scene`: a preview's or pick/place plan's before-planning
   /// scene latch, taken by the caller with no lock held (OD-420 (A)).
-  [[nodiscard]] CanonicalValue
+  [[nodiscard]] ReplyOutcome
   Execute(const Command &command, Composition &composition,
           const core::ProjectionRevisionDTO &projection,
-          const std::stop_token planning_stop_token,
+          const std::stop_token planning_stop_token, flatbuffers::FlatBufferBuilder &fbb,
           const std::optional<core::ProjectionRevisionDTO> &latched_scene = std::nullopt);
 
   [[nodiscard]] std::optional<core::ErrorDTO> LastReconcileError() const;
-
-  [[nodiscard]] core::Result<void>
-  ReconcileDirectControlOperations(Composition &composition) const;
 
   void RunReconciliationLane(std::stop_token stop_token) noexcept;
 
@@ -341,7 +497,8 @@ private:
   /// (next) request, in serving order, and the poll set built from them.
   /// Owned by the lane's one thread; no time limit applies to them.
   struct LaneConnections final {
-    LaneConnections();
+    /// Reserved to `lane`'s fixed client capacity (LaneClientCapacity).
+    explicit LaneConnections(CommandLane lane);
     std::vector<FileDescriptor> waiting;
     std::vector<pollfd> descriptors;
   };
@@ -350,8 +507,10 @@ private:
   /// Every reason to leave a lane (its stop request, a failed lane, a process
   /// stop signal) makes one of these descriptors readable. Waits on the
   /// listening `socket` and on every waiting connection of `lane`;
-  /// `lane.descriptors[0]` is the listening socket's.
-  [[nodiscard]] int WaitForLane(const int socket, LaneConnections &lane) const;
+  /// `lane.descriptors[0]` is the listening socket's (-1, ignored, once
+  /// `command_lane`'s accept failed).
+  [[nodiscard]] int WaitForLane(const int socket, const CommandLane command_lane,
+                                LaneConnections &lane) const;
 
   /// Ends every socket-lane wait. The wake stays readable: it is raised only
   /// when this surface is stopping.
@@ -372,9 +531,21 @@ private:
                      LaneConnections &connections,
                      const std::stop_token stop_token = {}) noexcept;
 
-  /// Accepts one connection of this process's user onto `waiting`.
+  /// Accepts one connection of this process's user onto `waiting`. Any
+  /// failure but "no client now" is RecordAcceptFault's (V-H1a).
   void AcceptClient(const CommandSocket &socket, const CommandLane lane,
                     std::vector<FileDescriptor> &waiting) noexcept;
+
+  /// The lane stops polling its listening socket and the cell's components
+  /// report the latched `kCommunication` fault (reason
+  /// `execution_command_accept_failed`) through
+  /// `ExecutionCompositionAccess::command_accept_fault`. Never ends the host.
+  void RecordAcceptFault(CommandLane lane, int error) noexcept;
+
+  /// OD-470 (bf): the connections `lane` holds at once
+  /// (execution_host_config.hpp); a client beyond it is answered
+  /// `execution_command_lane_busy` and closed.
+  [[nodiscard]] static std::size_t LaneClientCapacity(CommandLane lane) noexcept;
 
   /// Receives, handles or hands off, and answers one request of `client`.
   /// True when the connection stays open for its next request (the
@@ -382,9 +553,12 @@ private:
   [[nodiscard]] bool ServeRequest(FileDescriptor &client, const CommandLane lane,
                                   const std::stop_token stop_token) noexcept;
 
-  void SendResponse(
-      const int client, const CanonicalValue &response,
-      const std::optional<std::string> &cell_admission_command) const;
+  /// Sends one reply without waiting (V-H1b). False when the client is to be
+  /// closed: it is gone, or the reply did not fit (it does not read its
+  /// replies; logged once, `execution_command_client_not_reading`).
+  [[nodiscard]] bool SendResponse(
+      const int client, flatbuffers::FlatBufferBuilder &fbb, const ReplyOutcome &response,
+      std::optional<link::RefusedCommand> cell_admission_command) const;
 
   /// Lane and ordering contract of the execution sockets.
   ///
@@ -436,7 +610,7 @@ private:
   /// pages are journal-sequence ordered.
   [[nodiscard]] core::ResourceAddressedExecutionKernel &StableKernel() const;
 
-  [[nodiscard]] CanonicalValue
+  [[nodiscard]] ReplyOutcome
   OwnerNotReadyResponse(const Command &command) const;
 
   struct PendingDeferredCommand final {
@@ -475,18 +649,32 @@ private:
   /// whole plan). A Stop never reaches a job; a Program Reset claim, a reset-position
   /// move and an accepted Reset preempt every job (their own reasons, as for
   /// PreemptPlanning), and a Program Reset claim releases its run's jobs.
-  [[nodiscard]] CanonicalValue AcceptPlanningJob(const Command &command,
-                                                 Composition &composition);
-  [[nodiscard]] CanonicalValue PlanningJobResponse(const Command &command);
+  [[nodiscard]] ReplyOutcome AcceptPlanningJob(const Command &command,
+                                               Composition &composition, flatbuffers::FlatBufferBuilder &fbb);
+  [[nodiscard]] ReplyOutcome PlanningJobResponse(const Command &command, flatbuffers::FlatBufferBuilder &fbb);
   void RunPlanningJob(const Command &command,
                       const std::stop_token lane_stop_token) noexcept;
   void PreemptPlanningJobs(
       const component_manager::detail::KernelCellAdmissionRpcPacket
           &packet) noexcept;
 
-  [[nodiscard]] CanonicalValue
+  [[nodiscard]] ReplyOutcome
   DeferredResponse(const Command &command, const std::stop_token cancellation,
-                   const std::stop_token lane_stop_token);
+                   const std::stop_token lane_stop_token, flatbuffers::FlatBufferBuilder &fbb);
+
+  /// The deferred lanes' way into the current composition: under its shared
+  /// lock, after the Manager Scene read and the before-planning scene latch
+  /// (each with the lock released), `run(composition_lock, composition,
+  /// projection, latched_scene)`; without a product or a physical composition, the
+  /// owner-not-ready or logical-product answer.
+  template <class Body>
+  [[nodiscard]] ReplyOutcome WithDeferredComposition(const Command &command, std::stop_token lane_stop_token,
+                                                     flatbuffers::FlatBufferBuilder &fbb, Body &&run);
+
+  /// Plans one pick or place (Execute's plan, a planning job's run).
+  [[nodiscard]] PlanningJobOutcome
+  PlanPickPlace(const Command &command, Composition &composition, std::stop_token planning_stop_token,
+                const std::optional<core::ProjectionRevisionDTO> &latched_scene);
 
   void RunDeferredLane(DeferredLane &lane,
                        const std::stop_token stop_token) noexcept;
@@ -494,6 +682,9 @@ private:
   /// `A` (contract 1.1) and its 16-hex text, the one form on every wire.
   core::ApplicationStartId application_start_id_;
   std::string start_id_text_;
+  /// The Manager run root (`manager-history.sock`): where the host keeps its
+  /// own free text in History (OD-506 (77) S1); empty without a Manager.
+  std::filesystem::path manager_run_root_;
   ExecutionCompositionAccess &composition_access_;
   component_manager::detail::ManagerLivenessCommandAdmission
       &manager_liveness_admission_;
@@ -502,8 +693,10 @@ private:
   CommandSocket control_socket_;
   CommandSocket observation_socket_;
   CommandSocket component_socket_;
-  // Each command lane is serviced by exactly one thread.
-  std::array<bool, 4> accept_failure_logged_{};
+  mutable std::atomic<bool> client_not_reading_logged_{false};
+  // V-H1a: per lane (CommandLane order), its accept failed; it then stops
+  // polling its listening socket (RecordAcceptFault).
+  std::array<std::atomic<bool>, 4> accept_failed_{};
   FileDescriptor lane_wake_{::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)};
   std::atomic<bool> control_socket_failed_{false};
   std::atomic<bool> component_socket_failed_{false};
@@ -518,12 +711,18 @@ private:
   DeferredLane io_output_lane_{"execution_io_output_lane_busy"};
   // Motion-trace snapshot encoding and file writes; its own thread.
   DeferredLane motion_trace_lane_{"motion_trace_store_busy"};
+  HeldStopReads held_stop_reads_;
   // Event subscriptions: own socket, acceptor and one writer per subscriber.
   CommandSocket event_stream_socket_;
-  ExecutionEventStream event_stream_{ExecutionEventStreamSource{
-      [this] { return EventStreamState(); },
-      [this](const std::uint64_t after) { return EventStreamPage(after); },
-      [this] { return EventStreamProgress(); }}};
+  ExecutionEventStream event_stream_{
+      ExecutionEventStreamSource{
+          [this](flatbuffers::FlatBufferBuilder &fbb) { return WriteEventStreamState(fbb); },
+          [this](const std::uint64_t after) { return EventStreamPage(after); },
+          [](flatbuffers::FlatBufferBuilder &fbb, const core::OperationJournalEventDTO &event) {
+            return typed_values::WriteOperationEvent(fbb, event);
+          },
+          [this](flatbuffers::FlatBufferBuilder &fbb) { return WriteEventStreamProgress(fbb); }},
+      start_id_text_, manager_run_root_};
 
   /// The engine's link L1 (contract §1): its own socket, served by its own
   /// link thread; one link per host lifetime, after the hello names the
@@ -535,25 +734,32 @@ private:
   /// read on the publisher thread from memory (never the journal). Each
   /// takes its own short section; composition reads use try_lock.
   [[nodiscard]] engine_facts::Source EngineFactSource();
-  [[nodiscard]] std::optional<CanonicalValue::Object> EngineFactCell() const;
+  /// F8: the cell's value written into the publisher's builder; nullopt
+  /// with no Kernel installed.
+  [[nodiscard]] std::optional<flatbuffers::Offset<link::CellValue>>
+  EngineFactCell(flatbuffers::FlatBufferBuilder &fbb) const;
+  /// OD-510 (6), C16: the active publication's capacities, derived once per
+  /// publication on the fact publisher's thread (EngineFactCell). Read under
+  /// the composition's shared lock, by try_lock: while an Apply holds it, the
+  /// fact keeps the previous publication with its own capacities (the engine
+  /// matches the publication to its `targets` reply and waits for the new
+  /// one).
+  mutable HostCapacities published_capacities_{};
   /// F19: today's `reset_robot_position_capability` reply as a fact.
-  [[nodiscard]] std::optional<CanonicalValue::Object> EngineFactResetPositionCapability() const;
+  [[nodiscard]] std::optional<engine_facts::ResetCapabilityRead> EngineFactResetPositionCapability() const;
   [[nodiscard]] engine_facts::RunScopeRead EngineFactRunScope();
   /// The claimed run's scope (F3's value), whether or not it is answered.
   [[nodiscard]] engine_facts::RunScopeRead ReadRunScope() const;
-  [[nodiscard]] std::optional<CanonicalValue::Object> EngineFactStop(std::uint64_t event_id) const;
-  [[nodiscard]] std::vector<std::pair<std::uint64_t, CanonicalValue::Object>>
+  [[nodiscard]] std::optional<core::StopEventStatusDTO> EngineFactStop(std::uint64_t event_id) const;
+  [[nodiscard]] std::vector<engine_facts::OperationRead>
   EngineFactOperations(const std::vector<std::uint64_t> &operation_ids);
-  [[nodiscard]] std::vector<std::pair<std::string, CanonicalValue::Object>>
-  EngineFactRuleStates() const;
-  [[nodiscard]] std::optional<std::vector<engine_facts::SubjectValue>>
-  EngineFactSystemValues() const;
-  [[nodiscard]] std::vector<std::pair<std::string, CanonicalValue::Object>>
-  EngineFactJobs() const;
+  [[nodiscard]] std::vector<core::IoRuleStateFactDTO> EngineFactRuleStates() const;
+  [[nodiscard]] std::optional<engine_facts::SystemValuesRead> EngineFactSystemValues() const;
+  [[nodiscard]] std::vector<engine_facts::JobRead> EngineFactJobs() const;
   /// F18 baseline (OD-422 (1)): every gripper's current status. The
   /// composition by try_lock only to pin the backends; each read after it is
   /// released, under the gripper's own mutex.
-  [[nodiscard]] std::optional<std::vector<engine_facts::SubjectValue>>
+  [[nodiscard]] std::optional<std::vector<engine_facts::GripperStatusRead>>
   EngineFactGripperStatuses() const;
   /// F4's recovery part per operation, read again only when the operation's
   /// revision or Stop changed or a participant published a newer
@@ -561,31 +767,30 @@ private:
   struct EngineFactRecovery {
     std::uint64_t operation_revision{};
     std::optional<std::uint64_t> stop_event_id;
-    CanonicalValue recovery_assessment{nullptr};
-    CanonicalValue participants{CanonicalValue::Array{}};
+    core::OperationRecoveryProjectionDTO recovery;
   };
   std::map<std::uint64_t, EngineFactRecovery> engine_fact_recovery_;
 
-  /// The single serializer of L1's frames (S1.6): the router's answers and
-  /// every fact go through it, in order. Declared after `engine_link_` and
-  /// before `engine_router_`: the router's workers hand to it, so they are
-  /// joined first, and it ends before the link.
+  /// L1's facts publisher (S1.6): publishes the facts into the link's queue
+  /// and sequences the router's results with them (R1, R3, R4). Declared
+  /// after `engine_link_` and before `engine_router_`: the router's workers
+  /// hand to it, so they are joined first, and it ends before the link.
   engine_facts::EngineFactPublisher engine_facts_;
 
   /// The engine link's request handler, on the link thread; never blocks:
   /// hands the request to `engine_router_`.
-  void RouteEngineRequest(engine_link::Request request);
+  void RouteEngineRequest(engine_link::ReceivedRequest request);
 
   /// Today's command for an engine request (S1.7), on `lane`: the stable
   /// Kernel at once, the composition at once only by try_lock
   /// (`apply_in_progress` while an Apply holds it), or, on a pool or line
   /// worker, the deferred lanes' way (planning, with the latch first).
-  [[nodiscard]] CanonicalValue EngineResponse(const Command &command,
-                                              engine_elements::Lane lane,
-                                              std::stop_token stop);
+  [[nodiscard]] ReplyOutcome EngineResponse(const Command &command,
+                                            engine_elements::Lane lane,
+                                            std::stop_token stop, flatbuffers::FlatBufferBuilder &fbb);
   /// `set_rule_active`, `reset_rule_activation`, `clear_outside_change`:
   /// Program node effects on core-held state (ordinary socket and L1).
-  [[nodiscard]] CanonicalValue RuleEffectResponse(const Command &command);
+  [[nodiscard]] ReplyOutcome RuleEffectResponse(const Command &command, flatbuffers::FlatBufferBuilder &fbb);
   /// OD-422 (2): a carried-object loss as F7 `grasp_lost`, every one.
   void PushCarriedObjectLost(const CarriedObjectLostSetRequest &request);
 
@@ -595,62 +800,60 @@ private:
   class EngineHostPort final : public engine_elements::EngineHost {
    public:
     explicit EngineHostPort(ExecutionCommandSurface &surface) : surface_(surface) {}
-    engine_elements::Answer Run(std::string_view command, const CanonicalValue::Object &members,
-                                engine_elements::Lane lane, std::stop_token stop) noexcept override;
-    std::optional<CanonicalValue::Object> MotionEnd(std::uint64_t operation_id) noexcept override;
-    engine_elements::Answer CancelMotion(std::uint64_t operation_id,
-                                         const CanonicalValue::Object &cancel_members) noexcept override;
-    engine_elements::Answer StopPose(const CanonicalValue &stop_state,
-                                     std::string_view component_id) noexcept override;
-    std::optional<CanonicalValue::Object> ServoGraspCheck(
-        const CanonicalValue::Object &submit_members) noexcept override;
-    engine_elements::Answer ReadServoGrasp(const CanonicalValue::Object &check) noexcept override;
-    std::optional<CanonicalValue::Object> StopEnd(std::uint64_t event_id) noexcept override;
-    std::optional<CanonicalValue::Object> ControlEnd(std::uint64_t operation_id,
-                                                     const core::RequestKey &request_key,
-                                                     std::uint64_t revision_after_acceptance) noexcept override;
-    engine_elements::Answer PlanJob(std::string_view command, const CanonicalValue::Object &members,
-                                    const std::function<void(CanonicalValue::Object)> &accepted,
-                                    std::stop_token stop) noexcept override;
-    engine_elements::Answer OpenRun(std::uint64_t program_run_id,
-                                    const CanonicalValue::Object &members,
-                                    engine_routing::RunCapacities &capacities) noexcept override;
-    std::optional<engine_link::LinkError> CloseRunGate() noexcept override;
+    ReplyOutcome Run(link::Command type, const void *body, engine_elements::Lane lane,
+                     flatbuffers::FlatBufferBuilder &builder, std::stop_token stop) noexcept override;
+    std::optional<engine_elements::MotionEndRead> MotionEnd(std::uint64_t operation_id) noexcept override;
+    std::optional<core::ErrorDTO> CancelMotion(std::uint64_t operation_id, const core::RequestKey &submit_key,
+                                               const link::RequestAttribution *attribution) noexcept override;
+    std::optional<engine_elements::ServoGraspCheck> GraspCheckOf(
+        const link::SubmitCommand &submit) noexcept override;
+    bool ReadServoGrasp(const engine_elements::ServoGraspCheck &check) noexcept override;
+    std::variant<std::optional<core::Pose3DTO>, core::ErrorDTO> StopTcpPose(
+        const core::ParticipantFinalStateDTO &final_state, std::string_view component_id) noexcept override;
+    std::optional<engine_elements::StopEndRead> StopEnd(std::uint64_t event_id) noexcept override;
+    std::optional<engine_elements::ControlEndRead> ControlEnd(
+        std::uint64_t operation_id, const core::RequestKey &request_key,
+        std::uint64_t revision_after_acceptance) noexcept override;
+    std::variant<flatbuffers::Offset<link::PlanningJob>, core::ErrorDTO> PlanJob(
+        link::Command type, const void *body, flatbuffers::FlatBufferBuilder &builder,
+        const JobAccepted &accepted, std::stop_token stop) noexcept override;
+    std::variant<engine_elements::OpenRunRead, core::ErrorDTO> OpenRun(
+        std::uint64_t program_run_id, const link::OpenRunMembers &members,
+        engine_routing::RunCapacities &capacities) noexcept override;
+    std::optional<core::ErrorDTO> CloseRunGate() noexcept override;
     void RunAnswered(std::uint64_t program_run_id) noexcept override;
     /// OD-429: the run's `open_run` answer was sent (its F3 may be pushed).
     [[nodiscard]] bool RunFactsOpen(std::uint64_t program_run_id);
-    std::optional<engine_link::LinkError> RetireRunOperations(
-        std::uint64_t program_run_id, std::stop_token stop) noexcept override;
-    engine_elements::Answer RegisterRuleWatch(std::uint64_t program_run_id, std::string_view rule_id,
-                                              std::string_view expected_state, bool not_equal,
-                                              bool edge) noexcept override;
+    std::optional<core::ErrorDTO> RetireRunOperations(std::uint64_t program_run_id,
+                                                      std::stop_token stop) noexcept override;
+    std::variant<std::uint64_t, core::ErrorDTO> RegisterRuleWatch(std::uint64_t program_run_id,
+                                                                 std::string_view rule_id,
+                                                                 core::IoGlobalRuleState expected, bool not_equal,
+                                                                 bool edge) noexcept override;
     void ReleaseRuleWatch(std::uint64_t watch_id) noexcept override;
     void ReleaseRunRuleWatches(std::uint64_t program_run_id) noexcept override;
     engine_facts::WatchRead RuleWatchReader(std::uint64_t watch_id) override;
-    engine_facts::WatchRead IoWatchReader(const CanonicalValue &registration) override;
+    engine_facts::WatchRead IoWatchReader(const link::IoWatchRegistration &registration) override;
     engine_facts::ReadyProbe ValueSourceProbe(std::uint64_t program_run_id,
-                                              const CanonicalValue::Object &members) override;
-    std::variant<engine_elements::PneumaticPlan, engine_link::LinkError> ResolvePneumatic(
-        std::uint64_t program_run_id, const CanonicalValue::Object &members) noexcept override;
-    std::optional<engine_link::LinkError> AdmitValves(
-        const engine_elements::PneumaticPlan &plan) noexcept override;
-    bool NodeHeld(std::uint64_t program_run_id,
-                  const engine_link::NodeAddress &node) noexcept override;
-    engine_elements::Answer WriteValve(std::uint64_t program_run_id,
-                                       const engine_link::NodeAddress &node,
-                                       const engine_elements::PneumaticValve &valve) noexcept override;
-    engine_elements::Answer AwaitInput(std::uint64_t program_run_id,
-                                       const engine_link::NodeAddress &node,
-                                       const engine_elements::PneumaticInput &input,
-                                       std::stop_token cancel) noexcept override;
-    engine_elements::Answer ReadInput(std::uint64_t program_run_id,
-                                      const engine_link::NodeAddress &node,
-                                      const engine_elements::PneumaticInput &input) noexcept override;
-    engine_elements::Answer RecordLogicalPosition(const CanonicalValue::Object &logical_operation,
+                                              const link::PublishProgramBbkeysCommand &frame) override;
+    std::variant<engine_elements::PneumaticPlan, core::ErrorDTO> ResolvePneumatic(
+        std::uint64_t program_run_id, const link::GripperCommandMembers &members) noexcept override;
+    std::optional<core::ErrorDTO> AdmitValves(const engine_elements::PneumaticPlan &plan) noexcept override;
+    bool NodeHeld(std::uint64_t program_run_id, const engine_elements::NodeKey &node) noexcept override;
+    std::variant<link::ActionOutcome, core::ErrorDTO> WriteValve(
+        std::uint64_t program_run_id, const engine_elements::NodeKey &node,
+        const engine_elements::PneumaticValve &valve) noexcept override;
+    std::variant<bool, core::ErrorDTO> AwaitInput(std::uint64_t program_run_id, const engine_elements::NodeKey &node,
+                                                  const engine_elements::PneumaticInput &input,
+                                                  std::optional<std::chrono::steady_clock::time_point> deadline,
                                                   std::stop_token cancel) noexcept override;
+    std::variant<bool, core::ErrorDTO> ReadInput(std::uint64_t program_run_id, const engine_elements::NodeKey &node,
+                                                 const engine_elements::PneumaticInput &input) noexcept override;
+    std::variant<engine_elements::LogicalPositionEnd, core::ErrorDTO> RecordLogicalPosition(
+        const link::SubmitCommand &logical_operation, std::stop_token cancel) noexcept override;
     bool Dwell(std::chrono::nanoseconds dwell, std::stop_token cancel) noexcept override;
-    engine_elements::Answer Simulate(std::string_view command, const CanonicalValue::Object &members,
-                                     std::stop_token cancel) noexcept override;
+    std::variant<engine_elements::SimulationEnd, core::ErrorDTO> Simulate(link::L1Request row, const void *body,
+                                                                          std::stop_token cancel) noexcept override;
 
    private:
     /// What `open_run` registered: the verified Binding (the pneumatic
@@ -664,14 +867,28 @@ private:
     };
     /// Its own mutex: map work only, nothing called under it.
     [[nodiscard]] std::optional<RunCapture> FindRun(std::uint64_t run);
+    /// What the grasp decisions read of a gripper target's descriptor (the
+    /// retained artifact, a schema `Value` in today's `targets` reply,
+    /// production_ports.py:1713-1795): its `grasp_confirmation` policy is
+    /// `required`, its `actuation_kind` is `pneumatic`, and the master
+    /// positions of its `open` and `closed` named presets.
+    struct GripperPolicy {
+      bool grasp_required{};
+      bool pneumatic{};
+      std::optional<double> open_position;
+      std::optional<double> closed_position;
+    };
     /// The gripper target's descriptor in today's `targets` reply (a line
-    /// or pool worker: may wait for the composition's shared lock).
-    [[nodiscard]] std::optional<CanonicalValue> GripperDescriptor(const CanonicalValue &component,
-                                                                  const CanonicalValue &target);
+    /// or pool worker: may wait for the composition's shared lock); nullopt
+    /// without one.
+    [[nodiscard]] std::optional<GripperPolicy> GripperDescriptor(std::string_view component,
+                                                                 std::string_view target);
     /// The descriptor's grasp policy is `required`.
-    [[nodiscard]] bool GraspRequired(const CanonicalValue &component, const CanonicalValue &target);
+    [[nodiscard]] bool GraspRequired(std::string_view component, std::string_view target);
     /// Waits for the Kernel's next change (or `cancel`); no lock held.
-    void WaitForChange(std::uint64_t &seen, std::stop_token cancel);
+    void WaitForChange(core::WakeGeneration &seen, std::stop_token cancel);
+    void WaitForChange(core::WakeGeneration &seen, std::chrono::steady_clock::time_point deadline,
+                       std::stop_token cancel);
     ExecutionCommandSurface &surface_;
     std::mutex runs_mutex_;
     std::map<std::uint64_t, RunCapture> run_captures_;
@@ -709,7 +926,7 @@ private:
   KernelPlanningPoolInstallation kernel_planning_pool_{composition_access_, engine_router_};
 
   /// OD-422 (2): every confirmed Active TCP change is pushed as F7, in
-  /// commit order and never coalesced. Installed into the stable Kernel
+  /// commit order (the link keeps the latest per robot). Installed into the stable Kernel
   /// with the surface, taken back before `engine_facts_` goes.
   struct KernelActiveTcpObserverInstallation final {
     KernelActiveTcpObserverInstallation(ExecutionCompositionAccess &access,
@@ -723,8 +940,8 @@ private:
   KernelActiveTcpObserverInstallation kernel_active_tcp_observer_{composition_access_,
                                                                   engine_facts_};
 
-  /// OD-422 (1): every gripper status change is pushed as F18, in order,
-  /// never coalesced. Installed as the gripper backends' one observer with
+  /// OD-422 (1): every gripper status change is pushed as F18, in order (the
+  /// link keeps the latest with its edges, 145 A). Installed as the gripper backends' one observer with
   /// the surface, taken back before `engine_facts_` goes.
   struct GripperStatusObserverInstallation final {
     explicit GripperStatusObserverInstallation(engine_facts::EngineFactPublisher &facts);

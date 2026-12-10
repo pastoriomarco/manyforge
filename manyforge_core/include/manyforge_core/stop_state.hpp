@@ -33,7 +33,7 @@
 
 namespace manyforge::core {
 
-struct PreparedParticipantStopPlanDTO;
+class VerifiedParticipantStopPlan;
 struct ProgramRunExecutionCaptureDTO;
 
 // ---------------------------------------------------------------------------
@@ -115,13 +115,14 @@ struct ParticipantStopState final {
   /// The event that moved the participant to `kStopping`; 0 while running.
   StopEventId started_by{0U};
   StopAttribution attribution{};
-  /// The executed plan: a pointer into immutable prepared data the
-  /// participant holds (`ordinary_stop_plan`, `fault_stop_plan`, or the rule's
-  /// prepared interrupt-scope plan); never a copy. Its
+  /// The executed plan: a pointer to the sealed plan the participant holds
+  /// (`ordinary_stop_plan`, `fault_stop_plan`, or the rule's prepared
+  /// interrupt-scope plan); never a copy. A Stop stage refers to the same
+  /// shared plan (`shared()`). Its
   /// `participant_stop_invocation_plan_digest` is the digest the interrupt
   /// node compares (§6.3.1); it is read through this pointer, not copied
   /// (ContentDigest is a heap string).
-  const PreparedParticipantStopPlanDTO* plan{};
+  const VerifiedParticipantStopPlan* plan{};
   /// Stop lane index held while `kStopping` (`kNoStopLane` otherwise) and its
   /// generation; together they identify this attempt in the event ring and
   /// form the Stop control executor token.
@@ -331,7 +332,7 @@ struct StopParticipantRef final {
 struct StopInterruptSelection final {
   OperationNumber operation_id{0U};
   std::uint32_t participant_ordinal{};
-  const PreparedParticipantStopPlanDTO* plan{};
+  const VerifiedParticipantStopPlan* plan{};
   std::uint8_t stop_entry{kNoStopStage};
   std::uint8_t success_through{kNoStopStage};
 };

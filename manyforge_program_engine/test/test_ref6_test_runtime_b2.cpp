@@ -31,18 +31,6 @@ namespace {
   return nullptr;
 }
 
-[[nodiscard]] std::set<std::string> PendingInflightKeys(const std::vector<JournalCommit> &commits) {
-  std::set<std::string> pending;
-  for (const auto &commit : commits)
-    for (const auto &edit : commit.edits) {
-      if (const auto *put = std::get_if<InflightPut>(&edit))
-        pending.insert(put->request_key);
-      else if (const auto *del = std::get_if<InflightDelete>(&edit))
-        pending.erase(del->request_key);
-    }
-  return pending;
-}
-
 // KEEP-AS-REFERENCE test_runtime.py::test_program_runtime_reset_from_terminal_partial_stop_releases_cycle_claim
 // Resetting from a terminal stopped cycle moves to idle_after_reset at generation 2,
 // retires the run without pending inflight commands, and releases the cycle claim with explicit_reset.
@@ -53,7 +41,9 @@ TEST(RuntimeB2Reference, ResetFromTerminalStopReleasesCycleClaim) {
   ASSERT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
   ASSERT_NE(rig.owner.run_owner(), nullptr);
   ASSERT_EQ(rig.owner.run_owner()->state(), RunState::kStopped);
-  const std::string terminal_ref = rig.journal.cycle().terminal_reference.value_or(std::string());
+  const CanonicalValue terminal = Member(rig.owner.Frame().kernel_cycle_status, "terminal_or_settlement_reference");
+  ASSERT_TRUE(terminal.is_string());
+  const std::string terminal_ref = terminal.as_string();
   ASSERT_FALSE(terminal_ref.empty());
 
   const std::string reset_key = "40000000000000020000000000000002";
@@ -90,9 +80,10 @@ TEST(RuntimeB2Reference, ResetFromTerminalStopReleasesCycleClaim) {
   const auto closes = rig.Sent("close_run");
   ASSERT_EQ(closes.size(), 1U);
   EXPECT_EQ(Member(closes[0]->members, "program_run_id"), IntegerValue(1));
+  // W16, OD-470 (z): no Manager scene `close_run` (the host closes the run).
   EXPECT_EQ(std::count_if(rig.manager.sent.begin(), rig.manager.sent.end(),
-                          [](const el::Request &request) { return request.command == "close_run"; }),
-            std::ptrdiff_t{1});
+                          [](const SentRequest &request) { return request.command == "close_run"; }),
+            std::ptrdiff_t{0});
   EXPECT_EQ(rig.Sent("reset_rule_activation").size(), 2U);
   // kernel_client.py `reset_rule_activation`: no members (the host's
   // decoder takes exactly the envelope).
@@ -101,9 +92,8 @@ TEST(RuntimeB2Reference, ResetFromTerminalStopReleasesCycleClaim) {
   EXPECT_EQ(rig.starter.released, 1);
   EXPECT_EQ(rig.engine.loop.FindRun(1U), nullptr);
   EXPECT_EQ(rig.owner.run_owner(), nullptr);
-
-  rig.journal.Close();
-  EXPECT_TRUE(PendingInflightKeys(rig.file.commits).empty());
+  // No cycle journal (OD-498 (b), OD-487 item 4): its in-flight rows are
+  // gone; nothing is in progress (the frame's `in_progress`, above).
 }
 
 // KEEP-AS-REFERENCE test_runtime.py::test_reset_publishes_resetting_until_motion_is_terminal
@@ -116,7 +106,7 @@ TEST(RuntimeB2Reference, ResetPublishesResettingUntilMotionIsTerminal) {
     CycleRig rig;
     rig.engine.leaves.scripts["a"] = Waits(LeafScript::Kind::kWaitRequest);
     rig.Start();
-    const el::Request *motion = rig.Last("test_command");
+    const SentRequest *motion = rig.Last("clear_outside_change");
     ASSERT_NE(motion, nullptr);
 
     const std::string reset_key = "40000000000000030000000000000001";
@@ -129,7 +119,7 @@ TEST(RuntimeB2Reference, ResetPublishesResettingUntilMotionIsTerminal) {
               {"expected_claim_generation", IntegerValue(5)}},
              reset_key);
 
-    const el::Request *stop_req = rig.Last("stop_program_run");
+    const SentRequest *stop_req = rig.Last("stop_program_run");
     ASSERT_NE(stop_req, nullptr);
     EXPECT_EQ(Member(Member(Member(stop_req->members, "request").as_object(), "request_context").as_object(),
                      "request_key"),
@@ -137,8 +127,8 @@ TEST(RuntimeB2Reference, ResetPublishesResettingUntilMotionIsTerminal) {
     rig.AnswerHost("stop_program_run", {});
 
     if (!completion_wins_before_stop) {
-      rig.engine.PostFact(
-          std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(1)}},
+      rig.PostFact(
+          "run_scope", {{"program_run_id", IntegerValue(1)}},
           {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(2)},
                                            {"held_node_indices", CanonicalValue(CanonicalValue::Array{})},
                                            {"stopping_node_indices",
@@ -168,8 +158,8 @@ TEST(RuntimeB2Reference, ResetPublishesResettingUntilMotionIsTerminal) {
       ASSERT_NE(rig.owner.run_owner(), nullptr);
       EXPECT_EQ(rig.owner.run_owner()->state(), RunState::kSucceeded);
     } else {
-      rig.engine.PostFact(
-          std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(1)}},
+      rig.PostFact(
+          "run_scope", {{"program_run_id", IntegerValue(1)}},
           {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(2)},
                                            {"held_node_indices", CanonicalValue(CanonicalValue::Array{})},
                                            {"stopping_node_indices", CanonicalValue(CanonicalValue::Array{})},
@@ -201,14 +191,17 @@ TEST(RuntimeB2Reference, OperatorMotionStopResetStopsTreeAndResetsCycleOnce) {
     SCOPED_TRACE(pending_stop);
     CycleRig rig;
     rig.WithHistory();
-    rig.engine.leaves.scripts["a"] = Waits(LeafScript::Kind::kWaitRequest);
+    // OD-499 (63) R1: the node's motion is a complete robot_submit
+    // (accepted, then its F4), as a motion node's.
+    rig.engine.leaves.scripts["a"] = Waits(LeafScript::Kind::kWaitSubmit);
     rig.Start();
-    const el::Request *motion = rig.Last("test_command");
+    const SentRequest *motion = rig.Last("submit");
     ASSERT_NE(motion, nullptr);
+    rig.engine.Accept(motion->request_id);
 
     const CanonicalValue none(CanonicalValue::Array{});
-    rig.engine.PostFact(
-        std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(1)}},
+    rig.PostFact(
+        "run_scope", {{"program_run_id", IntegerValue(1)}},
         {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(2)},
                                          {"held_node_indices", CanonicalValue(CanonicalValue::Array{IntegerValue(0)})},
                                          {"stopping_node_indices", none},
@@ -218,10 +211,10 @@ TEST(RuntimeB2Reference, OperatorMotionStopResetStopsTreeAndResetsCycleOnce) {
     const CanonicalValue op_id = IntegerValue(static_cast<std::int64_t>(motion->request_id));
     const Object participant{{"state", Text("stopped")},
                              {"resources", CanonicalValue(CanonicalValue::Array{Text("arm")})},
-                             {"terminal_fact", CanonicalValue(Object{{"kind", Text("stopped")},
+                             {"terminal_fact", CanonicalValue(Object{{"kind", Text("preempted_by_addressed_stop")},
                                                                      {"effect", Text("effect_settled")}})}};
-    rig.engine.PostFact(
-        std::string(el::kFactOperationAssessment), {{"request_id", op_id}},
+    rig.PostFact(
+        "operation_assessment", {{"request_id", op_id}},
         {{"operation", CanonicalValue(Object{{"state", Text("stopped")},
                                              {"stop_event_id", IntegerValue(3)},
                                              {"operation_id", op_id},
@@ -278,8 +271,8 @@ TEST(RuntimeB2Reference, OperatorMotionStopResetStopsTreeAndResetsCycleOnce) {
 
     rig.AnswerHost("stop_program_run", {});
     if (pending_stop) {
-      rig.engine.PostFact(
-          std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(1)}},
+      rig.PostFact(
+          "run_scope", {{"program_run_id", IntegerValue(1)}},
           {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(3)},
                                            {"held_node_indices", none},
                                            {"stopping_node_indices",
@@ -296,8 +289,8 @@ TEST(RuntimeB2Reference, OperatorMotionStopResetStopsTreeAndResetsCycleOnce) {
       EXPECT_TRUE(rig.Sent("reset_rule_activation").empty());
       EXPECT_TRUE(rig.Sent("cell_admission_release").empty());
 
-      rig.engine.PostFact(
-          std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(1)}},
+      rig.PostFact(
+          "run_scope", {{"program_run_id", IntegerValue(1)}},
           {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(3)},
                                            {"held_node_indices", none},
                                            {"stopping_node_indices", none},
@@ -337,9 +330,10 @@ TEST(RuntimeB2Reference, OperatorMotionStopResetStopsTreeAndResetsCycleOnce) {
     EXPECT_EQ(rig.starter.released, 1);
     EXPECT_EQ(rig.Sent("stop_program_run").size(), 1U);
     EXPECT_EQ(rig.Sent("close_run").size(), 1U);
+    // W16, OD-470 (z): no Manager scene `close_run` (the host closes the run).
     EXPECT_EQ(std::count_if(rig.manager.sent.begin(), rig.manager.sent.end(),
-                            [](const el::Request &request) { return request.command == "close_run"; }),
-              std::ptrdiff_t{1});
+                            [](const SentRequest &request) { return request.command == "close_run"; }),
+              std::ptrdiff_t{0});
     EXPECT_EQ(rig.Sent("reset_rule_activation").size(), 1U);
     EXPECT_EQ(rig.Sent("cell_admission_release").size(), 1U);
 
@@ -392,12 +386,7 @@ TEST(RuntimeB2Reference, CloseRunRefusalOrDelayKeepsClaimUntilRetirement) {
   EXPECT_TRUE(rig.Sent("cell_admission_release").empty());
 
   // Refusing host close_run fails the Reset and keeps the claim unreleased.
-  el::Result refused;
-  refused.seq = ++rig.engine.seq;
-  refused.request_id = rig.Sent("close_run")[0]->request_id;
-  refused.outcome = el::LinkError{"program_run_cleanup_failed", "retirement failed", {}, "kernel"};
-  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, refused);
-  rig.engine.Settle();
+  rig.RefuseHost("close_run", "program_run_cleanup_failed", {}, "retirement failed");
 
   EXPECT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
   EXPECT_TRUE(rig.Sent("cell_admission_release").empty());

@@ -12,26 +12,8 @@ namespace {
 
 namespace codes = core::error_codes;
 
-[[nodiscard]] TypedError Invalid(std::string message) {
-  TypedError error;
-  error.code = std::string(codes::kProgramRunnerConfigurationInvalid);
-  error.message = std::move(message);
-  return error;
-}
-
-/// Lexically inside `root` (or equal to it).
-[[nodiscard]] bool Inside(const std::filesystem::path &path,
-                          const std::filesystem::path &root) {
-  const auto normal = path.lexically_normal();
-  const auto base = root.lexically_normal();
-  auto p = normal.begin();
-  for (auto r = base.begin(); r != base.end(); ++r, ++p) {
-    if (r->empty())
-      continue;  // A trailing separator.
-    if (p == normal.end() || *p != *r)
-      return false;
-  }
-  return true;
+[[nodiscard]] TypedError Invalid(const std::string &message) {
+  return TypedError::Plain(codes::kProgramRunnerConfigurationInvalid, message);
 }
 
 }  // namespace
@@ -54,7 +36,7 @@ std::variant<EngineOptions, TypedError> ParseEngineOptions(
     const std::vector<std::string> &arguments) {
   static const std::set<std::string_view> kKnown{
       "--application-start-id",   "--execution-run-root",
-      "--manager-run-root",       "--cycle-journal-path",
+      "--manager-run-root",
       "--manager-liveness-socket", "--cell-id",
       "--persistent-key-register-directory"};
   std::map<std::string, std::string, std::less<>> given;
@@ -79,10 +61,9 @@ std::variant<EngineOptions, TypedError> ParseEngineOptions(
     return Invalid(
         "--application-start-id must be 16 lowercase hex characters, not all zeros");
   options.application_start_id = *start;
-  const std::array<std::pair<std::string_view, std::filesystem::path *>, 3U> required{{
+  const std::array<std::pair<std::string_view, std::filesystem::path *>, 2U> required{{
       {"--execution-run-root", &options.execution_run_root},
       {"--manager-run-root", &options.manager_run_root},
-      {"--cycle-journal-path", &options.cycle_journal_path},
   }};
   for (const auto &[name, target] : required) {
     const auto text = value(name);
@@ -92,10 +73,6 @@ std::variant<EngineOptions, TypedError> ParseEngineOptions(
     if (!target->is_absolute())
       return Invalid(std::string(name) + " must be an absolute path");
   }
-  // The journal is running state of this start, never inside the host's
-  // disposable run storage (runtime.py ProgramRunnerConfig).
-  if (Inside(options.cycle_journal_path, options.execution_run_root))
-    return Invalid("cycle journal must be outside disposable execution run storage");
   const auto liveness = value("--manager-liveness-socket");
   const auto cell = value("--cell-id");
   if (liveness.has_value() != cell.has_value())

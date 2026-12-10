@@ -1,0 +1,1072 @@
+# Per-code `details` of typed errors that reach History (OD-470 (bh) 117).
+# Reference: 0.4.1 tree worktrees/e2e-fix-1203 (paths below are relative to it).
+# 0.4.0 compared (git show v0.4.0): value_store, run, stored_value_commands, program_values,
+# event_loop, model_link, cycle_journal, scene_preparation, stop_outcome, gateway_owner_link,
+# control_dispatch, both history_records, activity_history, execution_host_responses are
+# byte-identical; the diffs in node_actions, node_action_base, run_owner, cycle_owner, app.py and
+# execution_host_engine_routing touch no member below except: 0.4.1 routing appends
+# `mock_simulation` (object) to refusals of requests carrying a Mock script
+# (execution_host_engine_routing.cpp:466-469) and 0.4.1 RefusalOf strips it again
+# (node_action_base.cpp:107-108); 0.4.0 neither added nor stripped it. Same stored bytes.
+#
+# Shape-level `rest: string`: every member not listed under `members` is a string (the forwarded
+# owner details). Where a forwarded owner can write a non-string member, that member is listed.
+#
+# Where details reach History:
+#   - Headless activity records: manyforge_headless_api/activity_history.py:115-129 `_typed_error`
+#     (kept when canonical details <= MAX_FAILURE_DETAILS_BYTES), via command_finished_record :318,
+#     io_output_record :347, scene_change_record :215 / scene_change_stream_record :245.
+#     Callers: service.py:1386 (io output), :2943/:2948 (persistent value write), :3099 (alarm ack refusal),
+#     :3673/:3678 (scene change failure), app.py:786/:790 (REST control command), app.py:1040 (recognized
+#     Stop refusal), control_session.py:657 (WS control command); _exception_error :373, _end_outcome :390.
+#   - Manager P4 records: manyforge_headless/src/history_records.cpp:1094-1106 `TypedError`, used by
+#     NodeAttemptActivityRecord :1175 and RunEventActivityRecord :1216; the error is the Program engine's
+#     P4 record error (manyforge_program_engine/src/history_records.cpp:138).
+#
+# How the codes were found (re-check with these, read-only):
+#   grep -rn "details=" --include=*.py manyforge_headless_api | grep -v tests/
+#   grep -rn "GatewayError(" manyforge_headless/src manyforge_headless/python
+#   grep -rnE "details" manyforge_program_engine/src manyforge_program_engine/include
+#   grep -rnE "\{\{\"[a-z_]+\"|emplace_back\(\"[a-z_]+\"" manyforge_program_engine/src/*.cpp
+#   grep -rnE "\.details\[|\.details\.(emplace|insert|try_emplace|insert_or_assign)|\.details = |details\.emplace\(|details\[\"" \
+#        --include=*.cpp --include=*.hpp . | grep -v /test        (536 sites; Kernel/core ErrorDTO family)
+#   code constants: manyforge_core/include/manyforge_core/types/error_catalog.generated.hpp
+#   Reachability checked: alarm-ack refusals carry no details (manyforge_headless/python/bindings.cpp:73-113
+#   ErrorValue has code+message only); component_not_found (service.py:1247) and
+#   draft_candidate_response_too_large (service.py:3446) and activation_preparer.py codes are not on a
+#   History path.
+#
+# Family A (fallback, no shapes; the reader treats an unlisted code's details as string->string):
+#   A. Kernel / execution host / Manager / core ErrorDTO (manyforge_core types/error_code.hpp:12-18,
+#      details std::map<string,string>: every member a string). Reaches History through host refusals and
+#      results (execution.py:615-622, :671-676, service.py:1043-1050 io output, owner `result.error` in
+#      activity_history.py:521-526), Manager refusals (manager.py:107-133 checks str->str), scene changes
+#      (manyforge_headless/src/scene_change_ring_internal.hpp:144-153 copies ErrorDTO details), and every
+#      owner error the engine forwards. Member sets are open: keys built from data
+#      (manyforge_core/src/execution_kernel.cpp:519-520 `engine_diagnostic_<suffix>_key/_value`, :1991
+#      `unavailable_reason_<x>`) and whole detail maps merged from other errors (:625, :1450-1451, :1800,
+#      :2191-2196). Per-code member lists were therefore not produced for this family.
+#      NOT purely string->string on the engine link (the fallback is wrong for these; shapes below):
+#      engine_link_capacity_exceeded {bound: number} and io_device_stalled {outstanding: number}
+#      (execution_host_engine_routing.cpp:313-341), forwarded as their own codes by
+#      node_actions.cpp:1862-1864; hold_revision made an integer by HeldRefusal
+#      (node_action_base.cpp:168-177) and run_owner.cpp:2441-2442.
+#
+# Family B (engine codes over forwarded owner details): shapes below, `rest: string` where details are
+# forwarded. Sites whose code is the OWNER's code (no engine code of its own) stay family A plus the
+# engine extras named here: node_actions.cpp:58-65 TerminalFailure, :1503-1509 CommitRefusal,
+# node_action_base.cpp:107-109 RefusalOf, :129-132 (result terminal_error), applied_reads.cpp:143-147,
+# event_loop.cpp:377-384, :424-431, cycle_owner.cpp:1517-1519 (owner code, no extras);
+# run_owner.cpp:1074-1083 + :1840-1844 (owner recovery/release refusal code + `recovery_offer`
+# P2RecoveryOffer, omittable; see STOP B3); run_owner.cpp:2441-2442 (stop-fence codes, shapes below).
+#
+# The former STOPs below are resolved (OD-470 (bh) follow-up): B1-B3 by the `_fallback` shape
+# (owner text as `rest`, the engine's appended members typed), C1 and C2 by their shapes. Kept
+# for the evidence:
+#   B1. node_actions.cpp:945-953 (wait for input): code := the owner refusal's `reason` value (open set,
+#       e.g. io_signal_subsystem.cpp:39-41 stale(): io_watch_generation_stale, io_source_sequence_stale,
+#       program_bb_* ...); details = owner details + cause_code. Template: {reason: string (= code),
+#       cause_code: string, rest: string}.
+#   B2. node_action_base.cpp:113-124 InterruptedReason with an OWNER terminal code (stop_outcome.cpp:270-282,
+#       recovery_class ordinary_program_stop / runtime_collision): open code set; details = kernel
+#       details (strings) + stop_event_id (integer). COLLISION: kernel details may already hold
+#       stop_event_id as text (resource_addressed_kernel_events.cpp:2184-2186); the duplicate name makes
+#       canonical_json throw (canonical_value.cpp:578): no such row can be stored.
+#       The closed operation_* codes of the same site are shapes below.
+#   B3. run_owner.cpp:1840-1844: any owner refusal code of a recovery release (kernel ErrorDTO strings,
+#       e.g. recovery_action_rejected execution_recovery_support.cpp:780-800) gains `recovery_offer`
+#       (object): family A codes with one object member; open code set.
+#   C1. stopped_by_earlier_failure: the engine reads the typed MotionOutcome and SubmitResult.caused_by
+#       (OD-498 (a) G3-1); no host produces it until phase 5 (spec 400 §7.4.5).
+#   C2. authoring_not_ready: TYPE CONFLICT. Engine writes admission_generation as a number
+#       (cycle_owner.cpp:1799-1800, from F8 execution_host_responses.cpp:1051); the Kernel's
+#       authoring_not_ready writes it as decimal text (kernel_cell_admission_owner.cpp:34-41), and that
+#       owner code reaches History unchanged (e.g. cycle_owner.cpp:1517-1519 Reset, family A). The shape
+#       below is the engine's producer only.
+#
+# Every shape below is closed only for the producers cited. A code that family A can also carry
+# (same code string from another owner) would widen it; checked for the Family B/C codes added here
+# (grep of manyforge_core/manyforge_roboplan/manyforge_headless/src), not for the earlier 19.
+schema_version: manyforge.history_closed_shapes.v1
+shapes:
+  execution_control_payload_invalid:
+    producers:
+      - "manyforge_headless_api/control_dispatch.py:313-317"
+      - "manyforge_headless_api/control_dispatch.py:517-521"
+    members:
+      validation:
+        type: string
+        capacity: message
+        presence: required
+        note: "control_dispatch.py:316,520 str(pydantic ValidationError)"
+
+  execution_control_ingress_busy:
+    producers:
+      - "manyforge_headless_api/app.py:631-639"
+      - "manyforge_program_engine/src/cycle_owner.cpp:338-341"
+    note: "two disjoint producer shapes under one code; app.py reaches History via app.py:1040 (recognized Stop refusal), the engine's via a refused persistent value write (service.py:2943)"
+    members:
+      lane:
+        type: string
+        presence: omittable
+        enum: [stop, ordinary]
+        note: "app.py:636 error.lane.value; closed at manyforge_headless_api/execution_control.py:53-57"
+      maximum_admitted:
+        type: integer
+        presence: omittable
+        note: "app.py:637 int"
+      command_in_progress:
+        type: string
+        capacity: identity
+        presence: omittable
+        note: "cycle_owner.cpp:341 the running command's kind"
+
+  execution_owner_unavailable:
+    producers:
+      - "manyforge_headless/src/gateway_owner_link.cpp:358-364"
+    note: "details only when a send/receive ended by its limit; facts.unavailable code, gateway_owner_link.cpp:161"
+    members:
+      reason:
+        type: string
+        presence: required
+        enum: [limit_expired]
+        note: "gateway_owner_link.cpp:364"
+
+  manager_command_unavailable:
+    producers:
+      - "manyforge_headless/src/gateway_owner_link.cpp:358-364"
+    note: "facts.unavailable for the Manager protocol, gateway_owner_link.cpp:171"
+    members:
+      reason:
+        type: string
+        presence: required
+        enum: [limit_expired]
+        note: "gateway_owner_link.cpp:364"
+
+  node_input_unavailable:
+    producers:
+      - "manyforge_program_engine/src/value_store.cpp:89-108"
+      - "manyforge_program_engine/src/run.cpp:100-114"
+    note: "attempt_inputs.cpp:410-425 merges the rule problem's details, always empty (catalog_rules.cpp:43-44)"
+    members:
+      input_problem:
+        type: string
+        presence: required
+        enum: [missing, invalid]
+        note: "value_store.cpp:103, run.cpp:107"
+      path:
+        type: string
+        capacity: text
+        presence: nullable
+        note: "value_store.cpp:104 OptionalText (null without a path); run.cpp:108 always text"
+      source_kind:
+        type: string
+        capacity: identity
+        presence: required
+        note: "value_store.cpp:105, run.cpp:109"
+      source_reference:
+        type: string
+        capacity: identity
+        presence: nullable
+        note: "value_store.cpp:106, run.cpp:110-111"
+      # S2b-E (2026-12-07): attempt_inputs.cpp:410-425 merges a captured-frame refusal's
+      # details (program_values.cpp:334-338 CapturedFrame -> catalog_rules.cpp:373-375 ->
+      # Problem.details); NOT always empty. Keep the persistent_key_value_invalid enum name
+      # for `reason` (run_starter uses it); the engine codes against
+      # HistErrorDetailsPersistentKeyValueInvalidReason and HistErrorDetailsNodeInputUnavailableReferenceType.
+      component_id:
+        type: string
+        capacity: identity
+        presence: omittable
+        note: "program_values.cpp:335 via attempt_inputs.cpp:414-422"
+      reason:
+        type: string
+        presence: omittable
+        enum: [frame_missing, reference_ambiguous]
+        note: "program_values.cpp:333,336"
+      reference_id:
+        type: string
+        capacity: identity
+        presence: omittable
+        note: "program_values.cpp:337"
+      reference_type:
+        type: string
+        presence: omittable
+        enum: [component_frame]
+        note: "program_values.cpp:338 constant"
+
+  motion_value_above_program_limit:
+    producers:
+      - "manyforge_program_engine/src/attempt_inputs.cpp:436-446"
+    note: "S2b-E: node_input_unavailable's invalid-input details under this code (Invalid(...) then code replaced); source_reference null when the source names none"
+    members:
+      input_problem:
+        type: string
+        presence: required
+        enum: [missing, invalid]
+        note: "always invalid"
+      path:
+        type: string
+        capacity: text
+        presence: nullable
+      source_kind:
+        type: string
+        capacity: identity
+        presence: required
+      source_reference:
+        type: string
+        capacity: identity
+        presence: nullable
+
+  program_value_capacity_exceeded:
+    producers:
+      - "manyforge_program_engine/src/program_values.cpp:918-935 (CheckValueCapacity: a node or operator write, an initial value; reaches History as a node failure, value_store.cpp:600-604)"
+      - "manyforge_program_engine/src/program_values.cpp:937-954 (StoredValuesBeyondCapacity: run start / cycle start backstop)"
+    note: "S2b-E: two disjoint member sets; integers are JSON integers (IntegerValue)"
+    members:
+      capacity:
+        type: integer
+        presence: omittable
+      key:
+        type: string
+        capacity: 268
+        presence: omittable
+        note: "a Program key: the longest system key active_tcp/<id>/<id> (program_values.cpp:521-529), as P2KeyWaitValue.key"
+      limit:
+        type: string
+        presence: omittable
+        enum: [text_bytes, list_items]
+      size:
+        type: integer
+        presence: omittable
+      problem:
+        type: string
+        presence: omittable
+        enum: [stored_value_exceeds_capacity]
+      values:
+        type: array
+        presence: omittable
+        capacity: "runtime:stored_keys"
+        note: "one entry per stored key beyond the capacity (bound: the Program's stored keys)"
+        items:
+          type: object
+          members:
+            capacity: {type: integer, presence: required}
+            key: {type: string, capacity: 268, presence: required}
+            limit: {type: string, presence: required, enum: [text_bytes, list_items]}
+            size: {type: integer, presence: required}
+
+  expression_evaluation_failed:
+    producers:
+      - "manyforge_program_engine/src/value_store.cpp:111-120"
+      - "manyforge_program_engine/src/value_store.cpp:139-149"
+    note: "PRESENCE CONFLICT: path and source_reference are null in the first producer and absent in the second (value_store.cpp:149 {key} only)"
+    members:
+      input_problem:
+        type: string
+        presence: omittable
+        enum: [missing, invalid]
+        note: "value_store.cpp:103 via InputFailure"
+      path:
+        type: string
+        capacity: text
+        presence: absent_or_null
+        note: "absent AND null (see note): three-state presence (generator: Nullable wrapper)"
+      source_kind:
+        type: string
+        capacity: identity
+        presence: omittable
+      source_reference:
+        type: string
+        capacity: identity
+        presence: absent_or_null
+        note: "absent AND null (see note): three-state presence"
+      key:
+        type: string
+        capacity: identity
+        presence: omittable
+        note: "value_store.cpp:149"
+
+  blackboard_read_failed:
+    producers:
+      - "manyforge_program_engine/src/value_store.cpp:144-149"
+    members:
+      key:
+        type: string
+        capacity: identity
+        presence: required
+
+  persistent_key_value_invalid:
+    producers:
+      - "manyforge_program_engine/src/value_store.cpp:192-196"
+      - "manyforge_program_engine/src/run_starter.cpp:2486-2490"
+    note: "stored_value_commands.cpp:183, run_starter.cpp:2472-2477 write no details; two disjoint member sets"
+    members:
+      key:
+        type: string
+        capacity: identity
+        presence: omittable
+        note: "value_store.cpp:195"
+      component_id:
+        type: string
+        capacity: identity
+        presence: omittable
+        note: "run_starter.cpp:2490"
+      reason:
+        type: string
+        presence: omittable
+        enum: [frame_missing, reference_ambiguous]
+        note: "run_starter.cpp:2487"
+      # OD-505 (73) R7: the frame refusal's reference as node_input_unavailable
+      # carries it (one shape for one FrameRefusal), replacing `frame_id`.
+      reference_id:
+        type: string
+        capacity: identity
+        presence: omittable
+        note: "run_starter.cpp:2490"
+      reference_type:
+        type: string
+        presence: omittable
+        enum: [component_frame]
+        note: "run_starter.cpp:2490 constant"
+
+  persistent_key_values_stale:
+    producers:
+      - "manyforge_program_engine/src/stored_value_commands.cpp:200-204"
+      - "manyforge_program_engine/src/stored_value_commands.cpp:209-212"
+    note: "PRESENCE CONFLICT: expected_program_run_id / expected_run_revision are null in their own producer and absent in the other"
+    members:
+      expected_program_run_id:
+        type: integer
+        presence: absent_or_null
+        note: "stored_value_commands.cpp:200 Count or null; absent in :211"
+      current_program_run_id:
+        type: integer
+        presence: absent_or_null
+        note: "stored_value_commands.cpp:201 Count or null; absent in :211"
+      expected_run_revision:
+        type: integer
+        presence: absent_or_null
+        note: "stored_value_commands.cpp:211 Count or null; absent in :200"
+      current_run_revision:
+        type: integer
+        presence: omittable
+        note: "stored_value_commands.cpp:212"
+
+  program_capture_resolution_failed:
+    producers:
+      - "manyforge_program_engine/src/value_store.cpp:222-227"
+      - "manyforge_program_engine/src/value_store.cpp:545-552"
+      - "manyforge_program_engine/src/run.cpp:117-129"
+      - "manyforge_program_engine/src/program_values.cpp:31-40"
+      - "manyforge_program_engine/src/event_loop.cpp:82-86"
+      - "manyforge_program_engine/src/captured_program.cpp:54-58"
+      - "manyforge_program_engine/src/run_starter.cpp:92-94"
+      - "manyforge_program_engine/src/run_starter.cpp:1042-1045"
+      - "manyforge_program_engine/src/node_actions.cpp:4471-4472"
+      - "manyforge_program_engine/src/catalog_rules.cpp:17-21"
+    note: "PRESENCE CONFLICT: node_instance_id is present-or-null at run.cpp:123-125, a string at node_actions.cpp:4472 and absent elsewhere. value_store.cpp:538, run_starter.cpp:1618, :2114, :2858 write no details"
+    members:
+      problem:
+        type: string
+        capacity: text
+        presence: omittable
+        note: "value_store.cpp:226 initial_value_invalid, :552 not_publishable, run.cpp:126 caller text, program_values.cpp:39 diagnostic text (open text), event_loop.cpp:85 program_run_id_open, node_actions.cpp:4472 node_kind_unsupported, catalog_rules.cpp:20 open text; absent at captured_program.cpp:57, run_starter.cpp:94, :1045"
+      path:
+        type: string
+        capacity: text
+        presence: omittable
+        note: "captured_program.cpp:57, run_starter.cpp:94"
+      target:
+        type: string
+        capacity: text
+        presence: omittable
+        note: "run_starter.cpp:1045 component_id/command_target_id"
+      keys:
+        type: array
+        presence: omittable
+        capacity: "2"
+        items: {type: string, capacity: identity}
+        note: "run_starter.cpp:1045 exactly two grasp-lost key names (rebuild-050 run_starter.cpp:1167 Array{slot, set_key}): 2 Program key names"
+      key:
+        type: string
+        capacity: identity
+        presence: omittable
+        note: "value_store.cpp:225,551; program_values.cpp:38 with what=key (:359-422)"
+      node:
+        type: string
+        capacity: identity
+        presence: omittable
+        note: "program_values.cpp:38 with what=node (:441,:445); `what` is closed to key|node"
+      node_instance_id:
+        type: string
+        capacity: identity
+        presence: absent_or_null
+        note: "run.cpp:123-125, node_actions.cpp:4472; absent AND null (see note): three-state presence"
+
+  model_receiver_unavailable:
+    producers:
+      - "manyforge_program_engine/src/model_link.cpp:65-70"
+    members:
+      socket:
+        type: string
+        capacity: text
+        presence: required
+        note: "model_link.cpp:69 constant el::kModelReceiverSocketName"
+
+  program_cycle_reconciliation_required:
+    producers:
+      - "manyforge_program_engine/src/cycle_owner.cpp:1533-1537"
+    members:
+      cause_code:
+        type: string
+        capacity: identity
+        presence: required
+      cause_producer:
+        type: string
+        capacity: identity
+        presence: omittable
+        note: "cycle_owner.cpp:1534-1535 only when the cause names a producer"
+
+  persistent_key_run_conflict:
+    producers:
+      - "manyforge_program_engine/src/cycle_owner.cpp:1690-1693"
+    members:
+      cause_code:
+        type: string
+        capacity: identity
+        presence: required
+
+  program_cycle_reset_persistent_keys_failed:
+    producers:
+      - "manyforge_program_engine/src/cycle_owner.cpp:1216-1219"
+      - "manyforge_program_engine/src/run_starter.cpp:2997-2999"
+    members:
+      cause_code:
+        type: string
+        capacity: identity
+        presence: required
+
+  no_feasible_candidate:
+    producers:
+      - "manyforge_program_engine/src/node_actions.cpp:3800-3805"
+    members:
+      sequence_id:
+        type: string
+        capacity: identity
+        presence: required
+      authored_failure_policy:
+        type: string
+        capacity: identity
+        presence: omittable
+        note: "node_actions.cpp:3802 pick only; the node parameter no_feasible_plan_policy (default pause_for_operator); string type assumed from the node catalog, not checked"
+      authored_failure_policy_parameter:
+        type: string
+        presence: omittable
+        enum: [no_feasible_plan_policy]
+        note: "node_actions.cpp:3803 pick only"
+
+  owner_request_failed:
+    producers:
+      - "manyforge_program_engine/src/node_action_base.cpp:262-264"
+      - "manyforge_program_engine/src/node_actions.cpp:1876-1880"
+    note: "LostRequestCode default, node_action_base.hpp:133-135 and node_actions.cpp:3996-4006; node_actions.cpp:1878-1880 keeps a motion admission refusal's own details (Kernel ErrorDTO, strings; capacity/stall refusals are caught before, :1861-1864); node_actions.cpp:45, :738, :785, :3288, run_starter.cpp:99 write none"
+    rest: string
+    members:
+      outcome:
+        type: string
+        capacity: identity
+        presence: omittable
+        note: "node_action_base.cpp:264 'unknown'; no enum: forwarded Kernel details are an open string map"
+      reason:
+        type: string
+        capacity: text
+        presence: omittable
+        note: "node_action_base.cpp:264 the link's lost-connection code; Kernel details often carry `reason` too (string)"
+
+  scene_program_request_failed:
+    producers:
+      - "manyforge_program_engine/src/node_action_base.cpp:262-264"
+    note: "LostRequestCode override node_actions.cpp:1490-1492"
+    members:
+      outcome:
+        type: string
+        presence: required
+        enum: [unknown]
+      reason:
+        type: string
+        capacity: text
+        presence: required
+
+  pose_source_apply_failed:
+    producers:
+      - "manyforge_program_engine/src/node_action_base.cpp:262-264"
+      - "manyforge_program_engine/src/node_actions.cpp:4128-4133"
+    note: "LostRequestCode node_actions.cpp:4002-4004; LatchFailed :4128-4139 writes {reason} only. The host's own pose_source_apply_failed (execution_host_scene_bridge.cpp:254-256, {reason}) reaches the engine only as LatchRefused's reason"
+    members:
+      outcome:
+        type: string
+        presence: omittable
+        enum: [unknown]
+      reason:
+        type: string
+        capacity: text
+        presence: required
+        note: "node_action_base.cpp:264 link code; node_actions.cpp:4133 scene_runtime_latch_failed or the refusing owner's code"
+
+  # --- Family B: engine codes over forwarded owner details (OD-470 (bh) 117) ---
+
+  owner_output_rejected:
+    producers:
+      - "manyforge_program_engine/src/node_actions.cpp:2108-2116"
+    note: "the store's refusal is WriteRefused only (value_store.cpp:34-39, ResetNodeOutcome :737-756; CommitInput :673-694 cannot fail): blackboard_write_failed with no details, so nothing is forwarded"
+    members:
+      cause_code:
+        type: string
+        presence: required
+        enum: [blackboard_write_failed]
+        note: "node_actions.cpp:2115"
+
+  owner_cancellation_failed:
+    producers:
+      - "manyforge_program_engine/src/node_action_base.cpp:220-226"
+    note: "RefusalOf(cancel refusal) (node_action_base.cpp:104-109, `mock_simulation` stripped) + cancel_refusal. A cancel is routed and counted (execution_host_engine_routing.cpp:545-554), so the host's capacity refusal can be forwarded; cancel is no writer, so io_device_stalled cannot. Collision: no owner writes cancel_refusal (grep of manyforge_core/roboplan/headless src)"
+    rest: string
+    members:
+      cancel_refusal:
+        type: string
+        capacity: identity
+        presence: required
+        note: "node_action_base.cpp:224 the refusing owner's code"
+      bound:
+        type: integer
+        presence: omittable
+        note: "forwarded from engine_link_capacity_exceeded, execution_host_engine_routing.cpp:327, :339 (double, integral)"
+
+  motion_interrupt_stop_failed:
+    producers:
+      - "manyforge_program_engine/src/node_actions.cpp:2798-2808"
+    note: "node_actions.cpp:2652, :2672, :2681 (via :2726-2730) write no details. Forwarded: the motion result's terminal_error.details (EngineMotionEndValue execution_host_responses.cpp:954, :967, :995 = ErrorValue of an ErrorDTO :21-31, strings). Collision: no Kernel ErrorDTO writes cause_code (grep manyforge_core/src)"
+    rest: string
+    members:
+      cause_code:
+        type: string
+        capacity: identity
+        presence: required
+        note: "node_actions.cpp:2804 the terminal_error code or motion_interrupt_stop_failed (TerminalFailure fallback, :66)"
+
+  active_tcp_reset_failed:
+    producers:
+      - "manyforge_program_engine/src/node_actions.cpp:3959-3963"
+      - "manyforge_program_engine/src/node_action_base.cpp:262-264"
+    note: "node_actions.cpp:3962 the host refusal's details unchanged (no RefusalOf; reset_active_tcp carries no Mock script, so no mock_simulation); LostRequestCode :4000-4001 writes {outcome, reason}. Host refusals: Kernel ErrorDTO strings, execution_command_invalid {cause_code, cause_producer} strings (execution_host_responses.cpp:52-60), capacity refusal {bound: number, element: string}"
+    rest: string
+    members:
+      outcome:
+        type: string
+        capacity: identity
+        presence: omittable
+        note: "node_action_base.cpp:264 'unknown'"
+      reason:
+        type: string
+        capacity: text
+        presence: omittable
+        note: "node_action_base.cpp:264; also a common Kernel details key (string)"
+      bound:
+        type: integer
+        presence: omittable
+        note: "execution_host_engine_routing.cpp:327, :339"
+
+  program_run_started_then_failed:
+    producers:
+      - "manyforge_program_engine/src/cycle_owner.cpp:508-525"
+    note: "cause.details first, then the engine's members. Causes (StartRefused :528-535 after the claim, :952, :965): owner refusals at kOpening (:1517-1523 Manager/host, strings; capacity {bound}), link loss (:1653-1661, none), requests_.Send refusals, starter_.Build / loop_.OpenRun errors (program_capture_resolution_failed {path|problem|target,keys|node_instance_id}, persistent_key_value_invalid {component_id, reference_id, reference_type, reason}, ...). COLLISION: execution_command_invalid (execution_host_responses.cpp:52-60, returned for engine requests at execution_host_surface_engine.cpp:296) carries cause_code and cause_producer; StartedThenFailed then appends both again (:513, :519) and canonical_json throws on the duplicate (canonical_value.cpp:578): such a row cannot be stored"
+    rest: string
+    members:
+      cause_code:
+        type: string
+        capacity: identity
+        presence: required
+        note: "cycle_owner.cpp:513"
+      cause_message:
+        type: string
+        capacity: message
+        presence: required
+        note: "cycle_owner.cpp:514"
+      program_run_id:
+        type: integer
+        presence: nullable
+        note: "cycle_owner.cpp:515 Count or null"
+      claim_generation:
+        type: integer
+        presence: nullable
+        note: "cycle_owner.cpp:516-517 from the claim receipt (cell_admission_command_codec.cpp:498-499, double of a counter) or null"
+      needs_reset:
+        type: bool
+        presence: required
+        enum: [true]
+        note: "cycle_owner.cpp:518"
+      cause_producer:
+        type: string
+        capacity: identity
+        presence: required
+        note: "cycle_owner.cpp:519-520 the cause's producer or program_runner"
+      bound:
+        type: integer
+        presence: omittable
+        note: "forwarded capacity refusal, execution_host_engine_routing.cpp:327, :339"
+      keys:
+        type: array
+        presence: omittable
+        capacity: "2"
+        items: {type: string, capacity: identity}
+        note: "forwarded from program_capture_resolution_failed run_starter.cpp:1045 (2 names, above)"
+
+  program_scene_preparation_failed:
+    producers:
+      - "manyforge_program_engine/src/scene_preparation.cpp:40-46"
+      - "manyforge_program_engine/src/scene_preparation.cpp:57-60"
+      - "manyforge_program_engine/src/scene_preparation.cpp:96-99"
+      - "manyforge_program_engine/src/scene_preparation.cpp:416-419"
+      - "manyforge_program_engine/src/scene_preparation.cpp:477"
+      - "manyforge_program_engine/src/scene_preparation.cpp:682-684"
+      - "manyforge_program_engine/src/cycle_owner.cpp:1903"
+    note: "closed by the engine (no rest). Failures without details: scene_preparation.cpp:122, :125, :248, :344, :495, :525, :546, ViewOf; Stale (program_run_applied_selection_stale, no details) re-coded at cycle_owner.cpp:1903; cycle_owner.cpp:368 none. The scene_preparation.cpp:383-389 object is a clear-mode RESULT (Finish), not this error's details"
+    members:
+      cause_code:
+        type: string
+        capacity: identity
+        presence: omittable
+        note: "scene_preparation.cpp:58, :97, :477, :683"
+      cause_producer:
+        type: string
+        capacity: identity
+        presence: omittable
+        note: "scene_preparation.cpp:59, :98 (may be empty text)"
+      cause_message:
+        type: string
+        capacity: message
+        presence: omittable
+        note: "scene_preparation.cpp:60 (CauseOf at :416)"
+      cause_details:
+        type: object
+        presence: omittable
+        rest: string
+        members: {}
+        note: "scene_preparation.cpp:417-418 the Manager refusal's whole details on an uncertain commit: ResponseErrorValue manager_daemon.cpp:2251-2264 (ErrorDTO, strings) plus projection_status (string, manager_daemon.cpp:2980-2982); the Manager element's own refusals {<field>: 'invalid'} :8578-8585"
+
+  program_cycle_reset_scene_preparation_failed:
+    producers:
+      - "manyforge_program_engine/src/cycle_owner.cpp:1846-1863"
+      - "manyforge_program_engine/src/cycle_owner.cpp:1549-1556"
+    note: "PRESENCE CONFLICT: cause_producer is present-or-null at :1851-1855 and absent at :1554-1555. No cause_details member here (that is program_scene_preparation_failed's)"
+    members:
+      cause_code:
+        type: string
+        capacity: identity
+        presence: required
+        note: ":1850 the preparation's cause_code (string) or its code; :1554 active_tcp_reset_failed"
+      cause_producer:
+        type: string
+        capacity: identity
+        presence: absent_or_null
+        note: ":1851-1855; absent AND null: three-state presence"
+      cause_error:
+        type: object
+        presence: omittable
+        note: "cycle_owner.cpp:1555 ErrorObject (:62-67) of the host's reset_active_tcp refusal (:1516-1518)"
+        members:
+          code:
+            type: string
+            capacity: identity
+            presence: required
+          message:
+            type: string
+            capacity: message
+            presence: required
+          details:
+            type: object
+            presence: required
+            rest: string
+            note: "the refusal's details (may be {}): Kernel ErrorDTO strings, execution_command_invalid {cause_code, cause_producer}, capacity {bound, element}"
+            members:
+              bound:
+                type: integer
+                presence: omittable
+                note: "execution_host_engine_routing.cpp:327, :339"
+          producer:
+            type: string
+            capacity: identity
+            presence: nullable
+            note: "cycle_owner.cpp:66 null when the link error names none"
+
+  # InterruptedReason (node_action_base.cpp:113-124) with the snapshot's own code: reason_code =
+  # "operation_" + state for an interrupted state (stop_outcome.cpp:52-53, :254); snapshot.details stays
+  # unset on this path (set only with an owner terminal code, :276-279: STOP B2).
+  operation_stopped:
+    producers:
+      - "manyforge_program_engine/src/node_action_base.cpp:117-124"
+    members:
+      stop_event_id:
+        type: integer
+        presence: omittable
+        note: "node_action_base.cpp:118-119 when > 0; from the operation's number (stop_outcome.cpp:236)"
+      authored_failure_policy:
+        type: string
+        presence: omittable
+        enum: [pause_for_operator]
+        note: "stop_outcome.cpp:263 only for recovery_class ordinary_operator_stop"
+      authored_failure_policy_parameter:
+        type: string
+        presence: omittable
+        enum: [operator_stop_policy]
+        note: "stop_outcome.cpp:264, stop_outcome.hpp:44"
+  operation_interrupted:
+    producers:
+      - "manyforge_program_engine/src/node_action_base.cpp:117-124"
+    note: "members as operation_stopped"
+    members:
+      stop_event_id:
+        type: integer
+        presence: omittable
+      authored_failure_policy:
+        type: string
+        presence: omittable
+        enum: [pause_for_operator]
+      authored_failure_policy_parameter:
+        type: string
+        presence: omittable
+        enum: [operator_stop_policy]
+  operation_cancelled_pre_dispatch:
+    producers:
+      - "manyforge_program_engine/src/node_action_base.cpp:117-124"
+    note: "members as operation_stopped"
+    members:
+      stop_event_id:
+        type: integer
+        presence: omittable
+      authored_failure_policy:
+        type: string
+        presence: omittable
+        enum: [pause_for_operator]
+      authored_failure_policy_parameter:
+        type: string
+        presence: omittable
+        enum: [operator_stop_policy]
+
+  engine_link_capacity_exceeded:
+    producers:
+      - "manyforge_roboplan/src/execution_host_engine_routing.cpp:324-341"
+    note: "host refusal forwarded under its own code (node_actions.cpp:1861-1864 and every RefusalOf); family A fallback would mistype bound"
+    members:
+      bound:
+        type: integer
+        presence: required
+        note: "routing.cpp:327 0.0, :339 double of a size_t"
+      element:
+        type: string
+        presence: required
+        enum: [robot, gripper, io, rules, values, frames, planner, simulator, run, cell]
+        note: "ElementKindName routing.cpp:61-74; a gripper counts under robot (:41-43)"
+
+  io_device_stalled:
+    producers:
+      - "manyforge_roboplan/src/execution_host_engine_routing.cpp:309-318"
+    note: "host refusal forwarded under its own code (node_actions.cpp:1862); EnqueueDeviceWrite :697 is the same AdmitLocked"
+    members:
+      component_id:
+        type: string
+        capacity: identity
+        presence: required
+      outstanding:
+        type: integer
+        presence: required
+        note: "routing.cpp:317 double of a count"
+
+  program_node_stop_fence_active:
+    producers:
+      - "manyforge_program_engine/src/node_action_base.cpp:166-177"
+      - "manyforge_program_engine/src/run_owner.cpp:2438-2442"
+      - "manyforge_program_engine/src/node_actions.cpp:1885"
+    note: "Kernel writes hold_revision as decimal text (resource_addressed_kernel_operations.cpp:2743-2745) or nothing (:2978-2979); HeldRefusal turns the text into an integer, run_owner.cpp:2442 adds it when absent. OPEN: a node action that forwards this code with plain RefusalOf (no HeldBeforeAdmission check) would keep the text; the checked actions are node_actions.cpp:1407, :1839, :2931, :2991, :3463, :3974"
+    rest: string
+    members:
+      hold_revision:
+        type: integer
+        presence: omittable
+
+  program_run_stop_fence_active:
+    producers:
+      - "manyforge_program_engine/src/node_action_base.cpp:166-177"
+      - "manyforge_program_engine/src/run_owner.cpp:2438-2442"
+    note: "Kernel writes no details (resource_addressed_kernel_operations.cpp:2929-2930); hold_revision only from run_owner.cpp:2442"
+    members:
+      hold_revision:
+        type: integer
+        presence: omittable
+
+  program_motion_resume_incomplete:
+    producers:
+      - "manyforge_program_engine/src/run_owner.cpp:1128-1129"
+      - "manyforge_program_engine/src/run_owner.cpp:1705-1706"
+    note: "run_owner.cpp CompletedRelease adds cleanup_accepted to an owner refusal of this code that lacks it (0.4.1 run_owner.cpp:1839-1841); no owner writes this code (grep), so that path is unreachable"
+    members:
+      cleanup_accepted:
+        type: bool
+        presence: omittable
+        enum: [true]
+        note: "OD-498 (a) A4: omittable so a refusal without it is carried and completed (CompletedRelease); the engine's own producers always set it"
+      recovery_offer:
+        type: object
+        presence: omittable
+        ref: P2RecoveryOfferReference
+        note: "OD-498 (a) A4: the offer a refused release came from, as a reference (run_owner.cpp CompletedRelease; 0.4.1 run_owner.cpp:1842-1844 copied the whole offer)"
+
+  manual_handover_cleanup_incomplete:
+    producers:
+      - "manyforge_program_engine/src/run_owner.cpp:1780-1782"
+    members:
+      cleanup_accepted:
+        type: bool
+        presence: required
+        enum: [true]
+
+  selected_motion_stop_settling:
+    producers:
+      - "manyforge_program_engine/src/run_owner.cpp:537-539"
+      - "manyforge_program_engine/src/run_owner.cpp:783-785"
+    note: "code = RecoveryFor's `blocked` (run_owner.cpp:580, :609)"
+    members:
+      node_instance_id:
+        type: string
+        capacity: identity
+        presence: required
+  selected_owner_recovery_unavailable:
+    producers:
+      - "manyforge_program_engine/src/run_owner.cpp:537-539"
+      - "manyforge_program_engine/src/run_owner.cpp:783-785"
+    note: "code = RecoveryFor's `blocked` (run_owner.cpp:612, :616)"
+    members:
+      node_instance_id:
+        type: string
+        capacity: identity
+        presence: required
+
+  # --- Family C: members typed from their sources ---
+
+  motion_preempted:
+    producers:
+      - "manyforge_program_engine/src/node_actions.cpp MotionAction::OnResult (ResultPath::kPreempted)"
+    note: "OD-498 (a) G3-1: the winner is read from the result's `operation.preemption.by` (shared.fbs OperationPreemption); 0.4.2 read the result's top level, which never had it (EngineMotionEndValue execution_host_responses.cpp:986-996), so its details were always empty. Null when the result names no preemption."
+    members:
+      by: {type: object, presence: nullable, ref: OperationPreemptionActor, note: "the operation that won (operation_id, node_instance_id, node_attempt_id), as refused_by_priority's winner_* members"}
+
+  motion_superseded:
+    producers:
+      - "manyforge_program_engine/src/node_actions.cpp MotionAction::OnResult (ResultPath::kPreempted)"
+    note: "as motion_preempted"
+    members:
+      by: {type: object, presence: nullable, ref: OperationPreemptionActor, note: "as motion_preempted"}
+
+  refused_by_priority:
+    producers:
+      - "manyforge_program_engine/src/node_actions.cpp:1841-1858"
+    note: "the Kernel's refusal (resource_addressed_kernel_takeover.cpp:127-131, ErrorDTO: all three always, text). The node_actions.cpp:1916-1930 branch is unreachable for this code (MotionOutcome never yields refused_by_priority, execution_host_engine_elements.cpp:383-390); other actions forwarding the Kernel refusal by RefusalOf carry the same three"
+    members:
+      winner_operation_id:
+        type: string
+        capacity: identity
+        presence: required
+        note: "takeover.cpp:129 std::to_string (decimal text)"
+      winner_node_instance_id:
+        type: string
+        capacity: identity
+        presence: required
+      winner_node_attempt_id:
+        type: string
+        capacity: identity
+        presence: required
+        note: "takeover.cpp:130-131 std::to_string (decimal text)"
+
+  program_runtime_control_stale:
+    producers:
+      - "manyforge_program_engine/src/cycle_owner.cpp:444-455"
+      - "manyforge_program_engine/src/run_owner.cpp:661-669"
+      - "manyforge_program_engine/src/run_owner.cpp:706-712"
+      - "manyforge_program_engine/src/run_owner.cpp:1162-1170"
+      - "manyforge_program_engine/src/run_owner.cpp:1500-1508"
+    note: "expected_run_revision is copied from the command. The command body is the run-scoped `body` (engine_surface.cpp:481-503) = model_dump(mode='json') of ProgramRunControlRequest (models.py:850-853: int, 1..2^53-1; subclasses ProgramHaltResumeRequest :856, RuntimeBlackboardWriteRequest :880, ManualResultStageRequest :941) or ProgramManualHandoverRequest (models.py:3029, same bounds); service.py:2631, :2641, :2917. Required by every model, so run_owner.cpp:711's null is unreachable"
+    members:
+      expected_run_revision:
+        type: integer
+        presence: required
+      current_run_revision:
+        type: integer
+        presence: required
+        note: "Count of the run revision"
+
+  authoring_not_ready:
+    producers:
+      - "manyforge_program_engine/src/cycle_owner.cpp:1793-1805"
+      - "manyforge_core/src/kernel_cell_admission_owner.cpp:34-42 (AuthoringNotReady: admission_generation as text, retryable, required_action, reason: all text)"
+    note: >-
+      Two producers under one code (was STOP C2): the engine's {authoring_allowed, admission_generation
+      (number), expected_admission_generation} and the Kernel's string -> string {admission_generation
+      (decimal text), retryable, required_action, reason}. admission_generation takes both JSON kinds
+      (one arm per kind, byte-identical); the Kernel's other members are text (rest).
+      cycle_owner.cpp:804, :1788 write no details.
+    rest: string
+    members:
+      authoring_allowed:
+        type: bool
+        presence: absent_or_null
+        enum: [false]
+        note: "engine: cycle_owner.cpp:1798 F8's member (bool, execution_host_responses.cpp:1053) or null without the fact; absent in the Kernel's details"
+      admission_generation:
+        types: [integer, string]
+        presence: omittable
+        capacity: identity
+        note: "engine cycle_owner.cpp:1799-1801 a number (F8, execution_host_responses.cpp:1051); Kernel kernel_cell_admission_owner.cpp:38 decimal text"
+      expected_admission_generation:
+        type: integer
+        presence: omittable
+        note: "cycle_owner.cpp:1802-1803 from the command: ProgramScenePreparationRequest models.py:773 int 1..2^53-1 (required there); service.py:2125, :2208, :2542 model_dump(mode='json')"
+
+  # OD-498 (a) A6/D3/G1-2/B-2: the failed signal as a typed reference beside its
+  # reference_type (0.4.1 node_actions.cpp:836-840 and run_starter.cpp:2075-2077:
+  # {reason: <code>, reference_type: "signal", reference: {component_id, signal_name}}),
+  # which BoundedFailureDetails carries to P2FailureDetails.reference.
+  io_input_unavailable:
+    producers:
+      - "manyforge_program_engine/src/node_actions.cpp ReadInputAction::Unavailable (io.get_input / io.check_input, a read whose quality is not fresh)"
+    note: "the only producer (grep of core, roboplan, headless, xarm_control, deployment: none)"
+    members:
+      reason: {type: string, presence: required, capacity: identity, note: "the code itself"}
+      reference_type: {type: string, presence: required, capacity: identity, note: "\"signal\""}
+      reference: {type: object, presence: required, ref: SignalReference}
+
+  # The io_signal_* codes the engine refuses a binding with (run_starter.cpp
+  # ProgramBindingView::RequireSignal). Other producers write the same codes with
+  # string -> string details only (xarm_io_component.cpp:225 io_signal_type_mismatch;
+  # program_io_condition_compiler.cpp:167-366 at Apply): `rest`, members omittable.
+  io_signal_unbound:
+    producers:
+      - "manyforge_program_engine/src/run_starter.cpp ProgramBindingView::RequireSignal"
+      - "manyforge_deployment/src/program_io_condition_compiler.cpp:182-299 (ErrorDTO strings)"
+    rest: string
+    members: &io_signal_members
+      reason: {type: string, presence: omittable, capacity: identity, note: "the engine's: the code itself"}
+      reference_type: {type: string, presence: omittable, capacity: identity, note: "the engine's: \"signal\""}
+      reference: {type: object, presence: omittable, ref: SignalReference, note: "the engine's: the signal it refused"}
+  io_signal_type_mismatch:
+    producers:
+      - "manyforge_program_engine/src/run_starter.cpp ProgramBindingView::RequireSignal"
+      - "manyforge_xarm_control/src/xarm_io_component.cpp:225 (ErrorDTO strings)"
+      - "manyforge_deployment/src/program_io_condition_compiler.cpp:167-366 (ErrorDTO strings)"
+    rest: string
+    members: *io_signal_members
+  io_signal_direction_mismatch:
+    producers:
+      - "manyforge_program_engine/src/run_starter.cpp ProgramBindingView::RequireSignal"
+      - "manyforge_deployment/src/program_io_condition_compiler.cpp:259, :301 (ErrorDTO strings)"
+    rest: string
+    members: *io_signal_members
+  io_signal_transition_unsupported:
+    producers:
+      - "manyforge_program_engine/src/run_starter.cpp ProgramBindingView::RequireSignal"
+    note: "the only producer (grep: none in core, roboplan, headless, xarm_control, deployment)"
+    members:
+      reason: {type: string, presence: required, capacity: identity, note: "the code itself"}
+      reference_type: {type: string, presence: required, capacity: identity, note: "\"signal\""}
+      reference: {type: object, presence: required, ref: SignalReference}
+
+  # OD-498 (a) B-3: an Execute refused for readiness names every blocking
+  # component, as 0.4.1 (the Manager's RunReadiness reason, l2.fbs
+  # ReadinessReason, copied whole by cycle_owner.cpp StartStep::kReadiness).
+  # The Kernel's own rule_holds ExecutionError carries component_ids as one
+  # comma-joined text (execution_error_details.yaml): read as a LinkError it
+  # does not fit this shape and keeps every member as text in the fallback arm
+  # (types.cpp TypedError::OfExecutionError).
+  rule_holds:
+    producers:
+      - "manyforge_program_engine/src/cycle_owner.cpp StartStep::kReadiness (the Manager's run_readiness.cpp:325-350 reason)"
+    rest: string
+    members:
+      rule_id: {type: string, presence: omittable, capacity: identity}
+      scope: {type: string, presence: omittable, capacity: identity}
+      component_ids:
+        type: array
+        presence: omittable
+        capacity: "runtime:components"
+        items: {type: string, capacity: identity}
+        note: "the rule's execution groups' components (scope execution_groups); bound: the Deployment's components (C16)"
+
+  # OD-498 (a) B-4: the engine's identity check of a run start (cycle_owner.cpp
+  # NodeAvailabilityStale), its fields machine-readable as 0.4.1's
+  # (node_availability_join.cpp:119-137 forms the same members).
+  program_node_availability_stale:
+    producers:
+      - "manyforge_program_engine/src/cycle_owner.cpp NodeAvailabilityStale"
+    members:
+      mismatched_fields:
+        type: array
+        presence: omittable
+        capacity: "3"
+        items: {type: string, enum: [graph_revision, node_environment_digest, retained_bundle_id]}
+        note: "the start's selection against the active environment, in this order; absent for the installed palette check"
+      node_environment_digest:
+        type: object
+        presence: omittable
+        members:
+          active: {type: string, presence: required, capacity: identity}
+          applied: {type: string, presence: required, capacity: identity}
+
+  # The fallback arm (json ""): every code with no shape of its own. The owners'
+  # ErrorDTO details are string -> string (manyforge_core error_code.hpp:15): `rest`.
+  # Beside them, the engine appends typed members to an owner's code (was STOP B1-B3):
+  # - B1 node_actions.cpp:945-953: code := the owner refusal's reason; {reason, cause_code}
+  #   are text (rest).
+  # - B2 node_action_base.cpp:113-124 InterruptedReason with an owner terminal code
+  #   (stop_outcome.cpp:270-282): stop_event_id (a number from the engine; text when the
+  #   Kernel wrote it, resource_addressed_kernel_events.cpp:2184-2186; both together make
+  #   canonical_json throw, canonical_value.cpp:578, so no stored row has both),
+  #   authored_failure_policy(_parameter) text.
+  # - B3 run_owner.cpp:1840-1844: recovery_offer on an owner refusal of a recovery release
+  #   (OD-498 (a) A4: P2RecoveryOfferReference, run_owner.cpp CompletedRelease).
+  # - forwarded engine-link refusals: bound (execution_host_engine_routing.cpp:327, :339),
+  #   outstanding (:317) numbers; keys (string list, run_starter.cpp:92-94 family);
+  #   hold_revision (node_action_base.cpp:168-177: integer from HeldRefusal, text when
+  #   forwarded plain).
+  _fallback:
+    producers:
+      - "manyforge_core error_code.hpp:15 (every owner ErrorDTO)"
+      - "manyforge_program_engine/src/node_actions.cpp:945-953"
+      - "manyforge_program_engine/src/node_action_base.cpp:107-132"
+      - "manyforge_program_engine/src/run_owner.cpp:1840-1844"
+      - "manyforge_roboplan/src/execution_host_engine_routing.cpp:317-339"
+    rest: string
+    members:
+      stop_event_id: {types: [integer, string], presence: omittable, capacity: identity, note: "B2 above (text: decimal, resource_addressed_kernel_events.cpp:2184-2186)"}
+      hold_revision: {types: [integer, string], presence: omittable, capacity: identity, note: "node_action_base.cpp:168-177 (text: decimal, resource_addressed_kernel_operations.cpp:2755)"}
+      recovery_offer: {type: object, presence: omittable, ref: P2RecoveryOfferReference, note: "B3 above (OD-498 (a) A4: the offer reference; a release refusal is the Kernel's ErrorDTO, resource_addressed_kernel_operations.cpp:3544-3640, every code unshaped)"}
+      bound: {type: unsigned, presence: omittable, note: "execution_host_engine_routing.cpp:327, :339"}
+      outstanding: {type: unsigned, presence: omittable, note: "execution_host_engine_routing.cpp:317"}
+      keys: {type: array, presence: omittable, capacity: "2", items: {type: string, capacity: identity}, note: "run_starter.cpp:92-94 family (rebuild-050 run_starter.cpp:1167: 2 Program key names)"}
+
+  # C1 stopped_by_earlier_failure: typed as the node address History's attempts carry
+  # (ManagerHistoryAttemptFacts.caused_by, NodeAddress).
+  stopped_by_earlier_failure:
+    producers: ["manyforge_program_engine/src/node_actions.cpp MotionAction::OnResult (MotionOutcome stopped_by_earlier_failure; no host producer until phase 5, OD-498 (a) G3-1)"]
+    members:
+      caused_by: {type: object, presence: nullable, ref: NodeAddress, note: "the result's caused_by (l1_values.fbs SubmitResult)"}
+
+  cycle_recovery_offer_stale:
+    producers:
+      - "manyforge_program_engine/src/run_owner.cpp:847-852"
+    note: "run_owner.cpp:1093, :1661 write no details. OD-511 (d): the offer is named (P2RecoveryOfferReference, the OD-498 (a) A4 form), not copied: a cause is one level deep; the whole offer is in the status (P2) and History"
+    members:
+      recovery_offer:
+        type: object
+        presence: omittable
+        ref: P2RecoveryOfferReference
+        note: "only when a focused offer exists (run_owner.cpp StaleOffer)"

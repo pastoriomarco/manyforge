@@ -31,6 +31,8 @@
 
 #include "manyforge_program_engine/types.hpp"
 
+#include <manyforge_link_schema/l1_values_generated.h>
+
 #include <cstdint>
 #include <optional>
 #include <set>
@@ -75,8 +77,34 @@ enum class RequestPhase : std::uint8_t {
 /// B's `OwnerTaskState`.
 enum class OperationState : std::uint8_t { kActive, kInterrupted, kFailed, kSucceeded };
 
+/// The pushed facts of one request a Stop outcome is classified from (D17),
+/// typed views into the reader's own kept copies (the run owner's F4 copy
+/// and result copy, a leaf's latches; DESIGN-042-typed-judge.md §1): valid
+/// while those copies are unchanged. Nothing here owns or allocates.
+struct RequestFacts {
+  /// The request's latest F4 `operation_assessment` row.
+  const link::OperationAssessmentValue *assessment{nullptr};
+  /// Its `result` (robot or gripper `submit`), once it arrived.
+  const link::SubmitResult *result{nullptr};
+  /// An accepted owner close or replan retired the row's operation
+  /// (program_run_owner.py `_recover_stopped_item`): the row's `resident`
+  /// reads false until the next row.
+  bool retired{false};
+  /// An accepted owner recovery's resulting assessment
+  /// (program_run_owner.py `refresh_owner_assessment`): it replaces the
+  /// row's `recovery_assessment` until the next row.
+  const link::RecoveryAssessment *recovery{nullptr};
+
+  /// The recovery assessment in effect: the owner's resulting one, else the
+  /// row's (null when neither).
+  [[nodiscard]] const link::RecoveryAssessment *recovery_assessment() const noexcept {
+    return recovery != nullptr ? recovery : assessment != nullptr ? assessment->recovery_assessment() : nullptr;
+  }
+};
+
 /// B's `OwnerTaskSnapshot` with the metadata the classification reads, built
-/// from the request's pushed facts (OperationSnapshotFromFacts).
+/// from the request's pushed facts (OperationSnapshotFromFacts). Views into
+/// the RequestFacts it was made from (C2: making it allocates nothing).
 struct OperationSnapshot {
   /// The node's request (B: the owner task id).
   std::uint64_t task_id{};
@@ -84,21 +112,34 @@ struct OperationSnapshot {
   std::optional<std::int64_t> stop_event_id;
   /// False once the Kernel retired the operation (B `resident`).
   std::optional<bool> resident;
-  std::optional<CanonicalValue::Object> assessment;
-  std::optional<std::string> authored_failure_policy;
-  std::optional<std::string> authored_failure_policy_parameter;
-  /// `operation_failure`: {operation_id?, reason_code, message,
-  /// terminal_facts [{kind, effect}]}; nullopt before the terminal facts.
-  std::optional<CanonicalValue::Object> operation_failure;
-  std::string reason_code;
-  std::string message;
-  std::optional<CanonicalValue::Object> details;
+  /// The recovery assessment the snapshot is judged with (null: none).
+  const link::RecoveryAssessment *assessment{nullptr};
+  /// B's authored failure policy `pause_for_operator` with the parameter
+  /// `operator_stop_policy` (an `ordinary_operator_stop` assessment).
+  bool pause_for_operator_stop{false};
+  /// The operation (the result's, else the row's); its participants carry
+  /// the terminal facts of `operation_failure` (OperationFailureOf).
+  const link::OperationState *operation{nullptr};
+  /// `reason_code`: `operation_<state>`, or the cause's typed code.
+  std::string_view reason_code;
+  /// The cause's message as the producer gave it (DescribedMessage adds
+  /// the structured cause, presentation).
+  std::string_view message;
+  /// The typed cause (the first participant's terminal error, else the
+  /// result's); null when the reason is the state's own.
+  const link::ExecutionError *cause{nullptr};
+  /// The result's own terminal error (SubmitResult's ExecutionError, OD-502
+  /// (67)) when it is the cause.
+  const link::ExecutionError *result_cause{nullptr};
+  /// The cause's message is described (DescribedMessage) for a failed
+  /// operation (production_ports.py `_owner_failure_message`).
+  bool described{false};
   friend bool operator==(const OperationSnapshot &, const OperationSnapshot &) = default;
 };
 
 /// B's `NodeStopFacts` (memory only, from the owner's node table).
 struct NodeStopFacts {
-  std::string node_instance_id;
+  std::string_view node_instance_id;
   RequestPhase request_phase{RequestPhase::kNone};
   std::optional<OperationSnapshot> snapshot;
   bool pneumatic{false};
@@ -114,59 +155,89 @@ struct StopScope {
   friend bool operator==(const StopScope &, const StopScope &) = default;
 };
 
-/// B's `StopOutcome`.
+/// B's `StopOutcome`, as recorded (it owns its texts). The deciding row's
+/// assessment, the outcome's payload (OD-491 157 option iii), is the
+/// recorder's own copy of that row (RunOwner: the hold's assessment copy):
+/// ClassifyStopOutcome reports only whether the outcome carries it.
 struct StopOutcome {
   StopOutcomeKind kind{StopOutcomeKind::kNone};
   std::optional<std::string> reason_code;
   std::optional<std::string> message;
-  std::optional<CanonicalValue::Object> details;
   std::optional<std::string> policy_parameter;
   std::optional<std::uint64_t> owner_task_id;
-  std::optional<CanonicalValue::Object> assessment;
+  /// The outcome carries the deciding row's assessment (its payload).
+  bool has_assessment{false};
   std::optional<std::uint64_t> hold_revision;
-  /// kFail: the snapshot's `operation_failure` (nullopt when base recorded
-  /// none).
-  std::optional<CanonicalValue::Object> failure;
-  /// The snapshot the outcome was classified on.
-  std::optional<OperationSnapshot> snapshot;
+  /// The Stop event of the snapshot it was classified on.
+  std::optional<std::int64_t> stop_event_id;
 };
 
 /// OD-396: the interrupted execution's terminal cleanup still runs.
-[[nodiscard]] bool AssessmentPending(const CanonicalValue::Object *assessment);
+/// Allocates nothing (judged per F4 row).
+[[nodiscard]] bool AssessmentPending(const link::RecoveryAssessment *assessment) noexcept;
+/// The `resident` of the snapshot OperationSnapshotFromFacts makes from the
+/// same facts, without making it: nullopt when there is no snapshot (no
+/// operation, or a state it does not map); else the snapshot's `resident`
+/// (nullopt: not said).
+[[nodiscard]] std::optional<std::optional<bool>> ResidentOf(std::uint64_t request_id, const RequestFacts &facts);
+/// The `state` of the snapshot OperationSnapshotFromFacts makes from the
+/// same facts: nullopt when there is no snapshot (no operation, or a state
+/// it does not map).
+[[nodiscard]] std::optional<OperationState> OperationStateOf(const RequestFacts &facts);
 /// A Stop held the node before admission at `hold_revision`.
-[[nodiscard]] StopOutcome HeldBeforeAdmission(
-    std::optional<std::uint64_t> hold_revision,
-    std::string message = std::string(kInterruptedMessage));
+[[nodiscard]] StopOutcome HeldBeforeAdmission(std::optional<std::uint64_t> hold_revision,
+                                              std::string_view message = kInterruptedMessage);
 /// Base `_hold_stopped_unstarted`'s condition: interrupted, retired, with a
 /// Stop event, every terminal fact `no_effect` or `effect_settled`.
 [[nodiscard]] bool StoppedUnstarted(const OperationSnapshot &snapshot);
 /// One node's Stop outcome (pure). kNone also while it is not decided yet.
 /// A pending terminal cleanup decides as the settled one would, with that
-/// assessment (OD-396).
-[[nodiscard]] StopOutcome ClassifyStopOutcome(const NodeStopFacts &facts,
-                                              const CanonicalValue::Object *assessment,
-                                              const StopScope &scope);
+/// assessment (OD-396). Allocates only the outcome's texts (a Stop that is
+/// recorded).
+[[nodiscard]] StopOutcome ClassifyStopOutcome(const NodeStopFacts &facts, const StopScope &scope);
 
-/// The snapshot of a request from its latest F4 value (`{operation,
-/// operation_id, recovery_assessment|null, recovery_participants}`, S1.6)
-/// and, once it arrived, its `result` value. Mapped as base's production
-/// port did (production_ports.py 3180-3240): an `ordinary_operator_stop`
-/// assessment holds (`pause_for_operator`, `operator_stop_policy`); a
-/// Program or collision Stop takes the terminal error as its cause.
-// Member names as the host sends them (execution_host_responses.cpp
-// `EncodeOperationState`, `StateName`; execution_host_surface_engine.cpp,
-// the motion result): `operation.state`, `operation.stop_event_id`,
-// `operation.participants[].{state, resources, terminal_error,
-// terminal_fact}`, and the top-level `resident` of the motion result and of
-// the operation's last F4 (false once the Kernel retired it).
-[[nodiscard]] std::optional<OperationSnapshot> OperationSnapshotFromFacts(
-    std::uint64_t request_id, const CanonicalValue::Object *assessment_fact,
-    const CanonicalValue::Object *result_value);
+/// The snapshot of a request from its latest F4 row and, once it arrived,
+/// its `result`. Mapped as base's production port did (production_ports.py
+/// 3180-3240): an `ordinary_operator_stop` assessment holds
+/// (`pause_for_operator`, `operator_stop_policy`); a Program or collision
+/// Stop takes the terminal error as its cause.
+[[nodiscard]] std::optional<OperationSnapshot> OperationSnapshotFromFacts(std::uint64_t request_id,
+                                                                          const RequestFacts &facts);
+
+/// The snapshot's message as recorded: a failed operation's cause with its
+/// structured cause and failed reference named once
+/// (orchestration_ports.py `describe_owner_failure`, read from the typed
+/// details); the message as it is otherwise. Allocates (a recorded failure).
+[[nodiscard]] std::string DescribedMessage(const OperationSnapshot &snapshot);
+
+/// One terminal fact of a participant that did not complete
+/// (production_ports.py `_operation_failure_fact`).
+struct TerminalFact {
+  link::ParticipantExecutionFactKind kind{};
+  link::ParticipantEffectKnowledge effect{};
+  friend bool operator==(const TerminalFact &, const TerminalFact &) = default;
+};
+/// Whether the snapshot's operation has its `operation_failure`
+/// (production_ports.py `_operation_failure_fact`): a revision >= 1, its
+/// participants, and at least one resource. Allocates nothing.
+[[nodiscard]] bool OperationFailureComplete(const OperationSnapshot &snapshot) noexcept;
+/// Calls `fact(TerminalFact)` for each participant that did not complete and
+/// has its terminal fact, in participant order (allocates nothing).
+template <class Fact>
+void ForEachTerminalFact(const link::OperationState &operation, Fact &&fact) {
+  if (operation.participants() == nullptr)
+    return;
+  for (const auto *participant : *operation.participants()) {
+    const auto *terminal = participant->terminal_fact();
+    if (terminal != nullptr && participant->state() != link::OperationStateName::completed)
+      fact(TerminalFact{terminal->kind(), terminal->effect()});
+  }
+}
 
 /// F3's value (`{scope, program_run_hold, last_stop_event_id,
 /// stop_progress_sequence}`), with node indices mapped to node instance ids
-/// in capture order. Nullopt for a value without its scope.
-[[nodiscard]] std::optional<StopScope> StopScopeFromFact(
-    const CanonicalValue::Object &run_scope_value, const std::vector<std::string> &node_ids);
+/// in capture order.
+[[nodiscard]] StopScope StopScopeFromFact(const link::RunScopeValue &run_scope_value,
+                                          const std::vector<std::string> &node_ids);
 
 }  // namespace manyforge::program_engine

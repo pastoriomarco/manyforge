@@ -95,6 +95,7 @@
 #include "product_backed_runtime_participant_resolver.hpp"
 #include "retained_bundle_internal.hpp"
 #include "retained_execution_host_internal.hpp"
+#include <manyforge_core/execution_event_change_signal.hpp>
 
 namespace manyforge::roboplan_backend {
 namespace {
@@ -3543,7 +3544,8 @@ private:
           config.late_cycle_margin_s = 0.015;
           auto participant = std::make_shared<core::ExecutionPortParticipant>(
               motion, port, *clock, scheduler,
-              [](core::TimePoint, const std::stop_token &) {},
+              core::StopStageWaiter{[] { return core::WakeGeneration{}; },
+        [](core::WakeGeneration, core::TimePoint, const std::stop_token &) {}, {}},
               core::ExecutionPortParticipantStateAuthority{
                   &motion_channel->publication().numeric_publication(),
                   [] { return core::Result<void>::Ok(); }},
@@ -4895,15 +4897,11 @@ void check_selected_core_lite6_motion(const Lite6MotionCheck check) {
                     : "soft_on_path/spring_back_hold requires a non-empty per_joint_max_deceleration");
     } else {
       ASSERT_TRUE(plan.ok()) << plan.error().message;
-      EXPECT_EQ(plan.value().participant_stop_profile,
+      EXPECT_EQ(plan.value()->participant_stop_profile,
                 motion_registration->default_fault_stop_profile);
-      EXPECT_TRUE(core::VerifyPreparedParticipantStopPlan(
-          motion_registration->stop_readiness->value().resolved_stop_base_plan, plan.value(),
-          arm_binding.value().resources, motion_registration->retained_default_stop_limits,
-          motion_registration->stop_node_category).ok());
-      ASSERT_TRUE(plan.value().stage_commands.front().validated_contract_parameters);
+      ASSERT_TRUE(plan.value()->stage_commands.front().validated_contract_parameters);
       const auto decoded = core::map_motion_controlled_stop_contract_parameters_to_profile(
-          *plan.value().stage_commands.front().validated_contract_parameters,
+          *plan.value()->stage_commands.front().validated_contract_parameters,
           arm_binding.value().resources, "observed_fault_profile");
       ASSERT_TRUE(decoded.ok()) << decoded.error().message;
       ASSERT_TRUE(decoded.value().per_joint_settle_velocity_threshold);
@@ -7239,11 +7237,19 @@ TEST(RetainedProductCrossConsumer,
   const auto uncertain = projection->ApplyTransaction(uncertain_transaction);
   EXPECT_EQ(uncertain.result, core::ProjectionCommitResultStateDTO::kCommitted);
   EXPECT_EQ(*projection->logical_snapshot(), uncertain_scene);
+  // OD-470 (bh): a health change raises the host's projection health
+  // revision (the event stream's `staging_projection.health_revision`) and
+  // the change signal its subscribers' writers wake on.
+  const auto revision_before_desync = HostProjectionHealthRevision();
+  const auto signal_before_desync = core::execution_event_change_signal().Generation();
   fail_clock = true;
   EXPECT_EQ(projection->snapshot(), nullptr);
   fail_clock = false;
   EXPECT_EQ(projection->ProjectionHealth().state,
             core::ProjectionHealthState::kDesynchronized);
+  EXPECT_GT(HostProjectionHealthRevision(), revision_before_desync);
+  EXPECT_GT(core::execution_event_change_signal().Generation(), signal_before_desync);
+  const auto revision_after_desync = HostProjectionHealthRevision();
   ASSERT_TRUE(projection->ProjectionHealth().error.has_value());
   EXPECT_EQ(projection->ProjectionHealth().error->details.at("reason"),
             "native_projection_collision_world_build_failed");
@@ -7263,6 +7269,8 @@ TEST(RetainedProductCrossConsumer,
   ASSERT_TRUE(recovered.presence_valid());
   EXPECT_TRUE(
       recovered.resulting_health.healthy_for_target(candidate_revision));
+  // Rebuilding, then healthy: the revision went up again.
+  EXPECT_GT(HostProjectionHealthRevision(), revision_after_desync);
   ASSERT_NE(projection->logical_snapshot(), nullptr);
   EXPECT_EQ(*projection->logical_snapshot(), candidate_scene);
   std::optional<core::SceneTransactionDTO> oldest_retained_transaction;

@@ -2,12 +2,35 @@
   "ok": true,
   "value": {
     "metadata": {
-      "latency_ms": 12,
-      "provider": "real_producer_fixture"
+      "argument_digests": {
+        "candidate_object_ids": "sha256:4e6e86f52a4b5efcb8113517037a999c23e7a477b9b5ca9e8c4ca0ef5c791dca",
+        "scene_context_json": "sha256:a302949ad90943c4a7bf5ebb0256b6a980558c85f5d1b5d8a23bf0da2aa9d4ee",
+        "selection_request_text": "sha256:8ab80e1bf90ce051e7e6be11ff09822d6c175e3b27e12d33225b4f63ea41c0fa"
+      },
+      "assistant_projection_digest": "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+      "confidence": 0.92,
+      "latency_ms": 0.0,
+      "model_call_attempt_count": 1,
+      "model_endpoint_alias": "selection_model",
+      "model_response_digest": "sha256:cff7c2af386a1c178b0ccf5c1def1acc460f7778bb43634e17aadcc76479adb1",
+      "model_version": "selection-model-v1.2",
+      "prompt_digest": "sha256:b61589e5ebee2c9084ab09660b0680b7d1416b0cf8afc314b2cccddd5de66734",
+      "prompt_template_digest": "sha256:eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "prompt_template_id": "select_scene_object_v1",
+      "prompt_template_version": "1",
+      "usage": {
+        "input_tokens": 50,
+        "output_tokens": 12
+      }
     },
     "output": {
-      "confidence": 0.95,
-      "target_id": "part_a"
+      "confidence": 0.92,
+      "matched_attributes": [
+        "shape=sphere"
+      ],
+      "outcome": "selected",
+      "reason": "sphere requested",
+      "selected_object_id": "sphere_part"
     }
   }
 }

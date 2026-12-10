@@ -5,6 +5,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <functional>
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/ports/icomponent_adapter_port.hpp>
 #include <manyforge_core/time/iclock.hpp>
 #include <manyforge_core/types/component_lifecycle.hpp>
@@ -143,8 +144,13 @@ class ComponentCoordinator final {
 
   /// Reads every adapter's state and publishes when any component changed. A
   /// member whose owner isn't usable is published `offline` through it
-  /// (`presented_member_state`).
-  void Refresh();
+  /// (`presented_member_state`). Returns the earliest of the adapters'
+  /// `NextStateChangeAt` (clock time; none when none is pending): the host
+  /// reads them again then, or on a reported change (OD-499 (57) F11).
+  /// One caller at a time (the host's reconciliation lane, OD-510 (1)); the
+  /// sink runs without a coordinator lock. A pass whose component set
+  /// `SetComponents` replaced meanwhile publishes nothing (OD-311).
+  std::optional<std::int64_t> Refresh();
 
   /// The latest state of every component, in cell order.
   [[nodiscard]] std::vector<ComponentState> States() const;
@@ -219,16 +225,17 @@ class ComponentCoordinator final {
   bool action_admission_closed_{};
   std::size_t actions_in_flight_{};
   std::condition_variable actions_drained_;
-  /// Orders Refresh calls so publications never go back in time. The sink
-  /// runs under it and must not call Submit or Refresh.
-  std::mutex refresh_mutex_;
 };
 
 template <typename Named>
 void ComponentCoordinator::ForwardNextStateOf(const Named& named) {
-  std::lock_guard lock(mutex_);
-  for (auto& entry : entries_)
-    if (named(std::string_view(entry.component_id))) entry.forward_next = true;
+  {
+    std::lock_guard lock(mutex_);
+    for (auto& entry : entries_)
+      if (named(std::string_view(entry.component_id))) entry.forward_next = true;
+  }
+  // The host's next read publishes them (OD-499 (57) F11).
+  NotifyComponentChange();
 }
 
 template <typename Named>

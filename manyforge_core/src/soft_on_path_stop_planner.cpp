@@ -438,53 +438,6 @@ std::optional<SegmentLimitFailure> segment_limit_failure(const TrajectoryWaypoin
   return std::nullopt;
 }
 
-PathSample sample_path(const TrajectoryDTO& trajectory, double time_s) {
-  // Transitional shim: forward to the shared trajectory sampler and
-  // adapt the result into the planner's local PathSample shape. The
-  // shared sampler reproduces the per-segment polynomial math
-  // previously implemented here (parity tests cover linear / cubic
-  // Hermite / quintic equivalence on shared fixtures).
-  //
-  // Boundary semantics shift here in two narrow ways relative to the
-  // previous implementation:
-  //   - `time_s < t_first` and `time_s > t_last` now hold the boundary
-  //     waypoint position with EXACTLY zero velocity and acceleration,
-  //     rather than carrying the boundary waypoint's stored derivative
-  //     values out into the clamp. Callers that sample only inside
-  //     `[t_first, t_last]` (the planner's normal path-time loop) are
-  //     unaffected.
-  //   - `time_s == t_first` and `time_s == t_last` sample the adjacent
-  //     segment polynomial at alpha=0 or alpha=1, which evaluates to
-  //     the endpoint's stored velocity and acceleration via the
-  //     polynomial basis. Behavior at the exact endpoints is therefore
-  //     equivalent to the previous implementation.
-  //
-  // Structurally malformed trajectories trigger Result::Err on the
-  // sampler. Planner callers feed only validated trajectories, so the
-  // Err path is a defensive default that yields an empty sample.
-  const size_t joint_count = trajectory.joint_names.size();
-  PathSample sample;
-  sample.position.assign(joint_count, 0.0);
-  sample.d_position_dt.assign(joint_count, 0.0);
-  sample.d2_position_dt2.assign(joint_count, 0.0);
-
-  auto result = sample_trajectory(trajectory, time_s);
-  if (!result.ok()) {
-    return sample;
-  }
-  auto& value = result.value();
-  if (value.positions_rad.size() == joint_count) {
-    sample.position = std::move(value.positions_rad);
-  }
-  if (value.velocities_rad_s.size() == joint_count) {
-    sample.d_position_dt = std::move(value.velocities_rad_s);
-  }
-  if (value.accelerations_rad_s2.size() == joint_count) {
-    sample.d2_position_dt2 = std::move(value.accelerations_rad_s2);
-  }
-  return sample;
-}
-
 struct Projection {
   double time_from_start_s = 0.0;
   double distance_rad = 0.0;
@@ -527,8 +480,8 @@ Projection project_to_path(const TrajectoryDTO& trajectory, const std::vector<do
 // Repeated-sampling cursor over an immutable trajectory: hoists the shared
 // sampler's per-call structural validation to construction and reuses the
 // sample buffers across calls (zero allocation in steady state). Sampling
-// output is identical to sample_path(), including the zero-filled defensive
-// sample for structurally invalid trajectories and non-finite times. A
+// output is the shared sampler's, with a zero-filled defensive sample for
+// structurally invalid trajectories and non-finite times. A
 // one-entry memo collapses consecutive identical-time samples (the ALI hold
 // phase re-samples one frozen path time per hold waypoint).
 class PathCursor {
@@ -1922,111 +1875,6 @@ Result<double> measure_soft_on_path_path_deviation(const TrajectoryDTO& accepted
                  {{"reason", "path_deviation_projection_failed"}}});
   }
   return Result<double>::Ok(projection.distance_rad);
-}
-
-Result<TrajectoryDTO> shift_soft_stop_for_dispatch_latency(
-    const TrajectoryDTO& planned, double compute_latency_s, double lead_in_budget_s,
-    const TrajectoryDTO& accepted_trajectory, double command_cursor_s, double path_time_rate,
-    const DispatchLatencyShiftConfig& config) {
-  const auto valid_shape = validate_trajectory_shape(planned);
-  if (!valid_shape.ok()) {
-    return Result<TrajectoryDTO>::Err(valid_shape.error());
-  }
-  const auto valid_accepted = validate_trajectory_shape(accepted_trajectory);
-  if (!valid_accepted.ok()) {
-    return Result<TrajectoryDTO>::Err(valid_accepted.error());
-  }
-  if (!std::isfinite(compute_latency_s) || compute_latency_s < 0.0) {
-    return Result<TrajectoryDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                 "dispatch-latency shift requires a finite, non-negative compute latency",
-                 {{"reason", "invalid_compute_latency_s"},
-                  {"compute_latency_s", format_double(compute_latency_s)}}});
-  }
-  if (!finite_positive(lead_in_budget_s)) {
-    return Result<TrajectoryDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                 "dispatch-latency shift requires a finite, positive lead-in budget",
-                 {{"reason", "invalid_lead_in_budget_s"},
-                  {"lead_in_budget_s", format_double(lead_in_budget_s)}}});
-  }
-  if (!std::isfinite(path_time_rate) || path_time_rate < 0.0) {
-    return Result<TrajectoryDTO>::Err(ErrorDTO{
-        std::string(to_string(ErrorCode::kInvalidRequest)),
-        "dispatch-latency shift requires a finite, non-negative path_time_rate",
-        {{"reason", "invalid_path_time_rate"}, {"path_time_rate", format_double(path_time_rate)}}});
-  }
-  if (!std::isfinite(config.anchor_negative_time_s) || config.anchor_negative_time_s >= 0.0) {
-    return Result<TrajectoryDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                 "dispatch-latency anchor time must be finite and negative",
-                 {{"reason", "invalid_anchor_negative_time_s"},
-                  {"anchor_negative_time_s", format_double(config.anchor_negative_time_s)}}});
-  }
-
-  // Reliability guard: if the compute+dispatch latency consumed the command-frame
-  // lead-in budget there is no command-continuation left to seam onto, so escalate
-  // to a hard stop rather than emit a degraded seam. This is the worst-case path
-  // (a slow planner — e.g. the ALI/backtracking tail — or a too-small lead-in),
-  // not the common few-ms case.
-  if (compute_latency_s >= lead_in_budget_s) {
-    return Result<TrajectoryDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kMotionInterruptBackendStopFailed)),
-                 "dispatch latency consumed the lead-in budget; escalate to hard stop",
-                 {{"reason", "dispatch_latency_exceeds_lead_in"},
-                  {"recommended_disposition", "hard_stop"},
-                  {"compute_latency_s", format_double(compute_latency_s)},
-                  {"lead_in_budget_s", format_double(lead_in_budget_s)}}});
-  }
-
-  const size_t joint_count = planned.joint_names.size();
-
-  TrajectoryDTO shifted;
-  shifted.joint_names = planned.joint_names;
-
-  // Leading negative-time continuity pin at the COMMAND state at the advanced
-  // cursor (where the controller's command has reached by dispatch), carrying the
-  // full q, qdot, qddot sampled from the accepted trajectory — command-frame, not
-  // a measured or partial (qddot=0) state — so stock JTC's spline starts through
-  // the live command frame.
-  const double advanced_cursor_s = command_cursor_s + path_time_rate * compute_latency_s;
-  const PathSample pin_sample = sample_path(accepted_trajectory, advanced_cursor_s);
-  TrajectoryWaypointDTO anchor_wp;
-  anchor_wp.time_from_start_s = config.anchor_negative_time_s;
-  anchor_wp.positions_rad = pin_sample.position;
-  anchor_wp.velocities_rad_s.assign(joint_count, 0.0);
-  anchor_wp.accelerations_rad_s2.assign(joint_count, 0.0);
-  for (size_t j = 0; j < joint_count; ++j) {
-    anchor_wp.velocities_rad_s[j] = pin_sample.d_position_dt[j] * path_time_rate;
-    anchor_wp.accelerations_rad_s2[j] =
-        pin_sample.d2_position_dt2[j] * path_time_rate * path_time_rate;
-  }
-  shifted.waypoints.push_back(std::move(anchor_wp));
-
-  // Shift every planned waypoint earlier by the elapsed compute latency and drop
-  // those already consumed during the gap (would otherwise pull the robot back).
-  std::size_t kept = 0;
-  for (const auto& wp : planned.waypoints) {
-    const double new_time = wp.time_from_start_s - compute_latency_s;
-    if (new_time < 0.0) {
-      continue;
-    }
-    TrajectoryWaypointDTO out_wp = wp;
-    out_wp.time_from_start_s = new_time;
-    shifted.waypoints.push_back(std::move(out_wp));
-    ++kept;
-  }
-
-  if (kept == 0) {
-    return Result<TrajectoryDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kMotionInterruptBackendStopFailed)),
-                 "dispatch latency consumed every replacement waypoint; escalate to hard stop",
-                 {{"reason", "dispatch_latency_consumed_all_waypoints"},
-                  {"recommended_disposition", "hard_stop"},
-                  {"compute_latency_s", format_double(compute_latency_s)}}});
-  }
-
-  return Result<TrajectoryDTO>::Ok(std::move(shifted));
 }
 
 Result<SoftOnPathMinStopTimeDTO> compute_soft_on_path_min_stop_time(

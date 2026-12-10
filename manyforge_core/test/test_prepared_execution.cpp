@@ -3,9 +3,13 @@
 #include <limits>
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_core/prepared_execution_membership.hpp>
+#include <manyforge_core/prepared_participant_stop_plan_codec.hpp>
 #include <manyforge_core/types/operation_member_id_json.hpp>
 #include <manyforge_core/types/prepared_execution.hpp>
+#include <stdexcept>
 #include <type_traits>
+
+#include "resolved_stop_base_plan_fixture.hpp"
 
 namespace manyforge::core {
 namespace {
@@ -21,19 +25,25 @@ namespace {
   const ProgramRevision program_revision(Digest('1'));
   const ProgramBindingId program_binding_id(Digest('2'));
   const ProgramRunNumber program_run_id(1U);
-  PreparedParticipantStopPlanDTO stop_plan{
-      ContentDigest(Digest('3')),
-      ResolvedStopBasePlanId(Digest('4')),
-      operation_id,
-      operation_revision,
-      participant_id,
-      program_revision,
-      program_binding_id,
-      program_run_id,
-      std::nullopt,
-      ParticipantStopProfilePurposeDTO::kOrdinary,
-      std::nullopt,
-      {}};
+  // The ordinary Stop plan, made the one way a plan is made.
+  const std::vector<RuntimeResourceBindingDTO> stop_resources{
+      {ResourceRoleId("joint.1"), ResourceId("joint.1"), std::string("joint_1"), "joint_1",
+       CoordinateKind::kAngular},
+      {ResourceRoleId("joint.2"), ResourceId("joint.2"), std::string("joint_2"), "joint_2",
+       CoordinateKind::kAngular}};
+  const std::vector<HardStopResourceLimitDTO> stop_limits{
+      {ResourceId("joint.1"), AngularVelocityDTO{0.02}},
+      {ResourceId("joint.2"), AngularVelocityDTO{0.02}}};
+  auto made_stop_plan = MakePreparedParticipantStopPlan(
+      stop_base_plan_fixture::MotionStopBasePlan(),
+      PreparedParticipantStopPlanContextDTO{operation_id, operation_revision, participant_id,
+                                            program_revision, program_binding_id, program_run_id,
+                                            std::nullopt,
+                                            ParticipantStopProfilePurposeDTO::kOrdinary,
+                                            std::nullopt, MotionInterruptNodeCategory::kGeneric},
+      stop_resources, stop_limits);
+  if (!made_stop_plan.ok()) throw std::logic_error(made_stop_plan.error().message);
+  auto stop_plan = std::move(made_stop_plan.value());
   PreparedCapabilityCommandDTO payload{
       CommandSchemaId("command.schema"),
       CommandSchemaRevision(Digest('5')),
@@ -134,7 +144,7 @@ TEST(PreparedExecutionTest, RejectedPrepareRequiresStableErrorAndNoDigest) {
 TEST(PreparedExecutionTest, DispatchHandleRequiresExactPreparedGoalMembership) {
   const auto participant = PreparedParticipant();
   const ControllerGoalId goal_id{OperationNumber(17U), 1U, 7U};
-  const auto wait = [](std::int64_t) { return true; };
+  const auto wait = [](const ExecutionWait&) { return true; };
   const auto snapshot = [] { return ExecutionSnapshot{}; };
   ExecutionHandle handle{wait,    snapshot,        0U,
                          goal_id, participant.prepared_contract_digest};

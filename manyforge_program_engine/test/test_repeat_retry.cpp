@@ -142,8 +142,8 @@ TEST(RepeatRetry, ACountIsFixedOrResolvedPerAttemptNeverDefaulted) {
     auto refused = engine.loop.OpenRun(std::move(setup));
     ASSERT_TRUE(std::holds_alternative<TypedError>(refused));
     const auto &error = std::get<TypedError>(refused);
-    EXPECT_EQ(error.code, "program_capture_resolution_failed");
-    EXPECT_EQ(error.message,
+    EXPECT_EQ(error.code(), "program_capture_resolution_failed");
+    EXPECT_EQ(error.message(),
               std::string(CompositeParameter(kind)) +
                   " is either fixed or resolved per attempt");
   }
@@ -190,8 +190,8 @@ TEST(RepeatRetry, AnInvalidResolvedCountFailsTheLoopBeforeItsChild) {
   EXPECT_EQ(run.tree_end(), TreeEnd::kFailed);
   EXPECT_TRUE(engine.journal.empty());
   ASSERT_EQ(observer.composite_failures.size(), 1U);
-  EXPECT_EQ(observer.composite_failures[0].second.code, "node_input_unavailable");
-  EXPECT_EQ(observer.composite_failures[0].second.message,
+  EXPECT_EQ(observer.composite_failures[0].second.code(), "node_input_unavailable");
+  EXPECT_EQ(observer.composite_failures[0].second.message(),
             "invalid input num_cycles from program_parameter 'loops': "
             "num_cycles must be -1 or in [1, 1000000]");
 }

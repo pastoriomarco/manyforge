@@ -1,7 +1,13 @@
 #include <gtest/gtest.h>
 
+#include <stdlib.h>
+
+#include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <filesystem>
 #include <cstdint>
+#include <functional>
 #include <future>
 #include <latch>
 #include <limits>
@@ -13,9 +19,24 @@
 #include <variant>
 #include <vector>
 
+#include <manyforge_core/logical_scene_identity.hpp>
+#include <manyforge_core/types/native_projection_capability.hpp>
+
+#include "lite6_retained_consumer_fixture.hpp"
 #include "managed_projection_registry.hpp"
 
 namespace manyforge::roboplan_backend {
+
+class ManagedProjectionRegistryTestAccess {
+public:
+  /// Runs in Drain after its worker handles are taken and the registry mutex
+  /// is released, before the joins.
+  static void OnDrainJoining(ManagedProjectionRegistry &registry,
+                             std::function<void()> joining) {
+    registry.drain_joining_for_test_ = std::move(joining);
+  }
+};
+
 namespace {
 
 namespace component_manager = manyforge::component_manager;
@@ -566,6 +587,163 @@ TEST(ManagedProjectionRegistry, CommitPreflightRefusesAnUnpreparedBinding) {
                    component_manager::detail::NativeProjectionCommitPreflightRequest{
                        Binding("arm-a"), SelectedRevision()})),
                std::runtime_error);
+}
+
+/// A private directory removed with everything in it.
+class TemporaryRoot final {
+public:
+  TemporaryRoot() {
+    std::string pattern =
+        (std::filesystem::temp_directory_path() / "manyforge-registry-XXXXXX")
+            .string();
+    if (::mkdtemp(pattern.data()) == nullptr) {
+      throw std::runtime_error("temporary root could not be created");
+    }
+    path_ = pattern;
+  }
+  ~TemporaryRoot() {
+    std::error_code ignored;
+    std::filesystem::remove_all(path_, ignored);
+  }
+  TemporaryRoot(const TemporaryRoot &) = delete;
+  TemporaryRoot &operator=(const TemporaryRoot &) = delete;
+  [[nodiscard]] const std::filesystem::path &path() const { return path_; }
+
+private:
+  std::filesystem::path path_;
+};
+
+/// The canonical empty Scene of one cell.
+[[nodiscard]] std::shared_ptr<const core::LogicalSceneSnapshotDTO>
+EmptyScene(const core::CellId &cell_id) {
+  core::CollisionPolicySnapshot policy;
+  policy.revision = {1U,
+                     std::string(core::kCanonicalEmptyCollisionPolicyDigest)};
+  auto scene = std::make_shared<core::LogicalSceneSnapshotDTO>(
+      core::LogicalSceneSnapshotDTO{
+          {core::logical_scene_identity::MintSceneId(
+               {cell_id, core::BootstrapId("registry_drain_bootstrap"),
+                core::BootstrapGeneration(1U)}),
+           1U, core::ContentDigest("sha256:" + std::string(64U, '0'))},
+          cell_id,
+          0U,
+          0U,
+          0U,
+          std::move(policy),
+          {},
+          {},
+      });
+  scene->revision.content_hash =
+      core::logical_scene_identity::ComputeLogicalSceneContentHash(*scene);
+  if (!scene->locally_valid()) {
+    throw std::logic_error("registry drain empty scene is invalid");
+  }
+  return scene;
+}
+
+// Shutdown's Drain waits for an accepted Rebuild without the registry mutex:
+// a registry read during the wait answers at once (it waited for the whole
+// Rebuild while Drain held the mutex).
+TEST(ManagedProjectionRegistry, RegistryReadsProceedWhileDrainAwaitsARebuild) {
+  const TemporaryRoot temporary;
+  const auto package_root = temporary.path() / "retained-package";
+  const auto run_root = temporary.path() / "run";
+  ASSERT_TRUE(std::filesystem::create_directory(package_root));
+  ASSERT_TRUE(std::filesystem::create_directory(run_root));
+  const auto materialized = deployment::test::
+      materialize_lite6_ros2_control_retained_consumer_fixture(package_root);
+  ASSERT_NE(materialized.bundle, nullptr);
+  const auto &bundle = materialized.bundle->value();
+
+  // The bundle's native projection provider and its one runtime unit.
+  std::optional<core::ProjectionExecutionHostBindingDTO> binding;
+  for (const auto &provider : bundle.capability_provider_bindings) {
+    if (!core::RequiresNativeSceneProjection(
+            provider.capability_id, provider.capability_definition_revision)) {
+      continue;
+    }
+    for (const auto &endpoint : provider.endpoint_bindings) {
+      const auto *unit = std::get_if<core::RuntimeUnitId>(&endpoint.source_id);
+      if (endpoint.source_kind ==
+              core::CapabilityEndpointSourceKind::kRuntimeUnit &&
+          unit != nullptr) {
+        binding = core::ProjectionExecutionHostBindingDTO{
+            provider.capability_provider_binding_id,
+            provider.capability_provider_binding_revision, *unit,
+            core::RuntimeEpoch("epoch-1")};
+        break;
+      }
+    }
+    if (binding.has_value()) break;
+  }
+  ASSERT_TRUE(binding.has_value());
+
+  const ManagedProjectionRegistryConfig config{
+      package_root, {}, run_root, binding->runtime_unit_id.value(), "epoch-1",
+      std::nullopt};
+  std::latch rebuilt(1);
+  std::promise<void> release;
+  const auto released = release.get_future().share();
+  std::atomic<bool> first_change{true};
+  std::int64_t now_ns = 1'000;
+  ManagedProjectionRegistry registry(
+      config, MakeFilesystemManagedProjectionAssetSource(config),
+      [&now_ns] { return now_ns++; },
+      [&] {
+        // The Rebuild worker's commit notice, before its result settles:
+        // hold the Rebuild here.
+        if (first_change.exchange(false)) {
+          rebuilt.count_down();
+          released.wait();
+        }
+      });
+
+  const auto &products = bundle.compiled_products;
+  static_cast<void>(registry.Dispatch(
+      component_manager::detail::NativeProjectionPrepareRequest{
+          *binding, materialized.bundle->retained_bundle_id(),
+          bundle.cell_graph.graph_revision,
+          products.planning_collision_model}));
+  const auto scene = EmptyScene(bundle.cell_graph.cell_id);
+  const core::ProjectionRevisionDTO revision{
+      materialized.bundle->retained_bundle_id(),
+      bundle.cell_graph.graph_revision, scene->revision};
+  const auto accepted = std::get<core::ProjectionCommitResultDTO>(
+      registry.Dispatch(core::NativeProjectionRebuildDTO{
+          *binding, revision, products.planning_collision_model, scene}));
+  ASSERT_EQ(accepted.result, core::ProjectionCommitResultStateDTO::kAccepted);
+  rebuilt.wait();
+
+  // Drain reaches its joins with the Rebuild still held; a registry read must
+  // answer before the Rebuild is released. The time limits only diagnose a
+  // failure.
+  std::promise<void> joining;
+  auto joining_reached = joining.get_future();
+  ManagedProjectionRegistryTestAccess::OnDrainJoining(
+      registry, [&joining] { joining.set_value(); });
+  auto draining = std::async(std::launch::async, [&] { registry.Drain(); });
+  const bool reached = joining_reached.wait_for(std::chrono::seconds(30)) ==
+                       std::future_status::ready;
+  EXPECT_TRUE(reached)
+      << "Drain did not reach its joins outside the registry mutex";
+  std::future<std::optional<core::ProjectionRevisionDTO>> read;
+  if (reached) {
+    read = std::async(std::launch::async, [&] {
+      return registry.FindCurrentProjectionRevision(revision, *binding);
+    });
+    EXPECT_EQ(read.wait_for(std::chrono::seconds(30)),
+              std::future_status::ready)
+        << "a registry read waited for Drain's Rebuild";
+    EXPECT_EQ(draining.wait_for(std::chrono::seconds(0)),
+              std::future_status::timeout);
+  }
+  // Releasing the Rebuild bounds the cleanup: Drain then returns.
+  release.set_value();
+  draining.get();
+  if (read.valid()) {
+    // Still pending when read: no current revision yet.
+    EXPECT_FALSE(read.get().has_value());
+  }
 }
 
 } // namespace

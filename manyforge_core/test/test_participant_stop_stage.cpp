@@ -1,35 +1,31 @@
 #include <gtest/gtest.h>
 
-#include <filesystem>
-#include <fstream>
 #include <manyforge_core/io_rule_stop_response.hpp>
 #include <manyforge_core/prepared_participant_stop_plan_codec.hpp>
 #include <manyforge_core/resolved_stop_base_plan_codec.hpp>
 #include <manyforge_core/runtime_participant_binding.hpp>
+#include <manyforge_core/runtime_participant_stop_readiness.hpp>
 #include <manyforge_core/types/participant_stop_stage.hpp>
-#include <sstream>
+#include "resolved_stop_base_plan_fixture.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
+#include <span>
 
 namespace manyforge::core {
 namespace {
 
-[[nodiscard]] std::string GoldenBytes() {
-  const auto path =
-      std::filesystem::path(MANYFORGE_CORE_TEST_GOLDEN_DIR) / "resolved_stop_base_plan.v1.json";
-  std::ifstream stream(path, std::ios::binary);
-  std::ostringstream bytes;
-  bytes << stream.rdbuf();
-  auto value = bytes.str();
-  if (!value.empty() && value.back() == '\n') {
-    value.pop_back();
-  }
-  return value;
+[[nodiscard]] std::vector<std::string> JointIds(const std::size_t joints) {
+  std::vector<std::string> ids;
+  for (std::size_t index = 1U; index <= joints; ++index) ids.push_back("joint." + std::to_string(index));
+  std::sort(ids.begin(), ids.end());
+  return ids;
 }
 
-[[nodiscard]] ResolvedStopBasePlanDTO BasePlan() {
-  auto decoded = DecodeResolvedStopBasePlan(GoldenBytes());
-  EXPECT_TRUE(decoded.ok());
-  // Decode the historical wire fixture, then prepare with the current typed Stop contract.
-  auto base = std::move(decoded.value());
+[[nodiscard]] ResolvedStopBasePlanDTO BasePlan(const std::size_t joints = 2U) {
+  // The reference base plan, prepared with the current typed Stop contract.
+  auto base = stop_base_plan_fixture::GoldenResolvedStopBasePlan();
   auto& nominal = base.escalation_stages.front();
   const ProviderContractRefDTO contract{
       ProviderContractRoleId("stop_contract"),
@@ -39,10 +35,14 @@ namespace {
   if (nominal.command_qualification.controlled_substitution_contract)
     nominal.command_qualification.controlled_substitution_contract->provider_contract_ref =
         contract;
+  std::vector<ResourceId> scope_resources;
+  for (const auto& id : JointIds(joints)) scope_resources.emplace_back(id);
+  std::get<ResolvedStopResourceContainmentScopeDTO>(nominal.containment_scope).resource_ids =
+      scope_resources;
   JsonValueDTO::Array limits;
-  for (const auto* id : {"joint.1", "joint.2"}) {
+  for (const auto& id : JointIds(joints)) {
     limits.emplace_back(JsonObjectDTO{
-        {"resource_id", JsonValueDTO{std::string(id)}},
+        {"resource_id", JsonValueDTO{id}},
         {"max_deceleration",
          JsonValueDTO{JsonObjectDTO{{"coordinate_kind", JsonValueDTO{"angular_rad_s2"}},
                                     {"value_rad_s2", JsonValueDTO{2.0}}}}},
@@ -63,7 +63,19 @@ namespace {
   return std::move(current.value());
 }
 
-[[nodiscard]] RuntimeParticipantBinding Binding(const ResolvedStopBasePlanDTO& base) {
+[[nodiscard]] std::vector<RuntimeResourceBindingDTO> ResourceBindings(const std::size_t joints) {
+  std::vector<RuntimeResourceBindingDTO> rows;
+  for (const auto& id : JointIds(joints)) {
+    auto name = id;
+    std::replace(name.begin(), name.end(), '.', '_');
+    rows.push_back(RuntimeResourceBindingDTO{ResourceRoleId(id), ResourceId(id), name, name,
+                                             CoordinateKind::kAngular});
+  }
+  return rows;
+}
+
+[[nodiscard]] RuntimeParticipantBinding Binding(const ResolvedStopBasePlanDTO& base,
+                                                const std::size_t joints = 2U) {
   const auto& target = base.escalation_stages.front().command_target;
   RuntimeParticipantBindingDTO value{
       ProgramRevision("sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
@@ -82,10 +94,7 @@ namespace {
       {},
       {ProgramFrameBindingDTO{{ControllableComponentId("robot.1"), FrameRoleId("base")}, ModelInstanceId("robot.model"),
                                   ModelRevision("model.revision"), "robot_base"}},
-      {RuntimeResourceBindingDTO{ResourceRoleId("joint.1"), ResourceId("joint.1"),
-                                 std::string("joint_1"), "joint_1", CoordinateKind::kAngular},
-       RuntimeResourceBindingDTO{ResourceRoleId("joint.2"), ResourceId("joint.2"),
-                                 std::string("joint_2"), "joint_2", CoordinateKind::kAngular}},
+      ResourceBindings(joints),
       {},
       RuntimeControlPathDTO{base.control_domain_id,
                             base.control_domain_revision,
@@ -112,23 +121,102 @@ namespace {
                             std::nullopt},
       std::nullopt,
       {},
-      {RuntimeUnitEpochBindingDTO{target.runtime_unit_id, target.runtime_unit_epoch}},
+      {RuntimeUnitEpochBindingDTO{base.source_runtime_unit_id, base.source_runtime_epoch},
+       RuntimeUnitEpochBindingDTO{target.runtime_unit_id, target.runtime_unit_epoch}},
       {}};
   auto binding = verify_runtime_participant_binding(std::move(value));
   EXPECT_TRUE(binding.ok());
   return std::move(binding.value());
 }
 
-[[nodiscard]] const std::vector<HardStopResourceLimitDTO>& DefaultLimits() {
-  static const std::vector<HardStopResourceLimitDTO> limits{
-      {ResourceId("joint.1"), AngularVelocityDTO{0.02}},
-      {ResourceId("joint.2"), AngularVelocityDTO{0.02}}};
+[[nodiscard]] ControllerLifecycleExpectedDomain ExpectedDomain(
+    const ResolvedStopBasePlanDTO& base, const RuntimeParticipantBinding& binding) {
+  const auto& path = *binding.value().control_path;
+  std::vector<ControllerInterfaceInstanceDTO> interfaces;
+  for (const auto& row : binding.value().resources)
+    interfaces.push_back({row.resource_id, "position"});
+  const ControllerRoleId controller_role("hardware");
+  ControllerLifecycleExpectedDomainDTO value{
+      base.control_domain_id,
+      base.control_domain_revision,
+      base.controller_topology_id,
+      base.topology_revision,
+      ProductId("product.control.arm"),
+      ProductContractId("manyforge.control-domain-control.v2"),
+      ProductContractRevision(
+          "sha256:1111111111111111111111111111111111111111111111111111111111111111"),
+      ContentDigest("sha256:2222222222222222222222222222222222222222222222222222222222222222"),
+      ContentDigest("sha256:3333333333333333333333333333333333333333333333333333333333333333"),
+      base.source_runtime_unit_id,
+      base.source_runtime_epoch,
+      {base.controller_topology_id,
+       base.topology_revision,
+       {{controller_role,
+         {{path.control_interface_contract_id,
+           path.control_interface_revision,
+           {ControllerClaimDirection::kCommand, ControllerClaimDirection::kState}}},
+         {},
+         {}}},
+       {},
+       {{base.activation_set_id, {controller_role}, {}}},
+       {{base.control_route_id,
+         path.control_interface_contract_id,
+         path.control_interface_revision,
+         {controller_role},
+         {base.activation_set_id}}}},
+      {base.control_domain_id,
+       base.control_domain_revision,
+       base.controller_topology_id,
+       base.topology_revision,
+       base.activation_set_id,
+       {{path.control_binding_id, path.control_binding_revision, path.control_route_id}}},
+      {{path.control_binding_id, path.control_binding_revision, path.control_interface_contract_id,
+        path.control_interface_revision, interfaces, interfaces}},
+      {{controller_role,
+        ControllerImplementationId("implementation.hardware"),
+        ControllerImplementationRevision(
+            "sha256:4444444444444444444444444444444444444444444444444444444444444444"),
+        "controller_interface.ControllerInterface",
+        ContentDigest("sha256:5555555555555555555555555555555555555555555555555555555555555555"),
+        interfaces,
+        interfaces,
+        {},
+        {}}},
+      {{path.control_binding_id, path.control_binding_revision, path.control_route_id,
+        EndpointRoleId("endpoint.command"), "controller.command", true, false}}};
+  auto sealed = verify_controller_lifecycle_expected_domain(std::move(value));
+  EXPECT_TRUE(sealed.ok()) << sealed.error().message;
+  return std::move(sealed.value());
+}
+
+/// The sealed readiness the Kernel holds: its base plan was verified once, here.
+[[nodiscard]] RuntimeParticipantStopReadiness Readiness(const ResolvedStopBasePlanDTO& base,
+                                                        const RuntimeParticipantBinding& binding) {
+  const auto domain = ExpectedDomain(base, binding);
+  auto readiness = verify_runtime_participant_stop_readiness(
+      {binding.value().controllable_component_id, ComponentLifecycleGeneration(9U),
+       domain.value(), base},
+      binding, domain);
+  EXPECT_TRUE(readiness.ok()) << readiness.error().message;
+  return std::move(readiness.value());
+}
+
+[[nodiscard]] std::vector<HardStopResourceLimitDTO> Limits(const std::size_t joints) {
+  std::vector<HardStopResourceLimitDTO> limits;
+  for (const auto& id : JointIds(joints))
+    limits.push_back({ResourceId(id), AngularVelocityDTO{0.02}});
   return limits;
 }
 
-[[nodiscard]] PreparedParticipantStopPlanDTO Plan(
+[[nodiscard]] const std::vector<HardStopResourceLimitDTO>& DefaultLimits() {
+  static const std::vector<HardStopResourceLimitDTO> limits = Limits(2U);
+  return limits;
+}
+
+[[nodiscard]] std::shared_ptr<const PreparedParticipantStopPlanDTO> Plan(
     const ResolvedStopBasePlanDTO& base, const RuntimeParticipantBinding& binding,
-    std::optional<MotionInterruptStopProfileDTO> profile = std::nullopt) {
+    std::optional<MotionInterruptStopProfileDTO> profile = std::nullopt,
+    std::span<const HardStopResourceLimitDTO> limits = DefaultLimits()) {
   const auto plan = MakePreparedParticipantStopPlan(
       base,
       PreparedParticipantStopPlanContextDTO{
@@ -140,13 +228,22 @@ namespace {
                   : ParticipantStopProfilePurposeDTO::kOrdinary,
           profile ? std::optional<std::string>("scope.selected") : std::nullopt,
           MotionInterruptNodeCategory::kGeneric},
-      binding.value().resources, DefaultLimits());
+      binding.value().resources, limits);
   EXPECT_TRUE(plan.ok()) << plan.error().message;
-  return plan.value();
+  return plan.value().shared();
+}
+
+// A stage whose plan differs from the prepared one (a stage is a port
+// command; it refers to a plan, it does not own one).
+template <typename Mutation>
+void MutatePlan(ResolvedParticipantStopStageDTO& stage, Mutation&& mutate) {
+  auto plan = *stage.participant_stop_plan;
+  mutate(plan);
+  stage.participant_stop_plan = std::make_shared<const PreparedParticipantStopPlanDTO>(std::move(plan));
 }
 
 [[nodiscard]] bool ControlledCommand(const ResolvedParticipantStopStageDTO& stage) {
-  return stage.participant_stop_plan.stage_commands.at(stage.stage_index)
+  return stage.participant_stop_plan->stage_commands.at(stage.stage_index)
              .resolved_stage.containment_command.command_kind ==
          StopContainmentCommandKind::kMotionControlledStop;
 }
@@ -165,6 +262,7 @@ namespace {
 struct ExactFixture final {
   ResolvedStopBasePlanDTO base;
   RuntimeParticipantBinding binding;
+  RuntimeParticipantStopReadiness readiness;
   ResolvedParticipantStopStageDTO stage;
 };
 
@@ -186,12 +284,13 @@ struct ExactFixture final {
     base = std::move(remade.value());
   }
   auto binding = Binding(base);
+  auto readiness = Readiness(base, binding);
   auto plan = Plan(base, binding, std::move(profile));
-  const auto& selected = plan.stage_commands.at(stage_index).resolved_stage;
+  const auto& selected = plan->stage_commands.at(stage_index).resolved_stage;
   ResolvedParticipantStopStageDTO stage{StopEventId(1U),
-                                        plan.operation_id,
-                                        plan.operation_revision,
-                                        plan.participant_id,
+                                        plan->operation_id,
+                                        plan->operation_revision,
+                                        plan->participant_id,
                                         ControllerGoalId{OperationNumber(901U), 1U, 3U},
                                         binding.value().controllable_component_id,
                                         binding.value().command_target_id,
@@ -213,21 +312,19 @@ struct ExactFixture final {
                                         base.stop_evidence_policy_id,
                                         base.stop_evidence_policy_revision,
                                         std::move(plan),
-                                        stage_index,
-                                        ContentDigest("pending")};
+                                        stage_index};
   auto made =
-      MakeResolvedParticipantStopStage(stage, Budget(stage), base, binding, DefaultLimits(),
-                                       MotionInterruptNodeCategory::kGeneric, stage.resources);
+      MakeResolvedParticipantStopStage(stage, Budget(stage), readiness, binding, stage.resources);
   EXPECT_TRUE(made.ok()) << made.error().message;
-  return ExactFixture{std::move(base), std::move(binding), std::move(made.value())};
+  return ExactFixture{std::move(base), std::move(binding), std::move(readiness),
+                      std::move(made.value())};
 }
 
 [[nodiscard]] Result<void> ValidateStage(const ExactFixture& fixture,
                                          const ResolvedParticipantStopStageDTO& stage,
                                          const RemainingStopBudgetDTO& budget) {
-  return ValidateResolvedParticipantStopStage(
-      stage, budget, fixture.base, fixture.binding, DefaultLimits(),
-      MotionInterruptNodeCategory::kGeneric, fixture.stage.resources);
+  return ValidateResolvedParticipantStopStage(stage, budget, fixture.readiness, fixture.binding,
+                                              fixture.stage.resources);
 }
 
 [[nodiscard]] ParticipantStopStageResultDTO Success(ResolvedParticipantStopStageDTO stage) {
@@ -242,7 +339,7 @@ struct ExactFixture final {
                                        10'000'000,
                                        {},
                                        std::nullopt};
-  const auto& requirements = result.request.participant_stop_plan.stage_commands.front()
+  const auto& requirements = result.request.participant_stop_plan->stage_commands.front()
                                  .resolved_stage.evidence_requirements;
   result.source_epoch = requirements.front().resolved_source.runtime_target.provider_runtime_epoch;
   for (const auto& requirement : requirements) {
@@ -257,8 +354,7 @@ struct ExactFixture final {
 
 [[nodiscard]] Result<void> ValidateResult(const ExactFixture& fixture,
                                           const ParticipantStopStageResultDTO& result) {
-  return ValidateParticipantStopStageResult(result, fixture.base, fixture.binding, DefaultLimits(),
-                                            MotionInterruptNodeCategory::kGeneric,
+  return ValidateParticipantStopStageResult(result, fixture.readiness, fixture.binding,
                                             fixture.stage.resources);
 }
 
@@ -272,14 +368,14 @@ TEST(ParticipantStopStageTest, AcceptsExactVerifiedPreparedStageAndShortenedBudg
 TEST(ParticipantStopStageTest, AcceptsRegisteredControlPathProviderWithoutCapabilityBinding) {
   const auto initial = Fixture();
   const auto registered = std::find_if(
-      initial.stage.participant_stop_plan.stage_commands.begin(),
-      initial.stage.participant_stop_plan.stage_commands.end(), [](const auto& command) {
+      initial.stage.participant_stop_plan->stage_commands.begin(),
+      initial.stage.participant_stop_plan->stage_commands.end(), [](const auto& command) {
         return command.resolved_stage.containment_command.command_kind ==
                StopContainmentCommandKind::kRegistered;
       });
-  ASSERT_NE(registered, initial.stage.participant_stop_plan.stage_commands.end());
+  ASSERT_NE(registered, initial.stage.participant_stop_plan->stage_commands.end());
   const auto stage_index = static_cast<std::size_t>(
-      std::distance(initial.stage.participant_stop_plan.stage_commands.begin(), registered));
+      std::distance(initial.stage.participant_stop_plan->stage_commands.begin(), registered));
   const auto fixture = Fixture(stage_index);
   EXPECT_FALSE(fixture.stage.capability_provider_binding_id.has_value());
   EXPECT_TRUE(ValidateStage(fixture, fixture.stage, Budget(fixture.stage)).ok());
@@ -307,9 +403,9 @@ TEST(ParticipantStopStageTest, AcceptsDirectTargetWhenSupportingProviderIsCoLoca
   ASSERT_TRUE(colocated.ok()) << colocated.error().message;
 
   EXPECT_FALSE(fixture.stage.capability_provider_binding_id.has_value());
-  EXPECT_TRUE(ValidateResolvedParticipantStopStage(
-                  fixture.stage, Budget(fixture.stage), fixture.base, colocated.value(),
-                  DefaultLimits(), MotionInterruptNodeCategory::kGeneric, fixture.stage.resources)
+  EXPECT_TRUE(ValidateResolvedParticipantStopStage(fixture.stage, Budget(fixture.stage),
+                                                   fixture.readiness, colocated.value(),
+                                                   fixture.stage.resources)
                   .ok());
 }
 
@@ -328,49 +424,38 @@ TEST(ParticipantStopStageTest, RejectsForeignOrExtendedBudgetAndExpandedScope) {
 
   auto stage = fixture.stage;
   stage.resources.pop_back();
-  auto digest = ComputeResolvedParticipantStopScopePolicyDigest(stage);
-  ASSERT_TRUE(digest.ok());
-  stage.resolved_stop_scope_policy_digest = digest.value();
   EXPECT_FALSE(ValidateStage(fixture, stage, Budget(stage)).ok());
 }
 
-TEST(ParticipantStopStageTest, RejectsMutatedReferentEvenWithRecomputedDigest) {
+TEST(ParticipantStopStageTest, RejectsMutatedReferent) {
   const auto fixture = Fixture();
   auto stage = fixture.stage;
   stage.control_route_id = ControlRouteId("route.foreign");
-  auto digest = ComputeResolvedParticipantStopScopePolicyDigest(stage);
-  ASSERT_TRUE(digest.ok());
-  stage.resolved_stop_scope_policy_digest = digest.value();
   EXPECT_FALSE(ValidateStage(fixture, stage, Budget(stage)).ok());
 
   stage = fixture.stage;
-  stage.participant_stop_plan.stage_commands.front().resolved_stage.containment_scope =
-      ResolvedStopResourceContainmentScopeDTO{ActivationSetId("activation.foreign"),
-                                              stage.resources};
-  digest = ComputeResolvedParticipantStopScopePolicyDigest(stage);
-  ASSERT_TRUE(digest.ok());
-  stage.resolved_stop_scope_policy_digest = digest.value();
+  MutatePlan(stage, [&](PreparedParticipantStopPlanDTO& plan) {
+    plan.stage_commands.front().resolved_stage.containment_scope =
+        ResolvedStopResourceContainmentScopeDTO{ActivationSetId("activation.foreign"),
+                                                stage.resources};
+  });
   EXPECT_FALSE(ValidateStage(fixture, stage, Budget(stage)).ok());
 }
 
-TEST(ParticipantStopStageTest, RejectsForeignProviderTargetEvenWithRecomputedDigest) {
+TEST(ParticipantStopStageTest, RejectsForeignProviderTarget) {
   const auto fixture = Fixture();
   auto stage = fixture.stage;
-  stage.participant_stop_plan.stage_commands.front()
-      .resolved_stage.command_target.provider_manifest_revision = ProviderManifestRevision(
-      "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
-  auto digest = ComputeResolvedParticipantStopScopePolicyDigest(stage);
-  ASSERT_TRUE(digest.ok());
-  stage.resolved_stop_scope_policy_digest = digest.value();
+  MutatePlan(stage, [](PreparedParticipantStopPlanDTO& plan) {
+    plan.stage_commands.front().resolved_stage.command_target.provider_manifest_revision =
+        ProviderManifestRevision(
+            "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff");
+  });
   EXPECT_FALSE(ValidateStage(fixture, stage, Budget(stage)).ok());
 
   stage = fixture.stage;
   stage.capability_provider_binding_id = CapabilityProviderBindingId("provider.binding.foreign");
   stage.capability_provider_binding_revision =
       CapabilityProviderBindingRevision("provider.binding.revision.foreign");
-  digest = ComputeResolvedParticipantStopScopePolicyDigest(stage);
-  ASSERT_TRUE(digest.ok());
-  stage.resolved_stop_scope_policy_digest = digest.value();
   EXPECT_FALSE(ValidateStage(fixture, stage, Budget(stage)).ok());
 }
 
@@ -411,7 +496,7 @@ TEST(ParticipantStopStageTest, RejectsClaimedSuccessWithoutFreshTypedEvidence) {
 
   result = Success(fixture.stage);
   result.evidence_items.front().source_age_at_evaluation_ns =
-      result.request.participant_stop_plan.stage_commands.front()
+      result.request.participant_stop_plan->stage_commands.front()
           .resolved_stage.evidence_requirements.front()
           .requirement.source_requirement.freshness_budget_ns +
       1;
@@ -506,6 +591,114 @@ TEST(ParticipantStopStageTest, RejectsUnboundedErrorAndNoDispatchLiveEvidence) {
   result.source_sequence.reset();
   result.error = ErrorDTO{"stop_stage_refused", "refused", {}};
   EXPECT_FALSE(ValidateResult(fixture, result).ok());
+}
+
+// OD-496 F1 measurement (not a pass/fail timing gate, rule OD-240): the work
+// the Kernel does under its state lock per Stop stage, i.e. stage resolution
+// (`resolve_participant_stop_stage` -> MakeResolvedParticipantStopStage, plan
+// copy included) and the consumption of its result
+// (ValidateParticipantStopStageResult). Run explicitly with
+// --gtest_also_run_disabled_tests --gtest_filter='*StopStageWorkTiming*'.
+struct TimingFixture final {
+  ResolvedStopBasePlanDTO base;
+  RuntimeParticipantBinding binding;
+  RuntimeParticipantStopReadiness readiness;
+  std::vector<HardStopResourceLimitDTO> limits;
+  ResolvedParticipantStopStageDTO candidate;
+};
+
+[[nodiscard]] TimingFixture MakeTimingFixture(const std::size_t joints) {
+  auto base = BasePlan(joints);
+  auto binding = Binding(base, joints);
+  auto readiness = Readiness(base, binding);
+  auto limits = Limits(joints);
+  auto plan = Plan(base, binding, std::nullopt, limits);
+  const auto& selected = plan->stage_commands.front().resolved_stage;
+  std::vector<ResourceId> resources;
+  for (const auto& id : JointIds(joints)) resources.emplace_back(id);
+  ResolvedParticipantStopStageDTO candidate{StopEventId(1U),
+                                            plan->operation_id,
+                                            plan->operation_revision,
+                                            plan->participant_id,
+                                            ControllerGoalId{OperationNumber(901U), 1U, 3U},
+                                            binding.value().controllable_component_id,
+                                            binding.value().command_target_id,
+                                            binding.value().capability_id,
+                                            base.control_domain_id,
+                                            base.control_domain_revision,
+                                            base.control_binding_id,
+                                            base.control_binding_revision,
+                                            base.active_control_configuration_id,
+                                            base.active_control_configuration_generation,
+                                            base.controller_topology_id,
+                                            base.topology_revision,
+                                            base.control_route_id,
+                                            std::nullopt,
+                                            std::nullopt,
+                                            selected.command_target.provider_runtime_epoch,
+                                            std::move(resources),
+                                            selected.containment_granularity,
+                                            base.stop_evidence_policy_id,
+                                            base.stop_evidence_policy_revision,
+                                            std::move(plan),
+                                            0U};
+  return TimingFixture{std::move(base), std::move(binding), std::move(readiness),
+                       std::move(limits), std::move(candidate)};
+}
+
+
+template <typename Work>
+void ReportTiming(const char* label, Work&& work) {
+  constexpr std::size_t kWarmup = 100U;
+  constexpr std::size_t kSamples = 1000U;
+  for (std::size_t index = 0U; index < kWarmup; ++index) work();
+  std::vector<std::int64_t> samples;
+  samples.reserve(kSamples);
+  for (std::size_t index = 0U; index < kSamples; ++index) {
+    const auto start = std::chrono::steady_clock::now();
+    work();
+    samples.push_back(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now() - start)
+                          .count());
+  }
+  std::sort(samples.begin(), samples.end());
+  std::printf("[stop-stage-timing] %-44s median %8.1f us  p99 %8.1f us  max %8.1f us\n", label,
+              static_cast<double>(samples[kSamples / 2U]) / 1000.0,
+              static_cast<double>(samples[kSamples * 99U / 100U]) / 1000.0,
+              static_cast<double>(samples.back()) / 1000.0);
+}
+
+TEST(ParticipantStopStageTest, DISABLED_StopStageWorkTiming) {
+  for (const std::size_t joints : {std::size_t{7U}, std::size_t{6U}, std::size_t{1U}}) {
+    const auto fixture = MakeTimingFixture(joints);
+    RemainingStopBudgetDTO budget{fixture.candidate.stop_event_id, 0, 1'000'000'000LL};
+    auto made = MakeResolvedParticipantStopStage(
+        fixture.candidate, budget, fixture.readiness, fixture.binding, fixture.candidate.resources);
+    ASSERT_TRUE(made.ok()) << made.error().message;
+    const auto result = Success(made.value());
+    ASSERT_TRUE(ValidateParticipantStopStageResult(result, fixture.readiness, fixture.binding,
+                                                   fixture.candidate.resources)
+                    .ok());
+    const auto label = std::to_string(joints) + "-resource participant: ";
+    ReportTiming((label + "stage resolution").c_str(), [&] {
+      auto stage = MakeResolvedParticipantStopStage(
+          fixture.candidate, budget, fixture.readiness, fixture.binding,
+          fixture.candidate.resources);
+      if (!stage.ok()) std::abort();
+    });
+    // Breakdown of what stays per stage: the stage copy (the plan is
+    // referred to, not copied).
+    ReportTiming((label + "  of which stage copy").c_str(), [&] {
+      auto copy = fixture.candidate;
+      if (copy.resources.empty()) std::abort();
+    });
+    ReportTiming((label + "stage result validation").c_str(), [&] {
+      if (!ValidateParticipantStopStageResult(result, fixture.readiness, fixture.binding,
+                                              fixture.candidate.resources)
+               .ok())
+        std::abort();
+    });
+  }
 }
 
 }  // namespace

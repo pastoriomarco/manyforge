@@ -6,10 +6,13 @@
 // run holds the values) is routed to the run owner and tested there.
 // The commands' decision is driven directly on the test thread.
 
+#include "typed_command_support.hpp"
 #include "value_test_support.hpp"
 
 #include "manyforge_program_engine/persistent_register.hpp"
 #include "manyforge_program_engine/stored_value_commands.hpp"
+
+#include <manyforge_link_schema/link_catalog.generated.hpp>
 
 #include <unistd.h>
 
@@ -32,17 +35,21 @@ class QuietLog final : public LogSink {
 
 class NoRequests final : public OwnerRequests {
  public:
-  std::variant<RequestRef, TypedError> Send(RunId, LinkId link, OutgoingRequest request,
-                                            OwnerAnswerSink &) override {
-    sent.push_back(request.command);
-    return RequestRef{link, sent.size()};
+  std::variant<RequestRef, TypedError> Send(RunId, const OutgoingRequest &request, OwnerAnswerSink &) override {
+    // The wire command of the request's union arm (catalog row).
+    const auto *l2 = std::get_if<OutgoingRequest::L2>(&request.frame);
+    const auto index = l2 != nullptr ? static_cast<std::size_t>(l2->body.type) : 0U;
+    sent.emplace_back(index >= 1U && index <= link::catalog::kL2Rows.size()
+                          ? std::string(link::catalog::kL2Rows[index - 1U].command)
+                          : std::string());
+    return RequestRef{request.link(), sent.size()};
   }
   std::vector<std::string> sent;
 };
 
 class Applied final : public AppliedValueSource {
  public:
-  std::variant<AppliedValues, TypedError> FromApplied(const Object &) override {
+  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &) override {
     if (refusal.has_value())
       return *refusal;
     AppliedValues values;
@@ -55,7 +62,7 @@ class Applied final : public AppliedValueSource {
     values.check = [this](const KeyDeclaration &, const CanonicalValue &value)
         -> std::optional<TypedError> {
       if (value == Text("refused-by-the-program"))
-        return TypedError{"persistent_key_value_invalid", "refused", {}, {}};
+        return TypedError::Plain("persistent_key_value_invalid", "refused");
       ++checks;
       return std::nullopt;
     };
@@ -89,9 +96,9 @@ class StoredValuesTest : public ::testing::Test {
 
   StoredValueCommand::Outcome Run(const StoredValueCommand::Action action, Object members,
                                   std::optional<StoredValueCommand::LiveRun> live = std::nullopt) {
-    StoredValueCommand command(requests_, register_.get(), applied_, action, std::move(members),
+    StoredValueCommand command(requests_, register_.get(), applied_, action, TypedEdit(members),
                                std::move(live), [](StoredValueCommand::Outcome) {});
-    return command.Decide({});
+    return command.Decide(AppliedProgram{});
   }
   static Object Edit(Object extra = {}) {
     Object members{{"request_key", Text(kKey)},
@@ -113,7 +120,7 @@ class StoredValuesTest : public ::testing::Test {
   }
   static std::string Code(const StoredValueCommand::Outcome &outcome) {
     const auto *error = std::get_if<TypedError>(&outcome);
-    return error != nullptr ? error->code : std::string();
+    return error != nullptr ? std::string(error->code()) : std::string();
   }
 
   std::filesystem::path directory_;
@@ -125,14 +132,14 @@ class StoredValuesTest : public ::testing::Test {
 
 TEST_F(StoredValuesTest, ACommandReadsTheAppliedProgramFromTheManagerFirst) {
   StoredValueCommand command(requests_, register_.get(), applied_, StoredValueCommand::Action::kSet,
-                             Edit({{"value", Int(3)}}), std::nullopt,
+                             TypedEdit(Edit({{"value", Int(3)}})), std::nullopt,
                              [](StoredValueCommand::Outcome) {});
   command.Start();
   EXPECT_EQ(requests_.sent, std::vector<std::string>{"applied_selection"});
   // Without a register the command is refused, typed, before any read.
   std::optional<StoredValueCommand::Outcome> ended;
   StoredValueCommand without(requests_, nullptr, applied_, StoredValueCommand::Action::kSet,
-                             Edit(), std::nullopt,
+                             TypedEdit(Edit()), std::nullopt,
                              [&ended](StoredValueCommand::Outcome outcome) { ended = std::move(outcome); });
   without.Start();
   ASSERT_TRUE(ended.has_value());
@@ -169,7 +176,7 @@ TEST_F(StoredValuesTest, AnEditIsFencedByTheProgramTheKeyAndTheProjectItNames) {
             "persistent_key_scenario_conflict");
   EXPECT_EQ(Code(Run(StoredValueCommand::Action::kSet, Edit({{"value", Text("refused-by-the-program")}}))),
             "persistent_key_value_invalid");
-  applied_.refusal = TypedError{"persistent_key_program_unavailable", "no Program", {}, {}};
+  applied_.refusal = TypedError::Plain("persistent_key_program_unavailable", "no Program");
   EXPECT_EQ(Code(Run(StoredValueCommand::Action::kSet, Edit({{"value", Int(3)}}))),
             "persistent_key_program_unavailable");
   EXPECT_TRUE(register_->Values("/projects/cell").empty());
@@ -189,13 +196,13 @@ TEST_F(StoredValuesTest, AnEditWhileARunHoldsTheValuesIsFencedAndGoesToThatRun) 
                           live);
   ASSERT_TRUE(std::holds_alternative<StoredValueCommand::ToRun>(routed));
   const auto &to_run = std::get<StoredValueCommand::ToRun>(routed);
-  EXPECT_EQ(to_run.kind, "write_runtime_blackboard");
+  EXPECT_EQ(to_run.kind, RunCommandKind::kWriteRuntimeBlackboard);
   // The register is not written here: the run's store keeps it persistent.
   EXPECT_TRUE(register_->Values("/projects/cell").empty());
   const auto reset = Run(StoredValueCommand::Action::kReset,
                          Edit({{"program_run_id", Int(7)}, {"expected_run_revision", Int(12)}}), live);
   ASSERT_TRUE(std::holds_alternative<StoredValueCommand::ToRun>(reset));
-  EXPECT_EQ(std::get<StoredValueCommand::ToRun>(reset).kind, "reset_runtime_blackboard");
+  EXPECT_EQ(std::get<StoredValueCommand::ToRun>(reset).kind, RunCommandKind::kResetRuntimeBlackboard);
   // A run of another activation holds no values of this one.
   const StoredValueCommand::LiveRun other{8U, 1U, "sha256:other"};
   EXPECT_TRUE(std::holds_alternative<Object>(

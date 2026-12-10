@@ -62,21 +62,23 @@ TEST(ProgramScopePortReference, ResetReleasesTheExactTerminalOperationOnce) {
     CycleRig rig;
     rig.engine.leaves.scripts["a"] = Waits(LeafScript::Kind::kWaitRequest);
     rig.Start();
-    const auto *motion = rig.Last("test_command");
+    const auto *motion = rig.Last("clear_outside_change");
     ASSERT_NE(motion, nullptr);
     const auto request_id = motion->request_id;
     if (reset_stops_run)
       rig.Post(2U, "reset_cycle", {}, kResetKey);
 
-    rig.engine.PostFact(std::string(el::kFactOperationAssessment),
-                        {{"request_id", IntegerValue(static_cast<std::int64_t>(request_id))}},
-                        {{"operation_id", IntegerValue(77)},
-                         {"operation", CanonicalValue(Object{{"operation_id", IntegerValue(77)},
-                                                              {"operation_revision", IntegerValue(4)},
-                                                              {"state", Text("stopped")}})},
-                         {"resident", CanonicalValue(true)}});
+    // The request's refusal, then its F4 (the link rules refuse an F4 of an
+    // open request before its `accepted`, event_loop.cpp Admit; before S9b:
+    // F4 first).
     rig.engine.Answer(request_id, false);
     rig.engine.Settle();
+    rig.PostFact("operation_assessment", {{"request_id", IntegerValue(static_cast<std::int64_t>(request_id))}},
+                 {{"operation_id", IntegerValue(77)},
+                  {"operation", CanonicalValue(Object{{"operation_id", IntegerValue(77)},
+                                                       {"operation_revision", IntegerValue(4)},
+                                                       {"state", Text("stopped")}})},
+                  {"resident", CanonicalValue(true)}});
     rig.ProgramEnd();
     if (!reset_stops_run)
       rig.Post(2U, "reset_cycle", {}, kResetKey);

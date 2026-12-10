@@ -2,6 +2,7 @@
 
 #include <manyforge_core/types/io_blackboard.hpp>
 #include <manyforge_core/types/io_rule.hpp>
+#include <manyforge_core/types/io_rule_state.hpp>
 #include <manyforge_core/types/io_rule_service_configuration.hpp>
 #include <manyforge_core/types/io_signal.hpp>
 #include <manyforge_core/types/program_mock_simulation.hpp>
@@ -62,6 +63,18 @@ class IIoSignalService {
     return Result<IoRuleEvidenceDTO>::Err(RuleUnsupported());
   }
   virtual Result<void> EvaluateRules() { return Result<void>::Err(RuleUnsupported()); }
+  /// OD-515 (A1): one rule-state slot per rule of the installed catalog,
+  /// reserved at Apply (the catalog's sorted rule ids; slot index = the
+  /// Kernel's rule index). The same table again is inert.
+  virtual Result<void> ReserveRuleStates(std::span<const InterruptPolicyId>) {
+    return Result<void>::Err(RuleUnsupported());
+  }
+  /// The Kernel's changed rule states, handed over after its unlock; a newer
+  /// `state_sequence` wins, an older or equal one is inert. Node conditions
+  /// read the slots at their next evaluation.
+  virtual Result<void> UpdateRuleStates(std::span<IoRuleStateSlotDTO>) {
+    return Result<void>::Err(RuleUnsupported());
+  }
   virtual Result<std::optional<TimePoint>> NextRuleExpiry() const {
     return Result<std::optional<TimePoint>>::Err(RuleUnsupported());
   }

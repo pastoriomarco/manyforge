@@ -52,7 +52,7 @@ def _output(timing: str | None = None, **settings: Any) -> dict[str, Any]:
 def test_the_catalog_declares_timing_and_dependencies_per_kind() -> None:
     catalog = _catalog()
     assert catalog.api_version == "manyforge.node_catalog.v4"
-    assert catalog.content_version == "5.1.0"
+    assert catalog.content_version == "5.2.0"
     output = catalog.get("io.set_output").execution
     assert output.timing_accepted == ("blocking", "in_flow")
     assert output.timing_default == "blocking"

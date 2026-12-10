@@ -190,7 +190,9 @@
     "control_command_epoch": 0,
     "cycle_generation": 1,
     "deployment_generation": 5,
-    "details": null,
+    "details": {
+      "sequence_id": "pick-sequence-1"
+    },
     "evidence_refs": [],
     "generated_at_ns": 1000000000000,
     "graph_revision": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
@@ -202,9 +204,9 @@
     "message": "original failure",
     "node_attempt_id": 1,
     "node_instance_id": "a",
-    "offer_id": "sha256:d0c8ca310fdefef7423d29baad37fcdde5c7dd30a56c7142d6adc0b01ae84859",
-    "offer_revision": 5,
-    "operation_id": 4,
+    "offer_id": "sha256:bca2bc944af19d92637dc1b19772eb8fcdac4fd6e73163d2397affb4d30db380",
+    "offer_revision": 6,
+    "operation_id": null,
     "operation_revision": 1,
     "origin": {
       "kind": "owner",
@@ -227,7 +229,7 @@
     "retries_used": 0,
     "scene_admission_epoch": 41,
     "schema_version": "manyforge.cycle_recovery_offer.v6",
-    "status": "retry_ready"
+    "status": "action_required"
   },
   "reset_options": null,
   "reset_phase": null,
@@ -265,7 +267,7 @@
       "owner_identities": [
         {
           "application_start_id": "0123456789abcdef",
-          "role": "kernel_operations"
+          "role": "manager"
         },
         {
           "application_start_id": "0123456789abcdef",
@@ -352,18 +354,19 @@
     "run_revision": 5,
     "schema_version": "manyforge.program_run_status.v8",
     "state": "intervention_required",
-    "tree_status": "running"
+    "tree_status": "running",
+    "values_revision": 0
   },
   "run_end": null,
   "run_revision": 5,
   "runner_commands": {
     "ended": [
       {
-        "accepted_at_ns": "1000000000000",
+        "accepted_at_ns": 1000000000000,
         "end": {
           "code": null,
           "details": null,
-          "finished_at_ns": "1000000000000",
+          "finished_at_ns": 1000000000000,
           "outcome": "succeeded"
         },
         "kind": "start",
@@ -385,20 +388,8 @@
           "resource_ids": [],
           "resume_allowed": true,
           "resume_unavailable_reason": null,
-          "runtime_scale_selector": {
-            "group_targets": [
-              {
-                "command_target_id": "arm",
-                "component_id": "ur5_robot"
-              },
-              {
-                "command_target_id": "gripper",
-                "component_id": "ur5_robot"
-              }
-            ],
-            "program_binding_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
-          },
-          "runtime_scale_unavailable_reason": null,
+          "runtime_scale_selector": null,
+          "runtime_scale_unavailable_reason": "captured_motion_target_binding_unavailable",
           "start_allowed": true,
           "start_unavailable_reason": null,
           "state": "held",
@@ -414,12 +405,8 @@
           "resource_ids": [],
           "resume_allowed": true,
           "resume_unavailable_reason": null,
-          "runtime_scale_selector": {
-            "command_target_id": "arm",
-            "component_id": "ur5_robot",
-            "program_binding_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
-          },
-          "runtime_scale_unavailable_reason": null,
+          "runtime_scale_selector": null,
+          "runtime_scale_unavailable_reason": "captured_motion_target_binding_unavailable",
           "start_allowed": true,
           "start_unavailable_reason": null,
           "state": "held",
@@ -435,12 +422,8 @@
           "resource_ids": [],
           "resume_allowed": true,
           "resume_unavailable_reason": null,
-          "runtime_scale_selector": {
-            "command_target_id": "gripper",
-            "component_id": "ur5_robot",
-            "program_binding_id": "sha256:4444444444444444444444444444444444444444444444444444444444444444"
-          },
-          "runtime_scale_unavailable_reason": null,
+          "runtime_scale_selector": null,
+          "runtime_scale_unavailable_reason": "captured_motion_target_binding_unavailable",
           "start_allowed": true,
           "start_unavailable_reason": null,
           "state": "held",
@@ -482,7 +465,9 @@
       "control_command_epoch": 0,
       "cycle_generation": 1,
       "deployment_generation": 5,
-      "details": null,
+      "details": {
+        "sequence_id": "pick-sequence-1"
+      },
       "evidence_refs": [],
       "generated_at_ns": 1000000000000,
       "graph_revision": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
@@ -494,9 +479,9 @@
       "message": "original failure",
       "node_attempt_id": 1,
       "node_instance_id": "a",
-      "offer_id": "sha256:d0c8ca310fdefef7423d29baad37fcdde5c7dd30a56c7142d6adc0b01ae84859",
-      "offer_revision": 5,
-      "operation_id": 4,
+      "offer_id": "sha256:bca2bc944af19d92637dc1b19772eb8fcdac4fd6e73163d2397affb4d30db380",
+      "offer_revision": 6,
+      "operation_id": null,
       "operation_revision": 1,
       "origin": {
         "kind": "owner",
@@ -519,7 +504,7 @@
       "retries_used": 0,
       "scene_admission_epoch": 41,
       "schema_version": "manyforge.cycle_recovery_offer.v6",
-      "status": "retry_ready"
+      "status": "action_required"
     },
     "recovery_offers": [
       {
@@ -554,7 +539,9 @@
           "control_command_epoch": 0,
           "cycle_generation": 1,
           "deployment_generation": 5,
-          "details": null,
+          "details": {
+            "sequence_id": "pick-sequence-1"
+          },
           "evidence_refs": [],
           "generated_at_ns": 1000000000000,
           "graph_revision": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
@@ -566,9 +553,9 @@
           "message": "original failure",
           "node_attempt_id": 1,
           "node_instance_id": "a",
-          "offer_id": "sha256:d0c8ca310fdefef7423d29baad37fcdde5c7dd30a56c7142d6adc0b01ae84859",
-          "offer_revision": 5,
-          "operation_id": 4,
+          "offer_id": "sha256:bca2bc944af19d92637dc1b19772eb8fcdac4fd6e73163d2397affb4d30db380",
+          "offer_revision": 6,
+          "operation_id": null,
           "operation_revision": 1,
           "origin": {
             "kind": "owner",
@@ -591,7 +578,7 @@
           "retries_used": 0,
           "scene_admission_epoch": 41,
           "schema_version": "manyforge.cycle_recovery_offer.v6",
-          "status": "retry_ready"
+          "status": "action_required"
         }
       },
       {
@@ -626,7 +613,9 @@
           "control_command_epoch": 0,
           "cycle_generation": 1,
           "deployment_generation": 5,
-          "details": null,
+          "details": {
+            "sequence_id": "pick-sequence-1"
+          },
           "evidence_refs": [],
           "generated_at_ns": 1000000000000,
           "graph_revision": "sha256:6666666666666666666666666666666666666666666666666666666666666666",
@@ -638,9 +627,9 @@
           "message": "original failure",
           "node_attempt_id": 2,
           "node_instance_id": "b",
-          "offer_id": "sha256:d9fbc5d02f34d939d53337a6731e496ab568e02af12d338a25ba18d22f0acb44",
-          "offer_revision": 6,
-          "operation_id": 5,
+          "offer_id": "sha256:631aa83fedfcdd58f3e4a745b7509de2ea889e6051dc7783eb28a959a9db19c3",
+          "offer_revision": 7,
+          "operation_id": null,
           "operation_revision": 1,
           "origin": {
             "kind": "owner",
@@ -663,7 +652,7 @@
           "retries_used": 0,
           "scene_admission_epoch": 41,
           "schema_version": "manyforge.cycle_recovery_offer.v6",
-          "status": "retry_ready"
+          "status": "action_required"
         }
       }
     ],

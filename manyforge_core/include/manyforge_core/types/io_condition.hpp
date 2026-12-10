@@ -23,9 +23,20 @@ struct IoConditionBlackboardKeyDTO final {
                           const IoConditionBlackboardKeyDTO&) = default;
 };
 
+/// The state of one global rule, `interrupt_state.<rule>` in a node
+/// condition (OD-510 (9), OD-515 (A1)): a string `inactive | clear |
+/// tripped` read from the I/O service's slot of that rule; `unknown` is an
+/// unavailable input. The rule id resolves to its slot at arm.
+struct IoConditionRuleStateDTO final {
+  InterruptPolicyId rule_id;
+  friend auto operator<=>(const IoConditionRuleStateDTO&,
+                          const IoConditionRuleStateDTO&) = default;
+};
+
 /// Inputs are already resolved by the existing Program/activation binding.
 /// There is no parameter alternative and no source lookup/cache in evaluation.
-using IoConditionInputSourceDTO = std::variant<IoSignalId, IoConditionBlackboardKeyDTO>;
+using IoConditionInputSourceDTO =
+    std::variant<IoSignalId, IoConditionBlackboardKeyDTO, IoConditionRuleStateDTO>;
 
 struct IoConditionInputDTO final {
   IoConditionInputSourceDTO source;

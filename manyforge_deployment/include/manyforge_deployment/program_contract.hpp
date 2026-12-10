@@ -84,6 +84,11 @@ struct QualifiedProgramCatalogView final {
 [[nodiscard]] QualifiedProgramCatalogView qualified_program_catalog(
     const core::RetainedNodeEnvironmentDTO &environment);
 
+/// The build's own node catalog (the embedded node_catalog.yaml, catalog v4
+/// JSON form), parsed once; process lifetime. The Program engine reads its
+/// node kinds from it (OD-493: the catalog is no longer carried on L2).
+[[nodiscard]] const CanonicalValue &build_node_catalog();
+
 namespace detail {
 class ProgramBindingContractConstructionAuthority;
 }

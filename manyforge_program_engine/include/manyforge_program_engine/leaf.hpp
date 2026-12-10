@@ -3,8 +3,13 @@
 // The leaf interface (model E3, E4, §2.3; slice S2.3 writes one action per
 // catalog node kind against it). A leaf is one action with one result: on
 // entry it sends its one request at once, through LeafContext::Send (a
-// memory hand-off to the link writer, never a wait), and returns RUNNING with
-// what it waits for; it is resumed with each event that matches its wait and
+// non-blocking send on the loop, never a wait), and returns RUNNING with
+// what it waits for. Each event that matches its wait is judged at its
+// arrival (Judge, without effects), and the leaf then acts on what it judged
+// (Act: its effects and its step) when its branch is stepped (N3, OD-470
+// (aw)). While the tree is scheduled the branch is stepped in the arrival's
+// own turn, so Judge then Act is one resume; while it is not (a Halt, a
+// failure pause) the judged outcome is kept in the action until Execute. It
 // returns its result when the request's real result arrives. No leaf polls
 // and no leaf blocks the event loop.
 //
@@ -15,9 +20,15 @@
 #include "manyforge_program_engine/types.hpp"
 #include "manyforge_program_engine/wait.hpp"
 
+#include <manyforge_link_schema/l1_encode.generated.hpp>
+#include <manyforge_link_schema/l2_link_encode.generated.hpp>
+#include <manyforge_link_schema/l3_link_encode.generated.hpp>
+
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <variant>
 
@@ -93,7 +104,7 @@ class LeafStep {
 /// Program Stop or Reset ending the tree): per E4, ended at once (nothing
 /// sent, a request that completed, no request), or ending (a cancel or
 /// release was sent; the leaf waits for its confirmation and then returns its
-/// recorded result from Resume). The parent returns only when every child it
+/// recorded result from Act). The parent returns only when every child it
 /// ended is ended (D4 b).
 class EndResult {
  public:
@@ -109,18 +120,49 @@ class EndResult {
   std::optional<Wait> wait_;
 };
 
-/// One request of a node's action: the element, the command and its members
-/// (contract §1 envelope; the run and the node attempt are added by the
-/// engine).
+/// One request of a node's action, typed (C5, OD-470 (b)): the generated
+/// input views of its link's request frame, the element and the body (one
+/// union value of L1Request / L2Request / L3Request), over the sender's own
+/// storage. The engine encodes it inside Send, before Send returns (nothing
+/// is kept), with the link's one encoder (OD-470 (ax)), and adds the request
+/// id, the run (none for a cycle-scoped L1 row, catalog `cycle_scoped`,
+/// OD-429) and the node address.
 struct OutgoingRequest {
-  CanonicalValue::Object element;
-  std::string command;
-  CanonicalValue::Object members;
-  /// Facts may follow the request's result (a motion's trigger results F15,
-  /// ordering R6): the request stays routed to its run until the leaf calls
-  /// LeafContext::ReleaseRequest.
+  struct L1 {
+    link::ElementIn element;
+    link::UnionIn<link::L1Request> body;
+  };
+  struct L2 {
+    link::L2ElementIn element;
+    link::UnionIn<link::L2Request> body;
+  };
+  struct L3 {
+    link::L3ElementIn element;
+    link::UnionIn<link::L3Request> body;
+  };
+  std::variant<L1, L2, L3> frame;
+  /// Facts may follow the request's result (an operation's assessment F4
+  /// after its result, R1 `after_sent`): the request stays routed to its run
+  /// until the leaf calls LeafContext::ReleaseRequest.
   bool facts_follow_result{false};
+  /// An owner request of the run's own (its Stops, its Program-dependent
+  /// work; OD-495 (8) rule 2, OD-497 (29a)): it goes on its run's own
+  /// routes, sized at the run's open (RunStopRoutes + RunWorkRoutes), never
+  /// on the shared owner routes.
+  bool run_work{false};
+
+  /// The link it goes on (its frame's).
+  [[nodiscard]] LinkId link() const noexcept {
+    return frame.index() == 0U ? LinkId::kExecutionHost
+                               : frame.index() == 1U ? LinkId::kManager : LinkId::kModelReceiver;
+  }
 };
+
+/// The `attribution` member of an L1 request body (contract §1): the
+/// internal attribution where the row's catalog column says `internal`
+/// (catalog::L1Row::attribution, the one owner of that rule), else null. A
+/// producer sets its body's `attribution` from it.
+[[nodiscard]] const link::RequestAttributionIn *AttributionOf(link::L1Request body) noexcept;
 
 /// What a leaf can do during its step. Valid only during that call.
 class LeafContext {
@@ -130,17 +172,40 @@ class LeafContext {
   [[nodiscard]] virtual const NodeSpec &spec() const = 0;
   /// The run's Program time.
   [[nodiscard]] virtual Nanoseconds ProgramNow() const = 0;
-  /// Hands the request to `link`'s writer (memory only) and returns its
-  /// reference to wait on; or the link's typed refusal (a request it cannot
-  /// encode or over its bound, a closed link), which is the node's result.
-  [[nodiscard]] virtual std::variant<RequestRef, NodeFailure> Send(
-      LinkId link, OutgoingRequest request) = 0;
-  /// The latest value of a pushed fact's subject (run-scoped or engine-wide);
-  /// null before the first one.
-  [[nodiscard]] virtual const CanonicalValue::Object *LatestFact(
-      const FactKey &key) const = 0;
+  /// Encodes the request and hands it to its link (a non-blocking send on
+  /// the loop, never a wait) and returns its reference to wait on; or the
+  /// link's typed refusal (a request it cannot encode or over its bound, a
+  /// closed link, a full route table), which is the node's result.
+  [[nodiscard]] virtual std::variant<RequestRef, NodeFailure> Send(const OutgoingRequest &request) = 0;
+  /// The current value of a kept subject (the run's `run_scope`, or an
+  /// engine-wide declared subject, N4); null before the first value, after a
+  /// fact that said it is gone, and for a subject that is not kept.
+  [[nodiscard]] virtual const KeptFact *LatestFact(const FactKey &key) const = 0;
   /// Ends the routing of a request sent with `facts_follow_result`.
   virtual void ReleaseRequest(RequestRef request) = 0;
+};
+
+/// What a leaf's judged state will apply at its next Act while the tree is
+/// not scheduled (a Halt, a failure pause): DESIGN-042-typed-judge.md §3,
+/// decision 143. Memory only; `code` names a code of the error catalog (or
+/// a latched refusal's, valid while the leaf's latch is unchanged).
+enum class PendingEffectKind : std::uint8_t { kResultReady, kFailurePending, kInterruptTriggered };
+enum class PendingOutcome : std::uint8_t {
+  kSucceeded,
+  kFailed,
+  kInterrupted,
+  kNotStarted,
+  kStoppedByEarlierFailure,
+};
+enum class PendingTrip : std::uint8_t { kNone, kSignalTrip, kNoSignalTrip, kRuleFailed };
+struct PendingEffect {
+  std::uint64_t node_attempt_id{};
+  PendingEffectKind kind{PendingEffectKind::kResultReady};
+  PendingOutcome outcome{PendingOutcome::kSucceeded};
+  std::string_view code;
+  PendingTrip trip{PendingTrip::kNone};
+  bool writes_keys{false};
+  bool sends_close{false};
 };
 
 /// One node attempt's action. A new object per attempt.
@@ -149,18 +214,34 @@ class LeafAction {
   virtual ~LeafAction() = default;
   /// Entry: resolve inputs from one snapshot (S2.2), send the one request.
   [[nodiscard]] virtual LeafStep Enter(LeafContext &context) = 0;
-  /// One event that matched the leaf's wait, in arrival order.
-  [[nodiscard]] virtual LeafStep Resume(LeafContext &context,
-                                        const RunEvent &event) = 0;
+  /// One event that matched the leaf's wait, at its arrival, in arrival
+  /// order. Without effects (no Send, no release, no value write, no
+  /// result): it updates the action's own judged state only, which keeps
+  /// what Act needs (the event itself is not kept by the engine). True when
+  /// Act has something to act on.
+  [[nodiscard]] virtual bool Judge(LeafContext &context, const RunEvent &event) = 0;
+  /// The same for an event this leaf alone receives (an answer or fact
+  /// naming its request, a command to its attempt, its met value watch, its
+  /// deadline): the leaf may keep it by moving from it, so judging copies
+  /// nothing (C2, policy 9). Default: Judge.
+  [[nodiscard]] virtual bool JudgeOwned(LeafContext &context, RunEvent &&event) {
+    return Judge(context, event);
+  }
+  /// Acts on everything judged since the last Act, in the order judged, as
+  /// a resume with each of those events would: its effects and its step.
+  [[nodiscard]] virtual LeafStep Act(LeafContext &context) = 0;
   /// The parent ends the attempt before its result (E4 table, model §2.3).
   [[nodiscard]] virtual EndResult End(LeafContext &context) = 0;
 
   /// OD-423 (E4 as amended): a wait pauses with the tree during a Halt. True
   /// for the wait kinds (Wait for value, Wait for input, Wait for gripper
-  /// status): what their watch reports during the Halt is disregarded (the
-  /// run drops it), and they are evaluated again at the resume.
+  /// status): what their watch reports during the Halt is disregarded at
+  /// its arrival (never judged), and they are evaluated again at the resume.
   [[nodiscard]] virtual bool PausesWithHalt() const { return false; }
-  /// OD-423: the first tick after a Halt ended. A wait is evaluated on the
+  /// What Act will apply while the tree is not scheduled (decision 143);
+  /// nullopt when nothing judged decides the node. Default: none.
+  [[nodiscard]] virtual std::optional<PendingEffect> Pending() const { return std::nullopt; }
+  /// OD-423: the first step after a Halt ended. A wait is evaluated on the
   /// current value: a level wait completes if its condition holds now, an
   /// edge wait needs an edge after the resume. It returns its new step (a
   /// result, or RUNNING with its new wait). Called only when PausesWithHalt.

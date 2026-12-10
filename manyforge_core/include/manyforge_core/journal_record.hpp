@@ -18,6 +18,12 @@
 
 namespace manyforge::core {
 
+/// Places of a Stop-record writer queue beyond its ordinary capacity that only
+/// Stop records take (OD-116 (2), C17). One constant for the Kernel journal
+/// writer queue and the History writer queue, which records those Stop rows
+/// (OD-499 (49), C16).
+inline constexpr std::size_t kJournalQueueStopReserve = 194U;
+
 /// `operation_accepted`: the values the acceptance section made.
 struct JournalOperationAccepted final {
   OperationIntentDTO intent;

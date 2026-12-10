@@ -262,7 +262,7 @@ function controller(
           program_profile: 'manyforge-cell-v1',
           catalog: {
             api_version: 'manyforge.node_catalog.v4',
-            content_version: '5.1.0',
+            content_version: '5.2.0',
           },
           tree: {
             node_id: 'logic.check_condition',
@@ -279,7 +279,7 @@ function controller(
           graph_revision: `sha256:${'b'.repeat(64)}`,
           node_environment: {
             catalog_id: 'manyforge.default',
-            content_version: '5.1.0',
+            content_version: '5.2.0',
             catalog_digest: `sha256:${'a'.repeat(64)}`,
             environment_digest: `sha256:${'c'.repeat(64)}`,
           },
@@ -331,6 +331,7 @@ function controller(
         treeStatus: 'running',
         nodeStatusRevision: 2,
         nodeStatuses: { root: 'running' },
+        valuesRevision: 0,
         activeOperationCount: 1,
         operationFailures: [],
         reason: null,
@@ -355,8 +356,7 @@ function controller(
     cycleFailure: null,
     resetRobotPositionAvailability: { available: true, reason: null },
     active: [
-      'running', 'intervention_required', 'halting', 'halted',
-      'stopping', 'finalizing',
+      'running', 'intervention_required', 'halting', 'halted', 'stopping',
     ]
       .includes(state),
     refresh: vi.fn(),

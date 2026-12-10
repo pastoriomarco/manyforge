@@ -6,6 +6,7 @@
 // used only by the own-frame case, which the view answers the same way.
 
 #include "node_action_test_support.hpp"
+#include "typed_values_support.hpp"
 
 #include "manyforge_program_engine/run_starter.hpp"
 
@@ -24,12 +25,14 @@ namespace {
 
 [[nodiscard]] CanonicalValue FrameRow(const std::string &component, const std::string &frame) {
   return Obj({{"reference", FrameOf(component, frame)},
+              {"compiled_frame_name", Text(component + "/" + frame)},
               {"model_instance_id", Text("model")},
               {"model_revision", Text("revision")}});
 }
 
 [[nodiscard]] CanonicalValue BodyRow(const std::string &component, const std::string &body) {
   return Obj({{"reference", BodyOf(component, body)},
+              {"compiled_collision_body_names", Arr({})},
               {"model_instance_id", Text("model")},
               {"model_revision", Text("revision")}});
 }
@@ -40,7 +43,9 @@ namespace {
               {"capability_bindings", Arr({})},
               {"frame_references", Arr(std::move(frames))},
               {"collision_body_references", Arr(std::move(bodies))},
-              {"pneumatic_io", CanonicalValue()}});
+              {"frame_associations", Arr({})},
+              {"resource_role_bindings", Arr({})},
+              {"signal_references", Arr({})}});
 }
 
 /// The Program Binding of a robot (robot.1, arm.command) with a tool
@@ -49,10 +54,18 @@ namespace {
   const CanonicalValue frames = Arr({FrameRow("robot.1", "tcp"), FrameRow("tool.1", "holder_rod"),
                                      FrameRow("tool.1", "tcp")});
   const CanonicalValue bodies = Arr({BodyRow("robot.1", "tool_collision"), BodyRow("tool.1", "holder_rod")});
-  return Obj({{"program_revision", Text(Digest())},
+  return Obj({{"api_version", Text("manyforge.program_binding.v1")},
+              {"program_revision", Text(Digest())},
               {"program_binding_id", Text(Digest())},
               {"retained_bundle_id", Text(Digest())},
               {"graph_revision", Text(Digest())},
+              {"node_environment", Obj({{"catalog_digest", Text(Digest())}, {"catalog_id", Text("catalog")},
+                                        {"content_version", Text("1")}, {"environment_digest", Text(Digest())}})},
+              {"node_policies", Arr({})},
+              {"provenance", Obj({{"binding_compiler_contract_digest", Text(Digest())},
+                                  {"resolved_output_records", Arr({})},
+                                  {"source_records", Arr({})}})},
+              {"collision_rule_bodies", Arr({})},
               {"component_bindings", Arr({})},
               {"frame_bindings", frames},
               {"collision_body_bindings", bodies},
@@ -61,18 +74,42 @@ namespace {
                                                  {BodyOf("robot.1", "tool_collision")})})}});
 }
 
+/// The view the run start reads from the Applied binding (the L2
+/// ProgramBindingDocument, built from its canonical JSON), no `targets` read.
 [[nodiscard]] std::unique_ptr<ProgramBindingView> ViewOf(const CanonicalValue &binding) {
-  auto read = ProgramBindingView::Read(binding, CanonicalValue::Object{}, 0U);
+  namespace jv = link::json_view;
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(jv::FromJson(builder, jv::TableIndex("ProgramBindingDocument"), binding));
+  auto read = ProgramBindingView::Read(
+      *flatbuffers::GetRoot<link::ProgramBindingDocument>(builder.GetBufferPointer()), nullptr, 0U);
   EXPECT_TRUE(std::holds_alternative<std::unique_ptr<ProgramBindingView>>(read));
   return std::move(std::get<std::unique_ptr<ProgramBindingView>>(read));
 }
 
 /// The scene facts a commit reads (as the other attach tests set them).
 void SceneFacts(FakeContext &context) {
-  context.facts[SceneRevisionFactKey()] = {{"projection_revision", Obj({{"retained_bundle_id", Text(Digest())},
-                                    {"graph_revision", Text(Digest())},
-                                    {"scene_revision", Text("p1")}})}};
-  context.facts[CellFactKey()] = {{"admission_generation", Int(9)}};
+  context.Keep(SceneRevisionFactKey(), "scene_revision", {},
+               {{"attachments", Arr({})},
+                {"projection_revision",
+                 Obj({{"retained_bundle_id", Text(Digest())},
+                      {"graph_revision", Text(Digest())},
+                      {"scene_revision", Obj({{"content_hash", Text("p1")}, {"revision_id", Int(1)},
+                                              {"scene_id", Text("cell")}})}})},
+                {"scene_revision_id", Int(1)}},
+               LinkId::kManager);
+  context.Keep(CellFactKey(), "cell", {},
+               {{"admission_generation", Int(9)},
+                {"authoring_allowed", Flag(true)},
+                {"cell_latch", Obj({{"causes", Arr({})}, {"latched", Flag(false)}})},
+                {"component_states", Arr({})},
+                {"execution_blocks", Arr({})},
+                // OD-510 (6): the targets reply's publication, with the host's capacities.
+                {"publication_generation", Int(1)},
+                {"capacities", CellCapacities()},
+                {"rule_holds", Arr({})},
+                {"runtime_faults", Obj({{"operation_journal_write_fault", CanonicalValue()},
+                                        {"program_runner_loss", CanonicalValue()},
+                                        {"kernel_internal_fault", CanonicalValue()}})}});
 }
 
 [[nodiscard]] CanonicalValue::Object AttachParameters(CanonicalValue carrier_frame_ref, CanonicalValue touch_bodies,
@@ -102,7 +139,7 @@ TEST(AttachMountedCarrier, OwnFrameSendsNoCarrierComponent) {
     static_cast<void>(value);
     EXPECT_NE(name, "carrier_component_id");
   }
-  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {})).succeeded());
+  EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {})).succeeded());
 }
 
 // KEEP-AS-REFERENCE test_attach_mounted_carrier.py::test_arm_target_attaches_to_a_mounted_tool_frame
@@ -135,7 +172,7 @@ TEST(AttachMountedCarrier, FrameAbsentFromTheBindingIsRefused) {
   SceneFacts(context);
   const LeafStep step = action->Enter(context);
   ASSERT_TRUE(step.failed());
-  EXPECT_NE(step.failure()->message.find("no exact carrier frame"), std::string::npos) << step.failure()->message;
+  EXPECT_NE(step.failure()->message().find("no exact carrier frame"), std::string::npos) << step.failure()->message();
   EXPECT_TRUE(context.sent.empty());
 }
 
@@ -154,8 +191,8 @@ TEST(AttachMountedCarrier, TouchBodiesBelongToTheCarrierFrameComponent) {
     SceneFacts(context);
     const LeafStep step = action->Enter(context);
     ASSERT_TRUE(step.failed());
-    EXPECT_NE(step.failure()->message.find("touch body belongs to another component"), std::string::npos)
-        << step.failure()->message;
+    EXPECT_NE(step.failure()->message().find("touch body belongs to another component"), std::string::npos)
+        << step.failure()->message();
     EXPECT_TRUE(context.sent.empty());
   }
 }
@@ -172,8 +209,11 @@ TEST(AttachMountedCarrier, ActiveTcpOnTheArmSelectsTheMountedToolTcp) {
                           {"touch_bodies", Arr({BodyOf("tool.1", "holder_rod")})}});
   auto context = rig.Context();
   SceneFacts(context);
-  context.facts[ActiveTcpFactKey("robot.1")] = {
-      {"entry", Obj({{"target", Target("robot.1", "arm.command")}, {"frame", FrameOf("tool.1", "tcp")}})}};
+  context.Keep(ActiveTcpFactKey("robot.1"), "system_value",
+               {{"kind", Text("active_tcp")}, {"target", Obj({{"component_id", Text("robot.1")}})}},
+               {{"entry", Obj({{"target", Target("robot.1", "arm.command")}, {"frame", FrameOf("tool.1", "tcp")}})},
+                {"registration_generation", Int(1)},
+                {"sequence", Int(1)}});
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_EQ(context.sent.size(), 1U);
   const auto &operation = Member(Member(context.Last().members, "transaction").as_object(), "operation").as_object();

@@ -50,6 +50,7 @@ from .identity import (
 from .control_protocol import (
     CONTROL_RECEIVED_MONOTONIC_NS_HEADER,
     ControlProtocolError,
+    ExecutionCommandEnvelopeDTO,
     ExecutionCommandRequestDTO,
     is_stop_command,
 )
@@ -60,6 +61,7 @@ from .control_state import (
     build_control_projection,
 )
 from .execution_control import (
+    CommandFormer,
     ExecutionControlBusyError,
     ExecutionControlClient,
     ExecutionControlIngress,
@@ -460,6 +462,7 @@ def create_app(
         if config.program_runner_socket_root is not None:
             program_runner_client = ProgramRunnerClient(
                 config.program_runner_socket_root,
+                application_start_id=config.application_start_id,
                 timeout_seconds=config.program_runner_timeout_seconds,
             )
         activation_preparer = None
@@ -520,7 +523,9 @@ def create_app(
         event_pump = ExecutionEventPump(
             core,
             # The core's one event follower of this process.
-            manyforge_headless_py.ExecutionEvents(str(config.execution_run_root)),
+            manyforge_headless_py.ExecutionEvents(
+                str(config.execution_run_root), config.application_start_id
+            ),
             application_start_id=config.application_start_id,
             poll_seconds=config.execution_event_poll_milliseconds / 1_000.0,
             # Motion-trace exports after a failure, on the capture's worker.
@@ -580,7 +585,7 @@ def create_app(
     )
     control_dispatch = HeadlessExecutionControlDispatch(service, admission)
     control_ingress = ExecutionControlIngress(
-        projection=control_dispatch.control_revision,
+        projection=control_dispatch.control_cycle,
         dispatch=control_dispatch,
         application_start_id=admission.application_start_id,
         lanes=execution_controls,
@@ -624,19 +629,22 @@ def create_app(
         event_pump.set_settled_observer(control_state_source.notify_motion_settled)
         event_pump.set_progress_observer(control_state_source.notify_operation_progress)
         event_pump.set_global_rules_observer(control_state_source.notify_global_rules)
+    def ingress_busy(error: ExecutionControlBusyError) -> HeadlessApiError:
+        return HeadlessApiError(
+            "execution_control_ingress_busy",
+            str(error),
+            details={
+                "lane": error.lane.value,
+                "maximum_admitted": error.maximum_admitted,
+            },
+        )
+
     async def control_call(callback, *, stop: bool = False):
         try:
             lane = execution_controls.stop if stop else execution_controls.ordinary
             return await lane(callback)
         except ExecutionControlBusyError as error:
-            raise HeadlessApiError(
-                "execution_control_ingress_busy",
-                str(error),
-                details={
-                    "lane": error.lane.value,
-                    "maximum_admitted": error.maximum_admitted,
-                },
-            ) from error
+            raise ingress_busy(error) from error
 
     async def json_control_call(callback, *, stop: bool = False) -> JSONResponse:
         """Run and encode one JSON-native result inside its bounded lane."""
@@ -766,13 +774,18 @@ def create_app(
         )
 
     async def submit_rest_command(
-        command: ExecutionCommandRequestDTO,
+        command: ExecutionCommandRequestDTO | CommandFormer,
         transport_request: Request,
         received_monotonic_ns: int | None = None,
+        *,
+        recorded: Callable[[], ExecutionCommandRequestDTO] | None = None,
     ):
         """Submit one REST command; its History row once it is answered
-        (``record_activity`` never waits)."""
+        (``record_activity`` never waits). A named route's ordinary command
+        is a former (decision 129) and ``recorded`` names its History
+        request."""
 
+        formed = not isinstance(command, ExecutionCommandRequestDTO)
         attribution = _trusted_attribution(transport_request, trusted_principal_adapter)
         try:
             submission = await control_ingress.submit(
@@ -783,12 +796,18 @@ def create_app(
                 received_monotonic_ns=received_monotonic_ns,
             )
         except Exception as error:
+            if formed and isinstance(error, ExecutionControlBusyError):
+                # As 0.4.1, where a named route's own read met the full lane
+                # first: the typed busy refusal and no History row.
+                raise ingress_busy(error) from error
             service.command_history.control_command(
-                command, error=error, principal_id=attribution.principal_id
+                recorded() if recorded else command,
+                error=error,
+                principal_id=attribution.principal_id,
             )
             raise
         service.command_history.control_command(
-            command,
+            recorded() if recorded else command,
             receipt=submission.receipt,
             result=submission.result,
             principal_id=attribution.principal_id,
@@ -809,35 +828,60 @@ def create_app(
         the owner was called) as an ``ok: false`` reply instead of raising.
         """
 
+        envelope = {
+            "schema_version": "manyforge.execution_command.v2",
+            "command_kind": command_kind,
+            "source_label": request_context.source_label,
+            "control_session_number": None,
+            "client_sequence": None,
+        }
+
+        def request_with(freshness: Any) -> ExecutionCommandRequestDTO:
+            # The payload keeps the client's key and ``A``: the dispatch
+            # checks ``A`` and forms the key once, for every session-less
+            # command.
+            return ExecutionCommandRequestDTO.model_validate(
+                {
+                    "command_envelope": {
+                        **envelope,
+                        "freshness": freshness.model_dump(mode="json"),
+                        "expected_execution_control_revision": (
+                            freshness.execution_control_revision
+                        ),
+                    },
+                    "payload": dict(payload),
+                }
+            )
+
         if is_stop_command(command_kind):
-            # Stop must reach its reserved lane without first waiting on an
-            # owner projection. Its freshness is never validated; these
-            # envelope fields grant no authority.
-            control_revision = 1
+            # Stop must reach its reserved lane without waiting on an owner
+            # projection. Its freshness is never validated; these envelope
+            # fields grant no authority.
+            submission = await submit_rest_command(
+                request_with(control_ingress.freshness_for(1)), transport_request
+            )
         else:
-            # This synchronous Program Runner read can itself make a REST
-            # request. Keep it off the ASGI event loop and within the existing
-            # bounded ordinary-control lane. Recognized Stop retains its
-            # projection-free reserved path above.
-            control_revision = await control_call(control_dispatch.control_revision)
-        freshness = control_ingress.freshness_for(control_revision)
-        # The payload keeps the client's key and ``A``: the dispatch checks
-        # ``A`` and forms the key once, for every session-less command.
-        command = ExecutionCommandRequestDTO.model_validate(
-            {
-                "command_envelope": {
-                    "schema_version": "manyforge.execution_command.v2",
-                    "command_kind": command_kind,
-                    "source_label": request_context.source_label,
-                    "control_session_number": None,
-                    "client_sequence": None,
-                    "freshness": freshness.model_dump(mode="json"),
-                    "expected_execution_control_revision": control_revision,
-                },
-                "payload": dict(payload),
-            }
-        )
-        submission = await submit_rest_command(command, transport_request)
+            # Formed in its lane job from the command's one Program status
+            # read and the one freshness context issued from it (W5, decision
+            # 129).
+            requests: list[ExecutionCommandRequestDTO] = []
+
+            def form(freshness: Any) -> ExecutionCommandRequestDTO:
+                requests.append(request_with(freshness))
+                return requests[0]
+
+            def recorded() -> ExecutionCommandRequestDTO:
+                # Before it was formed (its read failed), History gets a
+                # stand-in without a freshness stamp: History reads only the
+                # kind, source label, session, sequence and payload.
+                return requests[0] if requests else ExecutionCommandRequestDTO.model_construct(
+                    command_envelope=ExecutionCommandEnvelopeDTO.model_construct(**envelope),
+                    payload=dict(payload),
+                )
+
+            submission = await submit_rest_command(
+                form, transport_request, recorded=recorded
+            )
         control_state_source.notify_control()
         if submission.receipt.disposition == "rejected" and not (
             isinstance(submission.result, dict) and submission.result.get("ok") is False

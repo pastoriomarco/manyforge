@@ -1,6 +1,7 @@
 #include "host_io_signal_runtime.hpp"
 #include "bound_io_changed_outside.hpp"
 #include "io_provider_lifecycle_product.hpp"
+#include "host_rule_capacities.hpp"
 
 #include <chrono>
 #include <condition_variable>
@@ -2157,6 +2158,49 @@ TEST_F(HostIoSignalRuntimeTest,
   const auto replay = StartSimulation(left, 2U, false);
   ASSERT_TRUE(replay.ok());
   EXPECT_EQ(replay.value(), left_started.value());
+}
+
+// OD-511 (a), ERROR-BOUNDS §2.2: the F4's rule rows are armed by node rules
+// too. A cell whose only rule is a node rule (no global rule: `rules` = 0)
+// still sizes its row's evidence (`rule_inputs`) and keys (`rule_read_keys`).
+std::shared_ptr<const core::CheckedIoCondition> TwoSignalsAndAKey() {
+  core::IoConditionDefinitionDTO definition;
+  definition.inputs.push_back({core::IoSignalId{core::ControllableComponentId("plc"), "a"},
+                               core::IoConditionValueKind::kBoolean});
+  definition.inputs.push_back({core::IoSignalId{core::ControllableComponentId("plc"), "b"},
+                               core::IoConditionValueKind::kBoolean});
+  definition.inputs.push_back({core::IoConditionBlackboardKeyDTO{"part_lost"}, core::IoConditionValueKind::kBoolean});
+  definition.nodes.emplace_back(std::in_place_type<core::IoConditionCompareDTO>, core::IoConditionComparison::kEqual,
+                                core::IoConditionInputReferenceDTO{0U}, core::IoConditionInputReferenceDTO{1U});
+  definition.nodes.emplace_back(std::in_place_type<core::IoConditionCompareDTO>, core::IoConditionComparison::kEqual,
+                                core::IoConditionInputReferenceDTO{2U}, core::IoConditionValueDTO{true});
+  definition.nodes.emplace_back(std::in_place_type<core::IoConditionAllDTO>, std::vector<std::size_t>{0U, 1U});
+  auto checked = core::CheckIoCondition(std::move(definition), {3U, 3U, 2U, 2U, 128U, 128U});
+  if (!checked.ok())
+    return {};
+  return std::make_shared<const core::CheckedIoCondition>(std::move(checked.value()));
+}
+
+TEST(HostRuleCapacities, ANodeRuleAloneSizesTheRowsEvidence) {
+  const auto condition = TwoSignalsAndAKey();
+  ASSERT_NE(condition, nullptr);
+  HostRuleCapacities capacities;
+  CountRule(condition.get(), {}, capacities);
+  // Two matched samples; at most the two signal sources plus the
+  // Program-values source as cursors and losses.
+  EXPECT_EQ(capacities.rule_inputs, 3U);
+  EXPECT_EQ(capacities.rule_read_keys, 1U);
+}
+
+TEST(HostRuleCapacities, TheLargestRuleSetsEachCapacity) {
+  HostRuleCapacities capacities;
+  const std::vector<std::string> waiting{"x", "y"};
+  CountRule(nullptr, waiting, capacities);  // a global rule waiting for its Program keys
+  EXPECT_EQ(capacities.rule_inputs, 1U);
+  EXPECT_EQ(capacities.rule_read_keys, 2U);
+  CountRule(TwoSignalsAndAKey().get(), {}, capacities);
+  EXPECT_EQ(capacities.rule_inputs, 3U);
+  EXPECT_EQ(capacities.rule_read_keys, 2U);
 }
 
 } // namespace

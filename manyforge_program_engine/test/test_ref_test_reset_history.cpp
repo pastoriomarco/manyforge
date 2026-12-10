@@ -20,7 +20,7 @@ namespace {
 const std::string kKey = "40000000000000020000000000000002";
 
 void GrantResetClaim(CycleRig &rig) {
-  const el::Request *acquire = rig.Last("cell_admission_acquire");
+  const SentRequest *acquire = rig.Last("cell_admission_acquire");
   ASSERT_NE(acquire, nullptr);
   const Object intent = Member(acquire->members, "request").as_object();
   rig.AnswerHost("cell_admission_acquire",
@@ -72,12 +72,7 @@ TEST(ResetHistoryReference, AFailedResetRecordsItsTypedErrorAndCause) {
   rig.ProgramEnd();
   rig.AnswerHost("close_run", {});
   ASSERT_EQ(rig.manager.sent.back().command, "applied_selection");
-  el::Result refused;
-  refused.seq = ++rig.engine.seq;
-  refused.request_id = rig.manager.sent.back().request_id;
-  refused.outcome = el::LinkError{"scene_owner_unavailable", "logical scene owner unavailable", {}, "manager"};
-  rig.engine.inbox.PostFrame(LinkId::kManager, refused);
-  rig.engine.Settle();
+  rig.RefuseManager("scene_owner_unavailable", {}, "logical scene owner unavailable");
   ASSERT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
   ASSERT_EQ(rig.ResetRecords().size(), 1U);
   const CanonicalValue &record = rig.ResetRecords()[0];
@@ -93,9 +88,9 @@ TEST(ResetHistoryReference, AFailedResetRecordsItsTypedErrorAndCause) {
 /// A History writer that loses every row (P4 is fire and forget).
 class LosingRecords final : public RecordSubmitter {
  public:
-  void SubmitAttempt(CanonicalValue) noexcept override { ++lost; }
-  void SubmitRunEvent(CanonicalValue) noexcept override { ++lost; }
-  void SubmitRecord(CanonicalValue) noexcept override { ++lost; }
+  void SubmitAttempt(const AttemptRecordFacts &) noexcept override { ++lost; }
+  void SubmitRunEvent(RunEventFacts &&) noexcept override { ++lost; }
+  void SubmitRecord(std::span<const std::uint8_t>) noexcept override { ++lost; }
   std::size_t lost{0U};
 };
 
@@ -129,11 +124,14 @@ TEST(ResetHistoryReference, AResetEndsAStartHeldBeforeAdmissionAsNotStarted) {
   script.not_started_codes = {"program_node_stop_fence_active"};
   rig.Start();
   {
-    // F3 (sample `run_scope_settled`): an operator Stop holds `a`.
-    auto frame = std::get<el::Fact>(test_fixtures::LoadL1Frame("run_scope_settled"));
-    frame.seq = ++rig.engine.seq;
-    test_fixtures::ReplaceFixtureMember(frame.subject, "program_run_id", IntegerValue(1));
-    Object scope = Field(CanonicalValue(frame.value), "scope").as_object();
+    // F3 (sample `run_scope_settled`): an operator Stop holds `a` (the
+    // real producer's fact, subject and value; the fixture's transport
+    // members `coalesced`/`visited` are no frame members).
+    const Object sample = test_fixtures::LoadFixtureObject("l1", "run_scope_settled");
+    Object subject = Member(sample, "subject").as_object();
+    Object value = Member(sample, "value").as_object();
+    test_fixtures::ReplaceFixtureMember(subject, "program_run_id", IntegerValue(1));
+    Object scope = Field(CanonicalValue(value), "scope").as_object();
     test_fixtures::ReplaceFixtureMember(scope, "hold_revision", IntegerValue(2));
     test_fixtures::ReplaceFixtureMember(scope, "program_run_id", IntegerValue(1));
     test_fixtures::ReplaceFixtureMember(scope, "held_node_indices",
@@ -142,22 +140,15 @@ TEST(ResetHistoryReference, AResetEndsAStartHeldBeforeAdmissionAsNotStarted) {
     test_fixtures::ReplaceFixtureMember(scope, "program_held_nodes", CanonicalValue(CanonicalValue::Array{}));
     test_fixtures::ReplaceFixtureMember(scope, "rule_id", CanonicalValue());
     test_fixtures::ReplaceFixtureMember(scope, "stopped_by", CanonicalValue());
-    test_fixtures::ReplaceFixtureMember(frame.value, "scope", CanonicalValue(std::move(scope)));
-    Object hold = Field(CanonicalValue(frame.value), "program_run_hold").as_object();
+    test_fixtures::ReplaceFixtureMember(value, "scope", CanonicalValue(std::move(scope)));
+    Object hold = Field(CanonicalValue(value), "program_run_hold").as_object();
     test_fixtures::ReplaceFixtureMember(hold, "hold_revision", IntegerValue(2));
     test_fixtures::ReplaceFixtureMember(hold, "program_run_id", IntegerValue(1));
-    test_fixtures::ReplaceFixtureMember(frame.value, "program_run_hold", CanonicalValue(std::move(hold)));
-    rig.engine.inbox.PostFrame(LinkId::kExecutionHost, frame);
-    rig.engine.Settle();
+    test_fixtures::ReplaceFixtureMember(value, "program_run_hold", CanonicalValue(std::move(hold)));
+    rig.PostFact(Member(sample, "fact").as_string(), std::move(subject), std::move(value));
   }
-  const el::Request *start = rig.Last("test_command");
-  ASSERT_NE(start, nullptr);
-  el::Result refused;
-  refused.seq = ++rig.engine.seq;
-  refused.request_id = start->request_id;
-  refused.outcome = el::LinkError{"program_node_stop_fence_active", "held by a Stop", {}, "kernel"};
-  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, refused);
-  rig.engine.Settle();
+  ASSERT_NE(rig.Last("clear_outside_change"), nullptr);
+  rig.RefuseHost("clear_outside_change", "program_node_stop_fence_active", {}, "held by a Stop");
   ASSERT_TRUE(rig.records.attempts.empty());  // written when the hold ends
   rig.engine.clock.Advance(20 * kMs);
   rig.Post(2U, "reset_cycle", {}, kKey);

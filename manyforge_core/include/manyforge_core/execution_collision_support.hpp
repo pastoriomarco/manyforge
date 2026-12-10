@@ -30,10 +30,6 @@ std::string comma_join_strings(const std::vector<std::string>& values);
 std::string comma_join_doubles(const std::vector<double>& values);
 std::string format_double(double value);
 
-bool snapshot_too_old(std::int64_t now_ns, std::int64_t timestamp_ns, std::int64_t max_age_ns,
-                      std::map<std::string, std::string>& details, const std::string& timestamp_key,
-                      const std::string& age_key, const std::string& budget_key);
-
 struct RuntimeCollisionStateProjection {
   std::vector<std::string> source_joint_names;
   std::vector<std::string> query_joint_names;
@@ -83,8 +79,6 @@ enum class RuntimeCollisionUnavailableReason : std::size_t {
 static_assert(static_cast<std::size_t>(RuntimeCollisionUnavailableReason::kOther) + 1 ==
               RuntimeCollisionStopCoverageSummary::kUnavailableReasonCount);
 
-RuntimeCollisionUnavailableReason classify_runtime_collision_unavailable_reason(
-    std::string_view reason) noexcept;
 const char* runtime_collision_unavailable_reason_name(
     RuntimeCollisionUnavailableReason reason) noexcept;
 
@@ -151,8 +145,6 @@ class RuntimeCollisionStopCoverageTracker final {
   std::atomic<std::uint64_t> unavailable_events_suppressed_{0};
 };
 
-Result<CollisionWorldPolicySnapshotBundle> load_collision_world_policy_snapshot_bundle(
-    const ICollisionWorldSnapshotPublisher& publisher);
 Result<RuntimeCollisionQueryBundlePtr> load_published_runtime_collision_query_bundle(
     const ICollisionWorldSnapshotPublisher& publisher);
 
@@ -182,14 +174,6 @@ void append_collision_compare_diagnostics(std::map<std::string, std::string>& de
                                           const CollisionValidationDecisionBundle& bundle,
                                           const TrajectoryDTO& trajectory,
                                           const ICollisionDiagnosticComparator& comparator);
-CollisionCheckResultDTO collision_check_result_from_bundle(
-    const CollisionValidationDecisionBundle& bundle);
-
-bool collision_world_revision_is_set(const CollisionWorldRevision& revision);
-bool engines_require_single_context_exclusivity(
-    const std::vector<std::shared_ptr<ICollisionQueryEngine>>& engines);
-bool runtime_monitor_may_hold_collision_engine(ExecutionState state);
-
 /// True when a contact rule of the policy declares a spring
 /// (`max_compression_step_m`, OD-356).
 [[nodiscard]] bool collision_policy_has_spring_rule(const CollisionPolicySnapshot& policy) noexcept;

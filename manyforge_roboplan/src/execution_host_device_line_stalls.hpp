@@ -12,8 +12,10 @@
 // small set (memory only, no second lock); `Fault` is a lock-free atomic
 // load, so the component runtime's state hook (a "pure, nonblocking
 // snapshot", host_component_runtime.hpp) may read it under its own locks.
-// The host tick (the reconciliation lane's Refresh) publishes the change.
+// A change is reported to the reconciliation lane (`NotifyComponentChange`,
+// lock-free), whose read of the adapters publishes it (OD-499 (57) F11).
 
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/types/component_state.hpp>
 
 #include <atomic>
@@ -55,6 +57,7 @@ class DeviceLineStalls final {
       next->erase(component_id);
     }
     stalled_.store(std::move(next), std::memory_order_release);
+    core::NotifyComponentChange();
   }
 
   std::mutex writer_mutex_;

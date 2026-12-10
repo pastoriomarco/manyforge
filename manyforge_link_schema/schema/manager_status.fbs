@@ -1,0 +1,387 @@
+include "manager_command.fbs";
+include "manager_source.fbs";
+
+namespace manyforge.link;
+// manager-status.sock (manyforge.manager_status_stream.v2; C7, C8, OD-470 (p)):
+// Manager -> Headless (the Python follower manager_status_stream.py:98 and the
+// native mirror ManagerStatusMirror::Apply, runtime_snapshot.cpp:482).
+// Producer: ManagerStatusStream (manyforge_headless/src/manager_status_stream.hpp:
+// 218-375) over the status board. Inventory I-270..I-296.
+//
+// Transport (today, kept): SEQPACKET, one frame per packet, no continuation;
+// snapshot first, then the changed sections, newest wins per section (C8);
+// a keepalive when the tick advanced and nothing else was sent; at most 4
+// subscribers, the 5th refused with an error frame (MSS = manager_status_stream.hpp:
+// 220, 243-249). The connection is the subscription.
+//
+// Version check (OD-470 (j), (v)): the first frame each way is a Hello
+// (common.fbs). Today the client sends nothing and every server frame repeats
+// `api_version` and `application_start_id`; here the Hello carries both (its
+// schema_version and application_start_id), and the frames carry neither
+// (see the hand-back: same information per connection).
+//
+// Paths relative to the 0.4.1 tree (worktrees/e2e-fix-1203).
+
+// =========================================================================
+// Section payloads
+// =========================================================================
+
+// --- logical_scene: manyforge.logical_scene_source.v1 ---------------------
+// BuildLogicalSceneSourcePayload (owner_publication.cpp:835-863). NOTE: its
+// scene snapshot is the owner publication's OWN encoding of
+// core::LogicalSceneSnapshotDTO (owner_publication.cpp:420-640), not the
+// logical-scene codec's (l2.fbs LogicalSceneSnapshot): other shape member
+// names (dimensions_m vs box_dimensions_m, resource_uri/scale vs
+// mesh_resource_uri/mesh_scale), the pose as {orientation_xyzw, position_m:
+// {x,y,z}}, frame kinds "cell"/"component"/"passive_model", and no
+// grasp_lost_check on attachments. Typed here as it is (see the hand-back:
+// two encodings of one DTO, a decision).
+
+/// owner_publication.cpp:473-503 (Shape), discriminated by `type`.
+table StatusBoxShape { dimensions_m:PositionXyz (required); }
+table StatusSphereShape { radius_m:double; }
+table StatusCylinderShape { height_m:double; radius_m:double; }
+table StatusMeshShape {
+  resource_uri:string (required);
+  scale:PositionXyz (required);
+}
+union StatusCollisionShape {
+  box:StatusBoxShape,
+  sphere:StatusSphereShape,
+  cylinder:StatusCylinderShape,
+  mesh:StatusMeshShape
+}
+
+/// owner_publication.cpp:505-534 (SceneFrame), discriminated by `kind`.
+union StatusSceneFrameRef {
+  cell:CellFrameRef,
+  component:ComponentFrameRef,
+  passive_model:PassiveModelFrameRef
+}
+
+/// owner_publication.cpp:553-567: cell_fixed {cell_id, pose_in_cell}.
+table StatusCellFixedPlacement {
+  cell_id:string (required);
+  pose_in_cell:PoseInCell (required);
+}
+/// Placement, discriminated by `kind` (owner_publication.cpp:550-572).
+union StatusScenePlacement { cell_fixed:StatusCellFixedPlacement, carried:CarriedPlacement }
+
+/// SceneObject (owner_publication.cpp:547-590).
+table StatusSceneObject {
+  collision_shapes:[StatusCollisionShape] (required, json_tag: "type");
+  placement:StatusScenePlacement (required, json_tag: "kind");
+  provider_evidence:ProviderEvidence (nullable);
+  scene_resource_id:string (required);
+  /// Written only when positive (owner_publication.cpp:584-587).
+  mass_kg:double = null (omittable);
+}
+
+/// A carried-object attachment (owner_publication.cpp:600-617).
+table StatusCarriedObjectAttachment {
+  carried_object_attachment_id:string (required);
+  carried_object_attachment_revision:string (required);
+  carrier_frame_ref:StatusSceneFrameRef (required, json_tag: "kind");
+  command_target_id:string (required);
+  controllable_component_id:string (required);
+  pose_in_carrier_frame:PoseInCell (required);
+  scene_resource_id:string (required);
+  touch_body_roles:[string] (required);
+}
+
+/// SceneSnapshot (owner_publication.cpp:592-640). `cell_id` must equal the
+/// cell (runtime_snapshot.cpp:128-143); the encoded snapshot is at most
+/// kMaximumLogicalSceneSnapshotBytes = 384 KiB (logical_scene_owner.hpp:36).
+table StatusLogicalSceneSnapshot {
+  carried_object_attachments:[StatusCarriedObjectAttachment] (required);
+  cell_id:string (required);
+  configured_collision_policy:CollisionPolicy (required);
+  objects:[StatusSceneObject] (required);
+  policy_epoch:ulong;
+  revision:SceneRevision (required);
+  topology_epoch:ulong;
+  transaction_sequence:ulong;
+}
+
+/// ToString(CanonicalEmptySceneBootstrapPhase) (manyforge_scene/src/logical_scene_owner.cpp:5-21).
+enum SceneAccessPhase : ubyte {
+  initial_command_fenced, accepted, ready_to_publish, finalized,
+  maintenance_initializing, maintenance_completed
+}
+/// `access` (owner_publication.cpp:846-857): active_projection null iff no
+/// snapshot (owner_publication.cpp:839-840).
+table LogicalSceneAccess {
+  active_projection:ProjectionRevision (nullable);
+  phase:SceneAccessPhase;
+  projection_leases_open:bool;
+  scene_writes_open:bool;
+}
+/// manyforge.logical_scene_source.v1: exactly 3 members (runtime_snapshot.cpp:
+/// 128-143). Null snapshot = no scene.
+table LogicalSceneSourcePayload {
+  access:LogicalSceneAccess (required);
+  api_version:string (required);   // manyforge.logical_scene_source.v1 (source_contract.hpp:10-11)
+  snapshot:StatusLogicalSceneSnapshot (nullable);
+}
+
+// --- scene_runtime: manyforge.scene_runtime_source.v1 ---------------------
+
+/// CountersValue (manyforge_headless/src/scene_runtime_state_owner.cpp:140-154).
+table SceneRuntimeCounters {
+  buffer_replaced:ulong;
+  buffered:ulong;
+  closed:ulong;
+  failed:ulong;
+  opened:ulong;
+  replayed:ulong;
+  retired:ulong;
+  stale_completion_rejected:ulong;
+}
+
+/// One pose source record (PoseLifetimeValue scene_runtime_state_owner.cpp:156-178).
+table PoseSourceLifetime {
+  buffered:bool;
+  eligible:bool;
+  expires_at_ns:ulong;
+  fresh:bool;
+  object_id:string (required);
+  observed_at_ns:ulong;
+  payload:RosPoseObservationPayload (required);
+  payload_quality:PoseSourceQuality;
+  policy_id:string (required);
+  source_epoch:string (required);
+  source_epoch_order:ulong;
+  source_id:string (required);
+  source_sequence:ulong;
+}
+
+/// ToString(CarriedObjectLossSignal) (scene_runtime_state_owner.cpp): the
+/// gripper signal's answer (OD-499 (53) W2-2). `sent` until the host
+/// answers; `not_applicable` when the target has no such signal.
+enum CarriedObjectLossSignal : ubyte { sent, published, not_applicable, failed }
+
+/// One carried-object loss (scene_runtime_state_owner.cpp:800-833;
+/// CarriedObjectLossEvent scene_runtime_state_owner.hpp:136-151; the producer
+/// keeps at most kMaximumCarriedObjectLossEvents = 16, :152).
+table CarriedObjectLossRow {
+  carried_object_attachment_id:string (required);
+  /// core::kCarriedObjectLostRow.code.
+  code:string (required);
+  command_target_id:string (required);
+  controllable_component_id:string (required);
+  event_id:string (required);
+  full_text:string (required);
+  /// All four members, the applied response.
+  on_grasp_lost:GraspLostResponse (required);
+  scene_resource_id:string (required);
+  /// Absent when no signal was sent (no publisher).
+  signal:CarriedObjectLossSignal = null (omittable);
+  /// Only on a failed system-signal publication.
+  signal_error:string (omittable);
+  /// A carrier Stop that never reached the Kernel: not sent, refused by the
+  /// host, or its reply lost (OD-499 (53) W2-1).
+  stop_error:string (omittable);
+}
+
+/// SceneRuntimeStateValue (scene_runtime_state_owner.cpp:763-836).
+table SceneRuntimeState {
+  active_replay_id:ulong = null (nullable);
+  api_version:string (required);   // kSceneRuntimeStateSnapshotApiVersion
+  counters:SceneRuntimeCounters (required);
+  deferred:bool;
+  error:string (nullable);
+  initialization_generation:ulong;
+  initialization_token:string (nullable);
+  pose_sources:[PoseSourceLifetime] (required);
+  reason:string (required);   // may be empty
+  runtime_identity:SceneRuntimeIdentity (nullable);
+  started_at_ns:ulong;
+  state:SceneInitializationState;
+  updated_at_ns:ulong;
+  /// Written only when not empty (scene_runtime_state_owner.cpp:800-834).
+  carried_object_losses:[CarriedObjectLossRow] (omittable);
+}
+
+/// manyforge.scene_runtime_source.v1 (BuildSceneRuntimeSourcePayload
+/// owner_publication.cpp:866-877): 3 members. The reader also accepts a 4th,
+/// `configured_joint_states` (runtime_snapshot.cpp:152-166, 185-187), which no
+/// producer writes (I-287): not a field (see the hand-back).
+table SceneRuntimeSourcePayload {
+  api_version:string (required);   // manyforge.scene_runtime_source.v1 (source_contract.hpp:12-13)
+  cell_id:string (required);       // <= 256 bytes (owner_publication.cpp:869-870)
+  state:SceneRuntimeState (required);
+}
+
+// --- viewer_pose_sessions -------------------------------------------------
+
+/// One pose observer session (MD:5998-6005; MD = manager_daemon.cpp).
+table ViewerPoseSession {
+  source_epoch:string (required);
+  source_epoch_order:ulong;
+  source_id:string (required);
+}
+/// The `viewer_pose_sessions` payload (TryPublishViewerPoseSessionsLocked
+/// MD:5992-6016): the scene-runtime state's runtime_identity (null before the
+/// first runtime identity) and the open sessions. Consumer runtime_snapshot.cpp:262-267.
+table ViewerPoseSessionsPayload {
+  runtime_identity:SceneRuntimeIdentity (nullable);
+  sessions:[ViewerPoseSession] (required);
+}
+
+// --- scene_changes (OD-400) ------------------------------------------------
+
+/// The refusal of one scene change (SceneChangeRecord
+/// scene_change_ring_internal.hpp:150-166): texts cut by the producer at a
+/// code point (code 256, message 2048 encoded bytes, :26-30); details kept
+/// only when their canonical form is at most 2048 bytes.
+table SceneChangeError {
+  code:string (required);
+  details:[TextEntry] (omittable, json_map);
+  message:string (required);
+}
+/// SceneChangeTarget (scene_change_ring_internal.hpp:91-125).
+enum SceneOperationKind : ubyte {
+  add_object, upsert_object, remove_object, update_object_pose,
+  attach_carried_object, detach_carried_object,
+  detach_carried_object_at_current_pose, set_collision_policy
+}
+enum SceneChangeOutcome : ubyte { succeeded, refused, unknown }
+/// One record, exactly 11 members (SceneChangeRecord
+/// scene_change_ring_internal.hpp:131-178). Texts cut by the producer
+/// (principal_id/scene_resource_id/source_label 256, request_id 64).
+table SceneChangeRecord {
+  duration_ms:double;
+  error:SceneChangeError (nullable);
+  operation_kind:SceneOperationKind;
+  outcome:SceneChangeOutcome;
+  principal_id:string (nullable);
+  request_id:string (nullable);
+  scene_resource_id:string (nullable);
+  scene_revision_id:ulong = null (nullable);
+  sequence:ulong;   // consecutive from 1 per start
+  source_label:string (required);
+  transport:RequestContextTransport = null (nullable);
+}
+/// The `scene_changes` payload: the last kSceneChangeRingCapacity records
+/// (source_contract.hpp:21). Consumer runtime_snapshot.cpp:282-309, 590-605
+/// (History's scene-change recorder).
+table SceneChangesPayload {
+  records:[SceneChangeRecord] (required, capacity: 32);   // kSceneChangeRingCapacity (source_contract.hpp:21)
+}
+
+// =========================================================================
+// Frames
+// =========================================================================
+
+/// One section's state (MSS:348-372): generation >= 1 rises only when the
+/// payload bytes change (MSS:113-122, 182-210); observed_at_ns the
+/// publication time (int64 >= 0); oversized iff the frame would exceed the
+/// connection's capacity, the payload then null (MSS:368-371, I-283).
+table ManagerSectionState {
+  generation:ulong;
+  observed_at_ns:ulong;
+  oversized:bool;
+  payload:ManagerSourcePayload (nullable);
+}
+table LogicalSceneSectionState {
+  generation:ulong;
+  observed_at_ns:ulong;
+  oversized:bool;
+  payload:LogicalSceneSourcePayload (nullable);
+}
+table SceneRuntimeSectionState {
+  generation:ulong;
+  observed_at_ns:ulong;
+  oversized:bool;
+  payload:SceneRuntimeSourcePayload (nullable);
+}
+table ViewerPoseSessionsSectionState {
+  generation:ulong;
+  observed_at_ns:ulong;
+  oversized:bool;
+  payload:ViewerPoseSessionsPayload (nullable);
+}
+table SceneChangesSectionState {
+  generation:ulong;
+  observed_at_ns:ulong;
+  oversized:bool;
+  payload:SceneChangesPayload (nullable);
+}
+
+/// The `section` member of a section frame, per section name.
+table ManagerSection { section:ManagerSectionState (required); }
+table LogicalSceneSection { section:LogicalSceneSectionState (required); }
+table SceneRuntimeSection { section:SceneRuntimeSectionState (required); }
+table ViewerPoseSessionsSection { section:ViewerPoseSessionsSectionState (required); }
+table SceneChangesSection { section:SceneChangesSectionState (required); }
+
+/// The section, discriminated by `name` (kManagerStatusSectionNames,
+/// MSS:72-84; the writer's fixed order, scene_changes after logical_scene).
+union ManagerStatusSectionValue {
+  manager:ManagerSection,
+  logical_scene:LogicalSceneSection,
+  scene_runtime:SceneRuntimeSection,
+  viewer_pose_sessions:ViewerPoseSessionsSection,
+  scene_changes:SceneChangesSection
+}
+
+/// The five sections' generations at the snapshot, 0 = never published
+/// (MSS:335-346).
+table ManagerStatusGenerations {
+  logical_scene:ulong;
+  manager:ulong;
+  scene_changes:ulong;
+  scene_runtime:ulong;
+  viewer_pose_sessions:ulong;
+}
+
+/// `snapshot`: first after the Hello on every connection (MSS:267, 335-346;
+/// I-272). `tick` counts the Manager's main-loop ticks from 1 per start
+/// (500 ms, MD:168, 3868-3876; I-281).
+table ManagerStatusSnapshotFrame {
+  generations:ManagerStatusGenerations (required);
+  tick:ulong;
+}
+/// `section`: one changed section (MSS:348-372; I-274).
+table ManagerStatusSectionFrame {
+  section:ManagerStatusSectionValue (required, json_tag: "name", json_inline);
+  tick:ulong;
+}
+/// `keepalive`: the tick advanced and nothing else was sent (MSS:282-284; I-280).
+table ManagerStatusKeepaliveFrame {
+  tick:ulong;
+}
+
+/// One frame, discriminated by `type` (I-271). `hello` first each way (the
+/// client's is its only frame); `error` (common ErrorFrame) is the server's
+/// last frame: today only `manager_status_subscribers_full` (5th subscriber,
+/// MSS:243-249; private_stream_server.hpp:101-115, 182-193), sent instead of
+/// the Hello, and `link_schema_version_mismatch` (OD-470 (v)).
+union ManagerStatusMessage {
+  hello:Hello,
+  snapshot:ManagerStatusSnapshotFrame,
+  section:ManagerStatusSectionFrame,
+  keepalive:ManagerStatusKeepaliveFrame,
+  error:ErrorFrame
+}
+
+/// The status stream frame.
+/// answer_bytes: ManagerStatusStream::kMaximumFrameBytes =
+/// kMaximumLogicalSceneSnapshotBytes + 16 KiB = 400 KiB (MSS:227-228;
+/// manyforge_scene/include/manyforge_scene/logical_scene_owner.hpp:36), or the
+/// connection's smaller AtomicResponseCapacity (a larger section frame is
+/// sent oversized, MSS:368-371). The client reads 400 KiB + 1
+/// (manyforge_headless_api/manager_status_stream.py:43).
+/// request_bytes: none today (the client sends nothing); its Hello needs one:
+/// a decision (hand-back).
+/// path "cold": status for display and Headless's Manager mirror (Apply
+/// progress, component overview, History scene changes); a 500 ms tick
+/// (MD:168) and a 2 s silence bound (native.py:80); no Stop, cancel or
+/// feedback travels here.
+table ManagerStatusFrame (schema_version: "1", json_api_version: "manyforge.manager_status_stream.v2",
+                          answer_bytes: "409600", path: "cold") {
+  message:ManagerStatusMessage (required, json_tag: "type", json_inline);
+}
+
+root_type ManagerStatusFrame;
+file_identifier "MFMS";

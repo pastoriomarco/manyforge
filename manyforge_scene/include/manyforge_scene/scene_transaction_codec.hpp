@@ -5,6 +5,10 @@
 
 #include <manyforge_core/types/scene_transaction.hpp>
 
+namespace manyforge::content_identity {
+class CanonicalValue;
+} // namespace manyforge::content_identity
+
 namespace manyforge::scene {
 
 /// Encode one already-normalized scene request for the same-user Manager
@@ -23,5 +27,15 @@ namespace manyforge::scene {
 /// normalized request.
 [[nodiscard]] manyforge::core::SceneTransactionRequestDTO
 DecodeCanonicalSceneTransactionRequest(std::string_view bytes);
+
+/// The same request from the already parsed value of a strictly parsed
+/// canonical command (its `transaction` member): the same checks, without
+/// encoding the member again and parsing it a second time.
+[[nodiscard]] manyforge::core::SceneTransactionRequestDTO
+DecodeSceneTransactionRequest(
+    const manyforge::content_identity::CanonicalValue &value);
+
+/// The link's typed table (l2.fbs SceneTransactionRequest) is decoded by
+/// the Manager (manyforge_headless), with scene_transaction_rules.hpp.
 
 } // namespace manyforge::scene

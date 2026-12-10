@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -21,6 +22,7 @@
 #include <manyforge_roboplan/controller_robot_description.hpp>
 
 namespace manyforge::core {
+class IClock;
 class IScheduler;
 }
 
@@ -297,6 +299,9 @@ private:
   std::optional<std::string> fault_reason_;
   bool readiness_capture_started_{false};
   bool readiness_capture_complete_{false};
+  /// The cached readiness its fault source captures at exit (the installed
+  /// handle's); the exit cleanup uses the same one. Guarded by `mutex_`.
+  std::function<ControllerLaunchReadinessEvidence()> exit_readiness_;
   std::string last_incident_id_;
   std::string last_incident_context_;
 };
@@ -355,9 +360,18 @@ public:
   [[nodiscard]] bool
   retire_exact(const std::shared_ptr<ControllerLaunchProcess> &expected);
 
+  /// OD-470 (bh): the scheduler and clock of the exit cleanup. Every launch's
+  /// leader exit (its pidfd, watched by the spawner thread) requests its
+  /// cleanup at once; no status read triggers it. Installed by the host when
+  /// its scheduler exists, cleared (null) before that scheduler goes; while
+  /// none is installed an exit requests nothing.
+  void install_exit_cleanup(std::shared_ptr<core::IScheduler> scheduler,
+                            std::shared_ptr<const core::IClock> clock) noexcept;
+
   /// Observe an unexpected component leader exit and enqueue at most once on
-  /// the existing Background lane. The host starts that lane before serving
-  /// status. The callback owns only the exact occurrence and copied grace.
+  /// the existing Background lane. Called from the spawner thread when the
+  /// leader's pidfd becomes readable (the exit). The callback owns only the
+  /// exact occurrence and copied grace.
   /// Queue failure remains Unknown; this method never restarts or removes it.
   [[nodiscard]] bool request_unexpected_exit_cleanup(
       const std::shared_ptr<ControllerLaunchProcess> &expected,
@@ -405,7 +419,14 @@ public:
 
 private:
   struct Spawner;
+  struct ExitCleanup final {
+    std::shared_ptr<core::IScheduler> scheduler;
+    std::shared_ptr<const core::IClock> clock;
+  };
+  /// The spawner thread: `process`'s leader exited (its pidfd is readable).
+  void exit_observed(const std::shared_ptr<ControllerLaunchProcess> &process) noexcept;
   std::chrono::milliseconds stop_grace_;
+  std::atomic<std::shared_ptr<const ExitCleanup>> exit_cleanup_{};
   std::unique_ptr<Spawner> spawner_;
   mutable std::mutex mutex_;
   struct Slot final {

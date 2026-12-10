@@ -32,15 +32,20 @@
 #include "manyforge_program_engine/clock.hpp"
 #include "manyforge_program_engine/leaf.hpp"
 #include "manyforge_program_engine/model_requests.hpp"
+#include "manyforge_program_engine/operation_intent.hpp"
 #include "manyforge_program_engine/request_keys.hpp"
 #include "manyforge_program_engine/tree.hpp"
+#include "manyforge_program_engine/typed_copy.hpp"
 #include "manyforge_program_engine/value_store.hpp"
+
+#include <manyforge_link_schema/link_catalog.generated.hpp>
 
 #include <cstdint>
 #include <map>
 #include <memory>
 #include <optional>
 #include <set>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -66,9 +71,6 @@ struct LeafCapture {
   /// The nearest self-or-ancestor whose effective stop policy is `hold`
   /// (S2.4): its held time is left out of `*_while_held: pause` timers.
   std::string hold_scope;
-  /// Program v5 `stop_pose_key` of Move until signal and Probe search (D27).
-  // TODO(S2.7): read from the captured node (spec 420 §9.2).
-  std::optional<std::string> stop_pose_key;
   /// The node's own `recovery_policy` is `pause_for_operator`: its failed
   /// operation stays live for the operator instead of closing
   /// (runner `hold_failures_for_intervention`).
@@ -80,8 +82,6 @@ struct TargetBinding {
   std::string component_id;
   std::string command_target_id;
   std::set<std::string, std::less<>> capabilities;
-  /// The binding's own target reference, sent as the participant `target`.
-  CanonicalValue reference;
 };
 
 /// A gripper target's captured descriptor (production_ports.py
@@ -93,9 +93,8 @@ struct GripperBinding {
   /// The target's `tool.gripper.command` command schema.
   std::string command_schema_id;
   std::string command_schema_revision;
-  /// `_named_gripper_position` of the aliases `open` and `closed`:
-  /// {kind angular_rad, value_rad} or {kind linear_m, value_m}.
-  std::map<std::string, CanonicalValue, std::less<>> named_positions;
+  /// `_named_gripper_position` of the aliases `open` and `closed`.
+  std::map<std::string, intent::CoordinatePosition, std::less<>> named_positions;
   /// The runner's refusal of an alias that does not resolve (an
   /// unconfigured actuation, no unique preset, a non-finite or out-of-limits
   /// master position), for the node that names it.
@@ -115,6 +114,57 @@ struct CarrierResolution {
   std::vector<std::string> touch_body_roles;  // sorted
 };
 
+/// A scene commit's `frame_ref` (l2.fbs SceneTransactionFrameRef, the arms
+/// a Program node names), owned: the cell frame with the cell's identity,
+/// the Program Binding's exact component frame, or a scene resource.
+struct SceneCommitCellFrame {
+  std::string cell_id;
+};
+struct SceneCommitComponentFrame {
+  std::string controllable_component_id;
+  std::string frame_role_id;
+  std::string model_instance_id;
+};
+struct SceneCommitResourceFrame {
+  std::string scene_resource_id;
+};
+using SceneCommitFrame = std::variant<SceneCommitCellFrame, SceneCommitComponentFrame, SceneCommitResourceFrame>;
+/// `_node_pose_and_frame` + `_scene_pose3`: a scene operation's `pose` (the
+/// wire's Pose, unit quaternion) and `frame_ref`.
+struct SceneCommitPose {
+  intent::Pose pose;
+  SceneCommitFrame frame_ref;
+};
+/// `_scene_shape`: a scene operation's `shape` (l2.fbs RequestCollisionShape;
+/// a mesh without its digest, which the Manager fills).
+struct SceneCommitBox {
+  intent::PositionM box_dimensions_m;
+};
+struct SceneCommitSphere {
+  double sphere_radius_m{};
+};
+struct SceneCommitCylinder {
+  double cylinder_height_m{};
+  double cylinder_radius_m{};
+};
+struct SceneCommitMesh {
+  std::string mesh_resource_uri;
+  intent::PositionM mesh_scale;
+};
+using SceneCommitShape = std::variant<SceneCommitBox, SceneCommitSphere, SceneCommitCylinder, SceneCommitMesh>;
+
+/// The operation intent's run identities (the captured Program Binding's).
+struct CapturedIdentity {
+  std::string program_revision;
+  std::string program_binding_id;
+  std::string expected_graph_revision;
+  std::string expected_retained_bundle_id;
+};
+
+struct PoseParts;  // pose_math.hpp
+/// A stored pose's parts as the operation intent's Pose.
+[[nodiscard]] intent::Pose IntentPose(const PoseParts &pose);
+
 /// S2.7: the run's captured Program Binding, read-only. Each lookup is
 /// memory only; a refusal is the node's typed failure
 /// (`owner_request_failed` with the binding's reason, as the runner's
@@ -122,30 +172,32 @@ struct CarrierResolution {
 class CapturedBinding {
  public:
   virtual ~CapturedBinding() = default;
-  /// The operation intent's run identities: program_revision,
-  /// program_binding_id, expected_graph_revision, expected_retained_bundle_id.
-  [[nodiscard]] virtual const CanonicalValue::Object &IntentIdentity() const = 0;
+  [[nodiscard]] virtual const CapturedIdentity &IntentIdentity() const = 0;
   [[nodiscard]] virtual const std::string &program_binding_id() const = 0;
   [[nodiscard]] virtual std::uint64_t claim_generation() const = 0;
+  /// A node's `target` (OD-493: typed; an absent `target` is refused as the
+  /// runner refused a missing reference).
   [[nodiscard]] virtual std::variant<TargetBinding, NodeFailure> Target(
-      const CanonicalValue &reference) const = 0;
+      const std::optional<params::TargetReference> &reference) const = 0;
   /// `_frame_reference`: a declared frame as the native owner resolves it.
-  [[nodiscard]] virtual std::variant<CanonicalValue, NodeFailure> Frame(
-      const CanonicalValue &frame, std::string_view field) const = 0;
+  [[nodiscard]] virtual std::variant<intent::MotionReference, NodeFailure> Frame(
+      const params::PoseFrameRef &frame, std::string_view field) const = 0;
   /// `_is_base_frame`.
-  [[nodiscard]] virtual bool IsBaseFrame(const CanonicalValue &frame,
-                                         const CanonicalValue &base_frame) const = 0;
+  [[nodiscard]] virtual bool IsBaseFrame(const std::optional<params::PoseFrameRef> &frame,
+                                         const std::optional<params::FrameReference> &base_frame) const = 0;
   /// `_require_captured_reference(binding, "frame_bindings", ...)`.
   [[nodiscard]] virtual std::optional<NodeFailure> RequireCapturedFrame(
-      const CanonicalValue &frame, std::string_view field) const = 0;
-  /// `_reference`: a motion's target or offset reference; null stays null.
-  [[nodiscard]] virtual std::variant<CanonicalValue, NodeFailure> MotionReference(
-      const CanonicalValue &reference, const CanonicalValue &base_frame,
-      std::string_view field) const = 0;
-  /// `_collision_rules` (with the binding's spring sliders); `leg` selects
-  /// one leg's rows of a pick or place sequence.
-  [[nodiscard]] virtual std::variant<CanonicalValue, NodeFailure> CollisionRules(
-      const CanonicalValue &rules, std::optional<std::string_view> leg) const = 0;
+      const std::optional<params::FrameReference> &frame, std::string_view field) const = 0;
+  /// `_reference`: a motion's target or offset reference; null stays none.
+  [[nodiscard]] virtual std::variant<std::optional<intent::MotionReference>, NodeFailure> MotionReference(
+      const std::optional<params::MotionReferenceParameter> &reference,
+      const std::optional<params::FrameReference> &base_frame, std::string_view field) const = 0;
+  /// `_collision_rules` (with the binding's spring sliders) of a move.
+  [[nodiscard]] virtual std::variant<std::vector<intent::CollisionRule>, NodeFailure> CollisionRules(
+      std::span<const params::CollisionRuleParameter> rules) const = 0;
+  /// The same of one leg's rows of a pick or place sequence.
+  [[nodiscard]] virtual std::variant<std::vector<intent::CollisionRule>, NodeFailure> CollisionRules(
+      std::span<const params::SequenceCollisionRule> rules, link::SequenceCollisionRuleLeg leg) const = 0;
   /// `read_descriptor`: read and check the target's descriptor
   /// (`_gripper_descriptor`); false for the numeric planning preflight,
   /// which reads only the command schema (production_ports.py
@@ -154,26 +206,33 @@ class CapturedBinding {
       const TargetBinding &target, bool read_descriptor) const = 0;
   /// `_io_signal`: the signal is bound (and an output when `output`).
   [[nodiscard]] virtual std::optional<NodeFailure> RequireSignal(
-      const CanonicalValue &signal, bool output) const = 0;
-  /// `_node_pose_and_frame` + `_scene_pose3`: {pose, frame_ref} for a scene
-  /// commit.
-  [[nodiscard]] virtual std::variant<CanonicalValue::Object, NodeFailure> ScenePose(
-      const CanonicalValue &pose, std::string_view field) const = 0;
-  /// `_scene_shape`.
-  [[nodiscard]] virtual std::variant<CanonicalValue, NodeFailure> SceneShape(
-      const CanonicalValue &shape) const = 0;
-  /// The attach's carrier (`carrier_frame` already resolved to {component_id,
-  /// frame_id}); `explicit_reference` for `carrier_frame_ref`, whose frame
-  /// must be in the binding.
+      const std::optional<params::SignalReference> &signal, bool output) const = 0;
+  /// `_node_pose_and_frame` + `_scene_pose3`: a scene commit's pose and frame
+  /// (OD-493: typed; an absent `pose` is refused as the runner refused a
+  /// missing mapping). `field` names the parameter in the refusals.
+  [[nodiscard]] virtual std::variant<SceneCommitPose, NodeFailure> ScenePose(
+      const std::optional<params::StoredPose> &pose, std::string_view field) const = 0;
+  /// `_scene_shape` (field `shape`; an absent shape is refused).
+  [[nodiscard]] virtual std::variant<SceneCommitShape, NodeFailure> SceneShape(
+      const std::optional<params::ProgramShape> &shape) const = 0;
+  /// The attach's carrier: `frame` is `carrier_frame_ref` when
+  /// `explicit_reference` (its frame must be in the binding), else the frame
+  /// of the robot's active TCP the node resolved for `carrier_frame:
+  /// {kind: active_tcp}`; an absent `touch_bodies` is refused.
   [[nodiscard]] virtual std::variant<CarrierResolution, NodeFailure> Carrier(
-      const TargetBinding &target, const CanonicalValue &frame, bool explicit_reference,
-      const CanonicalValue &touch_bodies) const = 0;
+      const TargetBinding &target, const params::FrameReference &frame, bool explicit_reference,
+      const std::optional<std::vector<params::ComponentBodyRef>> &touch_bodies) const = 0;
   /// production_ports.py `_interrupt_stop_chains` (2976-3053): the qualified
   /// Stop stage order of the exact Targets motion row this operation
-  /// participant used (`command.stop_response.stages`), or nullopt when
-  /// absent, unreadable, mismatched, or carrying `stop_response_error`.
-  [[nodiscard]] virtual std::optional<std::vector<std::string>> StopChain(
-      const CanonicalValue::Object &participant) const = 0;
+  /// participant used (`command.stop_response.stages`), or null when absent,
+  /// unreadable, mismatched, or carrying `stop_response_error`: the row read
+  /// once at run open, held by reference (OD-507 P3: valid for the run; no
+  /// copy). `participant`: a typed participant of the operation the motion's
+  /// result or F4 row carries (shared.fbs OperationParticipant); read for its
+  /// component, command target, capability and control binding id and
+  /// revision. Act only (the interrupt judgment); allocates nothing.
+  [[nodiscard]] virtual const std::vector<std::string> *StopChain(
+      const link::OperationParticipant &participant) const = 0;
 };
 
 /// S2.4: bookkeeping after a node's result is recorded (contract §3.2:
@@ -238,8 +297,8 @@ struct SimulationRunContext {
 struct NodeActionServices {
   /// Required.
   ValueStore *store{nullptr};
-  /// Required (CatalogParameterRules).
-  const NodeParameterRules *rules{nullptr};
+  /// Required: the sourced values' checks (ResolveAttemptInputs).
+  const CatalogParameterRules *rules{nullptr};
   /// Required for every node kind that sends a request.
   const CapturedBinding *binding{nullptr};
   /// The held time of hold scopes (S2.4); null: nothing is ever held.
@@ -263,6 +322,13 @@ struct NodeActionServices {
   /// OD-427: the run's simulator context; null when the Program has no
   /// simulator node.
   const SimulationRunContext *simulation{nullptr};
+  /// OD-505 (72) A, OD-510 (6), C16: the run's capacities (the host's, from
+  /// its `cell` fact of the run's publication, and the run image's), from
+  /// which the factory reserves every branch's latches at run open.
+  link::catalog::RuntimeCapacities capacities{};
+  /// OD-513 (14): the run owner's operation-row store (a motion's or
+  /// gripper's request rows, each branch's judged rows).
+  OperationRowStore *rows{nullptr};
 };
 
 /// What a node keeps across its attempts within one run (the factory holds
@@ -283,8 +349,10 @@ class NodeActionFactory final : public LeafFactory {
   /// `keys`: the engine's one class 1 key counter per application start
   /// (request_keys.hpp), owned by the cycle owner (S2.4); it outlives the
   /// factory.
+  /// `root`: the run's tree; the run's latch arena (one per branch that can
+  /// be in flight at once) is reserved from it here, at run open.
   NodeActionFactory(NodeActionServices services, RunnerKeyMinter &keys,
-                    std::map<std::string, LeafCapture, std::less<>> leaves);
+                    std::map<std::string, LeafCapture, std::less<>> leaves, const NodeSpec &root);
   ~NodeActionFactory() override;
 
   [[nodiscard]] std::variant<std::unique_ptr<LeafAction>, NodeFailure> NewAttempt(
@@ -293,6 +361,9 @@ class NodeActionFactory final : public LeafFactory {
   /// The E4 class of a node kind (contract §3.1); nullopt for a kind that is
   /// no leaf of the catalog.
   [[nodiscard]] static std::optional<E4Class> ClassOf(std::string_view node_id);
+  /// OD-511: a kind whose request gets operation rows (a motion's or a
+  /// gripper's: its result and F4 rows), reserved at run open.
+  [[nodiscard]] static bool KeepsOperationRows(std::string_view node_id);
   /// Every leaf kind of the catalog (content 4.0.0) the engine runs.
   [[nodiscard]] static const std::vector<std::string_view> &LeafKinds();
 
@@ -301,11 +372,5 @@ class NodeActionFactory final : public LeafFactory {
  private:
   std::unique_ptr<Shared> shared_;
 };
-
-/// The latest-fact keys a node reads (contract §4; subjects as S1.6 sends
-/// them).
-[[nodiscard]] FactKey CellFactKey();
-[[nodiscard]] FactKey SceneRevisionFactKey();
-[[nodiscard]] FactKey ActiveTcpFactKey(std::string_view component_id);
 
 }  // namespace manyforge::program_engine

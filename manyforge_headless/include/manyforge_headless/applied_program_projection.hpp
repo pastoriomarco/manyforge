@@ -106,17 +106,14 @@ public:
   [[nodiscard]] content_identity::CanonicalValue
   ComponentFrameLookup(const content_identity::CanonicalValue &runtime_root,
                        const content_identity::CanonicalValue &request);
-  /// The retained model map of the bundle a first read named (industrial
-  /// execution S2.5, `retained_model_map {retained_bundle_id}`), for the
-  /// engine to derive the frame facts from: `{retained_bundle_id,
-  /// model_map_product_id, model_map_content_digest, model_map}`, the map as
-  /// its exact artifact bytes (text) with the digest of its retained
-  /// artifact reference. Verified against the active bundle like Program();
-  /// refused `program_applied_selection_unavailable` when it is not the
-  /// active bundle. Bounded by the model-map artifact alone.
+  /// The engine's run-start read `program_frame_facts` (OD-470 (x)): the
+  /// frame facts of `identities` ({record_digest, program_binding_id,
+  /// program_revision, retained_bundle_id, graph_revision}) as FrameFacts
+  /// captures them, refused `program_applied_selection_unavailable` when the
+  /// named bundle is not the active one or is no longer retained.
   [[nodiscard]] content_identity::CanonicalValue
-  RetainedModelMap(const content_identity::CanonicalValue &runtime_root,
-                   const std::string &retained_bundle_id);
+  ActiveFrameFacts(const content_identity::CanonicalValue &runtime_root,
+                   const content_identity::CanonicalValue &identities);
   /// The frame facts of the identities a read without artifacts names in
   /// `program_frame_facts.identities` (the capture the full read carries).
   [[nodiscard]] content_identity::CanonicalValue
@@ -145,8 +142,6 @@ private:
   manyforge::deployment::FilesystemProgramBindingRepository binding_repository_;
   manyforge::deployment::FilesystemVerifiedRetainedModelMapSource
       retained_model_map_source_;
-  manyforge::deployment::FilesystemVerifiedRetainedProductArtifactSource
-      retained_artifact_source_;
   ActiveNodeEnvironmentProjection node_environment_projection_;
   // The single current Applied capture.
   std::optional<std::pair<std::string, content_identity::CanonicalValue>>
@@ -170,6 +165,22 @@ ManagerStatusProjection(const content_identity::CanonicalValue &runtime_root);
 /// Manager-derived `component_simulator_dependencies` when published.
 [[nodiscard]] content_identity::CanonicalValue
 ManagerGraphProjection(const content_identity::CanonicalValue &runtime_root);
+
+/// A run-start read's value as L2 carries it (OD-470 (y): "L2 carries only
+/// what the engine uses"; S0e B3, OD-493), from the value the one-shot socket
+/// answers. `applied_program`: no node or scene `metadata`; `manager_graph`:
+/// each runtime unit's `configuration` reduced to L2RuntimeConfiguration
+/// (the ros2_control units' controller profile components and gripper
+/// targets, omitted for other profiles); `manager_status`: `status` reduced to
+/// `active.{canonical_empty, publication, retained_bundle_id,
+/// graph_revision}`; `node_environment`: without the catalog and the
+/// manifest (only their identity stays, OD-493), with
+/// `installed_environment_digest` (the reading projection's
+/// InstalledEnvironmentDigest, the engine's palette check). Other reads
+/// unchanged.
+[[nodiscard]] content_identity::CanonicalValue
+L2RunStartValue(std::string_view read, content_identity::CanonicalValue value,
+                std::string_view installed_environment_digest);
 
 /// The active bundle's one exact model map (`program_applied_selection_invalid`
 /// when it has none or it does not verify).

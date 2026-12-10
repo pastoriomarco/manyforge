@@ -5,68 +5,84 @@
 // `a_dynamic_speed_above_the_program_ceiling_refuses_the_move`),
 // test_value_path.py, test_repeat_retry.py (counts from a key).
 
+#include "link_frame_support.hpp"
 #include "value_test_support.hpp"
 
 #include "manyforge_program_engine/attempt_inputs.hpp"
 
+#include <manyforge_deployment/program_value_path.hpp>
+
 namespace manyforge::program_engine::test {
 namespace {
 
-/// A catalog with one node kind per test; its checks pass unless told.
-class FakeCatalog final : public NodeParameterRules {
- public:
-  const std::vector<CatalogParameter> *Parameters(const std::string_view node_id) const override {
-    const auto found = kinds.find(std::string(node_id));
-    return found == kinds.end() ? nullptr : &found->second;
-  }
-  std::optional<Problem> Check(std::string_view, const CanonicalValue::Object &,
-                               const ValueStore &) const override {
-    return problem;
-  }
-  std::map<std::string, std::vector<CatalogParameter>> kinds;
-  std::optional<Problem> problem;
-};
+using Object = CanonicalValue::Object;
 
-FakeCatalog MotionCatalog() {
-  FakeCatalog catalog;
-  catalog.kinds["motion.move_to_pose"] = {
-      CatalogParameter{"goal", true, std::nullopt},
-      CatalogParameter{"velocity_scale", false, CanonicalValue(1.0)},
-      CatalogParameter{"target_key", false, std::nullopt},
-  };
-  catalog.kinds["repeat"] = {CatalogParameter{"num_cycles", true, std::nullopt}};
-  return catalog;
-}
+/// OD-493: the rules are the build's own catalog; the parameters are typed.
+const CatalogParameterRules &Catalog() { return CatalogParameterRules::Build(); }
 
-CanonicalValue Goal(const double z) {
-  return CanonicalValue(CanonicalValue::Object{
-      {"position_m",
-       CanonicalValue(CanonicalValue::Array{CanonicalValue(0.1), CanonicalValue(0.2),
-                                            CanonicalValue(z)})},
-  });
-}
-
-AttemptInputRequest Move() {
+/// The typed parameters of `node_id` (the catalog defaults, then `literals`),
+/// as the captured Program reads them.
+AttemptInputRequest Request(const std::string &node_id, std::string instance, Object literals = {}) {
   AttemptInputRequest request;
-  request.node_id = "motion.move_to_pose";
-  request.node_instance_id = "move";
-  request.parameters = {{"goal", Goal(0.3)}};
+  request.kind = params::KindOf(node_id).value_or(link::NodeParameters::NONE);
+  request.node_instance_id = std::move(instance);
+  if (const auto problem =
+          params::FromCanonicalValue(request.kind, CanonicalValue(std::move(literals)), request.parameters))
+    ADD_FAILURE() << node_id << " parameters refused at `" << problem->member << "`";
   return request;
 }
 
-ValueSourceSpec FromKey(std::string key) {
-  return ValueSourceSpec{"blackboard_key", std::move(key), std::nullopt, std::nullopt};
+/// One value source of `request`, its path compiled as at capture
+/// (CaptureAttemptInputs).
+SourcedParameter Source(const AttemptInputRequest &request, const std::string &path, const SourceKind kind,
+                        std::string reference, std::string field = {}) {
+  const auto segments = deployment::parse_value_path(path);
+  SourcedParameter source;
+  source.path = path;
+  if (auto compiled = CompileValuePath(request.kind, segments))
+    source.target = std::move(*compiled);
+  else
+    ADD_FAILURE() << "the path " << path << " names no parameter member";
+  source.parameter = ParameterIndex(request.kind, std::get<std::string>(segments.front())).value_or(0U);
+  source.kind = kind;
+  source.reference = std::move(reference);
+  source.field = std::move(field);
+  return source;
 }
+
+SourcedParameter FromKey(const AttemptInputRequest &request, const std::string &path, std::string key) {
+  return Source(request, path, SourceKind::kBlackboardKey, std::move(key));
+}
+
+/// The resolved parameters as today's JSON object (present members only).
+CanonicalValue Json(const params::Parameters &parameters) { return params::ToCanonicalValue(parameters); }
+
+// The goal is a motion_pose: its orientation is required by the catalog
+// (OD-493: the typed parameter carries it).
+CanonicalValue Goal(const double z) {
+  // A stored_pose names its frame (frame_ref is required).
+  return CanonicalValue(CanonicalValue::Object{
+      {"frame_ref", CanonicalValue(Object{{"kind", CanonicalValue("cell_frame")}})},
+      {"position_m",
+       CanonicalValue(CanonicalValue::Array{CanonicalValue(0.1), CanonicalValue(0.2),
+                                            CanonicalValue(z)})},
+      {"orientation",
+       CanonicalValue(Object{{"xyzw", CanonicalValue(CanonicalValue::Array{CanonicalValue(0.0), CanonicalValue(0.0),
+                                                                          CanonicalValue(0.0), CanonicalValue(1.0)})}})},
+  });
+}
+
+AttemptInputRequest Move() { return Request("motion.move_to_pose", "move", {{"goal", Goal(0.3)}}); }
 
 TEST(AttemptInputs, ASourcedPathReplacesOneValueInsideTheAuthoredParameter) {
   auto store = OpenStore(Program({Key("height", "float64", KeyAccess::kReadWrite,
                                       CanonicalValue(0.7))}));
-  const FakeCatalog catalog = MotionCatalog();
+  const CatalogParameterRules &catalog = Catalog();
   AttemptInputRequest request = Move();
-  request.value_sources.emplace_back("goal.position_m[2]", FromKey("height"));
+  request.value_sources.push_back(FromKey(request, "goal.position_m[2]", "height"));
   auto resolved = ResolveAttemptInputs(*store, catalog, request);
   ASSERT_TRUE(std::holds_alternative<AttemptInputs>(resolved));
-  const CanonicalValue parameters(std::get<AttemptInputs>(resolved).parameters);
+  const CanonicalValue parameters = Json(std::get<AttemptInputs>(resolved).parameters);
   const auto &position =
       parameters.find_object_member("goal")->find_object_member("position_m")->as_array();
   EXPECT_EQ(position[2], CanonicalValue(0.7));
@@ -78,13 +94,15 @@ TEST(AttemptInputs, ASourcedPathReplacesOneValueInsideTheAuthoredParameter) {
 // earlier one wrote (coordinator, S2.2 point 11 a).
 TEST(AttemptInputs, OverlappingSourcesApplyInAuthoredOrder) {
   auto store = OpenStore(Program(
-      {Key("whole", "coordinate_position", KeyAccess::kReadWrite, Goal(3.0)),
+      // A whole goal is a stored_pose (a motion_pose's shape; the typed goal
+      // takes no other, OD-493).
+      {Key("whole", "stored_pose", KeyAccess::kReadWrite, Goal(3.0)),
        Key("z", "float64", KeyAccess::kReadWrite, CanonicalValue(0.9))}));
-  const FakeCatalog catalog = MotionCatalog();
+  const CatalogParameterRules &catalog = Catalog();
   const auto z_of = [&](AttemptInputRequest request) {
     auto resolved = ResolveAttemptInputs(*store, catalog, request);
     EXPECT_TRUE(std::holds_alternative<AttemptInputs>(resolved));
-    const CanonicalValue parameters(std::get<AttemptInputs>(resolved).parameters);
+    const CanonicalValue parameters = Json(std::get<AttemptInputs>(resolved).parameters);
     return parameters.find_object_member("goal")
         ->find_object_member("position_m")
         ->as_array()[2];
@@ -92,30 +110,30 @@ TEST(AttemptInputs, OverlappingSourcesApplyInAuthoredOrder) {
   // The child first, then the whole goal: the whole goal wins. Path order
   // would apply "goal" first and give 0.9.
   AttemptInputRequest child_first = Move();
-  child_first.value_sources.emplace_back("goal.position_m[2]", FromKey("z"));
-  child_first.value_sources.emplace_back("goal", FromKey("whole"));
+  child_first.value_sources.push_back(FromKey(child_first, "goal.position_m[2]", "z"));
+  child_first.value_sources.push_back(FromKey(child_first, "goal", "whole"));
   EXPECT_EQ(z_of(child_first), CanonicalValue(3.0));
   // The whole goal first, then the child: the child's value stays.
   AttemptInputRequest parent_first = Move();
-  parent_first.value_sources.emplace_back("goal", FromKey("whole"));
-  parent_first.value_sources.emplace_back("goal.position_m[2]", FromKey("z"));
+  parent_first.value_sources.push_back(FromKey(parent_first, "goal", "whole"));
+  parent_first.value_sources.push_back(FromKey(parent_first, "goal.position_m[2]", "z"));
   EXPECT_EQ(z_of(parent_first), CanonicalValue(0.9));
 }
 
 TEST(AttemptInputs, AKeyWithNoValueNamesTheInputItsPathAndItsSource) {
   auto store = OpenStore(Program({Key("height", "float64")}));
-  const FakeCatalog catalog = MotionCatalog();
+  const CatalogParameterRules &catalog = Catalog();
   AttemptInputRequest request = Move();
-  request.value_sources.emplace_back("goal.position_m[2]", FromKey("height"));
+  request.value_sources.push_back(FromKey(request, "goal.position_m[2]", "height"));
   auto resolved = ResolveAttemptInputs(*store, catalog, request);
   ASSERT_TRUE(std::holds_alternative<NodeFailure>(resolved));
   const auto &failure = std::get<NodeFailure>(resolved);
-  EXPECT_EQ(failure.code, codes::kNodeInputUnavailable);
-  EXPECT_EQ(Member(failure.details, "input_problem"), Text("missing"));
-  EXPECT_EQ(Member(failure.details, "path"), Text("goal.position_m[2]"));
-  EXPECT_EQ(Member(failure.details, "source_kind"), Text("blackboard_key"));
-  EXPECT_EQ(Member(failure.details, "source_reference"), Text("height"));
-  EXPECT_EQ(failure.message,
+  EXPECT_EQ(failure.code(), codes::kNodeInputUnavailable);
+  EXPECT_EQ(Member(PresentedDetails(failure), "input_problem"), Text("missing"));
+  EXPECT_EQ(Member(PresentedDetails(failure), "path"), Text("goal.position_m[2]"));
+  EXPECT_EQ(Member(PresentedDetails(failure), "source_kind"), Text("blackboard_key"));
+  EXPECT_EQ(Member(PresentedDetails(failure), "source_reference"), Text("height"));
+  EXPECT_EQ(failure.message(),
             "missing input goal.position_m[2] from blackboard_key 'height': "
             "blackboard key 'height' has no value");
 }
@@ -123,16 +141,21 @@ TEST(AttemptInputs, AKeyWithNoValueNamesTheInputItsPathAndItsSource) {
 TEST(AttemptInputs, DerivedCurrentReadIsInTheAttemptSnapshotAndNamesMissingKey) {
   const std::string tcp = ActiveTcpKey("arm", "tool0");
   auto store = OpenStore(Program({Key(tcp, "tcp_entry", KeyAccess::kRead)}));
-  const FakeCatalog catalog = MotionCatalog();
+  const CatalogParameterRules &catalog = Catalog();
   AttemptInputRequest request = Move();
   request.derived_active_tcp_key = tcp;
   auto missing = ResolveAttemptInputs(*store, catalog, request);
   ASSERT_TRUE(std::holds_alternative<NodeFailure>(missing));
-  EXPECT_EQ(Member(std::get<NodeFailure>(missing).details, "source_reference"), Text(tcp));
+  EXPECT_EQ(Member(PresentedDetails(std::get<NodeFailure>(missing)), "source_reference"), Text(tcp));
   bool declared = false;
-  const CanonicalValue entry(CanonicalValue::Object{{"tcp_id", Text("gripper")}});
+  // OD-470 (ae): the direct form {target, frame}.
+  const CanonicalValue entry(CanonicalValue::Object{
+      {"target", CanonicalValue(CanonicalValue::Object{{"component_id", Text("tool")},
+                                                       {"command_target_id", Text("gripper")}})},
+      {"frame", CanonicalValue(CanonicalValue::Object{{"component_id", Text("tool")}, {"frame_id", Text("tcp")}})}});
+  const OwnedTable typed("TcpEntryReference", entry);
   ASSERT_TRUE(std::holds_alternative<InputWrite>(
-      store->WriteActiveTcp("arm", "tool0", entry, declared)));
+      store->WriteActiveTcp("arm", "tool0", typed.as<link::TcpEntryReference>(), declared)));
   auto resolved = ResolveAttemptInputs(*store, catalog, request);
   ASSERT_TRUE(std::holds_alternative<AttemptInputs>(resolved));
   const auto &blackboard = std::get<AttemptInputs>(resolved).blackboard;
@@ -144,16 +167,16 @@ TEST(AttemptInputs, ADynamicSpeedAboveTheProgramCeilingRefusesTheMove) {
   auto store = OpenStore(Program(
       {Key("speed", "float64", KeyAccess::kReadWrite, CanonicalValue(0.8))},
       {ParameterDeclaration{"velocity_scale", "float64", CanonicalValue(0.5)}}));
-  const FakeCatalog catalog = MotionCatalog();
+  const CatalogParameterRules &catalog = Catalog();
   AttemptInputRequest request = Move();
-  request.value_sources.emplace_back("velocity_scale", FromKey("speed"));
+  request.value_sources.push_back(FromKey(request, "velocity_scale", "speed"));
   auto resolved = ResolveAttemptInputs(*store, catalog, request);
   ASSERT_TRUE(std::holds_alternative<NodeFailure>(resolved));
   const auto &failure = std::get<NodeFailure>(resolved);
-  EXPECT_EQ(failure.code, codes::kMotionValueAboveProgramLimit);
-  EXPECT_NE(failure.message.find("velocity_scale=0.8 exceeds Program velocity_scale=0.5"),
+  EXPECT_EQ(failure.code(), codes::kMotionValueAboveProgramLimit);
+  EXPECT_NE(failure.message().find("velocity_scale=0.8 exceeds Program velocity_scale=0.5"),
             std::string::npos)
-      << failure.message;
+      << failure.message();
 }
 
 TEST(AttemptInputs, AnExpressionIsEvaluatedFromTheSameSnapshot) {
@@ -161,15 +184,13 @@ TEST(AttemptInputs, AnExpressionIsEvaluatedFromTheSameSnapshot) {
       {Key("base", "float64", KeyAccess::kReadWrite, CanonicalValue(0.25))}, {},
       {ValueSourceExpression{"move", "goal.position_m[2]", "key.base * 2",
                              expr::ValueKind::kFloat64}}));
-  const FakeCatalog catalog = MotionCatalog();
+  const CatalogParameterRules &catalog = Catalog();
   AttemptInputRequest request = Move();
-  request.value_sources.emplace_back(
-      "goal.position_m[2]",
-      ValueSourceSpec{"expression", std::nullopt, std::nullopt, "key.base * 2"});
+  request.value_sources.push_back(Source(request, "goal.position_m[2]", SourceKind::kExpression, "key.base * 2"));
   auto resolved = ResolveAttemptInputs(*store, catalog, request);
   ASSERT_TRUE(std::holds_alternative<AttemptInputs>(resolved));
   const auto &inputs = std::get<AttemptInputs>(resolved);
-  const CanonicalValue parameters(inputs.parameters);
+  const CanonicalValue parameters = Json(inputs.parameters);
   EXPECT_EQ(parameters.find_object_member("goal")->find_object_member("position_m")
                 ->as_array()[2],
             CanonicalValue(0.5));
@@ -181,18 +202,16 @@ TEST(AttemptInputs, AnExpressionReadingAnEmptyKeyFailsNamingTheExpression) {
       {Key("base", "float64")}, {},
       {ValueSourceExpression{"move", "goal.position_m[2]", "key.base * 2",
                              expr::ValueKind::kFloat64}}));
-  const FakeCatalog catalog = MotionCatalog();
+  const CatalogParameterRules &catalog = Catalog();
   AttemptInputRequest request = Move();
-  request.value_sources.emplace_back(
-      "goal.position_m[2]",
-      ValueSourceSpec{"expression", std::nullopt, std::nullopt, "key.base * 2"});
+  request.value_sources.push_back(Source(request, "goal.position_m[2]", SourceKind::kExpression, "key.base * 2"));
   auto resolved = ResolveAttemptInputs(*store, catalog, request);
   ASSERT_TRUE(std::holds_alternative<NodeFailure>(resolved));
   const auto &failure = std::get<NodeFailure>(resolved);
-  EXPECT_EQ(failure.code, codes::kExpressionEvaluationFailed);
-  EXPECT_EQ(Member(failure.details, "input_problem"), Text("missing"));
-  EXPECT_EQ(Member(failure.details, "source_kind"), Text("expression"));
-  EXPECT_EQ(Member(failure.details, "source_reference"), Text("key.base * 2"));
+  EXPECT_EQ(failure.code(), codes::kExpressionEvaluationFailed);
+  EXPECT_EQ(Member(PresentedDetails(failure), "input_problem"), Text("missing"));
+  EXPECT_EQ(Member(PresentedDetails(failure), "source_kind"), Text("expression"));
+  EXPECT_EQ(Member(PresentedDetails(failure), "source_reference"), Text("key.base * 2"));
 }
 
 TEST(AttemptInputs, AFieldSourceReadsOneFieldAndAnAbsentFieldIsMissing) {
@@ -203,48 +222,52 @@ TEST(AttemptInputs, AFieldSourceReadsOneFieldAndAnAbsentFieldIsMissing) {
       "pick",
       CanonicalValue(CanonicalValue::Object{{"count", Int(3)}, {"ok", CanonicalValue(true)}}),
       OperatorOrigin())));
-  FakeCatalog catalog = MotionCatalog();
-  AttemptInputRequest request;
-  request.node_id = "repeat";
-  request.node_instance_id = "loop";
-  request.value_sources.emplace_back("num_cycles", ValueSourceSpec{"blackboard_field", std::string("pick"), std::string("count"),
-                      std::nullopt});
+  const CatalogParameterRules &catalog = Catalog();
+  AttemptInputRequest request = Request("repeat", "loop");
+  request.value_sources.push_back(Source(request, "num_cycles", SourceKind::kBlackboardField, "pick", "count"));
   auto resolved = ResolveAttemptInputs(*store, catalog, request);
   ASSERT_TRUE(std::holds_alternative<AttemptInputs>(resolved));
-  EXPECT_EQ(Member(std::get<AttemptInputs>(resolved).parameters, "num_cycles"), Int(3));
-  request.value_sources.back().second.field = "missing";
+  EXPECT_EQ(Member(Json(std::get<AttemptInputs>(resolved).parameters).as_object(), "num_cycles"), Int(3));
+  request.value_sources.back().field = "missing";
   auto missing = ResolveAttemptInputs(*store, catalog, request);
   ASSERT_TRUE(std::holds_alternative<NodeFailure>(missing));
-  EXPECT_EQ(Member(std::get<NodeFailure>(missing).details, "source_reference"),
+  EXPECT_EQ(Member(PresentedDetails(std::get<NodeFailure>(missing)), "source_reference"),
             Text("pick.missing"));
 }
 
 TEST(AttemptInputs, UnknownAndMissingParametersAndACatalogProblemAreNamed) {
-  auto store = OpenStore(Program({}));
-  FakeCatalog catalog = MotionCatalog();
-  AttemptInputRequest request = Move();
-  request.parameters.emplace_back("bogus", Int(1));
-  auto unknown = ResolveAttemptInputs(*store, catalog, request);
-  ASSERT_TRUE(std::holds_alternative<NodeFailure>(unknown));
-  EXPECT_EQ(Member(std::get<NodeFailure>(unknown).details, "path"), Text("bogus"));
-  AttemptInputRequest empty = Move();
-  empty.parameters.clear();
-  auto missing = ResolveAttemptInputs(*store, catalog, empty);
-  EXPECT_EQ(Member(std::get<NodeFailure>(missing).details, "input_problem"), Text("missing"));
-  catalog.problem = NodeParameterRules::Problem{
-      "goal", "node[motion.move_to_pose].parameters.goal: bad", {}};
-  auto refused = ResolveAttemptInputs(*store, catalog, Move());
+  auto store = OpenStore(Program({Key("speed", "float64", KeyAccess::kReadWrite, CanonicalValue(1.5))}));
+  const CatalogParameterRules &catalog = Catalog();
+  // OD-493: literals are typed when the Program is read; an unknown
+  // parameter is refused there, naming it.
+  {
+    const auto kind = *params::KindOf("motion.move_to_pose");
+    params::Parameters typed;
+    const auto unknown =
+        params::FromCanonicalValue(kind, CanonicalValue(Object{{"goal", Goal(0.3)}, {"bogus", Int(1)}}), typed);
+    ASSERT_TRUE(unknown.has_value());
+    EXPECT_EQ(unknown->code, params::ValueProblem::kUnknownMember);
+    EXPECT_EQ(unknown->member, "bogus");
+  }
+  // OD-499 (60) P4: a missing required parameter is refused at Apply (C23),
+  // by the Program loader (manyforge_behavior program.py "is missing
+  // required catalog parameter", test_program_cutover.py
+  // `missing_required_parameter`); an Applied Program always has it, so the
+  // attempt does not check it again.
+  // The catalog's check of a sourced value (OD-493: only sourced values are
+  // checked at run time): velocity_scale must be in (0, 1].
+  AttemptInputRequest sourced = Move();
+  sourced.value_sources.push_back(FromKey(sourced, "velocity_scale", "speed"));
+  auto refused = ResolveAttemptInputs(*store, catalog, sourced);
   ASSERT_TRUE(std::holds_alternative<NodeFailure>(refused));
-  EXPECT_EQ(Member(std::get<NodeFailure>(refused).details, "input_problem"), Text("invalid"));
+  EXPECT_EQ(Member(PresentedDetails(std::get<NodeFailure>(refused)), "input_problem"), Text("invalid"));
 }
 
 TEST(CompositeParameters, ARepeatCountFromAKeyIsResolvedAtEachAttempt) {
   auto store = OpenStore(Program({Key("cycles", "int64", KeyAccess::kReadWrite, Int(2))}));
-  const FakeCatalog catalog = MotionCatalog();
-  AttemptInputRequest request;
-  request.node_id = "repeat";
-  request.node_instance_id = "loop";
-  request.value_sources.emplace_back("num_cycles", FromKey("cycles"));
+  const CatalogParameterRules &catalog = Catalog();
+  AttemptInputRequest request = Request("repeat", "loop");
+  request.value_sources.push_back(FromKey(request, "num_cycles", "cycles"));
   StoreParameterResolver resolver(*store, catalog, {{"loop", request}});
   NodeSpec loop;
   loop.node_instance_id = "loop";

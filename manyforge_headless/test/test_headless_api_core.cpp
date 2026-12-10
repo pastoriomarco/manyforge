@@ -45,6 +45,18 @@
 #include "manager_status_frames.hpp"
 
 namespace manyforge::headless {
+
+class HeadlessApiCoreTestAccess {
+public:
+  /// Until the History writer has committed everything queued (its own idle
+  /// predicate, event_historian.cpp WaitUntilIdle): no overall deadline, so a
+  /// loaded machine only makes the wait longer (OD-240).
+  static void WaitForHistorianIdle(const HeadlessApiCore &core) {
+    while (!core.historian_.WaitUntilIdle(std::chrono::seconds(1))) {
+    }
+  }
+};
+
 namespace {
 
 using content_identity::CanonicalValue;
@@ -639,8 +651,8 @@ CanonicalValue RuntimeMonitorStop(
   });
 }
 
-// The operations-table entry the Kernel lists for operation `state` (the
-// encoding of `OperationTableValue`; within the table's bounds).
+// The operations-table entry the Kernel lists for operation `state` (within
+// the table's bounds).
 CanonicalValue OperationTableEntry(
     const CanonicalValue &state,
     CanonicalValue pending_control = CanonicalValue(nullptr),
@@ -1612,11 +1624,7 @@ TEST(HeadlessApiCore,
   EXPECT_FALSE(std::get<bool>(Member(repeated, "changed").storage()));
   EXPECT_TRUE(Array(repeated, "audit_event_ids").empty());
 
-  const auto deadline = std::chrono::steady_clock::now() + 2s;
-  while (HistoryCount(core) < 2U &&
-         std::chrono::steady_clock::now() < deadline) {
-    std::this_thread::yield();
-  }
+  HeadlessApiCoreTestAccess::WaitForHistorianIdle(core);
   EXPECT_GE(HistoryCount(core), 2U);
 }
 
@@ -2335,6 +2343,7 @@ TEST(
     old_activation = activation;
     old_revision = revision;
   }
+  HeadlessApiCoreTestAccess::WaitForHistorianIdle(core);
   HistorianQuery query;
   query.limit = 32U;
   const auto page = core.HistoryQueryPage(query, false);
@@ -2511,15 +2520,8 @@ TEST(HeadlessApiCore,
 
   HistorianQuery query;
   query.components.insert("manyforge.composer");
-  const auto deadline = std::chrono::steady_clock::now() + 2s;
-  CanonicalValue page;
-  do {
-    page = core.HistoryPage(query);
-    if (Array(page, "events").size() == 2U) {
-      break;
-    }
-    std::this_thread::yield();
-  } while (std::chrono::steady_clock::now() < deadline);
+  HeadlessApiCoreTestAccess::WaitForHistorianIdle(core);
+  const auto page = core.HistoryPage(query);
   ASSERT_EQ(Array(page, "events").size(), 2U);
   const auto &newest = Member(Array(page, "events").front(), "event");
   EXPECT_EQ(Text(newest, "event_type"), "client_incident_resolved");
@@ -2571,15 +2573,8 @@ TEST(HeadlessApiCore, ViewerClientIncidentsAreErrorsWithTheirClosedKinds) {
 
   HistorianQuery query;
   query.components.insert("manyforge.composer");
-  const auto deadline = std::chrono::steady_clock::now() + 2s;
-  CanonicalValue page;
-  do {
-    page = core.HistoryPage(query);
-    if (Array(page, "events").size() == kinds.size()) {
-      break;
-    }
-    std::this_thread::yield();
-  } while (std::chrono::steady_clock::now() < deadline);
+  HeadlessApiCoreTestAccess::WaitForHistorianIdle(core);
+  const auto page = core.HistoryPage(query);
   ASSERT_EQ(Array(page, "events").size(), kinds.size());
   for (const auto &stored : Array(page, "events")) {
     const auto &event = Member(stored, "event");
@@ -2602,15 +2597,8 @@ TEST(HeadlessApiCore, InvalidControlProjectionIsAnErrorIncident) {
 
   HistorianQuery query;
   query.components.insert("manyforge.composer");
-  const auto deadline = std::chrono::steady_clock::now() + 2s;
-  CanonicalValue page;
-  do {
-    page = core.HistoryPage(query);
-    if (!Array(page, "events").empty()) {
-      break;
-    }
-    std::this_thread::yield();
-  } while (std::chrono::steady_clock::now() < deadline);
+  HeadlessApiCoreTestAccess::WaitForHistorianIdle(core);
+  const auto page = core.HistoryPage(query);
   ASSERT_EQ(Array(page, "events").size(), 1U);
   const auto &event = Member(Array(page, "events").front(), "event");
   EXPECT_EQ(Text(event, "event_type"), "client_incident_activated");
@@ -2631,7 +2619,7 @@ TEST(HeadlessApiCore, ComponentActionAndApplyOutcomesAreRecordedOnce) {
   };
   const auto action = [&](const std::string &outcome, CanonicalValue failure) {
     return CanonicalValue(CanonicalValue::Object{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v5")},
         {"kind", CanonicalValue("component_action")},
         {"subject", CanonicalValue("lite6_arm")},
         {"action", CanonicalValue("enable")},
@@ -2651,7 +2639,7 @@ TEST(HeadlessApiCore, ComponentActionAndApplyOutcomesAreRecordedOnce) {
           .storage()));
   EXPECT_TRUE(std::get<bool>(
       Member(core.RecordActivity(CanonicalValue(CanonicalValue::Object{
-                 {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
+                 {"schema_version", CanonicalValue("manyforge.activity_event.v5")},
                  {"kind", CanonicalValue("apply")},
                  {"subject", CanonicalValue("scenario_load")},
                  {"action", CanonicalValue(nullptr)},
@@ -2679,13 +2667,8 @@ TEST(HeadlessApiCore, ComponentActionAndApplyOutcomesAreRecordedOnce) {
 
   HistorianQuery query;
   query.event_types = {"component_action_finished", "apply_finished"};
-  const auto deadline = std::chrono::steady_clock::now() + 2s;
-  CanonicalValue page;
-  do {
-    page = core.HistoryPage(query);
-    if (Array(page, "events").size() == 3U) break;
-    std::this_thread::yield();
-  } while (std::chrono::steady_clock::now() < deadline);
+  HeadlessApiCoreTestAccess::WaitForHistorianIdle(core);
+  const auto page = core.HistoryPage(query);
   ASSERT_EQ(Array(page, "events").size(), 3U);
   std::map<std::string, std::string> severities;
   for (const auto &stored : Array(page, "events")) {
@@ -2726,7 +2709,7 @@ TEST(HeadlessApiCore, ProgramResetOutcomesAreRecordedWithTheirFacts) {
   const auto reset = [](const std::string &outcome, CanonicalValue failure,
                         CanonicalValue reset_facts) {
     return CanonicalValue(CanonicalValue::Object{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v5")},
         {"kind", CanonicalValue("program_reset")},
         {"subject", CanonicalValue("program_reset")},
         {"action", CanonicalValue(nullptr)},
@@ -2787,13 +2770,8 @@ TEST(HeadlessApiCore, ProgramResetOutcomesAreRecordedWithTheirFacts) {
 
   HistorianQuery query;
   query.event_types = {"program_reset_finished"};
-  const auto deadline = std::chrono::steady_clock::now() + 2s;
-  CanonicalValue page;
-  do {
-    page = core.HistoryPage(query);
-    if (Array(page, "events").size() == 2U) break;
-    std::this_thread::yield();
-  } while (std::chrono::steady_clock::now() < deadline);
+  HeadlessApiCoreTestAccess::WaitForHistorianIdle(core);
+  const auto page = core.HistoryPage(query);
   ASSERT_EQ(Array(page, "events").size(), 2U);
   std::map<std::string, std::string> severities;
   for (const auto &stored : Array(page, "events")) {
@@ -2836,15 +2814,16 @@ TEST(HeadlessApiCore, NodeAttemptsAndSceneChangesAreRecordedWithTheirFacts) {
         {"duration_ms", std::move(duration_ms)},
         {"scene_operation", CanonicalValue("add_object")},
         {"scene_resource_id", CanonicalValue("box_1")},
-        // activity_event v3 (S1.10b).
+        // activity_event v3 (S1.10b); OD-508 deleted `triggers`, OD-505 (71)
+        // added the deciding F4 `assessment` (null: none).
         {"caused_by", CanonicalValue(nullptr)},
         {"ended_by", CanonicalValue(nullptr)},
-        {"triggers", CanonicalValue(nullptr)}});
+        {"assessment", CanonicalValue(nullptr)}});
   };
   const auto attempt = [](const std::string &outcome, CanonicalValue failure,
                           CanonicalValue facts) {
     return CanonicalValue(CanonicalValue::Object{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v5")},
         {"kind", CanonicalValue("program_node_attempt")},
         {"subject", CanonicalValue("scene.add_object")},
         {"action", CanonicalValue(nullptr)},
@@ -2872,7 +2851,7 @@ TEST(HeadlessApiCore, NodeAttemptsAndSceneChangesAreRecordedWithTheirFacts) {
   const auto change = [](const std::string &subject, const std::string &outcome,
                          CanonicalValue failure, CanonicalValue facts) {
     return CanonicalValue(CanonicalValue::Object{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v5")},
         {"kind", CanonicalValue("scene_change")},
         {"subject", CanonicalValue(subject)},
         {"action", CanonicalValue(nullptr)},
@@ -2992,7 +2971,7 @@ TEST(HeadlessApiCore, CommandsOutputWritesAndRunEventsAreRecordedWithCallers) {
                          const std::string &facts_name, Object facts,
                          std::optional<CanonicalValue> who = std::nullopt) {
     Object fields{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v5")},
         {"kind", CanonicalValue(kind)},
         {"subject", CanonicalValue(subject)},
         {"action", CanonicalValue(nullptr)},
@@ -3030,7 +3009,7 @@ TEST(HeadlessApiCore, CommandsOutputWritesAndRunEventsAreRecordedWithCallers) {
   };
   // Any kind may name its caller.
   auto component = CanonicalValue(Object{
-      {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
+      {"schema_version", CanonicalValue("manyforge.activity_event.v5")},
       {"kind", CanonicalValue("component_action")},
       {"subject", CanonicalValue("lite6_arm")},
       {"action", CanonicalValue("enable")},
@@ -3144,7 +3123,7 @@ TEST(HeadlessApiCore, LostRecordsAndCapturedMotionTracesAreRecordedAsWarnOrInfo)
                          const std::string &outcome, CanonicalValue failure,
                          const std::string &facts_name, Object facts) {
     return CanonicalValue(Object{
-        {"schema_version", CanonicalValue("manyforge.activity_event.v4")},
+        {"schema_version", CanonicalValue("manyforge.activity_event.v5")},
         {"kind", CanonicalValue(kind)},
         {"subject", CanonicalValue(subject)},
         {"action", CanonicalValue(nullptr)},
@@ -4581,6 +4560,11 @@ TEST(HeadlessApiCore, PreviousSessionReportVersion4IsFiledAndItsApplicationEndVa
   query.event_types.insert("previous_session_report");
   for (auto end : {CanonicalValue(nullptr), ApplicationEnd(CanonicalValue(nullptr), "stop_signal"),
                    ApplicationEnd(CanonicalValue(nullptr), "manager_failure"),
+                   // OD-470 (bk) 134.
+                   ApplicationEnd(CanonicalValue(nullptr), "execution_host_stream_lost"),
+                   // OD-518: with the execution host's exit its stop reaped.
+                   ApplicationEnd(EndedProcess(CanonicalValue(nullptr), CanonicalValue(9.0)),
+                                  "execution_host_stream_lost"),
                    ApplicationEnd(EndedProcess(CanonicalValue(nullptr), CanonicalValue(9.0), true)),
                    ApplicationEnd(EndedProcess(CanonicalValue(1.0), CanonicalValue(nullptr))),
                    ApplicationEnd(CanonicalValue(nullptr), "shutdown_runtime")}) {
@@ -4642,9 +4626,14 @@ TEST(HeadlessApiCore, PreviousSessionReportVersion4IsFiledAndItsApplicationEndVa
       Version4PreviousSessionReport(CanonicalValue("process_exit")),
       Version4PreviousSessionReport(with(end, "schema_version", CanonicalValue("manyforge.application_end.v2"))),
       Version4PreviousSessionReport(with(end, "ended_by", CanonicalValue("crashed"))),
-      // A process exit names its process; every other ending names none.
+      // A process exit names its process; a lost host event stream may name
+      // the execution host's exit (OD-518); every other ending names none.
       Version4PreviousSessionReport(ApplicationEnd(CanonicalValue(nullptr))),
       Version4PreviousSessionReport(with(end, "ended_by", CanonicalValue("stop_signal"))),
+      Version4PreviousSessionReport(with(end, "ended_by", CanonicalValue("manager_failure"))),
+      Version4PreviousSessionReport(
+          with(with(end, "ended_by", CanonicalValue("execution_host_stream_lost")), "process",
+               with(process, "role", CanonicalValue("program_engine")))),
       Version4PreviousSessionReport(with(end, "ended_at_wall", CanonicalValue("2026-11-24T09:59:58+00:00"))),
       Version4PreviousSessionReport(with(end, "ended_at_wall", CanonicalValue("yesterday"))),
       Version4PreviousSessionReport(with(end, "extra", CanonicalValue(true))),
@@ -5564,6 +5553,40 @@ TEST(HeadlessApiCore, ComponentFaultListIsValidatedBeforeAnyAlarmMutation) {
 // OD-215: the disk check's alarm gates motion on the cell exactly while it is
 // active, tells the Kernel's projection so (manual moves and a Reset's move
 // back are then refused too), needs no acknowledgement and clears by itself.
+// OD-529: the Manager section's `fault` raises the Manager's alarm once; a
+// repeat of the same value changes nothing.
+TEST(HeadlessApiCore, ManagerFaultRaisesItsAlarmOnce) {
+  TemporaryDirectory directory;
+  HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());
+  ManagerStatusFeed status(core);
+  status.Section("manager", ManagerPayload());
+  EXPECT_EQ(AlarmFor(core.AlarmSnapshot(), "manyforge.runtime.manager_descriptors_exhausted"),
+            nullptr);
+  auto object = ManagerPayload().as_object();
+  object.emplace_back(
+      "fault", CanonicalValue(CanonicalValue::Object{
+                   {"code", CanonicalValue("manager_descriptors_exhausted")},
+                   {"details", CanonicalValue(CanonicalValue::Object{
+                                   {"cause", CanonicalValue("process_limit")},
+                                   {"listener", CanonicalValue("manager_command")}})}}));
+  const CanonicalValue faulted(std::move(object));
+  status.Section("manager", faulted);
+  const auto raised = core.AlarmSnapshot();
+  const auto *alarm = AlarmFor(raised, "manyforge.runtime.manager_descriptors_exhausted");
+  ASSERT_NE(alarm, nullptr);
+  EXPECT_EQ(Text(*alarm, "lifecycle_state"), "active_unacknowledged");
+  EXPECT_EQ(Text(Member(*alarm, "details"), "cause"), "process_limit");
+  EXPECT_EQ(Text(Member(*alarm, "details"), "listener"), "manager_command");
+  // The same fault again (a later Manager value carries it on): no second
+  // activation.
+  status.Section("manager", faulted);
+  EXPECT_EQ(Array(core.AlarmSnapshot(), "alarms").size(), Array(raised, "alarms").size());
+  EXPECT_EQ(Text(*AlarmFor(core.AlarmSnapshot(),
+                           "manyforge.runtime.manager_descriptors_exhausted"),
+                 "activation_id"),
+            Text(*alarm, "activation_id"));
+}
+
 TEST(HeadlessApiCore, DiskConditionAlarmGatesMotionWhileActiveAndClearsByItself) {
   TemporaryDirectory directory;
   HeadlessApiCore core(Config(directory, "api.epoch.1"), Clocks());

@@ -19,18 +19,20 @@ Values that are inherently per-run (monotonic times, per-process epochs,
 digests over them) are replaced by stable placeholders of the same type and
 format, so the files stay byte-stable and reviewable.
 
-The ``program_cycle`` files come from the C++ Program engine (OD-433): the
-test executable ``program_engine_generate_program_cycle_fixtures`` drives the
-real cycle owner on its test rig and prints each frame as the real P2 status
-publication encodes it (deterministic: a fake clock and fixed inputs). With
-the executable built (the engine's CMake build, in a container):
+The ``program_cycle`` files come from the real producers (OD-433, OD-499
+(62) B9): the Headless test executable ``generate_program_cycle_fixtures``
+drives the C++ engine's real cycle owner on its test rig, encodes its state
+with the real P2 status publication, and prints the ``program_cycle`` the
+Manager's Program status answers from it (deterministic: a fake clock and
+fixed inputs). With the executable built (Headless's CMake build, in a
+container):
 
     python manyforge_composer/tests/backend_snapshot_fixtures.py --write \
-        --engine-producer <build>/program_engine_generate_program_cycle_fixtures
+        --engine-producer <build>/generate_program_cycle_fixtures
 
 writes them and their manifest (the producer sources' and the files'
 digests); ``--engine-producer`` without ``--write`` checks them against the
-producer (the engine's ``ProgramCycleSnapshotFixturesFresh`` test). Without a
+producer (Headless's ``ProgramCycleSnapshotFixturesFresh`` test). Without a
 build, the default check verifies the manifest: the files are unedited and
 the producer sources unchanged since they were generated.
 
@@ -176,12 +178,15 @@ ENGINE = ProducerGroup(
         "program-cycle.resetting-scene.json",
     ),
     manifest=Path(__file__).resolve().parent / "fixtures/program_cycle_producer_manifest.json",
-    producer="program_engine_generate_program_cycle_fixtures",
+    producer="generate_program_cycle_fixtures",
     option="--engine-producer",
     # The generator and its rig, the encoders of the frame (cycle owner, run
-    # owner, run, P2 publication) and the host's L1 samples it feeds in.
+    # owner, run, P2 publication), the Manager's Program status that answers
+    # `program_cycle`, and the host's L1 samples it feeds in.
     sources=(
-        "manyforge_program_engine/test/generate_program_cycle_fixtures.cpp",
+        "manyforge_headless/test/generate_program_cycle_fixtures.cpp",
+        "manyforge_headless/src/manager_program_state_internal.cpp",
+        "manyforge_program_engine/src/status_stream.cpp",
         "manyforge_program_engine/test/cycle_rig_support.hpp",
         "manyforge_program_engine/test/engine_test_support.hpp",
         "manyforge_program_engine/src/cycle_owner.cpp",
@@ -301,7 +306,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--write", action="store_true", help="rewrite the fixtures")
     parser.add_argument("--engine-producer", type=Path,
-                        help="the built program_engine_generate_program_cycle_fixtures")
+                        help="the built generate_program_cycle_fixtures (Headless)")
     parser.add_argument("--history-producer", type=Path,
                         help="the built generate_program_history_fixtures (Headless)")
     parser.add_argument("--program-cycle-only", action="store_true",

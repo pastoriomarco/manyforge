@@ -5,6 +5,7 @@
 // real result. The reference's expected results are kept as they are.
 
 #include "ref_request_tree_support.hpp"
+#include "typed_values_support.hpp"
 
 namespace manyforge::program_engine::test {
 namespace {
@@ -22,6 +23,14 @@ namespace {
   return {{"result", Obj({{"outcome", Text("succeeded")}})}};
 }
 
+/// The result of host request `request_id` with `value` completed to its
+/// arm's shape (typed_values_support.hpp), as RequestTree::Answer posts it.
+void Answer(RequestTree &tree, const std::uint64_t request_id, CanonicalValue::Object value) {
+  Deliver(tree.engine.loop, CompleteResultFrame(LinkId::kExecutionHost, request_id, tree.ArmOf(request_id),
+                                                std::move(value)));
+  tree.engine.Settle();
+}
+
 }  // namespace
 
 // KEEP-AS-REFERENCE test_run_sender.py::test_held_after_the_write_was_sent_it_ends_with_the_real_result:
@@ -36,7 +45,7 @@ TEST(RunSenderRef4, HeldAfterTheWriteWasSentEndsWithItsRealResult) {
   tree.run->HoldsChanged();
   tree.engine.Settle();
   EXPECT_EQ(tree.FinishedOf("w"), nullptr);
-  tree.Answer(tree.IdOf("set_io_output"), Succeeded());
+  Answer(tree, tree.IdOf("set_io_output"), Succeeded());
   ASSERT_NE(tree.FinishedOf("w"), nullptr);
   EXPECT_EQ(tree.FinishedOf("w")->end, LeafEnd::kSucceeded);
   EXPECT_EQ(tree.Commands().size(), 1U);
@@ -53,9 +62,9 @@ TEST(RunSenderRef4, ForcedEndAfterTheWriteWasSentReturnsItsRealResult) {
   const RequestRef write = context.LastRef();
   ASSERT_FALSE(action->End(context).ended());
   ASSERT_EQ(context.sent.size(), 1U);
-  const LeafStep failed = action->Resume(context, ResultOf(write, Failed("io_output_write_failed")));
+  const LeafStep failed = JudgeAct(*action, context, ResultOf(context, write, Failed("io_output_write_failed")));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "io_output_write_failed");
+  EXPECT_EQ(failed.failure()->code(), "io_output_write_failed");
   EXPECT_EQ(context.sent.size(), 1U);
 }
 

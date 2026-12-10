@@ -570,9 +570,10 @@ core::Result<void> ReleaseDiscardedCompositionSubscriptions(
   return core::Result<void>::Ok();
 }
 
-template <class KernelGetter, class Snapshot, class Index, class Retire, class Reclaim, class RequireFn>
+template <class ManagedMutex, class KernelGetter, class Snapshot, class Index, class Retire,
+          class Reclaim, class RequireFn>
 void TryReleaseRetiredComposition(
-    std::mutex &managed_composition_mutex,
+    ManagedMutex &managed_composition_mutex,
     std::unique_ptr<Composition> &active_managed_composition,
     std::unique_ptr<Composition> &prepared_managed_composition,
     std::unique_ptr<Composition> &failed_prepared_composition,

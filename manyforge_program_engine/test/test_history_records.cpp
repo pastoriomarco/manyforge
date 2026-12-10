@@ -5,8 +5,15 @@
 
 #include "manyforge_program_engine/history_records.hpp"
 
+#include "history_capture_support.hpp"
+
+#include <manyforge_link_schema/l1_generated.h>
+#include <manyforge_link_schema/schema_json.hpp>
+#include <manyforge_private_stream/engine_link.hpp>
+
 #include <gtest/gtest.h>
 
+#include <array>
 #include <cstdio>
 #include <set>
 #include <string>
@@ -17,8 +24,41 @@ namespace manyforge::program_engine {
 namespace {
 
 using Object = CanonicalValue::Object;
+using Outcome = link::P4AttemptOutcome;
 
-AttemptRecordFacts Facts(const std::string &outcome) {
+// F2 (OD-496): the records are built typed (the facts checked, the P4
+// input structs filled and encoded); what History keeps is the Manager's
+// canonical writer over that typed record. These give it per record kind,
+// or the format's refusal, as the builders before F2 returned it.
+std::variant<CanonicalValue, std::string> NodeAttemptRecord(const AttemptRecordFacts &facts) {
+  if (auto why = AttemptRefusal(facts))
+    return *why;
+  return history_test::StoredAttempt(facts);
+}
+std::variant<CanonicalValue, std::string> RunEventRecord(const RunEventFacts &facts) {
+  if (auto why = RunEventRefusal(facts))
+    return *why;
+  return history_test::StoredRunEvent(facts);
+}
+std::variant<std::vector<CanonicalValue>, std::string> NodeCountsRecords(const NodeCountsFacts &facts) {
+  auto parts = NodeCountsParts(facts);
+  if (auto *why = std::get_if<std::string>(&parts))
+    return *why;
+  const auto &ranges = std::get<std::vector<NodeCountsPart>>(parts);
+  HistoryEncoder encoder;
+  std::vector<CanonicalValue> records;
+  for (std::size_t i = 0U; i < ranges.size(); ++i)
+    records.push_back(history_test::StoredRecord(encoder.NodeCounts(facts, ranges[i], i + 1U, ranges.size())));
+  return records;
+}
+std::variant<CanonicalValue, std::string> FlightRecorderRecord(const FlightRecorderFacts &facts) {
+  if (auto why = FlightRecorderRefusal(facts))
+    return *why;
+  HistoryEncoder encoder;
+  return history_test::StoredRecord(encoder.FlightRecorder(facts));
+}
+
+AttemptRecordFacts Facts(const Outcome outcome) {
   AttemptRecordFacts facts;
   facts.attempt = NodeAttempt{4U, "move_1", 2U};
   facts.node_id = "motion.move_to_pose";
@@ -34,11 +74,154 @@ const CanonicalValue &At(const CanonicalValue &value, const char *name) {
   return *value.find_object_member(name);
 }
 
+/// `program_node_stop_fence_active` with its hold revision (its own shape).
+TypedError StopFence(const std::int64_t hold_revision) {
+  link::HistErrorDetailsProgramNodeStopFenceActiveIn details;
+  details.hold_revision = hold_revision;
+  return TypedError::Encode("program_node_stop_fence_active", "held", details);
+}
+
+// --- An attempt's error is its LinkError (OD-511 (c), decided) -----------
+//
+// History keeps the TypedError's LinkError as the schema's own JSON (the
+// generated converter): code, message as raised, typed details, producer.
+// Each case below checks the record's error member is exactly that.
+
+/// The attempt record with `error`, and the same record with its error
+/// member replaced by the LinkError's JSON: both as canonical JSON.
+std::pair<std::string, std::string> Records(const TypedError &error) {
+  AttemptRecordFacts facts = Facts(Outcome::failed);
+  facts.error = error;
+  const auto built = NodeAttemptRecord(facts);
+  EXPECT_TRUE(std::holds_alternative<CanonicalValue>(built));
+  if (!std::holds_alternative<CanonicalValue>(built))
+    return {};
+  Object expected = std::get<CanonicalValue>(built).as_object();
+  for (auto &[name, value] : expected)
+    if (name == "error")
+      value = link::schema_json::ToCanonicalValue(reinterpret_cast<const flatbuffers::Table *>(&error.error()),
+                                                  link::schema_json::TableIndex("LinkError"));
+  return {content_identity::canonical_json(std::get<CanonicalValue>(built)),
+          content_identity::canonical_json(CanonicalValue(std::move(expected)))};
+}
+
+/// The verified LinkError an L1 refusal frame carries (a receiver's refusal).
+struct Refusal {
+  std::string frame;
+  const link::LinkError *error{nullptr};
+};
+Refusal RefusalFrame(const link::LinkErrorIn &in) {
+  Refusal out;
+  out.frame = engine_link::EncodeRefusal(engine_link::Link::kL1, 9U, in).value_or(std::string());
+  EXPECT_TRUE(engine_link::Verify(engine_link::Link::kL1, out.frame));
+  out.error = link::GetL1Frame(out.frame.data())->message_as_result()->error();
+  EXPECT_NE(out.error, nullptr);
+  return out;
+}
+
+TEST(HistoryBytes, AReceiversRefusalWithItsOwnShapeKeepsTodaysBytes) {
+  // execution_host_engine_routing.cpp:324-341: engine_link_capacity_exceeded
+  // {bound, element}. (A Mock START rides on the L1 result frame beside the
+  // error, never in its details: BATCH-050-ROWS-2 B1, OD-499 (59).)
+  link::HistErrorDetailsEngineLinkCapacityExceededIn capacity;
+  capacity.bound = 0;
+  capacity.element = link::HistErrorDetailsEngineLinkCapacityExceededElement::robot;
+  link::LinkErrorIn in;
+  in.code = "engine_link_capacity_exceeded";
+  in.message = "the run has no open capacities on this host";
+  in.details = {link::HistErrorDetails::engine_link_capacity_exceeded, &capacity};
+  in.producer = "kernel";
+  const Refusal refusal = RefusalFrame(in);
+  ASSERT_NE(refusal.error, nullptr);
+  const TypedError error = TypedError::Of(refusal.frame, *refusal.error);
+  EXPECT_EQ(error.code(), "engine_link_capacity_exceeded");
+  EXPECT_EQ(error.producer(), "kernel");
+  EXPECT_EQ(link::schema_json::CanonicalJsonOf(&error.error(), "LinkError"),
+            link::schema_json::CanonicalJsonOf(refusal.error, "LinkError"));
+  const auto [now, then] = Records(error);
+  EXPECT_FALSE(now.empty());
+  EXPECT_EQ(now, then);
+}
+
+TEST(HistoryBytes, AReceiversFallbackRefusalKeepsItsDescribedMessage) {
+  // A kernel ErrorDTO refusal (family A: text members) whose structured cause
+  // and reference describe_owner_failure names in the message.
+  const std::array<link::ExecutionErrorDetailEntryIn, 4> members{
+      link::ExecutionErrorDetailEntryIn{"component_id", "io_main"},
+      link::ExecutionErrorDetailEntryIn{"reason", "device_busy"},
+      link::ExecutionErrorDetailEntryIn{"reference_id", "do_3"},
+      link::ExecutionErrorDetailEntryIn{"reference_type", "io_signal"}};
+  const engine_link::PlainError plain("io_write_refused", "the write was refused", "kernel",
+                                      link::Seq<link::ExecutionErrorDetailEntryIn>{members.data(), members.size()});
+  const Refusal refusal = RefusalFrame(plain.in());
+  ASSERT_NE(refusal.error, nullptr);
+  const TypedError error = TypedError::Of(refusal.frame, *refusal.error);
+  EXPECT_EQ(error.message(), "the write was refused");
+  const Object details{{"component_id", CanonicalValue("io_main")},
+                       {"reason", CanonicalValue("device_busy")},
+                       {"reference_id", CanonicalValue("do_3")},
+                       {"reference_type", CanonicalValue("io_signal")}};
+  const std::string described = DescribeOwnerFailure("the write was refused", details);
+  EXPECT_EQ(described, "the write was refused (device_busy; reference io_signal 'do_3' of component 'io_main')");
+  const auto [now, then] = Records(error);
+  EXPECT_FALSE(now.empty());
+  EXPECT_EQ(now, then);
+}
+
+TEST(HistoryBytes, AnEngineFailureWithItsOwnShapeKeepsTodaysBytes) {
+  // value_store.cpp 0.4.2:89-108 InputFailure: node_input_unavailable with a
+  // null path and a null source reference.
+  link::HistErrorDetailsNodeInputUnavailableIn input;
+  input.input_problem = link::HistErrorDetailsNodeInputUnavailableInputProblem::missing;
+  input.source_kind = "blackboard_key";
+  const std::string message = "missing input (node inputs) from blackboard_key: no value";
+  const TypedError error = TypedError::Encode("node_input_unavailable", message, input);
+  EXPECT_TRUE(error.producer().empty());
+  EXPECT_EQ(link::schema_json::CanonicalJsonOf(&error.error(), "LinkError"),
+            R"({"code":"node_input_unavailable","details":{"input_problem":"missing","path":null,)"
+            R"("source_kind":"blackboard_key","source_reference":null},)"
+            R"("message":"missing input (node inputs) from blackboard_key: no value","producer":""})");
+  const auto [now, then] =
+      Records(error);
+  EXPECT_EQ(now, then);
+  // run_owner.cpp 0.4.2:2441-2442: a stop fence's integer hold revision.
+  const auto [held, held042] = Records(StopFence(2));
+  EXPECT_EQ(held, held042);
+}
+
+TEST(HistoryBytes, AFallbackArmCodeKeepsTodaysBytes) {
+  // A code without a shape of its own and without details: details null.
+  const TypedError error = TypedError::Plain("program_node_failed", "condition is not true");
+  EXPECT_EQ(error.details_type(), link::HistErrorDetails::fallback);
+  const auto [now, then] = Records(error);
+  EXPECT_EQ(now, then);
+}
+
+TEST(TypedErrorForm, CopiesAssignsAndComparesByTheWholeError) {
+  const TypedError a = TypedError::Plain("program_node_failed", "one");
+  TypedError held;
+  held.Reserve(1024U);
+  held = TypedError::Plain("program_node_failed", "two");
+  held = a;
+  EXPECT_EQ(held, a);
+  EXPECT_EQ(held.message(), "one");
+  TypedError moved = std::move(held);
+  EXPECT_EQ(moved, a);
+  EXPECT_TRUE(held.empty());  // NOLINT(bugprone-use-after-move): moved-from is empty
+  EXPECT_FALSE(held == TypedError::Plain("program_node_failed", "two"));
+  EXPECT_FALSE(held == StopFence(2));
+  EXPECT_EQ(StopFence(2), StopFence(2));
+  EXPECT_FALSE(StopFence(2) == StopFence(3));
+  const TypedError empty;
+  EXPECT_TRUE(empty.empty());
+  EXPECT_EQ(empty.code(), "");
+  EXPECT_EQ(empty.details_type(), link::HistErrorDetails::NONE);
+  EXPECT_EQ(PresentedMessage(StopFence(2)), "held");
+}
+
 TEST(HistoryRecords, AnAttemptKeepsEveryV2MemberAndAddsV3sMembers) {
-  AttemptRecordFacts facts = Facts("succeeded");
-  facts.ended_by = "target";
-  facts.triggers = CanonicalValue(CanonicalValue::Array{
-      CanonicalValue(Object{{"index", CanonicalValue(0.0)}, {"fired", CanonicalValue(true)}})});
+  AttemptRecordFacts facts = Facts(Outcome::succeeded);
+  facts.ended_by = link::P4AttemptEndedBy::target;
   const auto built = NodeAttemptRecord(facts);
   ASSERT_TRUE(std::holds_alternative<CanonicalValue>(built));
   const CanonicalValue &record = std::get<CanonicalValue>(built);
@@ -53,12 +236,13 @@ TEST(HistoryRecords, AnAttemptKeepsEveryV2MemberAndAddsV3sMembers) {
   EXPECT_TRUE(At(record, "scene_operation").is_null());
   EXPECT_TRUE(At(record, "caused_by").is_null());
   EXPECT_EQ(At(record, "ended_by"), CanonicalValue("target"));
-  EXPECT_EQ(At(record, "triggers"), *facts.triggers);
+  EXPECT_EQ(record.find_object_member("triggers"), nullptr);  // OD-508: deleted
+  EXPECT_TRUE(At(record, "assessment").is_null());  // OD-505 (71): none here
   EXPECT_EQ(record.as_object().size(), 15U);
 }
 
 TEST(HistoryRecords, AStoppedByEarlierFailureAttemptNamesItsCauseAndOnlyItDoes) {
-  AttemptRecordFacts facts = Facts("stopped_by_earlier_failure");
+  AttemptRecordFacts facts = Facts(Outcome::stopped_by_earlier_failure);
   EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(facts)));
   facts.caused_by = NodeAttempt{4U, "set_output_3", 1U};
   const auto built = NodeAttemptRecord(facts);
@@ -66,21 +250,21 @@ TEST(HistoryRecords, AStoppedByEarlierFailureAttemptNamesItsCauseAndOnlyItDoes) 
   const CanonicalValue &cause = At(std::get<CanonicalValue>(built), "caused_by");
   EXPECT_EQ(At(cause, "node_instance_id"), CanonicalValue("set_output_3"));
   EXPECT_EQ(At(cause, "node_attempt_id"), CanonicalValue(1.0));
-  AttemptRecordFacts succeeded = Facts("succeeded");
+  AttemptRecordFacts succeeded = Facts(Outcome::succeeded);
   succeeded.caused_by = facts.caused_by;
   EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(succeeded)));
 }
 
 TEST(HistoryRecords, AnAttemptCarriesItsErrorExactlyWhenItFailedOrWasInterrupted) {
-  EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(Facts("failed"))));
-  AttemptRecordFacts failed = Facts("interrupted");
-  failed.error = TypedError{"component_action_interrupted_by_stop", "stopped", {}, {}};
+  EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(Facts(Outcome::failed))));
+  AttemptRecordFacts failed = Facts(Outcome::interrupted);
+  failed.error = TypedError::Plain("component_action_interrupted_by_stop", "stopped");
   const auto built = NodeAttemptRecord(failed);
   ASSERT_TRUE(std::holds_alternative<CanonicalValue>(built));
   const CanonicalValue &error = At(std::get<CanonicalValue>(built), "error");
   EXPECT_EQ(At(error, "code"), CanonicalValue("component_action_interrupted_by_stop"));
-  EXPECT_TRUE(At(error, "details").is_null());
-  AttemptRecordFacts stray = Facts("succeeded");
+  EXPECT_EQ(At(error, "details"), CanonicalValue(Object{}));  // OD-511 (c): the LinkError's own fallback details
+  AttemptRecordFacts stray = Facts(Outcome::succeeded);
   stray.error = failed.error;
   EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(stray)));
 }
@@ -88,9 +272,9 @@ TEST(HistoryRecords, AnAttemptCarriesItsErrorExactlyWhenItFailedOrWasInterrupted
 // v4 (OD-440): a `not_started` attempt carries its cause as its error, and
 // only with it.
 TEST(HistoryRecords, ANotStartedAttemptCarriesItsCause) {
-  EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(Facts("not_started"))));
-  AttemptRecordFacts held = Facts("not_started");
-  held.error = TypedError{"program_node_stop_fence_active", "held", Object{{"hold_revision", CanonicalValue(2.0)}}, {}};
+  EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(Facts(Outcome::not_started))));
+  AttemptRecordFacts held = Facts(Outcome::not_started);
+  held.error = StopFence(2);
   const auto built = NodeAttemptRecord(held);
   ASSERT_TRUE(std::holds_alternative<CanonicalValue>(built));
   const CanonicalValue &record = std::get<CanonicalValue>(built);
@@ -99,15 +283,13 @@ TEST(HistoryRecords, ANotStartedAttemptCarriesItsCause) {
   EXPECT_EQ(At(At(At(record, "error"), "details"), "hold_revision"), CanonicalValue(2.0));
 }
 
+// An unknown outcome or ended_by has no typed form any more (F2: the facts
+// carry p4.fbs's enums).
 TEST(HistoryRecords, AnEntryThatDoesNotFitTheFormatIsRefusedWithItsReason) {
-  EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(Facts("queued"))));
-  AttemptRecordFacts ended = Facts("succeeded");
-  ended.ended_by = "timeout";
-  EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(ended)));
-  AttemptRecordFacts run = Facts("succeeded");
+  AttemptRecordFacts run = Facts(Outcome::succeeded);
   run.attempt.program_run_id = 0U;
   EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(run)));
-  AttemptRecordFacts long_id = Facts("succeeded");
+  AttemptRecordFacts long_id = Facts(Outcome::succeeded);
   long_id.scene_resource_id = std::string(257U, 'x');
   EXPECT_TRUE(std::holds_alternative<std::string>(NodeAttemptRecord(long_id)));
 }
@@ -115,24 +297,31 @@ TEST(HistoryRecords, AnEntryThatDoesNotFitTheFormatIsRefusedWithItsReason) {
 TEST(HistoryRecords, ARunEventIsStampedAtProductionAndKeepsItsShape) {
   RunEventFacts facts;
   facts.program_run_id = 4U;
-  facts.event = "program_run_finished";
-  facts.outcome = "succeeded";
+  facts.outcome = link::P4RunEventOutcome::succeeded;
   facts.occurred_at_ns = 123;
   facts.occurred_at_utc_ns = 1'700'000'000'000'001'000;
+  RunFinishedFacts finished;
+  finished.run_revision = 9U;
+  facts.facts = finished;
   const auto built = RunEventRecord(facts);
   ASSERT_TRUE(std::holds_alternative<CanonicalValue>(built));
   const CanonicalValue &event = std::get<CanonicalValue>(built);
   // The stamps are the producer's, carried as given (delivery is later).
+  EXPECT_EQ(At(event, "event"), CanonicalValue("program_run_finished"));
+  EXPECT_EQ(At(event, "outcome"), CanonicalValue("succeeded"));
   EXPECT_EQ(At(event, "occurred_at_ns"), CanonicalValue("123"));
   EXPECT_EQ(At(event, "occurred_at_wall"), CanonicalValue("2023-11-14T22:13:20.000001+00:00"));
   EXPECT_TRUE(At(event, "error").is_null());
-  EXPECT_EQ(At(event, "facts"), CanonicalValue(Object{}));
-  facts.event = "Program-Run";
-  EXPECT_TRUE(std::holds_alternative<std::string>(RunEventRecord(facts)));
-  facts.event = "program_run_finished";
-  for (int i = 0; i < 30; ++i)
-    facts.facts.emplace_back("f" + std::to_string(i), CanonicalValue(true));
-  EXPECT_TRUE(std::holds_alternative<std::string>(RunEventRecord(facts)));
+  EXPECT_EQ(content_identity::canonical_json(At(event, "facts")), R"({"run_revision":9})");
+  EXPECT_EQ(event.as_object().size(), 7U);
+  // An audit event: its typed facts with its event_revision (OD-487 item 23).
+  facts.outcome = link::P4RunEventOutcome::recorded;
+  facts.facts = AuditEvent{3U, AuditEvent::HaltResumed{}};
+  const auto recorded = RunEventRecord(facts);
+  ASSERT_TRUE(std::holds_alternative<CanonicalValue>(recorded));
+  EXPECT_EQ(At(std::get<CanonicalValue>(recorded), "event"), CanonicalValue("halt_resumed"));
+  EXPECT_EQ(content_identity::canonical_json(At(std::get<CanonicalValue>(recorded), "facts")),
+            R"({"event_revision":3,"reason":null})");
 }
 
 // ---------------------------------------------------------------------------
@@ -149,15 +338,7 @@ class ManualClock final : public MonotonicClock {
   Nanoseconds now{100 * kSecondNs};
 };
 
-class Submitted final : public RecordSubmitter {
- public:
-  void SubmitAttempt(CanonicalValue attempt) noexcept override { attempts.push_back(std::move(attempt)); }
-  void SubmitRunEvent(CanonicalValue event) noexcept override { events.push_back(std::move(event)); }
-  void SubmitRecord(CanonicalValue record) noexcept override { records.push_back(std::move(record)); }
-  std::vector<CanonicalValue> attempts;
-  std::vector<CanonicalValue> events;
-  std::vector<CanonicalValue> records;
-};
+using Submitted = history_test::HistoryCapture;
 
 class Lines final : public LogSink {
  public:
@@ -176,7 +357,7 @@ struct Recorder {
   std::uint64_t next_attempt{0U};
 
   /// One attempt of `node` that takes `took` and ends with `outcome`.
-  void Attempt(const std::string &node, const std::string &kind, const std::string &outcome,
+  void Attempt(const std::string &node, const std::string &kind, const Outcome outcome,
                const bool counted, const Nanoseconds took = 100'000,
                std::optional<TypedError> error = std::nullopt) {
     const NodeAttempt identity{7U, node, ++next_attempt};
@@ -211,7 +392,7 @@ TEST(HistoryRecords, InstantLoopWritesCountsNotAttempts) {
   const Nanoseconds opened = rig.clock.now;
   rig.history.OpenRun(7U, {{"set_1", "logic.set_value"}});
   for (int i = 0; i < 10'000; ++i)
-    rig.Attempt("set_1", "logic.set_value", "succeeded", true);
+    rig.Attempt("set_1", "logic.set_value", Outcome::succeeded, true);
   const Nanoseconds first = opened + 100'000;
   const Nanoseconds last = opened + 10'000 * 100'000;
   EXPECT_TRUE(rig.sink.attempts.empty());
@@ -245,10 +426,10 @@ TEST(HistoryRecords, CountsFlushOnTheirDeadlineOnly) {
   Recorder rig;
   rig.history.OpenRun(7U, {{"wait_1", "timer"}});
   EXPECT_FALSE(rig.history.Deadline().has_value());
-  rig.Attempt("wait_1", "timer", "succeeded", true);
+  rig.Attempt("wait_1", "timer", Outcome::succeeded, true);
   const Nanoseconds first = rig.clock.now;
   ASSERT_EQ(rig.history.Deadline(), std::optional(first + kNodeCountsPeriod));
-  rig.Attempt("wait_1", "timer", "succeeded", true);  // the period is the first's
+  rig.Attempt("wait_1", "timer", Outcome::succeeded, true);  // the period is the first's
   EXPECT_EQ(rig.history.Deadline(), std::optional(first + kNodeCountsPeriod));
   rig.clock.now = first + kNodeCountsPeriod - 1;
   rig.history.FlushDueCounts();
@@ -261,7 +442,7 @@ TEST(HistoryRecords, CountsFlushOnTheirDeadlineOnly) {
   rig.clock.now += 60 * kSecondNs;
   rig.history.FlushDueCounts();
   EXPECT_EQ(rig.sink.records.size(), 1U);
-  rig.Attempt("wait_1", "timer", "succeeded", true);
+  rig.Attempt("wait_1", "timer", Outcome::succeeded, true);
   EXPECT_EQ(rig.history.Deadline(), std::optional(rig.clock.now + kNodeCountsPeriod));
 }
 
@@ -269,11 +450,11 @@ TEST(HistoryRecords, CountsFlushOnTheirDeadlineOnly) {
 TEST(HistoryRecords, RunEndFlushesCounts) {
   Recorder rig;
   rig.history.OpenRun(7U, {{"set_1", "logic.set_value"}, {"check_1", "logic.check_value"}});
-  rig.Attempt("set_1", "logic.set_value", "succeeded", true);
+  rig.Attempt("set_1", "logic.set_value", Outcome::succeeded, true);
   rig.clock.now += kNodeCountsPeriod;
   rig.history.FlushDueCounts();
-  rig.Attempt("check_1", "logic.check_value", "succeeded", true);
-  rig.Attempt("check_1", "logic.check_value", "succeeded", true);
+  rig.Attempt("check_1", "logic.check_value", Outcome::succeeded, true);
+  rig.Attempt("check_1", "logic.check_value", Outcome::succeeded, true);
   rig.history.ForgetRun(7U);
   ASSERT_EQ(rig.sink.records.size(), 2U);
   const CanonicalValue &end = rig.sink.records[1];
@@ -291,13 +472,13 @@ TEST(HistoryRecords, RunEndFlushesCounts) {
 TEST(HistoryRecords, EffectsWaitsAndNonSuccessKeepAttemptRows) {
   Recorder rig;
   rig.history.OpenRun(7U, {{"check_1", "logic.check_condition"}, {"timer_1", "timer"}});
-  rig.Attempt("move_1", "motion.move_to_pose", "succeeded", false);
-  rig.Attempt("out_1", "io.set_output", "succeeded", false);
-  rig.Attempt("wait_1", "logic.wait_for_value", "succeeded", false);
-  rig.Attempt("check_1", "logic.check_condition", "failed", true, 100'000,
-              TypedError{"program_node_failed", "condition is not true", {}, {}});
-  rig.Attempt("timer_1", "timer", "interrupted", true, 100'000,
-              TypedError{"program_node_interrupted", "the running attempt was stopped", {}, {}});
+  rig.Attempt("move_1", "motion.move_to_pose", Outcome::succeeded, false);
+  rig.Attempt("out_1", "io.set_output", Outcome::succeeded, false);
+  rig.Attempt("wait_1", "logic.wait_for_value", Outcome::succeeded, false);
+  rig.Attempt("check_1", "logic.check_condition", Outcome::failed, true, 100'000,
+              TypedError::Plain("program_node_failed", "condition is not true"));
+  rig.Attempt("timer_1", "timer", Outcome::interrupted, true, 100'000,
+              TypedError::Plain("program_node_interrupted", "the running attempt was stopped"));
   std::vector<CanonicalValue> nodes;
   for (const auto &attempt : rig.sink.attempts)
     nodes.push_back(At(attempt, "node_instance_id"));
@@ -320,9 +501,9 @@ TEST(HistoryRecords, FlightRecorderKeepsLast200) {
   Recorder rig;
   rig.history.OpenRun(7U, {{"set_1", "logic.set_value"}});
   for (int i = 0; i < 249; ++i)
-    rig.Attempt("set_1", "logic.set_value", "succeeded", true);
-  rig.Attempt("move_1", "motion.move_to_pose", "failed", false, 100'000,
-              TypedError{"planning_failed", std::string(1000U, 'm'), {}, {}});
+    rig.Attempt("set_1", "logic.set_value", Outcome::succeeded, true);
+  rig.Attempt("move_1", "motion.move_to_pose", Outcome::failed, false, 100'000,
+              TypedError::Plain("planning_failed", std::string(1000U, 'm')));
   rig.history.SaveFlightRecorder(7U, FlightRecorderTrigger{"failure_pause", "move_1", 250U, std::nullopt,
                                                            "planning_failed"});
   ASSERT_EQ(rig.sink.attempts.size(), 1U);  // the motion's row keeps 2 KiB of its message
@@ -437,14 +618,17 @@ TEST(HistoryRecords, AFlightRecorderAtTheProgramBoundFits) {
   FlightRecorderFacts facts;
   facts.application_start_id = kStartId;
   facts.program_run_id = 7U;
-  facts.trigger = FlightRecorderTrigger{"failure_pause", std::string(256U, 'n'), 200U, std::nullopt,
-                                        std::string(256U, 'c')};
+  // Identities at the schema's identity capacity (128 B, common.fbs).
+  facts.trigger = FlightRecorderTrigger{"failure_pause", std::string(128U, 'n'), 200U, std::nullopt,
+                                        std::string(128U, 'c')};
   facts.at_ns = 30;
   facts.at_utc_ns = kUtcAtZero + 30;
   for (std::uint64_t i = 1U; i <= kFlightRecorderAttempts; ++i) {
-    AttemptRecordFacts attempt = Facts("failed");
-    attempt.attempt = NodeAttempt{7U, std::string(250U, 'n') + std::to_string(100000U + i), i};
-    attempt.error = TypedError{"program_node_failed", std::string(4096U, 'm'), {}, {}};
+    AttemptRecordFacts attempt = Facts(Outcome::failed);
+    attempt.attempt = NodeAttempt{7U, std::string(122U, 'n') + std::to_string(100000U + i), i};
+    // The ring keeps each attempt's error with its message cut to
+    // kFlightRecorderMessageBytes (history_records.cpp FlightRecorderError).
+    attempt.error = TypedError::Plain("program_node_failed", std::string(kFlightRecorderMessageBytes, 'm'));
     facts.attempts.push_back(std::move(attempt));
   }
   facts.counts = Window(100'000U);
@@ -460,6 +644,84 @@ TEST(HistoryRecords, AFlightRecorderAtTheProgramBoundFits) {
   EXPECT_EQ(At(At(std::get<CanonicalValue>(built), "counts"), "parts"), CanonicalValue(196.0));
 }
 
+// F2: the record bounds are counted from the typed facts; the count is
+// the stored canonical form's size, byte for byte, for every member form
+// (errors with and without details, causes, scene identities,
+// durations, escaped texts), and the count records split where the stored
+// nodes' bytes say (the split rule of the builders before F2).
+TEST(HistoryRecords, TheCountedBytesAreTheStoredFormsBytes) {
+  FlightRecorderFacts facts;
+  facts.application_start_id = kStartId;
+  facts.program_run_id = 7U;
+  facts.trigger = FlightRecorderTrigger{"failure_pause", "move \"1\"", 2U, std::nullopt, "planning_failed"};
+  facts.at_ns = 30;
+  facts.at_utc_ns = kUtcAtZero + 30;
+  const std::array<double, 5> durations{0.0, 0.001, 250.5, 1234567.125, 86400000.0};
+  for (std::size_t i = 0U; i < durations.size(); ++i) {
+    AttemptRecordFacts attempt = Facts(i % 2U == 0U ? Outcome::failed : Outcome::succeeded);
+    attempt.attempt = NodeAttempt{7U, "node\t" + std::to_string(i), i + 1U};
+    attempt.duration_ms = durations[i];
+    attempt.started_at_utc_ns = kUtcAtZero + static_cast<std::int64_t>(i) * 1'000;
+    if (i % 2U == 0U)
+      attempt.error = i == 2U ? StopFence(4) : TypedError::Plain("program_node_failed", std::string(300U, 'm'));
+    if (i == 1U) {
+      attempt.ended_by = link::P4AttemptEndedBy::end_reached;
+      attempt.scene_operation = "attach_carried_object";
+    }
+    facts.attempts.push_back(std::move(attempt));
+  }
+  AttemptRecordFacts caused = Facts(Outcome::stopped_by_earlier_failure);
+  caused.attempt = NodeAttempt{7U, "after", 9U};
+  caused.caused_by = NodeAttempt{7U, "node\t0", 1U};
+  facts.attempts.push_back(std::move(caused));
+  facts.overwritten = 12U;
+  facts.counts = Window(3U);
+  facts.counts_parts = 1U;
+  const auto stored = FlightRecorderRecord(facts);
+  ASSERT_TRUE(std::holds_alternative<CanonicalValue>(stored)) << std::get<std::string>(stored);
+  EXPECT_EQ(FlightRecorderBytes(facts), content_identity::canonical_json(std::get<CanonicalValue>(stored)).size());
+  facts.trigger = FlightRecorderTrigger{"stop", std::nullopt, std::nullopt, 5U, std::nullopt};
+  facts.attempts.clear();
+  const auto empty = FlightRecorderRecord(facts);
+  ASSERT_TRUE(std::holds_alternative<CanonicalValue>(empty));
+  EXPECT_EQ(FlightRecorderBytes(facts), content_identity::canonical_json(std::get<CanonicalValue>(empty)).size());
+
+  // Long identities with escaped characters: the parts are cut by the
+  // stored bytes, not by the 512 nodes.
+  NodeCountsFacts window = Window(2000U);
+  for (auto &node : window.nodes)
+    node.node_instance_id = std::string(120U, '\\') + std::string(130U, 'n') + node.node_instance_id;
+  auto parts = NodeCountsRecords(window);
+  ASSERT_TRUE(std::holds_alternative<std::vector<CanonicalValue>>(parts));
+  const auto &records = std::get<std::vector<CanonicalValue>>(parts);
+  constexpr std::size_t kNodeBytes = kMaximumProgramRecordBytes - 4U * 1024U;
+  std::size_t next = 0U;
+  for (const auto &record : records) {
+    EXPECT_LE(content_identity::canonical_json(record).size(), kMaximumProgramRecordBytes);
+    const auto &nodes = At(record, "nodes").as_array();
+    ASSERT_FALSE(nodes.empty());
+    std::size_t bytes = 0U;
+    for (const auto &node : nodes)
+      bytes += content_identity::canonical_json(node).size() + 1U;
+    EXPECT_LE(bytes, kNodeBytes);
+    next += nodes.size();
+    if (next < window.nodes.size() && nodes.size() < kNodeCountsPerRecord) {
+      // The next node would not have fit (the split is where the bytes say).
+      NodeCountsFacts single = window;
+      single.nodes = {window.nodes[next]};
+      const auto alone = NodeCountsRecords(single);
+      ASSERT_TRUE(std::holds_alternative<std::vector<CanonicalValue>>(alone));
+      const std::size_t size =
+          content_identity::canonical_json(At(std::get<std::vector<CanonicalValue>>(alone)[0], "nodes").as_array()[0])
+              .size() +
+          1U;
+      EXPECT_GT(bytes + size, kNodeBytes);
+    }
+  }
+  EXPECT_EQ(next, window.nodes.size());
+  EXPECT_GT(records.size(), 2000U / kNodeCountsPerRecord + 1U);
+}
+
 TEST(HistoryRecords, FlightRecorderFormat) {
   FlightRecorderFacts facts;
   facts.application_start_id = kStartId;
@@ -467,7 +729,7 @@ TEST(HistoryRecords, FlightRecorderFormat) {
   facts.trigger = FlightRecorderTrigger{"halt", std::nullopt, std::nullopt, 3U, std::nullopt};
   facts.at_ns = 30;
   facts.at_utc_ns = kUtcAtZero + 30;
-  facts.attempts.push_back(Facts("succeeded"));
+  facts.attempts.push_back(Facts(Outcome::succeeded));
   facts.attempts[0].attempt.program_run_id = 7U;
   facts.counts = Window(1U);
   facts.counts_parts = 1U;
@@ -502,7 +764,7 @@ TEST(HistoryRecords, FlightRecorderFormat) {
   // A record that does not fit is dropped, counted and logged.
   Recorder rig;
   rig.history.OpenRun(7U, {{"set_1", ""}});  // a kind the format refuses
-  rig.Attempt("set_1", "", "succeeded", true);
+  rig.Attempt("set_1", "", Outcome::succeeded, true);
   rig.history.SaveFlightRecorder(7U, FlightRecorderTrigger{"stop", std::nullopt, std::nullopt, 4U, std::nullopt});
   EXPECT_TRUE(rig.sink.records.empty());
   EXPECT_EQ(rig.history.refused(), 2U);  // its counts and the flight recorder

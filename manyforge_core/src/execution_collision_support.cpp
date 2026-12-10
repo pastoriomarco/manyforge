@@ -159,36 +159,6 @@ std::string format_double(double value) {
   return out.str();
 }
 
-RuntimeCollisionUnavailableReason classify_runtime_collision_unavailable_reason(
-    std::string_view reason) noexcept {
-  if (reason == "missing_collision_world_snapshot_publisher" ||
-      reason == "missing_runtime_collision_query_engine" ||
-      reason.find("collision_resources") != std::string_view::npos) {
-    return RuntimeCollisionUnavailableReason::kCollisionResources;
-  }
-  if (reason.find("snapshot") != std::string_view::npos ||
-      reason.find("collision_policy") != std::string_view::npos) {
-    return RuntimeCollisionUnavailableReason::kCollisionSnapshot;
-  }
-  if (reason == "observed_state_unavailable" || reason == kComponentStreamAbsentCode) {
-    return RuntimeCollisionUnavailableReason::kObservedStateUnavailable;
-  }
-  if (reason == "stale_observed_robot_state" || reason == kComponentStreamStaleCode) {
-    return RuntimeCollisionUnavailableReason::kObservedStateStale;
-  }
-  if (reason == "observed_state_incomplete") {
-    return RuntimeCollisionUnavailableReason::kObservedStateIncomplete;
-  }
-  if (reason.find("runtime_collision_projection") != std::string_view::npos) {
-    return RuntimeCollisionUnavailableReason::kObservedStateProjection;
-  }
-  if (reason.find("engine") != std::string_view::npos ||
-      reason.find("inconclusive") != std::string_view::npos) {
-    return RuntimeCollisionUnavailableReason::kCollisionQuery;
-  }
-  return RuntimeCollisionUnavailableReason::kOther;
-}
-
 const char* runtime_collision_unavailable_reason_name(
     RuntimeCollisionUnavailableReason reason) noexcept {
   switch (reason) {
@@ -210,28 +180,6 @@ const char* runtime_collision_unavailable_reason_name(
       return "other";
   }
   return "other";
-}
-
-bool snapshot_too_old(std::int64_t now_ns, std::int64_t timestamp_ns, std::int64_t max_age_ns,
-                      std::map<std::string, std::string>& details, const std::string& timestamp_key,
-                      const std::string& age_key, const std::string& budget_key) {
-  if (max_age_ns <= 0) {
-    return false;
-  }
-  details[timestamp_key] = std::to_string(timestamp_ns);
-  details[budget_key] = std::to_string(max_age_ns);
-  if (timestamp_ns < 0) {
-    details[age_key] = "invalid_negative_timestamp";
-    return true;
-  }
-  if (timestamp_ns > now_ns) {
-    details[age_key] = "timestamp_in_future";
-    details["clock_skew_ns"] = std::to_string(timestamp_ns - now_ns);
-    return true;
-  }
-  const auto age_ns = now_ns - timestamp_ns;
-  details[age_key] = std::to_string(age_ns);
-  return age_ns > max_age_ns;
 }
 
 Result<RuntimeCollisionStateProjection> build_runtime_collision_state_projection(
@@ -477,32 +425,6 @@ RuntimeCollisionStopCoverageMetrics RuntimeCollisionStopCoverageTracker::metrics
   result.unavailable_events_suppressed =
       unavailable_events_suppressed_.load(std::memory_order_relaxed);
   return result;
-}
-
-Result<CollisionWorldPolicySnapshotBundle> load_collision_world_policy_snapshot_bundle(
-    const ICollisionWorldSnapshotPublisher& publisher) {
-  CollisionWorldPolicySnapshotBundle bundle;
-  try {
-    bundle = publisher.collision_world_policy_snapshot_bundle();
-  } catch (const std::exception& e) {
-    return Result<CollisionWorldPolicySnapshotBundle>::Err(ErrorDTO{
-        kErrorValidationCollision,
-        "Collision world snapshot publisher failed",
-        {{"reason", "collision_world_snapshot_publisher_exception"}, {"exception", e.what()}}});
-  } catch (...) {
-    return Result<CollisionWorldPolicySnapshotBundle>::Err(
-        ErrorDTO{kErrorValidationCollision,
-                 "Collision world snapshot publisher failed",
-                 {{"reason", "collision_world_snapshot_publisher_exception"},
-                  {"exception", reason_codes::kUnknownNonStdException}}});
-  }
-  if (!bundle.world) {
-    return Result<CollisionWorldPolicySnapshotBundle>::Err(
-        ErrorDTO{kErrorValidationCollision,
-                 "Collision world snapshot unavailable",
-                 {{"reason", "collision_world_snapshot_unavailable"}}});
-  }
-  return Result<CollisionWorldPolicySnapshotBundle>::Ok(std::move(bundle));
 }
 
 Result<RuntimeCollisionQueryBundlePtr> load_published_runtime_collision_query_bundle(
@@ -1037,53 +959,6 @@ void append_collision_compare_diagnostics(std::map<std::string, std::string>& de
   } catch (...) {
     details["collision_diagnostic_compare_error"] = reason_codes::kUnknownNonStdException;
   }
-}
-
-CollisionCheckResultDTO collision_check_result_from_bundle(
-    const CollisionValidationDecisionBundle& bundle) {
-  CollisionCheckResultDTO check;
-  const auto* record = select_collision_failure_record(bundle);
-  if (record == nullptr) {
-    return check;
-  }
-
-  check.in_collision = record->result.in_collision;
-  if (!record->result.normalized_pairs.empty()) {
-    check.contact_body_a = record->result.normalized_pairs.front().body_a;
-    check.contact_body_b = record->result.normalized_pairs.front().body_b;
-  }
-  for (const auto& classified : record->result.normalized_pairs_classified) {
-    if (!collision_pair_classification_blocks_dispatch(classified.classification)) {
-      continue;
-    }
-    check.contact_body_a = classified.pair.body_a;
-    check.contact_body_b = classified.pair.body_b;
-    break;
-  }
-  if (record->result.min_clearance_m && *record->result.min_clearance_m < 0.0) {
-    check.penetration_depth_m = -*record->result.min_clearance_m;
-  }
-  return check;
-}
-
-bool collision_world_revision_is_set(const CollisionWorldRevision& revision) {
-  return revision.revision_id != 0 || !revision.content_hash.empty();
-}
-
-bool engines_require_single_context_exclusivity(
-    const std::vector<std::shared_ptr<ICollisionQueryEngine>>& engines) {
-  for (const auto& engine : engines) {
-    if (engine && engine->capability().thread_safety ==
-                      CollisionEngineThreadSafetyClass::kSingleContextExclusive) {
-      return true;
-    }
-  }
-  return false;
-}
-
-bool runtime_monitor_may_hold_collision_engine(ExecutionState state) {
-  return state == ExecutionState::kExecuting ||
-         state == ExecutionState::kStopping;
 }
 
 bool collision_policy_has_spring_rule(const CollisionPolicySnapshot& policy) noexcept {

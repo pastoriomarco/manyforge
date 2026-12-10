@@ -309,8 +309,17 @@ def test_execution_client_uses_exact_focused_projection_commands(
     client.observation()
     client.diagnostics()
 
+    no_cursor = {
+        "after_application_start_id": None,
+        "after_source_epoch": None,
+        "after_source_sequence": None,
+    }
     assert commands == [
-        {"api_version": "manyforge.execution_command.v5", "command": command}
+        {
+            "api_version": "manyforge.execution_command.v5",
+            "command": command,
+            **(no_cursor if command == "observation" else {}),
+        }
         for command in (
             "identity",
             "targets",

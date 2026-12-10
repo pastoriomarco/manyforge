@@ -24,22 +24,34 @@
 //   runner's 30 s budget is gone.
 // - One frame per write carries every row the write changed, the published
 //   computed keys reading it included (E3: one request per node; accepted).
+// - `motion_group_state.<group>` is a level (OD-510 (9), amending OD-498 (c)
+//   for this key): one frame per engine step carries every changed group key
+//   (and the published computed keys reading them); at most one such frame
+//   is in flight per source; at its answer the rows that differ from the
+//   last published ones go (CaptureLevel), so a state shorter than one round
+//   trip may never be published. `interrupt_state.<rule>` is not published:
+//   the host reads its own rule state (OD-510 (9)).
 // Kept: frames in commit order, never withdrawn or re-sent; the baseline carries every key of
 // the union (null when unset), an update the rows its write changed; an
 // explicit `superseded` retires the source without a fault; a late answer
 // for a source the engine retired is recorded only; any other refusal, an
 // unknown answer or a changed source epoch is source loss: the fault
-// latches once, publishing stops, the host's source is declared lost with
-// an exact-sender sequence gap, the run's Program Stop is requested and one
-// fault is reported (PublicationFaultSink). No retry, no resend.
+// latches once, publishing stops, the host's source is declared lost by one
+// explicit `lost` frame of this sender (OD-498 (c); the link is ordered and
+// lossless, so no sequence gap carries meaning, C22), the run's Program Stop
+// is requested and one fault is reported (PublicationFaultSink). No retry,
+// no resend.
 //
 // Every call is on the event loop and is memory only.
 
 #include "manyforge_program_engine/leaf.hpp"
 #include "manyforge_program_engine/types.hpp"
 
+#include <manyforge_link_schema/execution_command_generated.h>
+#include <manyforge_link_schema/execution_command_encode.generated.hpp>
 #include <manyforge_private_stream/engine_link.hpp>
 
+#include <array>
 #include <cstdint>
 #include <limits>
 #include <map>
@@ -50,21 +62,11 @@
 
 namespace manyforge::program_engine {
 
-inline constexpr std::string_view kPublicationSchema =
-    "manyforge.program_bbkey_publication.v2";
-inline constexpr std::string_view kPublicationCommand = "publish_program_bbkeys";
 inline constexpr std::uint64_t kMaximumPublicationSequence =
     std::numeric_limits<std::uint64_t>::max();
-/// The host's typed proof that an exact-sender gap lost the source.
-inline constexpr std::string_view kSequenceGapReason = "program_bb_sequence_gap";
-/// O20: the host's pushed fact that a pending source is ready (produced by
-/// S1.6), subject {program_run_id}. The run owner (S2.4) watches it while
-/// the publisher is pending and calls ValueStore::SourceReady on it.
-inline constexpr std::string_view kValueSourceReadyFact = "value_source_ready";
-
-/// The fact key of `kValueSourceReadyFact` for one run's source.
-[[nodiscard]] FactKey ValueSourceReadyKey(RunId program_run_id);
-
+/// The host's typed proof that the source is lost (its answer to a `lost`
+/// declaration, or to an update for a source it already lost).
+inline constexpr std::string_view kSourceLostReason = "program_bb_source_lost";
 /// The identities every frame repeats. The between-runs source has no
 /// claim and no run.
 struct PublicationScope {
@@ -85,15 +87,65 @@ struct PublishedChange {
   std::optional<CanonicalValue> value;
 };
 
-/// One captured frame, sent once by its writer.
+/// One published row (bbkey_publication.py `_row`): the key, its type and
+/// its wire value (int64 as canonical decimal text, JSON null when unset).
+struct PublicationRow {
+  std::string name;
+  link::ProgramBlackboardValueType value_type{link::ProgramBlackboardValueType::bool_};
+  /// Null, Bool, Number or Text.
+  link::ValueKind kind{link::ValueKind::Null};
+  bool boolean{false};
+  double number{0.0};
+  std::string text;
+  friend bool operator==(const PublicationRow &, const PublicationRow &) = default;
+};
+
+/// One captured frame, sent once by its writer. It owns its typed data
+/// (S2-HANDBACK-W2 ruling item 10); its request's input views are built at
+/// send time (PublicationRequest).
 struct PublicationFrame {
   std::uint64_t sequence{};
   /// Which baseline of this source the frame follows (a source left pending
   /// and started again begins a new one).
   std::uint64_t generation{};
   bool baseline{false};
-  bool loss_declaration{false};
-  OutgoingRequest request;
+  PublicationScope scope;
+  /// The frame's arm (OD-499 (52)): `lost` is this sender's loss
+  /// declaration, an arm without value members (no rows).
+  link::ProgramBlackboardPublicationBody kind{link::ProgramBlackboardPublicationBody::update};
+  /// Sorted by name.
+  std::vector<PublicationRow> rows;
+  /// The source's level frame (OD-510 (9)): its answer lets the next one go.
+  bool level{false};
+};
+
+/// The `values` `publish_program_bbkeys` request of a frame, built at send
+/// time into storage this object keeps: one per sender, reserved for its
+/// source's key union (`Reserve`), so building allocates nothing then (C2).
+/// The request's views are valid until the next Build or this object's end;
+/// the sender's Send encodes them at once.
+class PublicationRequest {
+ public:
+  PublicationRequest() = default;
+  PublicationRequest(const PublicationRequest &) = delete;
+  PublicationRequest &operator=(const PublicationRequest &) = delete;
+
+  /// Room for frames of up to `rows` rows.
+  void Reserve(std::size_t rows);
+  [[nodiscard]] const OutgoingRequest &Build(const PublicationFrame &frame);
+
+ private:
+  /// The decimal sequence (at most 20 digits), written in place.
+  std::array<char, 20U> message_sequence_{};
+  std::vector<link::ValueIn> values_;
+  std::vector<link::ProgramBlackboardValueIn> rows_;
+  /// The frame's arm, one of three (OD-499 (52)).
+  link::ProgramBlackboardBaselineIn baseline_{};
+  link::ProgramBlackboardUpdateIn update_{};
+  link::ProgramBlackboardSourceLostIn lost_{};
+  link::ProgramBlackboardPublicationIn publication_{};
+  link::PublishProgramBbkeysCommandIn command_{};
+  OutgoingRequest request_;
 };
 
 enum class PublisherState : std::uint8_t {
@@ -176,13 +228,18 @@ class ValuePublisher {
   /// nothing while the source does not exist yet (writes only commit).
   [[nodiscard]] std::vector<PublicationFrame> CaptureUpdate(
       const std::vector<PublishedChange> &changes);
+  /// OD-510 (9): the level frame of `changes`: only the rows that differ
+  /// from the last published ones; none when no row differs or the source
+  /// is not capturing.
+  [[nodiscard]] std::vector<PublicationFrame> CaptureLevel(
+      const std::vector<PublishedChange> &changes);
 
   // --- Answers (the writer hands each frame's answer back). ---
 
   /// The host's result for `frame`. Frames to send next (a loss
   /// declaration) are appended to `to_send`.
   [[nodiscard]] FrameOutcome OnResult(const PublicationFrame &frame,
-                                      const engine_link::Result &result,
+                                      const link::L1ResultFrame &result,
                                       std::vector<PublicationFrame> &to_send);
   /// The link closed before the answer: unknown, so source loss (the closed
   /// link is a component fault in its own right, OD-405).
@@ -206,10 +263,10 @@ class ValuePublisher {
  private:
   [[nodiscard]] std::optional<std::string> Rows(
       const std::vector<PublishedChange> &changes,
-      std::map<std::string, CanonicalValue> &rows) const;
-  [[nodiscard]] PublicationFrame Frame(std::string_view kind,
+      std::map<std::string, PublicationRow, std::less<>> &rows) const;
+  [[nodiscard]] PublicationFrame Frame(link::ProgramBlackboardPublicationBody kind,
                                        std::uint64_t sequence,
-                                       const std::map<std::string, CanonicalValue> &rows,
+                                       const std::map<std::string, PublicationRow, std::less<>> &rows,
                                        bool baseline);
   [[nodiscard]] std::vector<PublicationFrame> Latch(std::string message);
 
@@ -218,7 +275,7 @@ class ValuePublisher {
   PublicationFaultSink *faults_;
   PublisherState state_{PublisherState::kUnstarted};
   /// The current published row of every key of the fixed union.
-  std::map<std::string, CanonicalValue> current_;
+  std::map<std::string, PublicationRow, std::less<>> current_;
   std::uint64_t next_sequence_{1U};
   std::uint64_t generation_{0U};
   bool baseline_accepted_{false};

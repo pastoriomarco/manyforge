@@ -7,11 +7,11 @@
   "description": "Mock Lite6 per-group failure hold. An unreachable move (1 automatic retry) holds for intervention in arm_group (intervention_stop_scope own_groups). Retry re-runs it; Continue fails the node so the Fallback takes the reachable alternative.",
   "members": {
     "deployment.yaml": "sha256:8e9d34d057c20421539b4fdc51181822a506d75e896ddbebf57efedd65f6f463",
-    "program.yaml": "sha256:aeb328f2ef31bf35087ecaf3846f00eb36ec3ad5a790db21f24c81edac2328ca"
+    "program.yaml": "sha256:83abfd8ff057724acbc1ed341fdb0c579cc9e338dacfc84a2e455a982ceb0762"
   },
   "name": "mock_lite6_intervention_hold",
   "saved_status": {
-    "checked_content_digest": "sha256:c710c419517f2260ffeee25be58233897eb16c4629dcde90720aa6e7dcb385a1",
+    "checked_content_digest": "sha256:2a6ad89128efad0d5122662701e9687f5fe9f4ba905c85751bb1c99f594d4edf",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.2"
   },

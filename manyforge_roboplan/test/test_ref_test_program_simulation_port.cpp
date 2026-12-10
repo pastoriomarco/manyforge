@@ -7,20 +7,28 @@
 
 #include "execution_host_simulation_requests.hpp"
 
+#include <flatbuffers/flatbuffers.h>
 #include <gtest/gtest.h>
+#include <manyforge_link_schema/l1_generated.h>
+#include <manyforge_link_schema/l1_values_generated.h>
 
 #include <array>
 #include <cmath>
+#include <functional>
 #include <optional>
 #include <stop_token>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace manyforge::roboplan_backend::host_detail::engine_elements {
 namespace {
 
-using Object = CanonicalValue::Object;
+using Fbb = flatbuffers::FlatBufferBuilder;
+using flatbuffers::Offset;
+using Row = link::L1Request;
+using Answer = std::variant<SimulationEnd, core::ErrorDTO>;
 
 class FakeRequests final : public ISimulationRequests {
  public:
@@ -57,61 +65,68 @@ class FakeRequests final : public ISimulationRequests {
   }
 };
 
-[[nodiscard]] const CanonicalValue *Find(const Object &object, const std::string_view name) {
-  for (const auto &[key, value] : object)
-    if (key == name) return &value;
-  return nullptr;
+/// One simulator request of row `row`, its typed body as the engine sends
+/// it (l1_values.fbs `Simulation*Members`), served on `requests`.
+Answer Serve(ISimulationRequests *requests, const Row row, const std::function<Offset<void>(Fbb &)> &body = {},
+             const std::stop_token &cancel = {}) {
+  Fbb b;
+  b.Finish(body ? body(b) : Offset<void>(b.EndTable(b.StartTable())));
+  return ServeSimulationRequest(requests, row, flatbuffers::GetRoot<flatbuffers::Table>(b.GetBufferPointer()),
+                                cancel);
+}
+std::function<Offset<void>(Fbb &)> State(const link::SimulationStateRequest state) {
+  return [state](Fbb &b) { return link::CreateSimulationSetStateMembers(b, state).Union(); };
+}
+std::function<Offset<void>(Fbb &)> Steps(const std::uint64_t steps) {
+  return [steps](Fbb &b) { return link::CreateSimulationStepMembers(b, steps).Union(); };
 }
 
-[[nodiscard]] Object Value(const Answer &answer) {
-  EXPECT_TRUE(std::holds_alternative<Object>(answer));
-  return std::holds_alternative<Object>(answer) ? std::get<Object>(answer) : Object{};
+/// The pose members (absent orientation vectors stay absent).
+struct Pose {
+  std::string frame_id;
+  std::vector<double> position_m;
+  std::optional<std::vector<double>> orientation_xyzw;
+  std::optional<std::vector<double>> orientation_rpy_deg;
+};
+std::function<Offset<void>(Fbb &)> EntityPose(Pose pose) {
+  return [pose = std::move(pose)](Fbb &b) {
+    const auto entity = b.CreateString("/World/Box");
+    const auto frame = b.CreateString(pose.frame_id);
+    const auto position = b.CreateVector(pose.position_m);
+    const auto xyzw = pose.orientation_xyzw ? b.CreateVector(*pose.orientation_xyzw) : 0;
+    const auto rpy = pose.orientation_rpy_deg ? b.CreateVector(*pose.orientation_rpy_deg) : 0;
+    const auto written = link::CreateSimulatorPose(b, frame, position, xyzw, rpy);
+    return link::CreateSimulationSetEntityPoseMembers(b, entity, written).Union();
+  };
+}
+
+[[nodiscard]] const SimulationEnd *End(const Answer &answer) {
+  EXPECT_TRUE(std::holds_alternative<SimulationEnd>(answer));
+  return std::get_if<SimulationEnd>(&answer);
 }
 
 [[nodiscard]] std::string Outcome(const Answer &answer) {
-  const auto value = Value(answer);
-  const auto *outcome = Find(value, "outcome");
-  return outcome != nullptr && outcome->is_string() ? outcome->as_string() : std::string();
+  const auto *end = End(answer);
+  return end != nullptr ? std::string(link::EnumNameSimulationOutcome(end->outcome)) : std::string();
 }
 
 [[nodiscard]] std::pair<std::string, std::string> Error(const Answer &answer) {
-  const auto value = Value(answer);
-  const auto *error = Find(value, "terminal_error");
-  if (error == nullptr || !error->is_object()) return {};
-  return {error->find_object_member("code")->as_string(),
-          error->find_object_member("message")->as_string()};
-}
-
-[[nodiscard]] CanonicalValue Numbers(std::vector<double> values) {
-  CanonicalValue::Array rows;
-  for (const double value : values) rows.emplace_back(value);
-  return CanonicalValue(std::move(rows));
-}
-
-[[nodiscard]] Object EntityPose(Object pose) {
-  return {{"entity", CanonicalValue("/World/Box")}, {"pose", CanonicalValue(std::move(pose))}};
+  const auto *end = End(answer);
+  if (end == nullptr || !end->terminal_error) return {};
+  return {end->terminal_error->code, end->terminal_error->message};
 }
 
 // KEEP-AS-REFERENCE test_program_simulation_port.py::test_program_tasks_translate_all_four_nodes_without_blocking_ticks
 TEST(ProgramSimulationPort, EachRequestReachesItsClientAndSucceeds) {
   FakeRequests requests;
-  const std::stop_token none;
-  EXPECT_EQ(Outcome(ServeSimulationRequest(&requests, "simulation_reset", {}, none)), "succeeded");
-  EXPECT_EQ(Outcome(ServeSimulationRequest(&requests, "simulation_set_state",
-                                           {{"state", CanonicalValue("play")}}, none)),
+  EXPECT_EQ(Outcome(Serve(&requests, Row::simulator_simulation_reset)), "succeeded");
+  EXPECT_EQ(Outcome(Serve(&requests, Row::simulator_simulation_set_state, State(link::SimulationStateRequest::play))),
             "succeeded");
-  EXPECT_EQ(Outcome(ServeSimulationRequest(&requests, "simulation_set_state",
-                                           {{"state", CanonicalValue("pause")}}, none)),
+  EXPECT_EQ(Outcome(Serve(&requests, Row::simulator_simulation_set_state, State(link::SimulationStateRequest::pause))),
             "succeeded");
-  EXPECT_EQ(Outcome(ServeSimulationRequest(&requests, "simulation_step",
-                                           {{"steps", CanonicalValue(3.0)}}, none)),
-            "succeeded");
-  EXPECT_EQ(Outcome(ServeSimulationRequest(
-                &requests, "simulation_set_entity_pose",
-                EntityPose({{"frame_id", CanonicalValue("world")},
-                            {"position_m", Numbers({1.0, 0.0, 0.0})},
-                            {"orientation_xyzw", Numbers({0.0, 0.0, 0.0, 1.0})}}),
-                none)),
+  EXPECT_EQ(Outcome(Serve(&requests, Row::simulator_simulation_step, Steps(3U))), "succeeded");
+  EXPECT_EQ(Outcome(Serve(&requests, Row::simulator_simulation_set_entity_pose,
+                          EntityPose({"world", {1.0, 0.0, 0.0}, std::vector<double>{0.0, 0.0, 0.0, 1.0}, {}}))),
             "succeeded");
   EXPECT_EQ(requests.calls, (std::vector<std::string>{"reset", "playing", "paused", "step 3",
                                                       "entity /World/Box"}));
@@ -125,13 +140,12 @@ TEST(ProgramSimulationPort, AClientFailureIsSimulationControlFailedWithItsText) 
                                  std::string("ResetSimulation service not available"),
                                  std::string("simulation_interfaces response timed out")}) {
     requests.answer = {false, text};
-    const auto answer = ServeSimulationRequest(&requests, "simulation_reset", {}, {});
+    const auto answer = Serve(&requests, Row::simulator_simulation_reset);
     EXPECT_EQ(Outcome(answer), "failed");
     EXPECT_EQ(Error(answer), (std::pair<std::string, std::string>{"simulation_control_failed", text}));
   }
   requests.answer = {false, ""};
-  EXPECT_EQ(Error(ServeSimulationRequest(&requests, "simulation_reset", {}, {})).second,
-            "simulator owner rejected the request");
+  EXPECT_EQ(Error(Serve(&requests, Row::simulator_simulation_reset)).second, "simulator owner rejected the request");
 }
 
 // KEEP-AS-REFERENCE test_program_simulation_port.py::test_cancel_fences_late_results_and_context_cleanup_waits_for_settlement
@@ -140,7 +154,7 @@ TEST(ProgramSimulationPort, ACancelLetsTheCallSettleThenReportsInterrupted) {
   FakeRequests requests;
   std::stop_source cancel;
   requests.cancel_during_call = &cancel;
-  const auto answer = ServeSimulationRequest(&requests, "simulation_reset", {}, cancel.get_token());
+  const auto answer = Serve(&requests, Row::simulator_simulation_reset, {}, cancel.get_token());
   EXPECT_EQ(requests.calls, std::vector<std::string>{"reset"});
   EXPECT_EQ(Outcome(answer), "interrupted");
   EXPECT_EQ(Error(answer), (std::pair<std::string, std::string>{
@@ -148,87 +162,89 @@ TEST(ProgramSimulationPort, ACancelLetsTheCallSettleThenReportsInterrupted) {
                                "request result was fenced after Program cancellation"}));
 }
 
-// KEEP-AS-REFERENCE test_simulation_control.py::test_simulation_state_normalization
+// CHANGED-BY C7 (shared.fbs:2466 `enum SimulationStateRequest : ubyte { play, pause }`)
+// test_simulation_control.py::test_simulation_state_normalization: the text
+// cases "STOPPED", " play " and "PLAYING" are inexpressible (no text state on
+// the typed L1; no stop state in the enum); "pause" is kept as the typed
+// pause. The target state is typed (shared.fbs SimulationStateRequest: play | pause;
+// the engine writes nothing else), so the text normalization of 0.4.0 is the
+// schema's: each typed state reaches its client as its state.
 TEST(ProgramSimulationPort, TheTargetStateIsNormalized) {
   FakeRequests requests;
-  for (const char *raw : {"STOPPED", " play ", "PLAYING", "pause"})
-    EXPECT_EQ(Outcome(ServeSimulationRequest(&requests, "simulation_set_state",
-                                             {{"state", CanonicalValue(raw)}}, {})),
-              "succeeded");
-  EXPECT_EQ(requests.calls, (std::vector<std::string>{"stopped", "playing", "playing", "paused"}));
+  for (const auto state : {link::SimulationStateRequest::play, link::SimulationStateRequest::pause,
+                           link::SimulationStateRequest::play})
+    EXPECT_EQ(Outcome(Serve(&requests, Row::simulator_simulation_set_state, State(state))), "succeeded");
+  EXPECT_EQ(requests.calls, (std::vector<std::string>{"playing", "paused", "playing"}));
 }
 
-// KEEP-AS-REFERENCE test_simulation_control.py::test_step_count_is_exact_and_bounded
+// CHANGED-BY C7 (l1_values.fbs:238-240 `SimulationStepMembers.steps:ulong`)
+// test_simulation_control.py::test_step_count_is_exact_and_bounded: the cases
+// false, -1, 1.5 and "1" are inexpressible as a `ulong`; 0 and 1000001 are
+// kept, and the bounds 1 and 1000000 are added as served. The count is a typed `ulong` (l1_values.fbs SimulationStepMembers): what is
+// left to refuse is a count outside [1, 1000000].
 TEST(ProgramSimulationPort, AStepCountOutsideItsBoundIsTheClientsRefusal) {
   FakeRequests requests;
-  for (const CanonicalValue &steps : {CanonicalValue(false), CanonicalValue(0.0), CanonicalValue(-1.0),
-                                      CanonicalValue(1'000'001.0), CanonicalValue(1.5), CanonicalValue("1")}) {
-    const auto answer = ServeSimulationRequest(&requests, "simulation_step", {{"steps", steps}}, {});
+  for (const std::uint64_t steps : {std::uint64_t{0U}, std::uint64_t{1'000'001U}}) {
+    const auto answer = Serve(&requests, Row::simulator_simulation_step, Steps(steps));
+    EXPECT_EQ(Outcome(answer), "failed");
     EXPECT_EQ(Error(answer), (std::pair<std::string, std::string>{
                                  "simulation_control_exception",
                                  "StepSimulation steps must be in [1, 1000000]"}));
   }
   EXPECT_TRUE(requests.calls.empty());
+  // The bounds themselves are served.
+  EXPECT_EQ(Outcome(Serve(&requests, Row::simulator_simulation_step, Steps(1U))), "succeeded");
+  EXPECT_EQ(Outcome(Serve(&requests, Row::simulator_simulation_step, Steps(1'000'000U))), "succeeded");
+  EXPECT_EQ(requests.calls, (std::vector<std::string>{"step 1", "step 1000000"}));
 }
 
 // KEEP-AS-REFERENCE test_simulation_control.py::test_reset_scope_and_entity_pose_normalization
 TEST(ProgramSimulationPort, AnEntityPoseIsNormalized) {
   FakeRequests requests;
-  ASSERT_EQ(Outcome(ServeSimulationRequest(
-                &requests, "simulation_set_entity_pose",
-                EntityPose({{"frame_id", CanonicalValue(" world ")},
-                            {"position_m", Numbers({1.0, 2.5, 3.0})},
-                            {"orientation_rpy_deg", Numbers({0.0, 0.0, 90.0})}}),
-                {})),
+  ASSERT_EQ(Outcome(Serve(&requests, Row::simulator_simulation_set_entity_pose,
+                          EntityPose({" world ", {1.0, 2.5, 3.0}, {}, std::vector<double>{0.0, 0.0, 90.0}}))),
             "succeeded");
   ASSERT_TRUE(requests.entity.has_value());
   EXPECT_EQ(requests.entity->frame_id, "world");
   EXPECT_EQ(requests.entity->position, (std::array<double, 3>{1.0, 2.5, 3.0}));
   EXPECT_NEAR(requests.entity->orientation_xyzw[2], std::sqrt(0.5), 1e-12);
   EXPECT_NEAR(requests.entity->orientation_xyzw[3], std::sqrt(0.5), 1e-12);
-  ASSERT_EQ(Outcome(ServeSimulationRequest(
-                &requests, "simulation_set_entity_pose",
-                EntityPose({{"frame_id", CanonicalValue("world")},
-                            {"position_m", Numbers({0.0, 0.0, 0.0})},
-                            {"orientation_xyzw", Numbers({0.0, 0.0, 0.0, 2.0})}}),
-                {})),
+  ASSERT_EQ(Outcome(Serve(&requests, Row::simulator_simulation_set_entity_pose,
+                          EntityPose({"world", {0.0, 0.0, 0.0}, std::vector<double>{0.0, 0.0, 0.0, 2.0}, {}}))),
             "succeeded");
   EXPECT_EQ(requests.entity->orientation_xyzw, (std::array<double, 4>{0.0, 0.0, 0.0, 1.0}));
 }
 
-// KEEP-AS-REFERENCE test_simulation_control.py::test_entity_pose_normalization_rejects_invalid_values
+// CHANGED-BY C7 (l1_values.fbs:248 `SimulatorPose.position_m:[double]`)
+// test_simulation_control.py::test_entity_pose_normalization_rejects_invalid_values:
+// the case position_m [true, 0, 0] ("must be a numeric value, not text or
+// boolean") is inexpressible; the other four cases are kept.
+// (a position given as text or boolean is no typed `[double]`: the schema
+// refuses it before the host.)
 TEST(ProgramSimulationPort, AnInvalidEntityPoseIsTheClientsRefusal) {
-  const auto refused = [](Object pose) {
+  const auto refused = [](Pose pose) {
     FakeRequests requests;
-    const auto answer =
-        ServeSimulationRequest(&requests, "simulation_set_entity_pose", EntityPose(std::move(pose)), {});
+    const auto answer = Serve(&requests, Row::simulator_simulation_set_entity_pose, EntityPose(std::move(pose)));
     EXPECT_TRUE(requests.calls.empty());
+    EXPECT_EQ(Outcome(answer), "failed");
     const auto [code, message] = Error(answer);
     EXPECT_EQ(code, "simulation_control_exception");
     return message;
   };
-  EXPECT_EQ(refused({}), "SetEntityState pose.frame_id is required");
-  EXPECT_EQ(refused({{"frame_id", CanonicalValue("world")}, {"position_m", Numbers({1.0, 2.0})}}),
-            "SetEntityState pose.position_m must have length 3");
-  EXPECT_EQ(refused({{"frame_id", CanonicalValue("world")}, {"position_m", Numbers({1.0, 2.0, 3.0})}}),
+  EXPECT_EQ(refused({"", {}, {}, {}}), "SetEntityState pose.frame_id is required");
+  EXPECT_EQ(refused({"world", {1.0, 2.0}, {}, {}}), "SetEntityState pose.position_m must have length 3");
+  EXPECT_EQ(refused({"world", {1.0, 2.0, 3.0}, {}, {}}),
             "SetEntityState pose must include orientation_xyzw or orientation_rpy_deg");
-  CanonicalValue::Array flagged{CanonicalValue(true), CanonicalValue(0.0), CanonicalValue(0.0)};
-  EXPECT_EQ(refused({{"frame_id", CanonicalValue("world")},
-                     {"position_m", CanonicalValue(std::move(flagged))},
-                     {"orientation_xyzw", Numbers({0.0, 0.0, 0.0, 1.0})}}),
-            "SetEntityState pose.position_m[0] must be a numeric value, not text or boolean");
-  EXPECT_EQ(refused({{"frame_id", CanonicalValue("world")},
-                     {"position_m", Numbers({0.0, 0.0, 0.0})},
-                     {"orientation_xyzw", Numbers({0.0, 0.0, 0.0, 0.0})}}),
+  EXPECT_EQ(refused({"world", {0.0, 0.0, 0.0}, std::vector<double>{0.0, 0.0, 0.0, 0.0}, {}}),
             "orientation quaternion must have finite nonzero norm");
 }
 
 // OD-427: a Scenario without a simulator component has no clients; the
 // engine refuses such a run at start, so this answer is a typed refusal.
 TEST(ProgramSimulationPort, NoSimulatorComponentIsARefusal) {
-  const auto answer = ServeSimulationRequest(nullptr, "simulation_reset", {}, {});
-  ASSERT_TRUE(std::holds_alternative<LinkError>(answer));
-  EXPECT_EQ(std::get<LinkError>(answer).code, "program_runtime_owner_unavailable");
+  const auto answer = Serve(nullptr, Row::simulator_simulation_reset);
+  ASSERT_TRUE(std::holds_alternative<core::ErrorDTO>(answer));
+  EXPECT_EQ(std::get<core::ErrorDTO>(answer).code, "program_runtime_owner_unavailable");
 }
 
 }  // namespace

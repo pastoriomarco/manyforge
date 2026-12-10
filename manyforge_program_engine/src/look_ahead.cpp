@@ -177,30 +177,36 @@ std::string LookAheadBranch(const CapturedProgram &program, const std::string_vi
   return node != nullptr ? node->instance_id : std::string(instance_id);
 }
 
-std::vector<LookAheadEntry> WalkLookAhead(const CapturedProgram &program,
-                                          const std::vector<std::string> &executing) {
+std::vector<LookAheadEntry> LookAheadOfLeaf(const CapturedProgram &program, const std::string_view leaf) {
   std::vector<LookAheadEntry> entries;
   if (program.look_ahead_motions <= 0)
     return entries;
+  const CapturedNode *node = program.Node(leaf);
+  if (node == nullptr || !node->leaf)
+    return entries;
   const auto window = static_cast<std::size_t>(program.look_ahead_motions);
-  for (const auto &id : executing) {
-    const CapturedNode *node = program.Node(id);
-    if (node == nullptr || !node->leaf)
-      continue;
-    // One look-ahead per robot and per branch (model §2.4): the executing
-    // motion's robot, and every robot with a motion ahead in the branch.
-    std::set<std::pair<std::string, std::string>> robots;
-    if (node->motion && !node->robot_component_id.empty())
-      robots.emplace(node->robot_component_id, node->robot_command_target_id);
-    const std::string branch = LookAheadBranch(program, node->instance_id);
-    static_cast<void>(Traverse(program, *node, branch, [&robots](const CapturedNode &leaf, bool) {
-      if (leaf.motion && !leaf.robot_component_id.empty())
-        robots.emplace(leaf.robot_component_id, leaf.robot_command_target_id);
-      return true;
-    }));
-    for (const auto &[component, target] : robots)
-      entries.push_back(Walk(program, *node, component, target, window));
-  }
+  // One look-ahead per robot and per branch (model §2.4): the executing
+  // motion's robot, and every robot with a motion ahead in the branch.
+  std::set<std::pair<std::string, std::string>> robots;
+  if (node->motion && !node->robot_component_id.empty())
+    robots.emplace(node->robot_component_id, node->robot_command_target_id);
+  const std::string branch = LookAheadBranch(program, node->instance_id);
+  static_cast<void>(Traverse(program, *node, branch, [&robots](const CapturedNode &ahead, bool) {
+    if (ahead.motion && !ahead.robot_component_id.empty())
+      robots.emplace(ahead.robot_component_id, ahead.robot_command_target_id);
+    return true;
+  }));
+  for (const auto &[component, target] : robots)
+    entries.push_back(Walk(program, *node, component, target, window));
+  return entries;
+}
+
+std::vector<LookAheadEntry> WalkLookAhead(const CapturedProgram &program,
+                                          const std::vector<std::string> &executing) {
+  std::vector<LookAheadEntry> entries;
+  for (const auto &id : executing)
+    for (auto &entry : LookAheadOfLeaf(program, id))
+      entries.push_back(std::move(entry));
   std::sort(entries.begin(), entries.end(), [](const LookAheadEntry &left, const LookAheadEntry &right) {
     return std::tie(left.component_id, left.command_target_id, left.branch) <
            std::tie(right.component_id, right.command_target_id, right.branch);
@@ -208,10 +214,26 @@ std::vector<LookAheadEntry> WalkLookAhead(const CapturedProgram &program,
   return entries;
 }
 
+void SortLookAhead(std::vector<const LookAheadEntry *> &entries) {
+  std::sort(entries.begin(), entries.end(), [](const LookAheadEntry *left, const LookAheadEntry *right) {
+    return std::tie(left->component_id, left->command_target_id, left->branch) <
+           std::tie(right->component_id, right->command_target_id, right->branch);
+  });
+}
+
 CanonicalValue::Array LookAheadArray(const std::vector<LookAheadEntry> &entries) {
+  std::vector<const LookAheadEntry *> pointers;
+  pointers.reserve(entries.size());
+  for (const auto &entry : entries)
+    pointers.push_back(&entry);
+  return LookAheadArray(pointers);
+}
+
+CanonicalValue::Array LookAheadArray(const std::vector<const LookAheadEntry *> &entries) {
   CanonicalValue::Array array;
   array.reserve(entries.size());
-  for (const auto &entry : entries) {
+  for (const LookAheadEntry *entry_pointer : entries) {
+    const LookAheadEntry &entry = *entry_pointer;
     const bool blocking = entry.reason == LookAheadStop::kBlockingNode;
     CanonicalValue other_timings;
     if (blocking) {

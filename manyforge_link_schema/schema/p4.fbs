@@ -1,0 +1,350 @@
+// P4 program-records.sock (Program engine -> Manager): the History records
+// (contract §1 P4, §7; OD-411 R18, OD-455). A kept subscription with exactly
+// one subscriber, the Manager's historian (program_link.cpp:886-900); so the
+// first message each way is a Hello (OD-470 (j)), then the engine sends
+// records; the Manager sends nothing more. A second subscriber gets an error
+// frame and is closed (I-126).
+//
+// JSON today: {"record": <record>, "schema_version":
+// "manyforge.program_records_stream.v1"} (records_writer.cpp:167-178), the
+// record told apart by its own `schema_version` (Manager dispatch
+// history_records.cpp(Manager):1339-1392, I-131).
+//
+// Producers (0.4.1 tree, e2e-fix-1203): RecordsWriter
+// (manyforge_program_engine/src/records_writer.cpp, the batch and the frame)
+// with the entries of manyforge_program_engine/src/history_records.cpp (HR).
+// Consumer: the Manager's records reader and historian
+// (manyforge_headless/src/manager_records_reader_internal.hpp:123-145,
+// manyforge_headless/src/history_records.cpp (HHR) 572-848, 1086-1392):
+// attempts and run events become History activity rows (the error kept
+// whole, OD-511 (c)), run-event facts flattened (I-138); the event id is
+// computed by the Manager (event_historian.cpp:168-182, I-139).
+include "p2.fbs";
+
+namespace manyforge.link;
+
+// --- shared entry parts ------------------------------------------------------
+
+// An entry's error is the engine's typed LinkError (error_details.fbs), as
+// it failed (OD-511 (c)): typed details by code, bounded by the schema; the
+// Manager keeps it whole.
+
+/// HR:163-165 kOutcomes (v4 adds not_started, OD-440).
+enum P4AttemptOutcome : ubyte {
+  succeeded, failed, interrupted, stopped, preempted, stopped_by_earlier_failure, not_started
+}
+/// HR:166 kEndedBy (D14, D27).
+enum P4AttemptEndedBy : ubyte { target, commit, condition, end_reached }
+
+/// One finished node attempt: exactly 16 members (NodeAttemptRecord
+/// HR:162-222, I-133; OD-505 (71) adds `assessment`). Counted instant kinds
+/// succeed or fail without an entry (OD-455).
+table P4NodeAttempt {
+  /// 1..2^53-1.
+  program_run_id:ulong;
+  node_instance_id:string (required, capacity: "identity");
+  /// The node kind.
+  node_id:string (required, capacity: "identity");
+  /// 1..2^53-1.
+  node_attempt_id:ulong;
+  /// ISO 8601 with `+00:00` (WallTime HR:144-160, at most 40 bytes).
+  started_at_wall:string (required, capacity: 40);
+  /// Monotonic ns, always decimal text (std::to_string).
+  finished_at_ns:string (required, capacity: 20);
+  finished_at_wall:string (required, capacity: 40);
+  /// >= 0, finite.
+  duration_ms:double;
+  outcome:P4AttemptOutcome;
+  /// Exactly when failed, interrupted or not_started (its cause; OD-511 (c)).
+  error:LinkError (nullable);
+  scene_operation:string (nullable, capacity: "identity");
+  scene_resource_id:string (nullable, capacity: "identity");
+  /// Exactly when stopped_by_earlier_failure (common.fbs NodeAddress:
+  /// {node_attempt_id, node_instance_id}).
+  caused_by:NodeAddress (nullable);
+  /// How a motion ended; null for every other node.
+  ended_by:P4AttemptEndedBy = null (nullable);
+  /// OD-505 (71): the attempt's deciding F4, typed and bounded by the
+  /// schema's capacities (OperationAssessmentValueMaxWireBytes; OD-501:
+  /// codes and typed details, no text): its request's operation_assessment
+  /// row the attempt ended on (run_owner.cpp RecordAttempt; a held attempt:
+  /// the row its hold was decided on). null when the attempt had none, and
+  /// in a flight recorder (the attempt's own batch entry carries it).
+  assessment:OperationAssessmentValue (nullable);
+}
+
+/// `lost_since_last_batch` (records_writer.cpp:203-210): the
+/// attempt and run-event losses since the last batch sent.
+table P4BatchLoss {
+  count:ulong;
+  first_lost_wall:string (required);
+  last_lost_wall:string (required);
+}
+
+// --- run events ---------------------------------------------------------------
+
+/// `outcome` (HR:395 [a-z_]{1,64}): `started` (cycle_owner.cpp:1002),
+/// the run's end state (cycle_owner.cpp:1762-1763), `recorded` (an audit
+/// event, run_owner.cpp:3497).
+enum P4RunEventOutcome : ubyte { started, stopped, succeeded, failed, recorded }
+
+/// program_run_started (cycle_owner.cpp:989-1003): each member only when it
+/// is text.
+table P4RunStartedFacts {
+  scenario_id:string (omittable);
+  program_revision:string (omittable);
+  applied_record_digest:string (omittable);
+  program_binding_id:string (omittable);
+  request_key:string (omittable);
+  source_label:string (omittable);
+}
+
+/// run_end's `end_reason` (run_owner.cpp:3905-3923; p2.fbs P2RunEnd names).
+enum P4RunEndReason : ubyte { completed, failed, stopped, cell_fault }
+
+/// program_run_finished (cycle_owner.cpp:1745-1764): the run revision and the
+/// names its final `run_end` gives.
+table P4RunFinishedFacts {
+  run_revision:ulong;
+  end_reason:P4RunEndReason = null (omittable);
+  stopped_by:P2RunStoppedBy = null (omittable);
+  rule_id:string (omittable);
+  component_id:string (omittable);
+  node_instance_id:string (omittable);
+}
+
+// An audit event's facts: {event_revision, ...the audit entry's facts}
+// (RunOwner::Audit run_owner.cpp:3492-3506), the same facts as P2's
+// runtime_controls.audit entries (p2.fbs P2Audit*), without `kind`.
+table P4AuditRecoveryActionApplied {
+  event_revision:ulong;
+  facts:P2AuditRecoveryActionApplied (required, json_inline);
+}
+table P4AuditHaltResumed {
+  event_revision:ulong;
+  facts:P2AuditHaltResumed (required, json_inline);
+}
+table P4AuditManualResultStaged {
+  event_revision:ulong;
+  facts:P2AuditManualResultStaged (required, json_inline);
+}
+table P4AuditOperatorChoiceAnswered {
+  event_revision:ulong;
+  facts:P2AuditOperatorChoiceAnswered (required, json_inline);
+}
+table P4AuditHeldFailureResolutionRefused {
+  event_revision:ulong;
+  facts:P2AuditHeldFailureResolutionRefused (required, json_inline);
+}
+table P4AuditMockSimulation {
+  event_revision:ulong;
+  facts:P2AuditMockSimulation (required, json_inline);
+}
+table P4AuditRuntimeControlsReset {
+  event_revision:ulong;
+  facts:P2AuditRuntimeControlsReset (required, json_inline);
+}
+table P4AuditNodeRetry {
+  event_revision:ulong;
+  facts:P2AuditNodeRetry (required, json_inline);
+}
+
+/// The run event by `event` (HR:394 [a-z0-9_]{1,64}; I-134). The facts are
+/// at most 29 members (HR:20, 401-402).
+union P4RunEventFacts {
+  program_run_started:P4RunStartedFacts,
+  program_run_finished:P4RunFinishedFacts,
+  cycle_recovery_action_applied:P4AuditRecoveryActionApplied,
+  halt_resumed:P4AuditHaltResumed,
+  manual_result_staged:P4AuditManualResultStaged,
+  program_operator_choice_answered:P4AuditOperatorChoiceAnswered,
+  held_failure_resolution_refused:P4AuditHeldFailureResolutionRefused,
+  program_node_mock_simulation:P4AuditMockSimulation,
+  program_runtime_controls_reset:P4AuditRuntimeControlsReset,
+  program_node_retry:P4AuditNodeRetry
+}
+
+/// One run event: exactly 7 members (RunEventRecord HR:391-417, I-134).
+table P4RunEvent {
+  program_run_id:ulong;
+  outcome:P4RunEventOutcome;
+  /// Monotonic ns, always decimal text.
+  occurred_at_ns:string (required);
+  occurred_at_wall:string (required);
+  /// program_run_finished of a failed run only (its typed error, producer
+  /// cleared, cycle_owner.cpp:1757-1761; OD-511 (c)).
+  error:LinkError (nullable);
+  /// JSON: `event` (a member of the JSON only, beside `facts`) is the value's
+  /// name, `facts` its table: today's stored run-event row (OD-470 (be) 107).
+  facts:P4RunEventFacts (required, json_tag: "", json_discriminator: "event");
+}
+
+// --- the records ----------------------------------------------------------------
+
+/// records_writer.hpp:58 kNodeAttemptBatchSchema (v4, OD-440).
+
+/// `manyforge.program_node_attempt_batch.v4` (Deliver records_writer.cpp:
+/// 191-231, I-132): at most 64 entries in all (attempts and run events),
+/// each array in submission order.
+table P4NodeAttemptBatch {
+  /// Not read by the Manager (I-132).
+  application_start_id:string (required);
+  attempts:[P4NodeAttempt] (required);
+  /// Carried forward when the batch fails (records_writer.cpp:223-226).
+  lost_since_last_batch:P4BatchLoss (nullable);
+  run_events:[P4RunEvent] (required);
+}
+
+/// history_records.hpp:128 kProgramNodeCountsSchema.
+/// HR:80 kReasons.
+enum P4NodeCountsReason : ubyte { period, run_end, flight_recorder }
+
+/// A count window (HR:121-126): ns as decimal text, with their wall times.
+table P4CountWindow {
+  from_ns:string (required);
+  to_ns:string (required);
+  from_wall:string (required);
+  to_wall:string (required);
+}
+/// HR:127.
+table P4CountTotals {
+  succeeded:ulong;
+  failed:ulong;
+}
+/// One counted node (HR:108-117); sorted and unique by node_instance_id.
+table P4NodeCount {
+  node_instance_id:string (required);
+  node_id:string (required);
+  succeeded:ulong;
+  failed:ulong;
+  first_finished_ns:string (required);
+  last_finished_ns:string (required);
+  first_finished_wall:string (required);
+  last_finished_wall:string (required);
+}
+
+/// `manyforge.program_node_counts.v1` (NodeCountsRecords HR:239-286, I-135):
+/// one part of a window, <= 512 nodes (kNodeCountsPerRecord
+/// history_records.hpp:137) and <= 255 KiB (kMaximumProgramRecordBytes
+/// history_records.hpp:143, the historian's payload bound less 1 KiB).
+table P4NodeCounts {
+  /// 16 lowercase hex.
+  application_start_id:string (required);
+  program_run_id:ulong;
+  reason:P4NodeCountsReason;
+  /// 1-based.
+  part:ulong;
+  parts:ulong;
+  window:P4CountWindow (required);
+  nodes:[P4NodeCount] (required);
+  /// The whole window's.
+  totals:P4CountTotals (required);
+}
+
+/// history_records.hpp:129-130 kProgramFlightRecorderSchema.
+/// HR:289.
+enum P4FlightRecorderTriggerKind : ubyte { run_failed, failure_pause, stop, halt, cell_latched }
+
+/// HR:328-336; every member is written, null when the trigger has none (the
+/// members' consistency with `kind` is not checked, I-136).
+table P4FlightRecorderTrigger {
+  kind:P4FlightRecorderTriggerKind;
+  at_ns:string (required);
+  at_wall:string (required);
+  node_instance_id:string (nullable);
+  node_attempt_id:ulong = null (nullable);
+  stop_event_id:ulong = null (nullable);
+  code:string (nullable);
+}
+
+/// The counts summary (NodeCountsSummary HR:224-237).
+table P4CountsSummary {
+  window:P4CountWindow (required);
+  totals:P4CountTotals (required);
+  parts:ulong;
+}
+
+/// `manyforge.program_flight_recorder.v1` (FlightRecorderRecord HR:288-347,
+/// I-136), <= 255 KiB.
+table P4FlightRecorder {
+  application_start_id:string (required);
+  program_run_id:ulong;
+  trigger:P4FlightRecorderTrigger (required);
+  /// The run's last attempts, <= 200 (kFlightRecorderAttempts
+  /// history_records.hpp:135), error messages <= 256 bytes.
+  attempts:[P4NodeAttempt] (required);
+  overwritten:ulong;
+  counts:P4CountsSummary (required);
+}
+
+/// HR:361.
+/// HR:350.
+enum P4ResetOutcome : ubyte { succeeded, refused, failed, unknown }
+
+/// The Reset's options and run (HR:362-375; facts cycle_owner.cpp:2929-2955).
+table P4ResetFacts {
+  reload_initial_scene:bool;
+  reset_robot_position:bool;
+  reset_stored_values:bool;
+  program_run_id:ulong = null (nullable);
+  /// The next four only when this Reset reloaded and verified the scene (OD-305).
+  program_revision:string (nullable);
+  applied_record_digest:string (nullable);
+  scene_revision_id:ulong = null (nullable);
+  scene_content_hash:string (nullable);
+  cause_code:string (nullable);
+}
+/// HR:377-384: the first 2 KiB of the message.
+table P4ResetError {
+  code:string (required);
+  message:string (required);
+}
+
+/// `manyforge.program_reset_outcome.v1` (ResetOutcomeRecord HR:349-389,
+/// I-137). The Manager stamps the event with its own receipt time.
+table P4ResetOutcomeRecord {
+  outcome:P4ResetOutcome;
+  reset:P4ResetFacts (required);
+  /// Exactly when it did not succeed.
+  error:P4ResetError (omittable);
+}
+
+/// The record, told apart by its own `schema_version` (I-131).
+/// The record kind is its `schema_version` (the union tag); the arm tables do not
+/// repeat it.
+union P4Record {
+  node_attempt_batch:P4NodeAttemptBatch (json: "manyforge.program_node_attempt_batch.v4"),
+  node_counts:P4NodeCounts (json: "manyforge.program_node_counts.v1"),
+  flight_recorder:P4FlightRecorder (json: "manyforge.program_flight_recorder.v1"),
+  reset_outcome:P4ResetOutcomeRecord (json: "manyforge.program_reset_outcome.v1")
+}
+
+table P4RecordFrame {
+  record:P4Record (required, json_tag: "schema_version");
+}
+
+/// engine -> Manager: Hello, then records; the Manager -> engine: its Hello
+/// only. An error frame ends the subscription (a second subscriber, I-126;
+/// a schema version mismatch, OD-470 (v)).
+union P4Message {
+  hello:Hello,
+  record:P4RecordFrame,
+  error:ErrorFrame
+}
+
+/// request_bytes: the engine's records, kMaximumProgramRecordMessageBytes
+/// (manyforge_headless/include/manyforge_headless/program_link.hpp:255-256,
+/// 16 MiB; the Manager reads with kMaximumProgramStatusMessageBytes, 16 MiB
+/// + 1 KiB, I-127). answer_bytes: none today (the Manager sends nothing but
+/// its Hello; no existing bound; see the hand-back).
+/// path "cold": History is written behind (Running state lives in memory;
+/// records_writer.cpp's own thread), never on the reaction path.
+/// JSON (today's, records_writer.cpp:167-178): `{record, schema_version}`,
+/// the frame's members inline and the api version in `schema_version`.
+table P4Frame (schema_version: "1", json_api_version: "manyforge.program_records_stream.v1",
+               json_api_member: "schema_version", request_bytes: "16777216", path: "cold") {
+  message:P4Message (required, json_tag: "", json_inline);
+}
+
+root_type P4Frame;
+file_identifier "MFP4";

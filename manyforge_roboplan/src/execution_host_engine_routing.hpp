@@ -4,7 +4,9 @@
 // element: engine-receiver contract §1 ("Threads and rules", "Capacities"),
 // §2 and §5; industrial execution model E5 and §2.1; D2, D3, D10, O10.
 //
-// - The link thread parses `element` and `command` (cheap), applies at once
+// - The link thread reads the verified L1 request (l1.fbs `L1RequestFrame`):
+//   its catalog row by the body's union value (`L1RowOf`, C6) and its element
+//   (zero-copy, cheap), applies at once
 //   what is a short state change, and hands the rest to the element's line
 //   or to the planner pool. It never executes a line's work.
 // - One line per element that has one (each I/O device, each pneumatic
@@ -34,8 +36,10 @@
 
 #include <manyforge_core/ports/iplanning_pool.hpp>
 #include <manyforge_core/types/program_contract.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_private_stream/engine_link.hpp>
 
+#include <array>
 #include <compare>
 #include <cstddef>
 #include <cstdint>
@@ -51,28 +55,21 @@
 
 namespace manyforge::roboplan_backend::host_detail::engine_routing {
 
-using engine_link::CanonicalValue;
-using engine_link::LinkError;
-using engine_link::Request;
+using engine_link::LinkErrorIn;
+using engine_link::ReceivedRequest;
 
-/// The host's elements (contract §2). The scene is the Manager's (L2) and
+/// The host's elements (contract §2): the L1 catalog's element kinds
+/// (generated from l1.fbs, OD-470 R2). The scene is the Manager's (L2) and
 /// the model the model receiver's (L3); a request naming them here is
 /// refused as a command the host does not serve.
-enum class ElementKind : std::uint8_t {
-  kRobot,
-  kGripper,
-  kIo,
-  kRules,
-  kValues,
-  kFrames,
-  kPlanner,
-  kSimulator,
-  kRun,
-  kCell,
-};
-
-[[nodiscard]] std::string_view ElementKindName(ElementKind kind) noexcept;
-[[nodiscard]] std::optional<ElementKind> ParseElementKind(std::string_view name) noexcept;
+using ElementKind = link::catalog::L1Element;
+/// The router's disposition and the planning order of model §2.4 (lower
+/// first), as the catalog states them per request.
+using Disposition = link::catalog::Disposition;
+using PoolClass = link::catalog::PoolClass;
+/// One catalog row (element, command and its columns: E4, serving, lane,
+/// disposition, pool class, device line, cycle scope, capacity class).
+using CatalogRow = link::catalog::L1Row;
 
 /// One element: robot and gripper by `{component_id, command_target_id}`
 /// (`target_reference`), an I/O device by `component_id`, the others by
@@ -84,50 +81,60 @@ struct ElementKey {
   friend auto operator<=>(const ElementKey &, const ElementKey &) = default;
 };
 
-enum class Disposition : std::uint8_t {
-  /// On the link thread: a short state change (Stop, cancel, arm, disarm,
-  /// release, rule activation, reads from fresh state, run scope).
-  kAtOnce,
-  /// On the element's line, in send order.
-  kLine,
-  /// On the planner pool, in send order per element.
-  kPool,
-};
-
-/// The planning order of model §2.4: lower first.
-enum class PoolClass : std::uint8_t {
-  /// A motion whose robot is waiting to start (`submit`, a reset-position
-  /// move, a recovery or Reset that acts on the participant).
-  kStart = 0,
-  /// A preparation (`prepare`).
-  kPreparation = 1,
-  /// Previews and background planning (pick/place planning jobs).
-  kBackground = 2,
-};
-
-struct Route {
-  Disposition disposition{Disposition::kAtOnce};
-  PoolClass pool_class{PoolClass::kStart};
-  /// A device write, counted per writing node (O10).
-  bool device_write{};
-  friend bool operator==(const Route &, const Route &) = default;
-};
-
-/// Where `command` on an element of `kind` goes; nullopt when the element
-/// does not serve it.
-[[nodiscard]] std::optional<Route> RouteOf(ElementKind kind, std::string_view command) noexcept;
-
-/// A request with its parsed element and route.
+/// A request with its element and its catalog row (a generated constant:
+/// where it goes, how it is served and counted). `request` owns the bytes;
+/// `frame()` is the typed view (the body by `row->body`: `body_as_<row>()`).
 struct RoutedRequest {
-  Request request;
+  ReceivedRequest request;
   ElementKey element;
-  Route route;
+  const CatalogRow *row{nullptr};
+  [[nodiscard]] const link::L1RequestFrame &frame() const noexcept { return *request.l1(); }
 };
 
-/// The element and route of `request`; a malformed element or an unserved
-/// command is refused `execution_command_invalid` (the host's code for a
-/// command it cannot serve).
-[[nodiscard]] std::variant<RoutedRequest, LinkError> ParseRoutedRequest(Request request);
+/// A refusal the router makes (decision 8: typed details by code): it owns
+/// its text and numbers; `in()` builds the view to send, valid while this
+/// lives and is not moved.
+class Refusal final {
+ public:
+  /// `execution_command_invalid`: no details shape of its own, the fallback
+  /// arm with today's text members {command, element} (none when empty).
+  static Refusal Invalid(std::string message, std::string_view command = {}, std::string_view element = {});
+  /// `engine_link_capacity_exceeded` {bound, element}.
+  static Refusal CapacityExceeded(std::string message, std::int64_t bound, ElementKind element);
+  /// `io_device_stalled` {component_id, outstanding}.
+  static Refusal DeviceStalled(std::string message, std::string component_id, std::int64_t outstanding);
+
+  Refusal(Refusal &&) noexcept = default;
+  Refusal &operator=(Refusal &&) noexcept = default;
+  Refusal(const Refusal &) = delete;
+  Refusal &operator=(const Refusal &) = delete;
+
+  [[nodiscard]] const LinkErrorIn &in();
+
+ private:
+  Refusal() = default;
+
+  std::string_view code_;
+  std::string message_;
+  link::HistErrorDetails kind_{link::HistErrorDetails::fallback};
+  std::string command_;
+  std::string element_name_;
+  std::string component_id_;
+  std::int64_t number_{};
+  ElementKind element_{ElementKind::kRun};
+  // The view, built by in().
+  std::array<link::ExecutionErrorDetailEntryIn, 2> members_{};
+  link::HistErrorDetailsFallbackIn fallback_{};
+  link::HistErrorDetailsEngineLinkCapacityExceededIn capacity_{};
+  link::HistErrorDetailsIoDeviceStalledIn stalled_{};
+  LinkErrorIn error_{};
+};
+
+/// The catalog row (by the body's union value) and the element of a verified
+/// L1 request; an element member the row's kind does not take, an empty or a
+/// missing one, or a body no row names, is refused `execution_command_invalid`
+/// (the host's code for a command it cannot serve).
+[[nodiscard]] std::variant<RoutedRequest, Refusal> ParseRoutedRequest(ReceivedRequest request);
 
 // ---------------------------------------------------------------------------
 // Capacities (contract §1, "Capacities"; D10, O10, A1)
@@ -177,8 +184,12 @@ struct RunCapacities {
 [[nodiscard]] RunCapacities SizeRunCapacities(const core::ProgramExecutionTableDTO &table,
                                               CapacityInputs inputs);
 
-/// The bound of `element` in `capacities` (0 for an element no node names).
-[[nodiscard]] std::size_t CapacityOf(const RunCapacities &capacities, const ElementKey &element);
+/// The bound of `element` in `capacities` for its catalog capacity class:
+/// the addressed row (0 for an element no node names), the run scope's or
+/// any node's. Never called for an uncounted request.
+[[nodiscard]] std::size_t CapacityOf(const RunCapacities &capacities,
+                                     link::catalog::CapacityClass capacity_class,
+                                     const ElementKey &element);
 
 // ---------------------------------------------------------------------------
 // The router
@@ -191,8 +202,10 @@ struct RouterState;
 /// What a request holds against the tables until it ends.
 struct ReplyTicket {
   std::optional<std::uint64_t> program_run_id;
-  /// The capacity row; empty for a request counted nowhere (`open_run`).
+  /// The capacity row; empty for a request counted nowhere (catalog
+  /// capacity class `uncounted`: `open_run`).
   std::optional<ElementKey> capacity;
+  link::catalog::CapacityClass capacity_class{link::catalog::CapacityClass::kUncounted};
   /// The device and writer of a write (O10).
   std::optional<ElementKey> device;
   std::string writer;
@@ -213,14 +226,18 @@ class Reply final {
   [[nodiscard]] std::uint64_t request_id() const noexcept { return request_id_; }
   /// False once ended, or for a Reply moved from.
   [[nodiscard]] bool answerable() const noexcept { return state_ != nullptr && !finished_; }
-  bool Accepted(CanonicalValue::Object value) const;
-  bool Result(CanonicalValue::Object value);
-  bool Refuse(LinkError error);
-  /// Members the request's first answer frame carries besides its own
-  /// value (its first `Accepted`, else its `Result`, else its refusal's
-  /// details): what the element did for the request before serving it,
-  /// such as the acknowledged Mock START of its input script (O4).
-  void AddToFirstAnswer(CanonicalValue::Object members);
+  /// `frame`: the whole L1 `accepted` / `result` frame of this request,
+  /// encoded by the answering thread's own encoder (OD-470 (ax)). What the
+  /// element did for the request before serving it (the acknowledged Mock
+  /// START of its input script, O4) is the answer table's typed
+  /// `mock_simulation` member (l1_values.fbs), written by the element.
+  /// A `Result` frame may carry the typed `LinkError` instead of a value (a
+  /// refusal written into the answering thread's encoder,
+  /// typed_values::WriteLinkError); `Refuse` is for a refusal held as a view.
+  bool Accepted(std::string frame) const;
+  bool Result(std::string frame);
+  /// `error`: the typed refusal's view (encoded before this returns).
+  bool Refuse(const LinkErrorIn &error);
 
  private:
   friend class EngineRequestRouter;
@@ -233,17 +250,16 @@ class Reply final {
   ReplyTicket ticket_;
   bool counted_{};
   bool finished_{};
-  /// AddToFirstAnswer's members until the first answer frame takes them.
-  mutable CanonicalValue::Object first_answer_;
 };
 
 class EngineRequestRouter final {
  public:
   /// The link's hand-offs and the stall report. Memory only; never block.
   struct Sink {
-    std::function<bool(std::uint64_t, CanonicalValue::Object)> accepted;
-    std::function<bool(std::uint64_t, CanonicalValue::Object)> result;
-    std::function<bool(std::uint64_t, LinkError)> refusal;
+    /// An encoded `accepted` or `result` frame (EngineLinkReceiver::Send).
+    std::function<bool(std::string)> frame;
+    /// A refusal (EngineLinkReceiver::SendRefusal).
+    std::function<bool(std::uint64_t, const LinkErrorIn &)> refusal;
     /// O10: the device counts as stalled (a component fault).
     std::function<void(const std::string &component_id)> device_stalled;
     /// The stalled device has no write outstanding any more.
@@ -276,7 +292,7 @@ class EngineRequestRouter final {
   EngineRequestRouter &operator=(const EngineRequestRouter &) = delete;
 
   /// The link thread's request handler. Never blocks.
-  void Route(Request request);
+  void Route(ReceivedRequest request);
 
   /// `open_run`'s handler: the run's lines and capacities from its captured
   /// Program. `close_run`'s handler: drops the run's rows; its outstanding
@@ -308,7 +324,7 @@ class EngineRequestRouter final {
   /// link capacity. `write` runs on the device's worker. A third outstanding
   /// write of one writer is refused `io_device_stalled` (returned) and the
   /// device counts as stalled.
-  [[nodiscard]] std::optional<LinkError> EnqueueDeviceWrite(
+  [[nodiscard]] std::optional<Refusal> EnqueueDeviceWrite(
       const std::string &device_component_id, std::optional<std::uint64_t> program_run_id,
       std::string writer, std::function<void()> write);
 

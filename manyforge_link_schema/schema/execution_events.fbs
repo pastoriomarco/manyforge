@@ -1,0 +1,276 @@
+include "execution_reply.fbs";
+include "error_details.fbs";
+
+namespace manyforge.link;
+// execution-events.sock (manyforge.execution_event_stream.v5; C7, C8,
+// OD-470 (p)): execution host -> Headless gateway core.
+// Producer: ExecutionEventStream (EVS = manyforge_roboplan/src/execution_event_stream.hpp,
+// wired at execution_host_surface.hpp:521-526), the state read by
+// ExecutionCommandSurface::EventStreamState (EHS = manyforge_roboplan/src/
+// execution_host_surface.cpp:3334-3382). Consumer: the gateway core's
+// ExecutionEvents (GE = manyforge_headless/src/gateway_events.cpp:453+), one
+// per Headless process, feeding Python StreamedExecutionEvents /
+// ExecutionEventPump (execution.py:1295, 1401: History via M5, Composer
+// execution_control progress). The engine reads none of it (it uses L1
+// facts, O1). Inventory I-297..I-315.
+//
+// Transport (today, kept): SEQPACKET, one frame per packet, no continuation.
+// The client sends one subscribe packet, then receives: snapshot first, then
+// per round state (when changed), at most 16 pages of journal rows, progress
+// (when changed), a heartbeat every >= 1 s (EVS:203-251, I-307). The journal is
+// the subscriber's queue: a dropped subscriber resumes from its cursor
+// (EVS:7-11). At most 8 subscribers (EVS:149).
+//
+// Version check (OD-470 (j), (v)): the first frame each way is a Hello
+// (common.fbs); the client then sends its subscribe. Today the subscribe
+// carries `api_version: "manyforge.execution_command.v5"` and every server
+// frame `api_version: "manyforge.execution_event_stream.v5"`: both replaced
+// by the Hellos' schema_version.
+//
+// Paths relative to the 0.4.1 tree (worktrees/e2e-fix-1203);
+// EHR = manyforge_roboplan/src/execution_host_responses.cpp.
+
+// =========================================================================
+// Client -> host
+// =========================================================================
+
+/// `subscribe_events` (ReadSubscribe EVS:294-327): exactly {after_cursor}
+/// beside the envelope, within kSubscribeDeadline = 100 ms (EVS:146) of the
+/// connect, else `execution_event_subscription_invalid` and close (I-297).
+/// The client subscribes after its last delivered cursor; 0 replays the
+/// retained journal (GE:684-709, I-298).
+table ExecutionEventSubscribe {
+  after_cursor:ulong;
+}
+
+// =========================================================================
+// Host -> client: the state
+// =========================================================================
+
+/// runtime_monitor_stop of a faulted entry (OperationTableEntryValue
+/// EHR:1180-1193; OperationTableRuntimeMonitorStopDTO
+/// resource_addressed_execution_kernel.hpp:236-240).
+table OperationTableMonitorStop {
+  reason:string (required);
+  request_key:string (required);
+  source_label:string (required);
+}
+
+/// How a participant's terminal fact's error relates to its terminal error
+/// (FactErrorName EHR:1166-1177; OperationTableFactError
+/// resource_addressed_execution_kernel.hpp:266).
+enum OperationTableFactError : ubyte { none, same, different }
+
+table OperationTableTerminalFact {
+  effect:ParticipantEffectKnowledge;
+  error:OperationTableFactError;
+  kind:ParticipantExecutionFactKind;
+}
+/// `terminal_error` of a participant: only its `details.reason`.
+table OperationTableParticipantError {
+  reason:string (nullable);
+}
+/// One participant's alarm facts (EHR:1206-1225;
+/// OperationTableParticipantDTO resource_addressed_execution_kernel.hpp:276-282).
+table OperationTableParticipant {
+  execution_scope:bool;
+  state:OperationStateName;
+  terminal_error:OperationTableParticipantError (nullable);
+  terminal_fact:OperationTableTerminalFact (nullable);
+}
+/// The entry's first terminal error (EHR:1228-1235; OperationTableErrorDTO
+/// resource_addressed_execution_kernel.hpp:258-263): message cut by the
+/// producer at kOperationTableMaximumMessageBytes = 256 (:253).
+table OperationTableError {
+  code:string (required);
+  message:string (required);
+  message_truncated:bool;
+  reason:string (nullable);
+}
+
+/// The alarm facts of a complete entry (EHR:1203-1245), written into the
+/// entry only when `complete` (json_inline): an entry whose identities exceed
+/// kOperationTableMaximumIdentityBytes = 128 or whose participants exceed
+/// kOperationTableMaximumParticipants = 64
+/// (resource_addressed_execution_kernel.hpp:251-252) carries none of them.
+table OperationTableAlarmFacts {
+  participants:[OperationTableParticipant] (required);
+  program_binding_id:string (required);
+  program_run_id:ulong = null (nullable);
+  resource_total:ulong;
+  /// The sorted union of the participants' resources, at most
+  /// kOperationTableMaximumSubjectResources = 16 (:255; producer cut,
+  /// resource_total counts all).
+  resources:[string] (required);
+  terminal_error:OperationTableError (nullable);
+}
+
+/// One resident operation that raises an operation alarm
+/// (OperationTableEntryValue EHR:1180-1245; OperationTableEntryDTO
+/// resource_addressed_execution_kernel.hpp:287-306).
+table OperationTableEntry {
+  complete:bool;
+  operation_id:ulong;
+  operation_revision:ulong;
+  pending_control:OperationControlKind = null (nullable);
+  runtime_monitor_stop:OperationTableMonitorStop (nullable);
+  state:OperationStateName;
+  stop_event_id:ulong = null (nullable);
+  /// Present iff complete.
+  alarm:OperationTableAlarmFacts (omittable, json_inline);
+}
+
+/// A resident operation's published recovery assessment (OD-396; EHR:1266-1274).
+table ResidentRecoveryAssessment {
+  assessment_revision:ulong;
+  reason_code:string (required);
+  status:RecoveryAssessmentStatus;
+}
+/// One resident operation as the `read` reply projects it, without
+/// `resident` (true for each) and `active_tcp` (the state's own baseline)
+/// (EHR:1257-1286; OD-213).
+table ResidentOperation {
+  control_pending:bool;
+  last_control:OperationControlAccepted (nullable);
+  /// The operations-table form of the operation (no updated_at_ns,
+  /// EncodeOperationState(value, true) EHR:1857-1859); null when it encodes
+  /// to more than kOperationTableMaximumResidentOperationBytes = 16 KiB
+  /// (resource_addressed_execution_kernel.hpp:318; EHR:1263-1265): a reader
+  /// then reads that operation (absence has meaning, I-303).
+  operation:OperationState (nullable);
+  operation_id:ulong;
+  recovery_assessment:ResidentRecoveryAssessment (nullable);
+}
+
+/// `operations` (OperationTableValue EHR:1249-1290; OperationTableDTO
+/// resource_addressed_execution_kernel.hpp:340-358). `change` rises at every
+/// change of an operation's state, residence or pending control. Lowest
+/// operation ids first; the producer lists at most
+/// kOperationTableMaximumEntries = 32 faulted and
+/// kOperationTableMaximumResidentEntries = 64 resident rows (:250, :317), the
+/// totals count all. Client checks: GE:172-247 (I-303).
+table OperationTable {
+  change:ulong;
+  faulted:[OperationTableEntry] (required);
+  faulted_total:ulong;
+  resident:[ResidentOperation] (required);
+  resident_total:ulong;
+}
+
+/// One planning job's state, never its result (PlanningJobsStreamValue
+/// manyforge_roboplan/src/execution_host_planning_jobs.cpp:65-79; OD-213 (1)).
+table PlanningJobStreamRow {
+  job_id:string (required);
+  kind:PickPlaceKind;
+  program_run_id:ulong = null (nullable);
+  state:PlanningJobState;
+}
+
+/// The non-journal facts (EventStreamState EHS:3334-3382): the `events`
+/// reply's facts (execution_reply.fbs EventsReply without event_page and
+/// operation_progress) plus `operations` and `planning_jobs`. Sent when its
+/// canonical bytes differ from the last sent (EVS:203-213, I-302). The EVS
+/// header comment (EVS:28-31) lists fewer members than are produced (I-314).
+table ExecutionEventState {
+  active_tcp_baseline:[ActiveTcpRobot] (required);
+  admission_generation:ulong;
+  carried_object_last_losses:[CarriedObjectLastLoss] (required);
+  carried_object_lost_signals:[CarriedObjectLostSignal] (required);
+  cell_latch:CellLatch (required);
+  component_states:[ComponentState] (required);
+  execution_blocks:[ExecutionError] (required);
+  execution_owner_ready:bool;
+  interrupt_rule_catalog:InterruptRuleCatalog (nullable);
+  interrupt_rule_state_baseline:InterruptRuleStateBaseline (nullable);
+  last_stop_event_id:ulong = null (nullable);
+  operations:OperationTable (required);
+  /// At most kMaximumPlanningJobs = 8 (execution_host_planning_jobs.hpp:21),
+  /// refused above by the client (gateway_events.cpp:210).
+  planning_jobs:[PlanningJobStreamRow] (required, capacity: 8);
+  program_run_hold:ProgramRunHold (nullable);
+  rule_holds:[ExecutionError] (required);
+  runtime_faults:RuntimeFaults (required);
+  signal_samples:[SignalSample] (required);
+  /// OD-470 (bh) 115 (execution_host_surface.cpp:3323-3329).
+  staging_projection:StagingProjection (required);
+  stop_progress_sequence:ulong;
+}
+
+/// `health_revision`: up by one at every change of a native projection
+/// participant's health; the Manager requests the next Apply pass on its
+/// change (manager_daemon.cpp:4020, decision 127) instead of asking `status`.
+table StagingProjection {
+  health_revision:ulong;
+}
+
+// =========================================================================
+// Host -> client: the frames
+// =========================================================================
+
+enum ExecutionEventSnapshotReason : ubyte { subscribed }
+
+/// `snapshot` (EVS:196-199, 335-342): first after the Hello; `cursor` echoes
+/// the subscribe's after_cursor; events continue strictly after it (I-300).
+table ExecutionEventSnapshotFrame {
+  cursor:ulong;
+  reason:ExecutionEventSnapshotReason;
+  state:ExecutionEventState (required);
+}
+/// `event`: one journal row as in an `events` page (EVS:214-228; I-301);
+/// `sequence` strictly above the cursor and rising. The row's `payload`
+/// is OperationEvent's (execution_reply.fbs; untyped there, see the hand-back).
+table ExecutionEventRowFrame {
+  event:OperationEvent (required);
+}
+/// `state` (EVS:203-213).
+table ExecutionEventStateFrame {
+  state:ExecutionEventState (required);
+}
+/// `progress` (EVS:232-243; EHS:3608-3631; I-305): resident manual
+/// operations executing with one participant, sent when the rows change
+/// (also to []), re-read every 100 ms while executing (EVS:142-143).
+table ExecutionEventProgressFrame {
+  operation_progress:[OperationProgress] (required);
+}
+/// `heartbeat` (EVS:244-251; I-306): every kHeartbeatPeriod = 1 s (EVS:140);
+/// any frame resets the client's 3 s dead-link timer (gateway_events.hpp:9-11).
+table ExecutionEventHeartbeatFrame {
+  cursor:ulong;
+}
+
+/// One frame, discriminated by `type` (EVS:15-24; I-299). `hello` first each
+/// way; the client's second and last frame is `subscribe`. `error` (common
+/// ErrorFrame) ends the subscription: `execution_event_subscribers_full`
+/// (9th subscriber, its subscribe read and discarded first, EVS:168-178),
+/// `execution_event_subscription_invalid` (EVS:188-195),
+/// `execution_event_stream_failed` (EVS:254-262; I-308),
+/// `link_schema_version_mismatch` (OD-470 (v)).
+union ExecutionEventMessage {
+  hello:Hello,
+  subscribe:ExecutionEventSubscribe,
+  snapshot:ExecutionEventSnapshotFrame,
+  event:ExecutionEventRowFrame,
+  state:ExecutionEventStateFrame,
+  progress:ExecutionEventProgressFrame,
+  heartbeat:ExecutionEventHeartbeatFrame,
+  error:ErrorFrame
+}
+
+/// The event stream frame.
+/// request_bytes: the subscribe packet bound, 4096 bytes (ReadSubscribe's
+/// buffer EVS:303; I-297).
+/// answer_bytes: kMaximumMessageBytes = 4 MiB (EVS:153; the client's
+/// kMaximumEventStreamMessageBytes, gateway_events.hpp:58-59); a larger frame
+/// ends the subscription (EVS:350-354, I-309).
+/// path "cold": the consumers are History (M5 writes), the Composer progress
+/// display and the gateway's operation mirror for Headless reads
+/// (gateway_events.cpp:252-276); the engine's Stop, run and feedback facts go
+/// over L1 (O1), not this stream; the host's state reads and the journal
+/// page reads it sends are off the Kernel's command lanes (EVS:7-11).
+table ExecutionEventFrame (schema_version: "1", json_api_version: "manyforge.execution_event_stream.v5",
+                           request_bytes: "4096", answer_bytes: "4194304", path: "cold") {
+  message:ExecutionEventMessage (required, json_tag: "type", json_inline);
+}
+
+root_type ExecutionEventFrame;
+file_identifier "MFEV";

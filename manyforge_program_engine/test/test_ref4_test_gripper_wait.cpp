@@ -22,18 +22,15 @@ namespace {
           {"generation", Int(1)},
           {"grasp_confirmed", CanonicalValue(nullptr)},
           {"revision", Int(1)},
-          {"source_epoch", Int(1)},
+          {"source_epoch", Text("1")},
           {"source_id", Text("jaw_source")},
-          {"source_revision", Int(1)},
+          {"source_revision", Text("1")},
           {"state", Text(state)}};
 }
 
-[[nodiscard]] RunEvent Status(const CanonicalValue::Object &value) {
-  el::Fact fact;
-  fact.fact = std::string(el::kFactGripperStatus);
-  fact.subject = {{"component_id", Text("gripper")}, {"command_target_id", Text("jaw")}};
-  fact.value = value;
-  return LinkFrame{LinkId::kExecutionHost, fact};
+[[nodiscard]] HeldEvent Status(CanonicalValue::Object value) {
+  return FactFrameOf(LinkId::kExecutionHost, "gripper_status",
+                     {{"component_id", Text("gripper")}, {"command_target_id", Text("jaw")}}, std::move(value));
 }
 
 /// The status with one scope member replaced by another value of its type
@@ -58,7 +55,8 @@ namespace {
 // (one case per field of the command and source identity): the wait fixes
 // its scope at its first status; a later status that differs in any one of
 // the seven members fails the wait `gripper_wait_stale`, even though its
-// state is the expected one.
+// state is the expected one (`reached` is the wire state `completed`,
+// GripperCommandState).
 TEST(GripperWaitReference, AReplacedCommandOrSourceFailsTheWaitInEachScopeMember) {
   const std::vector<std::string> scope_members{
       "command_id",
@@ -74,10 +72,10 @@ TEST(GripperWaitReference, AReplacedCommandOrSourceFailsTheWaitInEachScopeMember
     auto action = rig.Make("gripper.wait_for_status", Waiting());
     auto context = rig.Context();
     ASSERT_TRUE(action->Enter(context).running()) << member;
-    ASSERT_TRUE(action->Resume(context, Status(StatusValue("executing"))).running()) << member;
-    const LeafStep stale = action->Resume(context, Status(WithReplacedMember(StatusValue("reached"), member)));
+    ASSERT_TRUE(JudgeAct(*action, context, Status(StatusValue("executing"))).running()) << member;
+    const LeafStep stale = JudgeAct(*action, context, Status(WithReplacedMember(StatusValue("completed"), member)));
     ASSERT_TRUE(stale.failed()) << member;
-    EXPECT_EQ(stale.failure()->code, "gripper_wait_stale") << member;
+    EXPECT_EQ(stale.failure()->code(), "gripper_wait_stale") << member;
   }
 }
 

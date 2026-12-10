@@ -10,6 +10,7 @@
 // A fake link answers by hand; no sleep.
 
 #include "ref_request_tree_support.hpp"
+#include "typed_values_support.hpp"
 
 namespace manyforge::program_engine::test {
 namespace {
@@ -18,7 +19,40 @@ namespace {
 
 [[nodiscard]] CanonicalValue::Object Succeeded() { return {{"outcome", Text("succeeded")}}; }
 
-[[nodiscard]] CanonicalValue::Object Stopped() { return {{"result", Text("stopped")}}; }
+/// A contained Stop's result. Test-input correction (typed L1 StopResult,
+/// l1_values.fbs): no Stop result carries a top-level `result`; the host's
+/// `contained` is `stop_status.result != some_failed` (node_actions.cpp
+/// LatchResult, kernel_cell_stop).
+[[nodiscard]] CanonicalValue::Object Stopped() { return {{"contained", Flag(true)}}; }
+
+/// The result/accepted union arm that answers a request of arm `arm`: the
+/// host answers a `*_stop_query` / `*_reset_query` request (the Program's
+/// stop/reset of a target) in the `*_stop` / `*_reset` arm
+/// (manyforge_roboplan execution_host_engine_elements.cpp:195-210).
+[[nodiscard]] std::string AnswerArm(std::string arm) {
+  for (const std::string_view query : {"_stop_query", "_reset_query"})
+    if (arm.size() > query.size() && arm.ends_with(query))
+      arm.resize(arm.size() - std::string_view("_query").size());
+  return arm;
+}
+
+/// The result of host request `request_id` with `value` completed to its
+/// answer arm's shape (typed_values_support.hpp), as RequestTree::Answer posts it.
+void Answer(RequestTree &tree, const std::uint64_t request_id, CanonicalValue::Object value) {
+  Deliver(tree.engine.loop, CompleteResultFrame(LinkId::kExecutionHost, request_id,
+                                                AnswerArm(tree.ArmOf(request_id)), std::move(value)));
+  tree.engine.Settle();
+}
+
+/// The `accepted` frame of host request `request_id`, its value completed
+/// to its arm's shape (typed_values_support.hpp), as RequestTree::Accept posts it.
+void Accept(RequestTree &tree, const std::uint64_t request_id, CanonicalValue::Object value = {}) {
+  const std::string arm = AnswerArm(tree.ArmOf(request_id));
+  Deliver(tree.engine.loop,
+          AcceptedOf(RequestRef{LinkId::kExecutionHost, request_id}, arm,
+                     completion::Completed(completion::ArmTable("L1Accepted", arm), std::move(value))));
+  tree.engine.Settle();
+}
 
 /// The Program Stop node of `kind` (its target `arm` for stop_operation)
 /// and the command it sends.
@@ -44,7 +78,7 @@ struct StopKind {
 [[nodiscard]] CanonicalValue::Object PickParameters() {
   return {{"target", Target()},
           {"tool_target", Target("gripper", "jaw")},
-          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+          {"base_frame", Obj({{"component_id", Text("arm")}, {"frame_id", Text("base")}})},
           {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
           {"carrier_frame_ref", Obj({{"component_id", Text("gripper")}, {"frame_id", Text("tool0")}})},
           {"selected_object_id", Text("box")},
@@ -76,8 +110,13 @@ TEST(ProgramStopNeverWaitsReference, AProgramStopIsSentAtEntryAndItsResultEndsIt
     ASSERT_TRUE(action->Enter(context).running()) << kind.node_id;
     ASSERT_EQ(context.sent.size(), 1U);
     EXPECT_EQ(context.Last().command, kind.command);
-    EXPECT_TRUE(action->Resume(context, AcceptedOf(context.LastRef())).running());
-    EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), Stopped())).succeeded());
+    const RequestRef stop = context.LastRef();
+    const std::string arm = AnswerArm(context.ArmOf(stop));
+    EXPECT_TRUE(JudgeAct(*action, context,
+                         AcceptedOf(stop, arm, completion::Completed(completion::ArmTable("L1Accepted", arm), {})))
+                    .running());
+    EXPECT_TRUE(JudgeAct(*action, context, CompleteResultFrame(LinkId::kExecutionHost, stop.request_id, arm, Stopped()))
+                    .succeeded());
     EXPECT_EQ(context.sent.size(), 1U);  // no read
   }
 }
@@ -92,7 +131,7 @@ TEST(ProgramStopNeverWaitsReference, ParallelMoveAndStopTheStopIsSentAtOnce) {
   tree.Open(Parallel("p", "all", {move, stop}));
   EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"submit", "cell_stop"}));
   EXPECT_EQ(tree.FinishedOf("s"), nullptr);
-  tree.Answer(tree.IdOf("cell_stop"), Stopped());
+  Answer(tree, tree.IdOf("cell_stop"), Stopped());
   ASSERT_NE(tree.FinishedOf("s"), nullptr);
   EXPECT_EQ(tree.FinishedOf("s")->end, LeafEnd::kSucceeded);
   EXPECT_EQ(tree.FinishedOf("m"), nullptr);
@@ -109,7 +148,7 @@ TEST(ProgramStopNeverWaitsReference, NoMotionStartIsAdmittedAfterTheProgramStop)
     const NodeSpec stop = tree.Node("s", kind.node_id, kind.parameters);
     tree.Open(Parallel("p", "all", {move, stop}));
     EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"submit", kind.command})) << kind.node_id;
-    tree.Answer(tree.IdOf(kind.command), Stopped());
+    Answer(tree, tree.IdOf(kind.command), Stopped());
     tree.Refuse(tree.IdOf("submit"), "program_run_stop_fence_active");
     ASSERT_NE(tree.FinishedOf("m"), nullptr);
     EXPECT_EQ(tree.FinishedOf("m")->end, LeafEnd::kNotStarted);
@@ -131,9 +170,9 @@ TEST(ProgramStopNeverWaitsReference, AProgramStopOnAnotherTargetLeavesTheStart) 
   const NodeSpec stop = tree.Node("s", "kernel.stop_operation", {{"target", Target("arm_b")}});
   tree.Open(Parallel("p", "all", {move, stop}));
   EXPECT_NE(tree.IdOf("stop", "arm_b"), 0U);
-  tree.Answer(tree.IdOf("stop"), Stopped());
+  Answer(tree, tree.IdOf("stop"), Stopped());
   EXPECT_EQ(tree.FinishedOf("m"), nullptr);
-  tree.Answer(tree.IdOf("submit", "arm_a"), Succeeded());
+  Answer(tree, tree.IdOf("submit", "arm_a"), Succeeded());
   EXPECT_EQ(tree.FinishedOf("m")->end, LeafEnd::kSucceeded);
   EXPECT_EQ(tree.run->tree_end(), TreeEnd::kSucceeded);
   EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"submit", "stop"}));
@@ -177,12 +216,12 @@ TEST(ProgramStopNeverWaitsReference, AProgramStopFollowsAMotionStartInFlight) {
   const NodeSpec stop = tree.Node("s", "kernel.cell_stop", {});
   tree.Open(Parallel("p", "all", {move, stop}));
   ASSERT_EQ(tree.Commands(), (std::vector<std::string>{"submit", "cell_stop"}));
-  tree.Accept(tree.IdOf("submit"));
-  tree.Answer(tree.IdOf("cell_stop"), Stopped());
+  Accept(tree, tree.IdOf("submit"));
+  Answer(tree, tree.IdOf("cell_stop"), Stopped());
   ASSERT_NE(tree.FinishedOf("s"), nullptr);
   EXPECT_EQ(tree.FinishedOf("s")->end, LeafEnd::kSucceeded);
   EXPECT_EQ(tree.FinishedOf("m"), nullptr);  // admitted: still running
-  tree.Answer(tree.IdOf("submit"), Succeeded());
+  Answer(tree, tree.IdOf("submit"), Succeeded());
   EXPECT_EQ(tree.run->tree_end(), TreeEnd::kSucceeded);
 }
 
@@ -193,16 +232,16 @@ TEST(ProgramStopNeverWaitsReference, AProgramStopDuringPlanningLeavesThePlanning
   RequestTree tree({Key("plan", "pick_planning_result")});
   tree.rig.binding.gripper.command_schema_id = "gripper.v1";
   tree.rig.binding.gripper.command_schema_revision = "1";
-  tree.rig.binding.gripper.named_positions = {{"open", Linear(0.08)}, {"closed", Linear(0.0)}};
+  tree.rig.binding.gripper.named_positions = LinearAliases(0.08, 0.0);
   const NodeSpec planning = tree.Node("pl", "planning.plan_pick_sequence", PickParameters());
   const NodeSpec stop = tree.Node("s", "kernel.cell_stop", {});
   tree.Open(Parallel("p", "all", {planning, stop}));
   ASSERT_EQ(tree.Commands(), (std::vector<std::string>{"plan_pick", "cell_stop"}));
   const std::string sequence_id =
       Member(Member(tree.engine.host.sent[0].members, "intent").as_object(), "sequence_id").as_string();
-  tree.Answer(tree.IdOf("cell_stop"), Stopped());
+  Answer(tree, tree.IdOf("cell_stop"), Stopped());
   EXPECT_EQ(tree.FinishedOf("s")->end, LeafEnd::kSucceeded);
-  tree.Answer(tree.IdOf("plan_pick"), NoFeasibleCandidate(sequence_id));
+  Answer(tree, tree.IdOf("plan_pick"), NoFeasibleCandidate(sequence_id));
   ASSERT_NE(tree.FinishedOf("pl"), nullptr);
   EXPECT_EQ(tree.FinishedOf("pl")->end, LeafEnd::kFailed);
   EXPECT_EQ(tree.FinishedOf("pl")->code, "no_feasible_candidate");
@@ -221,7 +260,7 @@ TEST(ProgramStopNeverWaitsReference, AProgramStopWhileAWriteIsInFlightAndAStartF
   tree.Open(Parallel("p", "all", {write, move, stop}));
   EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"set_io_output", "submit", "cell_stop"}));
   tree.Refuse(tree.IdOf("submit"), "program_run_stop_fence_active");
-  tree.Answer(tree.IdOf("set_io_output"), {{"result", Obj({{"outcome", Text("succeeded")}})}});
+  Answer(tree, tree.IdOf("set_io_output"), {{"result", Obj({{"outcome", Text("succeeded")}})}});
   ASSERT_NE(tree.FinishedOf("w"), nullptr);
   EXPECT_EQ(tree.FinishedOf("w")->end, LeafEnd::kSucceeded);
   ASSERT_NE(tree.FinishedOf("m"), nullptr);
@@ -238,10 +277,10 @@ TEST(ProgramStopNeverWaitsReference, AProgramStopIsNotDelayedByAWriteInFlight) {
   const NodeSpec stop = tree.Node("s", "kernel.cell_stop", {});
   tree.Open(Parallel("p", "all", {write, stop}));
   EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"set_io_output", "cell_stop"}));
-  tree.Answer(tree.IdOf("cell_stop"), Stopped());
+  Answer(tree, tree.IdOf("cell_stop"), Stopped());
   EXPECT_EQ(tree.FinishedOf("s")->end, LeafEnd::kSucceeded);
   EXPECT_EQ(tree.FinishedOf("w"), nullptr);
-  tree.Answer(tree.IdOf("set_io_output"), {{"result", Obj({{"outcome", Text("succeeded")}})}});
+  Answer(tree, tree.IdOf("set_io_output"), {{"result", Obj({{"outcome", Text("succeeded")}})}});
   EXPECT_EQ(tree.FinishedOf("w")->end, LeafEnd::kSucceeded);
   EXPECT_EQ(tree.run->tree_end(), TreeEnd::kSucceeded);
 }
@@ -253,7 +292,7 @@ TEST(ProgramStopNeverWaitsReference, AHaltLeavesASentProgramStop) {
   RequestTree tree;
   tree.Open(tree.Node("s", "kernel.cell_stop", {}));
   tree.run->SetHalted(true);
-  tree.Answer(tree.IdOf("cell_stop"), Stopped());
+  Answer(tree, tree.IdOf("cell_stop"), Stopped());
   EXPECT_EQ(tree.FinishedOf("s"), nullptr);
   tree.run->SetHalted(false);
   tree.engine.Settle();
@@ -270,11 +309,11 @@ TEST(ProgramStopNeverWaitsReference, AHaltLeavesASentProgramStop) {
 TEST(ProgramStopNeverWaitsReference, AForcedEndAfterAProgramStopWasSentEndsItsObservation) {
   RequestTree tree;
   tree.Open(tree.Node("s", "kernel.cell_stop", {}));
-  tree.Accept(tree.IdOf("cell_stop"));
+  Accept(tree, tree.IdOf("cell_stop"));
   tree.run->EndTree();
   tree.engine.Settle();
   EXPECT_FALSE(tree.run->tree_end().has_value());  // the sent Stop completes by itself
-  tree.Answer(tree.IdOf("cell_stop"), Stopped());
+  Answer(tree, tree.IdOf("cell_stop"), Stopped());
   EXPECT_TRUE(tree.run->tree_end().has_value());
   EXPECT_EQ(tree.Commands(), (std::vector<std::string>{"cell_stop"}));
 }

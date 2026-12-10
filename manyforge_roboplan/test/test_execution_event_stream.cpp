@@ -1,8 +1,14 @@
-// Event subscription stream: delivery, resume, gap/snapshot,
-// heartbeat, slow subscriber isolation and shutdown, on a real SEQPACKET
-// socket with an in-memory journal.
+// Event subscription stream: the typed MFEV opening (hello each way, then
+// subscribe), delivery, resume, gap/snapshot, heartbeat, slow subscriber
+// isolation, error frames and shutdown, on a real SEQPACKET socket with an
+// in-memory journal. The client side reads as the Manager's RunHostEventStream
+// does (marked packets, verified frames).
 
 #include "execution_event_stream.hpp"
+
+#include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_private_stream/history_record.hpp>
 
 #include <gtest/gtest.h>
 
@@ -14,13 +20,14 @@
 #include <algorithm>
 #include <atomic>
 #include <chrono>
-#include <functional>
-#include <future>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <functional>
+#include <future>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <utility>
@@ -28,13 +35,61 @@
 
 namespace {
 
-using manyforge::content_identity::CanonicalValue;
-using manyforge::content_identity::canonical_json;
-using manyforge::content_identity::parse_canonical_json;
+namespace link = manyforge::link;
+namespace cat = manyforge::link::catalog;
+namespace ps = manyforge::private_stream;
 using manyforge::core::ExecutionEventChangeSignal;
+using manyforge::core::OperationJournalEventDTO;
+using manyforge::core::OperationJournalEventPageDTO;
+using manyforge::roboplan_backend::host_detail::ExecutionEventProgressRows;
 using manyforge::roboplan_backend::host_detail::ExecutionEventStream;
 using manyforge::roboplan_backend::host_detail::ExecutionEventStreamSource;
+using Builder = flatbuffers::FlatBufferBuilder;
 using namespace std::chrono_literals;
+
+constexpr std::string_view kStartId = "00000000000003f9";
+
+template <class T>
+flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<T>>> Empty(Builder &fbb) {
+  return fbb.CreateVector(static_cast<const flatbuffers::Offset<T> *>(nullptr), 0U);
+}
+
+/// A valid state whose one carried-object row's `set_key` is `carried`.
+flatbuffers::Offset<link::ExecutionEventState> WriteState(Builder &fbb, const std::string &carried) {
+  const auto target = fbb.CreateString("gripper");
+  const auto component = fbb.CreateString("lite6_main");
+  const auto event = fbb.CreateString("loss-1");
+  const auto key = fbb.CreateString(carried);
+  const flatbuffers::Offset<link::CarriedObjectLastLoss> row =
+      link::CreateCarriedObjectLastLoss(fbb, target, component, event, key);
+  const auto losses = fbb.CreateVector(&row, 1U);
+  const auto tcp = Empty<link::ActiveTcpRobot>(fbb);
+  const auto lost = Empty<link::CarriedObjectLostSignal>(fbb);
+  const auto latch = link::CreateCellLatch(fbb, Empty<link::CellLatchCause>(fbb));
+  const auto components = Empty<link::ComponentState>(fbb);
+  const auto blocks = Empty<link::ExecutionError>(fbb);
+  const auto operations = link::CreateOperationTable(fbb, 0U, Empty<link::OperationTableEntry>(fbb), 0U,
+                                                     Empty<link::ResidentOperation>(fbb), 0U);
+  const auto jobs = Empty<link::PlanningJobStreamRow>(fbb);
+  const auto holds = Empty<link::ExecutionError>(fbb);
+  const auto faults = link::CreateRuntimeFaults(fbb);
+  const auto samples = Empty<link::SignalSample>(fbb);
+  const auto staging = link::CreateStagingProjection(fbb, 0U);
+  link::ExecutionEventStateBuilder state(fbb);
+  state.add_active_tcp_baseline(tcp);
+  state.add_carried_object_last_losses(losses);
+  state.add_carried_object_lost_signals(lost);
+  state.add_cell_latch(latch);
+  state.add_component_states(components);
+  state.add_execution_blocks(blocks);
+  state.add_operations(operations);
+  state.add_planning_jobs(jobs);
+  state.add_rule_holds(holds);
+  state.add_runtime_faults(faults);
+  state.add_signal_samples(samples);
+  state.add_staging_projection(staging);
+  return state.Finish();
+}
 
 /// The journal and owner facts the stream reads; `mutex` stands for the
 /// owner/journal locks a Stop or control command also takes.
@@ -43,8 +98,10 @@ struct FakeOwner final {
   std::vector<std::uint64_t> sequences;
   std::string carried = "none";
   std::optional<double> progress;  // One executing operation, or none.
-  // The event with this sequence carries a payload above the message bound.
+  // The event with this sequence carries a row above the message bound.
   std::uint64_t oversized_sequence = 0;
+  // A page read throws this cause (empty: none).
+  std::string page_failure;
   // A scripted slow journal-file read: called before a page read that has
   // rows, outside the lock.
   std::function<void()> page_gate;
@@ -52,9 +109,9 @@ struct FakeOwner final {
 
   ExecutionEventStreamSource Source() {
     return {
-        [this] {
+        [this](Builder &fbb) {
           std::lock_guard lock(mutex);
-          return CanonicalValue(CanonicalValue::Object{{"carried", CanonicalValue(carried)}});
+          return WriteState(fbb, carried);
         },
         [this](const std::uint64_t after) {
           ++page_reads;
@@ -68,34 +125,45 @@ struct FakeOwner final {
             if (rows) page_gate();
           }
           std::lock_guard lock(mutex);
-          CanonicalValue::Array events;
-          bool more = false;
+          if (!page_failure.empty()) throw std::runtime_error(page_failure);
+          OperationJournalEventPageDTO page{{}, after, false};
           for (const auto sequence : sequences) {
             if (sequence <= after) continue;
-            if (events.size() == 16U) {
-              more = true;
+            if (page.events.size() == 16U) {
+              page.has_more = true;
               break;
             }
-            CanonicalValue::Object event{
-                {"record_kind", CanonicalValue("operation_terminal")},
-                {"sequence", CanonicalValue(static_cast<double>(sequence))}};
-            if (sequence == oversized_sequence)
-              event.emplace_back("padding",
-                                 CanonicalValue(std::string(4U * 1024U * 1024U + 1U, 'x')));
-            events.emplace_back(std::move(event));
+            OperationJournalEventDTO event{};
+            event.sequence = sequence;
+            event.record_kind = "active_tcp_changed";
+            event.occurred_at_wall =
+                sequence == oversized_sequence ? std::string(4U * 1024U * 1024U + 1U, 'x') : "wall";
+            event.payload_digest = "digest";
+            page.events.push_back(std::move(event));
+            page.next_after_sequence = sequence;
           }
-          return CanonicalValue(CanonicalValue::Object{
-              {"events", CanonicalValue(std::move(events))},
-              {"has_more", CanonicalValue(more)}});
+          return page;
         },
-        [this] {
+        [](Builder &fbb, const OperationJournalEventDTO &event) {
+          const auto component = fbb.CreateString("lite6_main");
+          const auto payload = link::CreateHistActiveTcpChangeV3(fbb, {}, component);
+          const auto wall = fbb.CreateString(event.occurred_at_wall);
+          const auto digest = fbb.CreateString(event.payload_digest);
+          const auto kind = fbb.CreateString(event.record_kind);
+          link::OperationEventBuilder row(fbb);
+          row.add_occurred_at_wall(wall);
+          row.add_payload_type(link::HistJournalPayload::active_tcp_changed);
+          row.add_payload(payload.Union());
+          row.add_payload_digest(digest);
+          row.add_record_kind(kind);
+          row.add_sequence(event.sequence);
+          return row.Finish();
+        },
+        [this](Builder &fbb) {
           std::lock_guard lock(mutex);
-          CanonicalValue::Array rows;
-          if (progress)
-            rows.emplace_back(CanonicalValue::Object{
-                {"operation_id", CanonicalValue(1.0)},
-                {"progress", CanonicalValue(*progress)}});
-          return CanonicalValue(std::move(rows));
+          std::vector<flatbuffers::Offset<link::OperationProgress>> rows;
+          if (progress) rows.push_back(link::CreateOperationProgress(fbb, 1U, 1U, *progress));
+          return ExecutionEventProgressRows{fbb.CreateVector(rows), rows.size()};
         }};
   }
 
@@ -106,6 +174,15 @@ struct FakeOwner final {
     }
     signal.Notify();
   }
+};
+
+/// One verified host frame.
+struct Message final {
+  std::string bytes;
+  [[nodiscard]] const link::ExecutionEventFrame &frame() const {
+    return *link::GetExecutionEventFrame(bytes.data());
+  }
+  [[nodiscard]] link::ExecutionEventMessage type() const { return frame().message_type(); }
 };
 
 class StreamFixture : public ::testing::Test {
@@ -122,7 +199,7 @@ protected:
     std::strncpy(address.sun_path, path_.c_str(), sizeof(address.sun_path) - 1U);
     ASSERT_EQ(::bind(listener_, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
     ASSERT_EQ(::listen(listener_, 16), 0);
-    stream_.emplace(owner_.Source(), signal_);
+    stream_.emplace(owner_.Source(), std::string(kStartId), std::filesystem::path{}, signal_);
     runner_ = std::jthread([this](std::stop_token stop) { stream_->Run(listener_, stop); });
   }
 
@@ -132,7 +209,7 @@ protected:
     std::filesystem::remove_all(directory_);
   }
 
-  [[nodiscard]] int Subscribe(const std::uint64_t after, const int receive_buffer = 0) const {
+  [[nodiscard]] int Connect(const int receive_buffer = 0) const {
     const int client = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     if (receive_buffer > 0)
       ::setsockopt(client, SOL_SOCKET, SO_RCVBUF, &receive_buffer, sizeof(receive_buffer));
@@ -140,48 +217,91 @@ protected:
     address.sun_family = AF_UNIX;
     std::strncpy(address.sun_path, path_.c_str(), sizeof(address.sun_path) - 1U);
     EXPECT_EQ(::connect(client, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
-    const auto request = canonical_json(CanonicalValue(CanonicalValue::Object{
-        {"after_cursor", CanonicalValue(static_cast<double>(after))},
-        {"api_version", CanonicalValue("manyforge.execution_command.v5")},
-        {"command", CanonicalValue("subscribe_events")}}));
-    EXPECT_EQ(::send(client, request.data(), request.size(), MSG_NOSIGNAL),
-              static_cast<ssize_t>(request.size()));
     return client;
   }
 
-  /// The next message, or nullopt on timeout or EOF.
-  [[nodiscard]] static std::optional<CanonicalValue>
-  Receive(const int client, const std::chrono::milliseconds timeout = 2000ms) {
-    pollfd inbound{client, POLLIN, 0};
-    if (::poll(&inbound, 1, static_cast<int>(timeout.count())) <= 0) return std::nullopt;
-    std::string buffer(1U << 20U, '\0');
-    const auto count = ::recv(client, buffer.data(), buffer.size(), 0);
-    if (count <= 0) return std::nullopt;
-    buffer.resize(static_cast<std::size_t>(count));
-    return parse_canonical_json(buffer);
+  /// One client frame as marked packets, as the Manager sends it.
+  static void SendFrame(const int client, const link::ExecutionEventMessage type,
+                        const std::function<flatbuffers::Offset<void>(Builder &)> &write) {
+    Builder fbb(256U);
+    const auto message = write(fbb);
+    link::FinishExecutionEventFrameBuffer(fbb, link::CreateExecutionEventFrame(fbb, type, message));
+    const std::string_view bytes(reinterpret_cast<const char *>(fbb.GetBufferPointer()), fbb.GetSize());
+    EXPECT_EQ(ps::SendMessage(client, -1, bytes, cat::kExecutionEventFrameRequestBytes, std::nullopt),
+              ps::MessageSent::kSent);
   }
 
-  [[nodiscard]] static std::string Type(const CanonicalValue &message) {
-    return message.find_object_member("type")->as_string();
+  static void SendHello(const int client, const std::uint32_t schema_version = cat::kExecutionEventFrameSchemaVersion) {
+    SendFrame(client, link::ExecutionEventMessage::hello, [&](Builder &fbb) {
+      const auto start = fbb.CreateString("00000000000000aa");
+      return link::CreateHello(fbb, link::Role::manager, start, schema_version).Union();
+    });
   }
 
-  [[nodiscard]] static double Field(const CanonicalValue &message, const char *name) {
-    return message.find_object_member(name)->as_number();
+  static void SendSubscribe(const int client, const std::uint64_t after) {
+    SendFrame(client, link::ExecutionEventMessage::subscribe,
+              [&](Builder &fbb) { return link::CreateExecutionEventSubscribe(fbb, after).Union(); });
   }
 
-  [[nodiscard]] static double Sequence(const CanonicalValue &message) {
-    EXPECT_EQ(Type(message), "event");
-    return message.find_object_member("event")->find_object_member("sequence")->as_number();
+  /// Hello and subscribe at once (as the Manager), then the host's hello.
+  [[nodiscard]] int Subscribe(const std::uint64_t after, const int receive_buffer = 0) const {
+    const int client = Connect(receive_buffer);
+    SendHello(client);
+    SendSubscribe(client, after);
+    const auto hello = Receive(client);
+    EXPECT_TRUE(hello.has_value());
+    if (hello) {
+      EXPECT_EQ(hello->type(), link::ExecutionEventMessage::hello);
+    }
+    return client;
+  }
+
+  /// The next verified message, or nullopt on timeout or EOF.
+  [[nodiscard]] static std::optional<Message> Receive(const int client,
+                                                     const std::chrono::milliseconds timeout = 2000ms) {
+    Message message;
+    bool over = false;
+    const auto read = ps::ReadMessage(client, -1, message.bytes, cat::kExecutionEventFrameAnswerBytes, over,
+                                      ps::FramingClock::now() + timeout);
+    if (read != ps::PacketRead::kLast || over) return std::nullopt;
+    flatbuffers::Verifier::Options options;
+    options.max_depth = cat::kExecutionEventFrameVerifierMaxDepth;
+    options.max_tables = cat::kExecutionEventFrameVerifierMaxTables;
+    flatbuffers::Verifier verifier(reinterpret_cast<const std::uint8_t *>(message.bytes.data()),
+                                   message.bytes.size(), options);
+    EXPECT_TRUE(link::VerifyExecutionEventFrameBuffer(verifier));
+    return message;
+  }
+
+  [[nodiscard]] static std::uint64_t Sequence(const Message &message) {
+    EXPECT_EQ(message.type(), link::ExecutionEventMessage::event);
+    if (message.type() != link::ExecutionEventMessage::event) return 0U;
+    return message.frame().message_as_event()->event()->sequence();
+  }
+
+  [[nodiscard]] static std::string Carried(const link::ExecutionEventState &state) {
+    return state.carried_object_last_losses()->Get(0)->set_key()->str();
+  }
+
+  [[nodiscard]] static std::string StateCarried(const Message &message) {
+    EXPECT_EQ(message.type(), link::ExecutionEventMessage::state);
+    if (message.type() != link::ExecutionEventMessage::state) return {};
+    return Carried(*message.frame().message_as_state()->state());
+  }
+
+  [[nodiscard]] static std::string ErrorCode(const Message &message) {
+    EXPECT_EQ(message.type(), link::ExecutionEventMessage::error);
+    if (message.type() != link::ExecutionEventMessage::error) return {};
+    return message.frame().message_as_error()->error()->code()->str();
   }
 
   /// Skips heartbeats.
-  [[nodiscard]] static CanonicalValue Next(const int client,
-                                           const std::chrono::milliseconds timeout = 2000ms) {
+  [[nodiscard]] static Message Next(const int client, const std::chrono::milliseconds timeout = 2000ms) {
     for (;;) {
       auto message = Receive(client, timeout);
       EXPECT_TRUE(message.has_value());
-      if (!message) return CanonicalValue(nullptr);
-      if (Type(*message) != "heartbeat") return *message;
+      if (!message) return {};
+      if (message->type() != link::ExecutionEventMessage::heartbeat) return std::move(*message);
     }
   }
 
@@ -194,17 +314,44 @@ protected:
   std::jthread runner_;
 };
 
+TEST_F(StreamFixture, TheHostAnswersTheHelloWithItsOwnOfThisSchemaVersion) {
+  const int client = Connect();
+  SendHello(client);
+  const auto hello = Receive(client);
+  ASSERT_TRUE(hello.has_value());
+  ASSERT_EQ(hello->type(), link::ExecutionEventMessage::hello);
+  const auto &host = *hello->frame().message_as_hello();
+  EXPECT_EQ(host.role(), link::Role::execution_host);
+  EXPECT_EQ(host.application_start_id()->string_view(), kStartId);
+  EXPECT_EQ(host.schema_version(), cat::kExecutionEventFrameSchemaVersion);
+  SendSubscribe(client, 0);
+  EXPECT_EQ(Next(client).type(), link::ExecutionEventMessage::snapshot);
+  ::close(client);
+}
+
+TEST_F(StreamFixture, AHelloOfAnotherSchemaVersionIsRefused) {
+  const int client = Connect();
+  SendHello(client, cat::kExecutionEventFrameSchemaVersion + 1U);
+  const auto error = Receive(client);
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(ErrorCode(*error), "link_schema_version_mismatch");
+  EXPECT_FALSE(Receive(client, 500ms).has_value());  // Closed after the error.
+  ::close(client);
+}
+
 TEST_F(StreamFixture, DeliversSnapshotThenEveryEventInOrderThenLiveAppends) {
   for (std::uint64_t sequence = 1; sequence <= 40; ++sequence) owner_.sequences.push_back(sequence);
   const int client = Subscribe(0);
   const auto snapshot = Next(client);
-  ASSERT_EQ(Type(snapshot), "snapshot");
-  EXPECT_EQ(Field(snapshot, "cursor"), 0.0);
-  EXPECT_EQ(snapshot.find_object_member("reason")->as_string(), "subscribed");
-  for (double expected = 1; expected <= 40; ++expected) EXPECT_EQ(Sequence(Next(client)), expected);
+  ASSERT_EQ(snapshot.type(), link::ExecutionEventMessage::snapshot);
+  const auto &frame = *snapshot.frame().message_as_snapshot();
+  EXPECT_EQ(frame.cursor(), 0U);
+  EXPECT_EQ(frame.reason(), link::ExecutionEventSnapshotReason::subscribed);
+  EXPECT_EQ(Carried(*frame.state()), "none");
+  for (std::uint64_t expected = 1; expected <= 40; ++expected) EXPECT_EQ(Sequence(Next(client)), expected);
   const auto started = std::chrono::steady_clock::now();
   owner_.Append(signal_, 41);
-  EXPECT_EQ(Sequence(Next(client)), 41.0);
+  EXPECT_EQ(Sequence(Next(client)), 41U);
   EXPECT_LT(std::chrono::steady_clock::now() - started, 200ms);  // Event-to-message.
   ::close(client);
 }
@@ -213,23 +360,26 @@ TEST_F(StreamFixture, ResumesStrictlyAfterItsCursor) {
   owner_.sequences = {3, 5, 8};
   const int client = Subscribe(5);
   const auto snapshot = Next(client);
-  ASSERT_EQ(Type(snapshot), "snapshot");
-  EXPECT_EQ(Field(snapshot, "cursor"), 5.0);
-  EXPECT_EQ(Sequence(Next(client)), 8.0);
+  ASSERT_EQ(snapshot.type(), link::ExecutionEventMessage::snapshot);
+  EXPECT_EQ(snapshot.frame().message_as_snapshot()->cursor(), 5U);
+  EXPECT_EQ(Sequence(Next(client)), 8U);
   ::close(client);
 }
 
 TEST_F(StreamFixture, StateChangeIsOneTypedMessage) {
   const int client = Subscribe(0);
-  ASSERT_EQ(Type(Next(client)), "snapshot");
+  ASSERT_EQ(Next(client).type(), link::ExecutionEventMessage::snapshot);
   {
     std::lock_guard lock(owner_.mutex);
     owner_.carried = "lost";
   }
   signal_.Notify();
-  const auto state = Next(client);
-  ASSERT_EQ(Type(state), "state");
-  EXPECT_EQ(state.find_object_member("state")->find_object_member("carried")->as_string(), "lost");
+  EXPECT_EQ(StateCarried(Next(client)), "lost");
+  // The same facts write the same bytes: no further state.
+  signal_.Notify();
+  const auto quiet = Receive(client, 1500ms);
+  ASSERT_TRUE(quiet.has_value());
+  EXPECT_EQ(quiet->type(), link::ExecutionEventMessage::heartbeat);
   ::close(client);
 }
 
@@ -248,7 +398,7 @@ TEST_F(StreamFixture, StateIsSentBeforeTheRowsOfItsRoundAndNotBehindASlowPageRea
     ~OpenAtExit() { open(); }
   } open_at_exit{open_gate};
   const int client = Subscribe(0);
-  ASSERT_EQ(Type(Next(client)), "snapshot");
+  ASSERT_EQ(Next(client).type(), link::ExecutionEventMessage::snapshot);
   // The first round has read its (empty) page: the writer is idle or waiting.
   const auto deadline = std::chrono::steady_clock::now() + 2s;
   while (owner_.page_reads.load() < 1 && std::chrono::steady_clock::now() < deadline)
@@ -261,23 +411,23 @@ TEST_F(StreamFixture, StateIsSentBeforeTheRowsOfItsRoundAndNotBehindASlowPageRea
   }
   signal_.Notify();
   // The page read of this round is held; the state arrives anyway.
-  const auto state = Next(client);
-  ASSERT_EQ(Type(state), "state");
-  EXPECT_EQ(state.find_object_member("state")->find_object_member("carried")->as_string(), "lost");
-  EXPECT_EQ(state.find_object_member("api_version")->as_string(),
-            "manyforge.execution_event_stream.v5");
+  EXPECT_EQ(StateCarried(Next(client)), "lost");
   EXPECT_FALSE(Receive(client, 200ms).has_value());  // The row waits on the page read.
   open_gate();
-  EXPECT_EQ(Sequence(Next(client)), 1.0);
+  EXPECT_EQ(Sequence(Next(client)), 1U);
   ::close(client);
 }
 
 TEST_F(StreamFixture, ProgressIsStreamedWhenItChangesAndSampledWhileExecuting) {
   const int client = Subscribe(0);
-  ASSERT_EQ(Type(Next(client)), "snapshot");
-  const auto progress = [](const CanonicalValue &message) {
-    EXPECT_EQ(Type(message), "progress");
-    return message.find_object_member("operation_progress")->as_array();
+  ASSERT_EQ(Next(client).type(), link::ExecutionEventMessage::snapshot);
+  const auto progress = [](const Message &message) -> std::vector<double> {
+    EXPECT_EQ(message.type(), link::ExecutionEventMessage::progress);
+    std::vector<double> rows;
+    if (message.type() != link::ExecutionEventMessage::progress) return rows;
+    for (const auto *row : *message.frame().message_as_progress()->operation_progress())
+      rows.push_back(row->progress());
+    return rows;
   };
   {
     std::lock_guard lock(owner_.mutex);
@@ -286,7 +436,7 @@ TEST_F(StreamFixture, ProgressIsStreamedWhenItChangesAndSampledWhileExecuting) {
   signal_.Notify();  // The operation started (a journal commit).
   auto rows = progress(Next(client));
   ASSERT_EQ(rows.size(), 1U);
-  EXPECT_EQ(rows[0].find_object_member("progress")->as_number(), 0.1);
+  EXPECT_EQ(rows[0], 0.1);
   {
     std::lock_guard lock(owner_.mutex);
     owner_.progress = 0.5;  // A control-rate sample: no signal.
@@ -294,7 +444,8 @@ TEST_F(StreamFixture, ProgressIsStreamedWhenItChangesAndSampledWhileExecuting) {
   const auto started = std::chrono::steady_clock::now();
   rows = progress(Next(client));
   EXPECT_LT(std::chrono::steady_clock::now() - started, 300ms);
-  EXPECT_EQ(rows[0].find_object_member("progress")->as_number(), 0.5);
+  ASSERT_EQ(rows.size(), 1U);
+  EXPECT_EQ(rows[0], 0.5);
   {
     std::lock_guard lock(owner_.mutex);
     owner_.progress.reset();
@@ -304,19 +455,19 @@ TEST_F(StreamFixture, ProgressIsStreamedWhenItChangesAndSampledWhileExecuting) {
   // Unchanged progress sends nothing more: only heartbeats follow.
   const auto quiet = Receive(client, 1500ms);
   ASSERT_TRUE(quiet.has_value());
-  EXPECT_EQ(Type(*quiet), "heartbeat");
+  EXPECT_EQ(quiet->type(), link::ExecutionEventMessage::heartbeat);
   ::close(client);
 }
 
 TEST_F(StreamFixture, HeartbeatCarriesTheCursorEverySecond) {
   owner_.sequences = {4};
   const int client = Subscribe(0);
-  ASSERT_EQ(Type(Next(client)), "snapshot");
-  EXPECT_EQ(Sequence(Next(client)), 4.0);
+  ASSERT_EQ(Next(client).type(), link::ExecutionEventMessage::snapshot);
+  EXPECT_EQ(Sequence(Next(client)), 4U);
   const auto heartbeat = Receive(client, 1500ms);
   ASSERT_TRUE(heartbeat.has_value());
-  EXPECT_EQ(Type(*heartbeat), "heartbeat");
-  EXPECT_EQ(Field(*heartbeat, "cursor"), 4.0);
+  ASSERT_EQ(heartbeat->type(), link::ExecutionEventMessage::heartbeat);
+  EXPECT_EQ(heartbeat->frame().message_as_heartbeat()->cursor(), 4U);
   ::close(client);
 }
 
@@ -336,43 +487,198 @@ TEST_F(StreamFixture, SlowSubscriberBlocksNeitherOtherSubscribersNorTheOwnerLock
   signal_.Notify();
   EXPECT_LT(std::chrono::steady_clock::now() - locked_at, 50ms);
   const int fast = Subscribe(4000);
-  ASSERT_EQ(Type(Next(fast)), "snapshot");
-  EXPECT_EQ(Sequence(Next(fast)), 4001.0);
+  ASSERT_EQ(Next(fast).type(), link::ExecutionEventMessage::snapshot);
+  EXPECT_EQ(Sequence(Next(fast)), 4001U);
   ::close(fast);
+  ::close(slow);
+}
+
+// OD-470 (bh), C3/E7: `state` is latest-value per subscriber. The writer reads
+// the current state at each round; it never queues intermediate states and the
+// producer only raises the change signal. A burst of changes made while a slow
+// subscriber's writer is stuck sending reaches it as the newest state only.
+TEST_F(StreamFixture, ABurstOfStateChangesReachesASlowSubscriberAsTheLatestStateOnly) {
+  for (std::uint64_t sequence = 1; sequence <= 2000; ++sequence) owner_.sequences.push_back(sequence);
+  const int slow = Subscribe(0, 4096);
+  std::this_thread::sleep_for(200ms);  // Its writer is stuck sending rows.
+  constexpr int kBurst = 50;
+  const auto burst_started = std::chrono::steady_clock::now();
+  for (int change = 1; change <= kBurst; ++change) {
+    {
+      std::lock_guard lock(owner_.mutex);
+      owner_.carried = "change-" + std::to_string(change);
+    }
+    signal_.Notify();  // Never waits for the writer.
+  }
+  EXPECT_LT(std::chrono::steady_clock::now() - burst_started, 50ms);
+  std::vector<std::string> states;
+  const std::string latest = "change-" + std::to_string(kBurst);
+  while (states.empty() || states.back() != latest) {
+    const auto message = Receive(slow);
+    ASSERT_TRUE(message.has_value()) << "the latest state never arrived";
+    if (message->type() != link::ExecutionEventMessage::state) continue;
+    states.push_back(StateCarried(*message));
+  }
+  EXPECT_EQ(states, std::vector<std::string>{latest});
   ::close(slow);
 }
 
 TEST_F(StreamFixture, ShutdownClosesEverySubscription) {
   const int first = Subscribe(0);
   const int second = Subscribe(0);
-  ASSERT_EQ(Type(Next(first)), "snapshot");
-  ASSERT_EQ(Type(Next(second)), "snapshot");
+  ASSERT_EQ(Next(first).type(), link::ExecutionEventMessage::snapshot);
+  ASSERT_EQ(Next(second).type(), link::ExecutionEventMessage::snapshot);
   const auto started = std::chrono::steady_clock::now();
   runner_ = {};  // Stop and join: every writer is joined, its socket closed.
   EXPECT_LT(std::chrono::steady_clock::now() - started, 1s);
   for (const int client : {first, second}) {
-    std::optional<CanonicalValue> message;
+    std::optional<Message> message;
     do {
       message = Receive(client, 500ms);
-    } while (message && Type(*message) == "heartbeat");
+    } while (message && message->type() == link::ExecutionEventMessage::heartbeat);
     EXPECT_FALSE(message.has_value());  // EOF.
     ::close(client);
   }
 }
 
-TEST_F(StreamFixture, MalformedSubscribeIsRefused) {
-  const int client = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-  sockaddr_un address{};
-  address.sun_family = AF_UNIX;
-  std::strncpy(address.sun_path, path_.c_str(), sizeof(address.sun_path) - 1U);
-  ASSERT_EQ(::connect(client, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
-  const std::string request = R"({"command":"subscribe_events"})";
-  ASSERT_GT(::send(client, request.data(), request.size(), MSG_NOSIGNAL), 0);
+TEST_F(StreamFixture, AnOpeningWithoutAHelloIsRefused) {
+  const int client = Connect();
+  SendSubscribe(client, 0);
   const auto error = Receive(client);
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(Type(*error), "error");
-  EXPECT_EQ(error->find_object_member("error")->find_object_member("code")->as_string(),
-            "execution_event_subscription_invalid");
+  EXPECT_EQ(ErrorCode(*error), "execution_event_subscription_invalid");
+  ::close(client);
+}
+
+TEST_F(StreamFixture, MalformedSubscribeIsRefused) {
+  const int client = Connect();
+  SendHello(client);
+  const std::string garbage = "\x02not a frame";
+  ASSERT_GT(::send(client, garbage.data(), garbage.size(), MSG_NOSIGNAL), 0);
+  const auto hello = Receive(client);
+  ASSERT_TRUE(hello.has_value());
+  EXPECT_EQ(hello->type(), link::ExecutionEventMessage::hello);
+  const auto error = Receive(client);
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(ErrorCode(*error), "execution_event_subscription_invalid");
+  ::close(client);
+}
+
+// BATCH-050-ROWS-2 C4 (OD-499 (59); C19, OD-491): the error frame carries the
+// cause cut at its 1024-byte message capacity and marked `truncated`; the
+// whole cause is written once to the host's diagnostic log.
+TEST_F(StreamFixture, AStreamFailureSendsItsCauseCutAndLogsItWhole) {
+  const std::string cause = std::string(1023U, 'c') + "\xc3\xa9" + std::string(2000U, 'd');
+  {
+    std::lock_guard lock(owner_.mutex);
+    owner_.page_failure = cause;
+  }
+  ::testing::internal::CaptureStderr();
+  const int client = Subscribe(0);
+  ASSERT_EQ(Next(client).type(), link::ExecutionEventMessage::snapshot);
+  const auto error = Next(client);
+  ASSERT_EQ(ErrorCode(error), "execution_event_stream_failed");
+  const auto &link_error = *error.frame().message_as_error()->error();
+  // Cut before the two-byte character that would cross the capacity.
+  EXPECT_EQ(link_error.message()->str(), std::string(1023U, 'c'));
+  ASSERT_TRUE(link_error.truncated().has_value());
+  EXPECT_TRUE(*link_error.truncated());
+  EXPECT_EQ(link_error.producer()->str(), "kernel");
+  // OD-501 (3): no History (no Manager run root): no record id; the whole
+  // text goes to the log.
+  EXPECT_EQ(link_error.history_event_id(), nullptr);
+  EXPECT_FALSE(Receive(client, 500ms).has_value());  // Closed after the error.
+  const auto logged = ::testing::internal::GetCapturedStderr();
+  EXPECT_NE(logged.find(cause), std::string::npos);
+  ::close(client);
+}
+
+// OD-506 (77) S1 (OD-501 (3)): with the Manager's History reachable, the cut
+// text is kept whole in the host's one History record (the `writes`
+// command), sent after the frame; the frame carries that record's id, minted
+// by History's identity rule. A History run root without a listener: no id,
+// the failure still sent.
+TEST_F(StreamFixture, AStreamFailureKeepsItsWholeTextInHistoryAndTheFrameCarriesItsId) {
+  namespace history = ps::history;
+  using manyforge::content_identity::CanonicalValue;
+  const std::string cause = std::string(3000U, 'h') + "\xc3\xa9" + std::string(500U, 'k');
+  {
+    std::lock_guard lock(owner_.mutex);
+    owner_.page_failure = cause;
+  }
+  const auto restart = [&] {
+    runner_ = {};
+    stream_.emplace(owner_.Source(), std::string(kStartId), std::filesystem::path(directory_), signal_);
+    runner_ = std::jthread([this](std::stop_token stop) { stream_->Run(listener_, stop); });
+  };
+  // No listener at the History socket yet: unreachable.
+  restart();
+  {
+    const int client = Subscribe(0);
+    ASSERT_EQ(Next(client).type(), link::ExecutionEventMessage::snapshot);
+    const auto error = Next(client);
+    ASSERT_EQ(ErrorCode(error), "execution_event_stream_failed");
+    EXPECT_TRUE(*error.frame().message_as_error()->error()->truncated());
+    EXPECT_EQ(error.frame().message_as_error()->error()->history_event_id(), nullptr);
+    ::close(client);
+  }
+  // History listening (a stand-in reading the `writes` connection as the
+  // Manager's HistoryServer does).
+  const auto history_path = directory_ + "/" + std::string(history::kManagerHistorySocketName);
+  const int listener = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  ASSERT_GE(listener, 0);
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  std::strncpy(address.sun_path, history_path.c_str(), sizeof(address.sun_path) - 1U);
+  ASSERT_EQ(::bind(listener, reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+  ASSERT_EQ(::listen(listener, 4), 0);
+  restart();
+  const int client = Subscribe(0);
+  ASSERT_EQ(Next(client).type(), link::ExecutionEventMessage::snapshot);
+  const auto error = Next(client);
+  ASSERT_EQ(ErrorCode(error), "execution_event_stream_failed");
+  const auto &link_error = *error.frame().message_as_error()->error();
+  EXPECT_EQ(link_error.message()->str(), std::string(1024U, 'h'));
+  EXPECT_TRUE(*link_error.truncated());
+  ASSERT_NE(link_error.history_event_id(), nullptr);
+  const auto event_id = link_error.history_event_id()->str();
+
+  pollfd ready{listener, POLLIN, 0};
+  ASSERT_EQ(::poll(&ready, 1, 2000), 1);
+  const int writer = ::accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+  ASSERT_GE(writer, 0);
+  const auto read = [&] {
+    std::string bytes;
+    bool over = false;
+    EXPECT_EQ(ps::ReadMessage(writer, -1, bytes, history::kMaximumHistoryMessageBytes, over,
+                              ps::FramingClock::now() + 2s),
+              ps::PacketRead::kLast);
+    return manyforge::content_identity::parse_canonical_json(bytes);
+  };
+  const auto request = read();
+  EXPECT_EQ(request.find_object_member("command")->as_string(), "writes");
+  EXPECT_EQ(request.find_object_member("api_version")->as_string(), history::kHistoryCommandApiVersion);
+  const auto message = read();
+  const auto &event = *message.find_object_member("event");
+  EXPECT_EQ(event.find_object_member("event_id")->as_string(), event_id);
+  EXPECT_EQ(event.find_object_member("component")->as_string(), "manyforge.execution_host");
+  EXPECT_EQ(event.find_object_member("event_type")->as_string(), "execution_event_stream_failed");
+  EXPECT_EQ(event.find_object_member("severity")->as_string(), "ERROR");
+  const auto &payload = *event.find_object_member("payload");
+  EXPECT_EQ(payload.find_object_member("message")->as_string(), cause);  // Whole.
+  EXPECT_EQ(payload.find_object_member("code")->as_string(), "execution_event_stream_failed");
+  EXPECT_EQ(payload.find_object_member("producer")->as_string(), "kernel");
+  EXPECT_EQ(payload.find_object_member("truncated"), nullptr);
+  // The id is History's own rule over the record as sent.
+  EXPECT_EQ(history::HistoryEventId(event.find_object_member("component")->as_string(),
+                                    event.find_object_member("event_type")->as_string(),
+                                    event.find_object_member("severity")->as_string(),
+                                    std::stoll(event.find_object_member("occurred_at_ns")->as_string()),
+                                    event.find_object_member("occurred_at_wall")->as_string(),
+                                    manyforge::content_identity::canonical_json(payload)),
+            event_id);
+  ::close(writer);
+  ::close(listener);
   ::close(client);
 }
 
@@ -383,21 +689,20 @@ TEST_F(StreamFixture, NinthSubscriberIsRefusedAsFullAndTheEightKeepTheirStreams)
   std::vector<int> clients;
   for (int index = 0; index < 8; ++index) {
     clients.push_back(Subscribe(0));
-    ASSERT_EQ(Type(Next(clients.back())), "snapshot");
+    ASSERT_EQ(Next(clients.back()).type(), link::ExecutionEventMessage::snapshot);
   }
-  const int ninth = Subscribe(0);
+  // As the Manager: hello and subscribe at once.
+  const int ninth = Connect();
+  SendHello(ninth);
+  SendSubscribe(ninth, 0);
   const auto error = Receive(ninth);
   ASSERT_TRUE(error.has_value());
-  EXPECT_EQ(Type(*error), "error");
-  EXPECT_EQ(error->find_object_member("api_version")->as_string(),
-            "manyforge.execution_event_stream.v5");
-  EXPECT_EQ(error->find_object_member("error")->find_object_member("code")->as_string(),
-            "execution_event_subscribers_full");
+  EXPECT_EQ(ErrorCode(*error), "execution_event_subscribers_full");
   EXPECT_FALSE(Receive(ninth, 500ms).has_value());  // Closed after the error.
   ::close(ninth);
   owner_.Append(signal_, 1);
   for (const int client : clients) {
-    EXPECT_EQ(Sequence(Next(client)), 1.0);
+    EXPECT_EQ(Sequence(Next(client)), 1U);
     ::close(client);
   }
 }
@@ -406,19 +711,19 @@ TEST_F(StreamFixture, MessageAboveFourMebibytesEndsOnlyThatSubscription) {
   owner_.sequences = {1, 2};
   owner_.oversized_sequence = 1;
   const int other = Subscribe(1);
-  ASSERT_EQ(Type(Next(other)), "snapshot");
-  EXPECT_EQ(Sequence(Next(other)), 2.0);
+  ASSERT_EQ(Next(other).type(), link::ExecutionEventMessage::snapshot);
+  EXPECT_EQ(Sequence(Next(other)), 2U);
   const int oversized = Subscribe(0);
-  ASSERT_EQ(Type(Next(oversized)), "snapshot");
+  ASSERT_EQ(Next(oversized).type(), link::ExecutionEventMessage::snapshot);
   // The oversized event is never sent, nor an error: the connection closes.
-  std::optional<CanonicalValue> message;
+  std::optional<Message> message;
   do {
     message = Receive(oversized, 1000ms);
-  } while (message && Type(*message) == "heartbeat");
+  } while (message && message->type() == link::ExecutionEventMessage::heartbeat);
   EXPECT_FALSE(message.has_value());
   ::close(oversized);
   owner_.Append(signal_, 3);
-  EXPECT_EQ(Sequence(Next(other)), 3.0);
+  EXPECT_EQ(Sequence(Next(other)), 3U);
   ::close(other);
 }
 

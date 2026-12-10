@@ -5,13 +5,13 @@ core call each (``manyforge_headless_py.Gateway``, GIL released, only the
 connect limited; OD-214). The operator-alarm attention publication keeps its
 own exchange here: its wait for the Kernel's acceptance also ends at the
 publisher's shutdown (the caller's stop pipe, OD-307), which a core call
-cannot.
+cannot. Its frames are encoded and decoded by the core's codec
+(``encode_execution_command``/``decode_execution_reply``, OD-470 (br)).
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping
-import json
 import logging
 import os
 from pathlib import Path
@@ -19,8 +19,6 @@ import select
 import socket
 import struct
 from typing import Any, Final
-
-import rfc8785
 
 from .private_transport import (
     PinnedRunRoot,
@@ -35,8 +33,6 @@ _LOGGER = logging.getLogger(__name__)
 EXECUTION_COMPONENT_SOCKET_FILE: Final = "execution-component.sock"
 EXECUTION_COMMAND_VERSION: Final = "manyforge.execution_command.v5"
 EXECUTION_RESPONSE_VERSION: Final = "manyforge.execution_command_response.v5"
-MAXIMUM_PACKET_BYTES: Final = 1024 * 1024
-MAXIMUM_RESPONSE_BYTES: Final = 4 * 1024 * 1024
 _ATTENTION_COMMAND: Final = "cell_admission_publish_operator_alarm_attention"
 # Core failures raised before anything was sent: their outcome is known.
 _NOT_SENT_CODES: Final = frozenset(
@@ -72,6 +68,8 @@ class CellAdmissionClient:
             raise ValueError("execution timeout must be in (0, 30] seconds")
         import manyforge_headless_py as core  # type: ignore[import-not-found]
 
+        self._core = core
+        self._maximum_response_bytes: int = core.MAXIMUM_EXECUTION_RESPONSE_BYTES
         self._gateway_error: type[Exception] = core.GatewayError
         try:
             # Cell-admission commands carry no attribution.
@@ -166,41 +164,6 @@ class CellAdmissionClient:
             )
         return result
 
-    @staticmethod
-    def _strict_object(payload: bytes) -> dict[str, Any]:
-        try:
-            text = payload.decode("utf-8", errors="strict")
-            value = json.loads(
-                text,
-                parse_constant=lambda token: (_ for _ in ()).throw(
-                    ValueError(f"non-finite JSON value {token}")
-                ),
-                object_pairs_hook=_unique_object,
-            )
-        except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
-            raise CellAdmissionError(
-                "execution_command_response_invalid",
-                "native response is not strict JSON",
-            ) from error
-        if not isinstance(value, dict):
-            raise CellAdmissionError(
-                "execution_command_response_invalid",
-                "native response is not a JSON object",
-            )
-        try:
-            canonical = rfc8785.dumps(value)
-        except (rfc8785.CanonicalizationError, UnicodeError, ValueError) as error:
-            raise CellAdmissionError(
-                "execution_command_response_invalid",
-                "native response is not canonically encodable",
-            ) from error
-        if canonical != payload:
-            raise CellAdmissionError(
-                "execution_command_response_invalid",
-                "native response is not canonical JSON",
-            )
-        return value
-
     def _exchange(
         self,
         packet: dict[str, Any],
@@ -208,17 +171,11 @@ class CellAdmissionClient:
         stop_fd: int | None = None,
     ) -> dict[str, Any]:
         try:
-            encoded = rfc8785.dumps(packet)
-        except (rfc8785.CanonicalizationError, UnicodeError, ValueError) as error:
+            encoded = self._core.encode_execution_command(packet)
+        except self._gateway_error as error:
             raise CellAdmissionError(
-                "execution_command_invalid",
-                "cell-admission command is not canonically encodable",
+                error.code, error.message, error.details, producer=error.producer
             ) from error
-        if len(encoded) > MAXIMUM_PACKET_BYTES:
-            raise CellAdmissionError(
-                "execution_command_oversized",
-                "cell-admission command exceeds its byte bound",
-            )
         socket_file = EXECUTION_COMPONENT_SOCKET_FILE
         operation = "resolve_socket"
         peer_pid: int | None = None
@@ -230,7 +187,7 @@ class CellAdmissionClient:
                     client.setsockopt(
                         socket.SOL_SOCKET,
                         socket.SO_RCVBUF,
-                        MAXIMUM_RESPONSE_BYTES,
+                        self._maximum_response_bytes,
                     )
                     # Only the connection is limited (OD-214): a connected
                     # request waits for its answer, ended by the host's
@@ -270,7 +227,7 @@ class CellAdmissionClient:
                             raise ConnectionAbortedError("the exchange was stopped")
                     operation = "recvmsg"
                     payload, _ancillary, flags, _address = client.recvmsg(
-                        MAXIMUM_RESPONSE_BYTES
+                        self._maximum_response_bytes
                     )
                     operation = "validate_socket"
         except (
@@ -295,10 +252,12 @@ class CellAdmissionClient:
                 outcome_unknown=True,
             )
         try:
-            return self._strict_object(payload)
-        except CellAdmissionError as error:
-            error.outcome_unknown = True
-            raise
+            return self._core.decode_execution_reply(payload)
+        except self._gateway_error as error:
+            raise CellAdmissionError(
+                error.code, error.message, error.details,
+                outcome_unknown=True, producer=error.producer,
+            ) from error
 
 
 _RESULT_MEMBERS: Final = {
@@ -318,20 +277,3 @@ def _result(command: str, response: dict[str, Any]) -> dict[str, Any]:
             producer=error.get("producer", "kernel"),
         )
     return response[_RESULT_MEMBERS.get(command, "authoring_admission")]
-
-
-def _unique_object(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
-    result: dict[str, Any] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError(f"duplicate JSON member {key!r}")
-        result[key] = value
-    return result
-
-
-__all__ = [
-    "CellAdmissionClient",
-    "CellAdmissionError",
-    "EXECUTION_COMMAND_VERSION",
-    "EXECUTION_RESPONSE_VERSION",
-]

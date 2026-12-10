@@ -9,7 +9,6 @@
 
 namespace {
 
-using manyforge::content_identity::CanonicalValue;
 using manyforge::content_identity::canonical_json;
 using namespace manyforge::core;
 
@@ -24,19 +23,6 @@ using namespace manyforge::core;
           {ControllableComponentId("cell.lite_gripper"), FrameRoleId("tcp")}};
 }
 
-TEST(TcpSelectorCodecTest, TheThreeFormsRoundTrip) {
-  const std::vector<TcpSelectorDTO> forms{CurrentTcpDTO{},
-                                          DefaultTcpOfTargetDTO{{ControllableComponentId("cell.robot"), CommandTargetId("arm")}},
-                                          mounted_tool_reference()};
-  for (const auto& form : forms) {
-    const auto encoded = EncodeTcpSelector(form);
-    const auto decoded = DecodeTcpSelector(encoded);
-    ASSERT_TRUE(decoded.ok()) << decoded.error().message;
-    EXPECT_EQ(decoded.value(), form) << canonical_json(encoded);
-    EXPECT_EQ(canonical_json(EncodeTcpSelector(decoded.value())), canonical_json(encoded));
-  }
-}
-
 TEST(TcpSelectorCodecTest, WireShapesAreClosedAndStructured) {
   EXPECT_EQ(canonical_json(EncodeTcpSelector(CurrentTcpDTO{})), R"({"kind":"current"})");
   EXPECT_EQ(canonical_json(EncodeTcpSelector(DefaultTcpOfTargetDTO{
@@ -45,12 +31,9 @@ TEST(TcpSelectorCodecTest, WireShapesAreClosedAndStructured) {
   EXPECT_EQ(canonical_json(EncodeTcpSelector(mounted_tool_reference())),
             R"({"frame":{"component_id":"cell.lite_gripper","frame_id":"tcp"},)"
             R"("kind":"entry","target":{"command_target_id":"arm","component_id":"cell.robot"}})");
-  const auto direct = DecodeTcpEntryReference(EncodeTcpEntryReference(mounted_tool_reference()));
-  ASSERT_TRUE(direct.ok());
-  EXPECT_EQ(direct.value(), mounted_tool_reference());
-  const auto entry = DecodeTcpEntry(EncodeTcpEntry(gripper_tcp()));
-  ASSERT_TRUE(entry.ok());
-  EXPECT_EQ(entry.value(), gripper_tcp());
+  EXPECT_EQ(canonical_json(EncodeTcpEntryReference(mounted_tool_reference())),
+            R"({"frame":{"component_id":"cell.lite_gripper","frame_id":"tcp"},)"
+            R"("target":{"command_target_id":"arm","component_id":"cell.robot"}})");
 }
 
 TEST(TcpSelectorCodecTest, MountedToolFrameKeepsItsSeparateOwner) {
@@ -78,39 +61,6 @@ TEST(TcpSelectorCodecTest, ReservedActiveTcpKeyUsesExactlyThreeSegments) {
   EXPECT_FALSE(ParseActiveTcpBlackboardKey("active_tcp//arm"));
   EXPECT_FALSE(ParseActiveTcpBlackboardKey("active_tcp/lite6_robot/"));
   EXPECT_FALSE(ParseActiveTcpBlackboardKey("ordinary/lite6_robot/arm"));
-}
-
-TEST(TcpSelectorCodecTest, ThePreM7EndpointIsRefusedTyped) {
-  const CanonicalValue legacy(CanonicalValue::Object{
-      {"target_role_id", CanonicalValue("arm")}, {"frame_role_id", CanonicalValue("tcp")}});
-  const auto refused = DecodeTcpSelector(legacy);
-  ASSERT_FALSE(refused.ok());
-  EXPECT_EQ(refused.error().code, "invalid_request");
-  EXPECT_EQ(refused.error().details.at("reason"), "tcp_endpoint_legacy_form");
-}
-
-TEST(TcpSelectorCodecTest, MalformedSelectorsAreRefused) {
-  using Object = CanonicalValue::Object;
-  const std::vector<CanonicalValue> malformed{
-      CanonicalValue("current"),
-      CanonicalValue(Object{{"kind", CanonicalValue("latest")}}),
-      CanonicalValue(Object{{"kind", CanonicalValue("current")}, {"role", CanonicalValue("x")}}),
-      CanonicalValue(Object{{"kind", CanonicalValue("default_of_role")}}),
-      CanonicalValue(Object{{"kind", CanonicalValue("default_of_role")}, {"role", CanonicalValue("")}}),
-      CanonicalValue(Object{{"kind", CanonicalValue("entry")}}),
-      CanonicalValue(Object{{"kind", CanonicalValue("entry")},
-                            {"entry", CanonicalValue(Object{{"component_id", CanonicalValue("c")},
-                                                            {"target_id", CanonicalValue("t")}})}}),
-      CanonicalValue(Object{
-          {"kind", CanonicalValue("entry")},
-          {"entry", CanonicalValue(Object{{"component_id", CanonicalValue("c")},
-                                          {"target_id", CanonicalValue("t")},
-                                          {"frame_role_id", CanonicalValue("")}})}})};
-  for (const auto& value : malformed) {
-    const auto refused = DecodeTcpSelector(value);
-    ASSERT_FALSE(refused.ok()) << canonical_json(value);
-    EXPECT_EQ(refused.error().details.at("reason"), "tcp_selector_invalid") << canonical_json(value);
-  }
 }
 
 TEST(TcpSelectorCodecTest, TcpRefusalsAreTypedAndNameTheRobot) {

@@ -468,6 +468,8 @@ export function parseProgramFlightRecorder(value: unknown, path: string): Progra
         startedUtcNs: wallUtcNsAt(attempt.started_at_wall, `${attemptPath}.started_at_wall`),
         finishedUtcNs: wallUtcNsAt(attempt.finished_at_wall, `${attemptPath}.finished_at_wall`),
         errorCode: error === null ? null : stringAt(error.code, `${attemptPath}.error.code`),
+        // OD-498 (e): History marks a cut error text `truncated: true`.
+        errorCut: error !== null && error.truncated === true,
       };
     }),
     overwritten: integerAt(record.overwritten, `${path}.overwritten`),

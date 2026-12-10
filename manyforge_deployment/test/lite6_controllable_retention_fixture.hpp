@@ -2673,8 +2673,9 @@ make_applicability_inputs(
                 {"stop_mode", CanonicalValue("soft_on_path")},
                 {"jerk_limits_enabled", CanonicalValue(true)},
                 {"deceleration_time_s", CanonicalValue(1.0)},
-                {"recoverable_substitution_mode",
-                 CanonicalValue("spring_back_hold")},
+                {"fallback_stop_modes",
+                 CanonicalValue(CanonicalValue::Array{
+                     CanonicalValue("spring_back_hold")})},
                 {"per_resource_limits",
                  CanonicalValue(std::move(resource_limits))},
                 {"allow_natural_completion_on_short_path",

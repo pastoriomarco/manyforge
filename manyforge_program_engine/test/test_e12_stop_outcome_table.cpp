@@ -87,6 +87,23 @@ void Set(CanonicalValue::Object &object, const std::string_view name, CanonicalV
   fx::ReplaceFixtureMember(object, name, std::move(value));
 }
 
+/// Real-producer sample `name` (l1) as its frame's canonical JSON members,
+/// its api version left out (FrameOf adds it).
+CanonicalValue::Object Sample(const std::string_view name) {
+  auto frame = fx::LoadFixtureValue("l1", name).as_object();
+  std::erase_if(frame, [](const auto &member) { return member.first == "api_version"; });
+  return frame;
+}
+
+/// The `value` member of sample `name`.
+CanonicalValue::Object SampleValue(const std::string_view name) { return Sub(Sample(name), "value"); }
+
+/// `frame` arrives on the execution host link; the loop settles.
+void Post(OwnerRig &rig, CanonicalValue::Object frame, const link::json_view::Hints &hints = {}) {
+  Deliver(rig.engine.loop, FrameOf(LinkId::kExecutionHost, std::move(frame), hints));
+  rig.engine.Settle();
+}
+
 /// The rig's operation id per node (distinct, as the Kernel's are).
 std::int64_t OperationOf(const std::string &node) {
   return node == "arm_move" ? 41 : node == "tool_move" ? 42 : 43;
@@ -119,14 +136,14 @@ struct ScopeFact {
 };
 
 void PostScope(OwnerRig &rig, const ScopeFact &fact) {
-  auto frame = std::get<el::Fact>(fx::LoadL1Frame("run_scope_settled"));
-  frame.seq = ++rig.engine.seq;
-  auto hold = Sub(frame.value, "program_run_hold");
+  auto frame = Sample("run_scope_settled");
+  auto value = Sub(frame, "value");
+  auto hold = Sub(value, "program_run_hold");
   Set(hold, "frozen", Text(fact.frozen));
   Set(hold, "hold_revision", IntegerValue(static_cast<std::int64_t>(fact.revision)));
   Set(hold, "held_by_rule", fact.rule ? Text(*fact.rule) : CanonicalValue());
-  Set(frame.value, "program_run_hold", CanonicalValue(std::move(hold)));
-  auto scope = Sub(frame.value, "scope");
+  Set(value, "program_run_hold", CanonicalValue(std::move(hold)));
+  auto scope = Sub(value, "scope");
   Set(scope, "hold_revision", IntegerValue(static_cast<std::int64_t>(fact.revision)));
   Set(scope, "frozen", Text(fact.frozen));
   Set(scope, "held_node_indices", Indices(rig, fact.held));
@@ -139,9 +156,9 @@ void PostScope(OwnerRig &rig, const ScopeFact &fact) {
   for (const auto &[held, by] : fact.program_held)
     pairs.push_back(Arr({IntegerValue(IndexOf(rig, held)), IntegerValue(IndexOf(rig, by))}));
   Set(scope, "program_held_nodes", CanonicalValue(std::move(pairs)));
-  Set(frame.value, "scope", CanonicalValue(std::move(scope)));
-  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, frame);
-  rig.engine.Settle();
+  Set(value, "scope", CanonicalValue(std::move(scope)));
+  Set(frame, "value", CanonicalValue(std::move(value)));
+  Post(rig, std::move(frame));
 }
 
 /// F4 `operation_assessment` of the node's latest submit (sample
@@ -150,24 +167,28 @@ void PostScope(OwnerRig &rig, const ScopeFact &fact) {
 /// `terminal_cleanup_pending`, execution_recovery_support.cpp:529-535).
 void PostAssessment(OwnerRig &rig, const std::string &node, const std::string &recovery_class,
                     const bool pending) {
-  auto frame = std::get<el::Fact>(fx::LoadL1Frame("operation_assessment_settled"));
-  frame.seq = ++rig.engine.seq;
-  Set(frame.subject, "request_id", IntegerValue(static_cast<std::int64_t>(rig.Submit(node))));
+  // The host's `accepted` of the submit comes before its F4 (EventLoop::Admit).
+  rig.Accept(rig.Submit(node));
+  auto frame = Sample("operation_assessment_settled");
+  auto subject = Sub(frame, "subject");
+  Set(subject, "request_id", IntegerValue(static_cast<std::int64_t>(rig.Submit(node))));
+  Set(frame, "subject", CanonicalValue(std::move(subject)));
+  auto value = Sub(frame, "value");
   const auto operation = IntegerValue(OperationOf(node));
-  Set(frame.value, "operation_id", operation);
-  auto operation_value = Sub(frame.value, "operation");
+  Set(value, "operation_id", operation);
+  auto operation_value = Sub(value, "operation");
   Set(operation_value, "operation_id", operation);
-  Set(frame.value, "operation", CanonicalValue(std::move(operation_value)));
-  auto assessment = Sub(frame.value, "recovery_assessment");
+  Set(value, "operation", CanonicalValue(std::move(operation_value)));
+  auto assessment = Sub(value, "recovery_assessment");
   Set(assessment, "recovery_class", Text(recovery_class));
   if (pending) {
     Set(assessment, "status", Text("waiting"));
     Set(assessment, "reason_code", Text("terminal_cleanup_pending"));
     Set(assessment, "eligible_close", CanonicalValue(false));
   }
-  Set(frame.value, "recovery_assessment", CanonicalValue(std::move(assessment)));
-  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, frame);
-  rig.engine.Settle();
+  Set(value, "recovery_assessment", CanonicalValue(std::move(assessment)));
+  Set(frame, "value", CanonicalValue(std::move(value)));
+  Post(rig, std::move(frame));
 }
 
 /// The motion's result (sample `motion_interrupted_resident`,
@@ -175,22 +196,19 @@ void PostAssessment(OwnerRig &rig, const std::string &node, const std::string &r
 /// Stop carries one (execution_host_responses.cpp:948-995).
 void PostInterrupted(OwnerRig &rig, const std::string &node,
                      const std::optional<std::string> &terminal_error = std::nullopt) {
-  auto result = std::get<el::Result>(fx::LoadL1Frame("motion_interrupted_resident"));
-  auto value = std::get<CanonicalValue::Object>(result.outcome);
+  auto value = SampleValue("motion_interrupted_resident");
   auto operation = Sub(value, "operation");
   Set(operation, "operation_id", IntegerValue(OperationOf(node)));
   Set(value, "operation", CanonicalValue(std::move(operation)));
   if (terminal_error.has_value())
     value.emplace_back("terminal_error", Obj({{"code", Text(*terminal_error)},
                                               {"message", Text("Global interrupt rule matched")},
-                                              {"message_truncated", CanonicalValue(false)},
-                                              {"reason", CanonicalValue()}}));
+                                              {"details", Obj({})}}));
   rig.Result(rig.Submit(node), std::move(value));
 }
 
 void PostSucceeded(OwnerRig &rig, const std::string &node) {
-  auto result = std::get<el::Result>(fx::LoadL1Frame("motion_succeeded"));
-  auto value = std::get<CanonicalValue::Object>(result.outcome);
+  auto value = SampleValue("motion_succeeded");
   auto operation = Sub(value, "operation");
   Set(operation, "operation_id", IntegerValue(OperationOf(node)));
   Set(value, "operation", CanonicalValue(std::move(operation)));
@@ -200,22 +218,22 @@ void PostSucceeded(OwnerRig &rig, const std::string &node) {
 /// The Kernel's refusal of a Start a Stop holds before admission (sample
 /// `host_refusal`; code resource_addressed_kernel_operations.cpp:2824).
 void PostFenceRefusal(OwnerRig &rig, const std::string &node) {
-  auto result = std::get<el::Result>(fx::LoadL1Frame("host_refusal"));
-  result.seq = ++rig.engine.seq;
-  result.request_id = rig.Submit(node);
-  auto &error = std::get<el::LinkError>(result.outcome);
-  error.code = "program_node_stop_fence_active";
-  error.message = "the authored node is held by an accepted Program Stop";
-  error.details = {};
-  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, result);
-  rig.engine.Settle();
+  auto result = Sample("host_refusal");
+  Set(result, "request_id", IntegerValue(static_cast<std::int64_t>(rig.Submit(node))));
+  auto error = Sub(result, "error");
+  Set(error, "code", Text("program_node_stop_fence_active"));
+  Set(error, "message", Text("the authored node is held by an accepted Program Stop"));
+  // The fence refusal carries no details: an empty details object (LinkError
+  // `details` is required).
+  Set(error, "details", Obj({}));
+  Set(result, "error", CanonicalValue(std::move(error)));
+  Post(rig, std::move(result));
 }
 
 /// The host's acceptance of an owner recovery (sample
 /// `apply_operation_recovery_accepted`).
 void AcceptRecovery(OwnerRig &rig, const std::uint64_t request) {
-  auto result = std::get<el::Result>(fx::LoadL1Frame("apply_operation_recovery_accepted"));
-  rig.Result(request, std::get<CanonicalValue::Object>(result.outcome));
+  rig.Result(request, SampleValue("apply_operation_recovery_accepted"));
 }
 
 // No real-producer sample exists yet for these answers (fixtures/
@@ -485,15 +503,13 @@ class CellRun {
     for (const auto *stop : rig.Sent("stop_program_selection")) {
       if (!answered_.insert(stop->request_id).second)
         continue;
-      auto accepted = std::get<el::Accepted>(fx::LoadL1Frame("stop_program_selection_accepted"));
-      accepted.seq = ++rig.engine.seq;
-      accepted.request_id = stop->request_id;
-      rig.engine.inbox.PostFrame(LinkId::kExecutionHost, accepted);
-      auto result = std::get<el::Result>(fx::LoadL1Frame("stop_result_contained"));
-      result.seq = ++rig.engine.seq;
-      result.request_id = stop->request_id;
-      rig.engine.inbox.PostFrame(LinkId::kExecutionHost, result);
-      rig.engine.Settle();
+      const auto id = IntegerValue(static_cast<std::int64_t>(stop->request_id));
+      auto accepted = Sample("stop_program_selection_accepted");
+      Set(accepted, "request_id", id);
+      Post(rig, std::move(accepted), {{"L1Accepted", "run_stop_program_selection"}});
+      auto result = Sample("stop_result_contained");
+      Set(result, "request_id", id);
+      Post(rig, std::move(result), {{"L1Result", "run_stop_program_selection"}});
     }
   }
 
@@ -510,15 +526,11 @@ class CellRun {
         AcceptRecovery(rig, close->request_id);
   }
 
+  /// The target's recorded Stop outcome as the run owner shows it: its
+  /// hold, or a FAIL (failed without a failure hold of its own).
   [[nodiscard]] std::string Recorded() const {
-    std::string kind = "none";
-    std::size_t count = 0U;
-    for (const auto &recorded : rig_->owner->recorded())
-      if (recorded.node_instance_id == target_) {
-        ++count;
-        kind = std::string(StopOutcomeKindName(recorded.outcome.kind));
-      }
-    return count > 1U ? kind + "*" + std::to_string(count) : kind;
+    if (const auto *hold = rig_->Hold(target_)) return std::string(StopOutcomeKindName(hold->outcome.kind));
+    return rig_->owner->NodeStatuses().at(target_) == "failed" ? "fail" : "none";
   }
 
   // --- Resume. ---
@@ -553,7 +565,7 @@ class CellRun {
         prefix = "waits+";
     }
     if (rig.progress.ended.contains(row) && rig.progress.ended.at(row).has_value())
-      return prefix + "refused:" + rig.progress.ended.at(row)->code;
+      return prefix + "refused:" + std::string(rig.progress.ended.at(row)->code());
     rig.AnswerAttention();
     AnswerCloses();
     for (const auto *release : rig.Sent("release_program_selection"))
@@ -561,7 +573,7 @@ class CellRun {
         rig.engine.Answer(release->request_id);
     rig.engine.Settle();
     if (rig.progress.ended.contains(row) && rig.progress.ended.at(row).has_value())
-      return prefix + "refused:" + rig.progress.ended.at(row)->code;
+      return prefix + "refused:" + std::string(rig.progress.ended.at(row)->code());
     if (!rig.progress.ended.contains(row))
       return prefix + "pending";
     ScopeFact released;
@@ -580,7 +592,7 @@ class CellRun {
       StartResume();
       const auto row = *resume_row_;
       return rig.progress.ended.contains(row) && rig.progress.ended.at(row).has_value()
-                 ? "refused:" + rig.progress.ended.at(row)->code
+                 ? "refused:" + std::string(rig.progress.ended.at(row)->code())
                  : "accepted_after_end";
     }
     if (cell_.kind == Kind::kHalt) {
@@ -591,7 +603,7 @@ class CellRun {
       Set(members, "expected_run_revision", IntegerValue(static_cast<std::int64_t>(rig.owner->revision())));
       rig.Command(row, "resume_halt", std::move(members));
       if (rig.progress.ended.contains(row) && rig.progress.ended.at(row).has_value())
-        return "execute_refused:" + rig.progress.ended.at(row)->code;
+        return "execute_refused:" + std::string(rig.progress.ended.at(row)->code());
       for (const auto *release : rig.Sent("release_halt"))
         if (answered_.insert(release->request_id).second)
           rig.engine.Answer(release->request_id);
@@ -603,13 +615,10 @@ class CellRun {
       // held before admission was never admitted and is not held.
       std::set<std::string> held;
       for (const auto &node : after.held) {
-        // The node's own latest record decides (not the run's last one).
-        std::optional<StopOutcomeKind> kind;
-        for (const auto &recorded : rig.owner->recorded())
-          if (recorded.node_instance_id == node)
-            kind = recorded.outcome.kind;
-        if (rig.owner->NodeStatuses().at(node) == "held" && kind.has_value() &&
-            *kind != StopOutcomeKind::kHoldAdmission)
+        // The node's own hold decides (not the run's last record).
+        const auto *hold = rig.Hold(node);
+        if (rig.owner->NodeStatuses().at(node) == "held" && hold != nullptr &&
+            hold->outcome.kind != StopOutcomeKind::kHoldAdmission)
           held.insert(node);
       }
       after.held = held;
@@ -937,7 +946,7 @@ TEST(E12StopOutcomeTable, AHaltRecordsAnEndedChildsResultAndReturnsTheParentAtEx
   AcceptRecovery(rig, rig.Sent("apply_operation_recovery")[0]->request_id);
   EXPECT_EQ(rig.owner->state(), RunState::kHalted);
   EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "stopped");
-  EXPECT_EQ(rig.RecordedFor("arm_move"), 0U);
+  EXPECT_EQ(rig.Hold("arm_move"), nullptr);
   // Execute: the Halt released, the Parallel returns with tool_move's failure.
   CanonicalValue::Object members = fx::LoadP1Members("resume_halt");
   Set(members, "expected_run_revision", IntegerValue(static_cast<std::int64_t>(rig.owner->revision())));
@@ -970,7 +979,8 @@ TEST(E12StopOutcomeDefects, AChildItsParentEndedIsNotRecordedAsAnOperatorHold) {
   for (const auto *close : rig.Sent("apply_operation_recovery"))
     AcceptRecovery(rig, close->request_id);
   EXPECT_EQ(rig.owner->state(), RunState::kFailed);
-  EXPECT_EQ(rig.RecordedFor("arm_move"), 0U);
+  EXPECT_EQ(rig.Hold("arm_move"), nullptr);
+  EXPECT_NE(rig.owner->NodeStatuses().at("arm_move"), "failed");
   EXPECT_TRUE(rig.owner->Offers().empty());
 }
 
@@ -997,8 +1007,8 @@ TEST(E12StopOutcomeDefects, AProgramStopRecordsNoOperatorHold) {
   end.stopping = {};
   PostScope(rig, end);
   ASSERT_EQ(rig.owner->state(), RunState::kStopped);
-  for (const auto &recorded : rig.owner->recorded())
-    EXPECT_NE(recorded.outcome.kind, StopOutcomeKind::kHoldIntervention) << recorded.node_instance_id;
+  for (const auto *node : {"arm_move", "tool_move"})
+    EXPECT_EQ(rig.Hold(node), nullptr) << node;
   EXPECT_TRUE(rig.owner->Offers().empty());
 }
 

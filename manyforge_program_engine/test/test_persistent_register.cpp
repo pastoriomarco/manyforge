@@ -55,7 +55,7 @@ class RegisterTest : public ::testing::Test {
   std::unique_ptr<PersistentRegister> Open(const std::string_view start = kStart) {
     auto opened = PersistentRegister::Open(directory_, std::string(start), log_);
     if (auto *refused = std::get_if<TypedError>(&opened)) {
-      ADD_FAILURE() << refused->code << ": " << refused->message;
+      ADD_FAILURE() << refused->code() << ": " << refused->message();
       return nullptr;
     }
     return std::get<std::unique_ptr<PersistentRegister>>(std::move(opened));
@@ -188,7 +188,7 @@ TEST_F(RegisterTest, BoundsAndNonPersistentWritesAreRefusedByName) {
   const auto large = registry->Commit(kProject, *program->Find("name"),
                                       Text(std::string(70'000U, 'x')), Operator());
   ASSERT_TRUE(large.has_value());
-  EXPECT_EQ(large->code, codes::kPersistentKeyStorageUnavailable);
+  EXPECT_EQ(large->code(), codes::kPersistentKeyStorageUnavailable);
   EXPECT_TRUE(registry->Commit(kProject, *program->Find("run_only"), Int(1), Operator())
                   .has_value());
   EXPECT_TRUE(registry->Commit(std::string(5000U, 'p'), *program->Find("count"), Int(1),
@@ -284,7 +284,7 @@ TEST_F(RegisterTest, AnotherRegisterVersionIsRefusedByNameAndLeftUntouched) {
   WriteFile(v4);
   auto opened = PersistentRegister::Open(directory_, std::string(kStart), log_);
   ASSERT_TRUE(std::holds_alternative<TypedError>(opened));
-  EXPECT_EQ(std::get<TypedError>(opened).code, codes::kPersistentKeyRegisterVersionUnsupported);
+  EXPECT_EQ(std::get<TypedError>(opened).code(), codes::kPersistentKeyRegisterVersionUnsupported);
   EXPECT_EQ(ReadFile(), v4);
 }
 
@@ -294,7 +294,7 @@ TEST_F(RegisterTest, AMalformedRegisterIsRefusedNotReplaced) {
   WriteFile(text);
   auto opened = PersistentRegister::Open(directory_, std::string(kStart), log_);
   ASSERT_TRUE(std::holds_alternative<TypedError>(opened));
-  EXPECT_EQ(std::get<TypedError>(opened).code, codes::kPersistentKeyStorageUnavailable);
+  EXPECT_EQ(std::get<TypedError>(opened).code(), codes::kPersistentKeyStorageUnavailable);
   EXPECT_EQ(ReadFile(), text);
   WriteFile("{not json");
   EXPECT_TRUE(std::holds_alternative<TypedError>(
@@ -359,6 +359,42 @@ TEST_F(RegisterTest, TheLatestValuesAreOnDiskAfterCloseAndTheFileIsReadOnlyAtOpe
   EXPECT_EQ(*document.find_object_member("schema_version"),
             Text(std::string(kRegisterSchema)));
   EXPECT_EQ(document.find_object_member("rows")->as_array().size(), 1U);
+}
+
+// F7: the writer gets only the changes, merged while it writes; the file it
+// leaves is the loop's state, removals and the audit bound included.
+TEST_F(RegisterTest, TheWriterAppliesMergedChangesToTheSameState) {
+  const auto program = CountProgram();
+  std::map<std::string, StoredValue> values;
+  std::vector<CanonicalValue> edits;
+  std::uint64_t sequence = 0U;
+  {
+    auto registry = Open();
+    [[maybe_unused]] const auto reconciled = registry->Reconcile(Activation(program));
+    for (int i = 1; i <= 300; ++i) {
+      ASSERT_FALSE(registry->Commit(kProject, *program->Find("count"), Int(i), Operator()));
+      ASSERT_FALSE(registry->Commit(kProject, *program->Find("name"), Text("n" + std::to_string(i)), Operator()));
+      if (i % 7 == 0)
+        registry->Remove(kProject, "name", Operator());
+      if (i % 50 == 0)
+        static_cast<void>(registry->Clear(kProject, *program, Operator()));
+    }
+    ASSERT_FALSE(registry->Commit(kProject, *program->Find("count"), Int(1000), Operator()));
+    values = registry->Values(kProject);
+    edits = registry->Edits(kProject);
+    sequence = registry->sequence();
+  }
+  EXPECT_EQ(edits.size(), kMaximumRegisterEdits);
+  auto reopened = Open();
+  EXPECT_EQ(reopened->sequence(), sequence);
+  EXPECT_EQ(reopened->Edits(kProject), edits);
+  [[maybe_unused]] const auto again = reopened->Reconcile(Activation(program, 2U, "sha256:apply-2"));
+  const auto restored = reopened->Values(kProject);
+  ASSERT_EQ(restored.size(), values.size());
+  for (const auto &[key, value] : values) {
+    EXPECT_EQ(restored.at(key).value, value.value) << key;
+    EXPECT_EQ(restored.at(key).sequence, value.sequence) << key;
+  }
 }
 
 // test_persistent_key_writer.py: no change waits for the disk.

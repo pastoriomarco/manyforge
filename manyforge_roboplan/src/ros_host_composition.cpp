@@ -27,10 +27,9 @@ RetainedTransportMembershipOf(const Composition &cell) {
     if (!view.ros2_control_runtime_handle) return;
     auto existing = std::find_if(retained->entries.begin(), retained->entries.end(),
         [&](const auto &entry) { return entry.component == view.controllable_component_id.value(); });
-    if (existing != retained->entries.end()) {
-      Require(existing->handle == view.ros2_control_runtime_handle,
-              "the views of one component have different transport handles");
-    } else {
+    // The builder gives every view of one component the same handle
+    // (OD-470 (h): no guard for a case it cannot produce).
+    if (existing == retained->entries.end()) {
       retained->entries.push_back({view.controllable_component_id.value(),
           view.ros2_control_runtime_handle, {}});
       existing = std::prev(retained->entries.end());
@@ -69,33 +68,36 @@ core::Result<std::shared_ptr<void>> EnterInstalledTransportEffect(
       std::move(*permit)));
 }
 
-core::Result<void> ResetCompositionActiveTcps(
-    Composition &composition, ExecutionCompositionAccess &access) {
-  using Reply = core::Result<void>;
-  std::vector<std::pair<const Composition *, std::shared_ptr<void>>> members;
-  const auto admit = [&](const Composition &view) -> Reply {
-    if (!view.ros2_control_runtime_handle) return Reply::Ok();
+core::Result<AdmittedActiveTcpReset> AdmittedActiveTcpReset::Admit(
+    const Composition &composition, ExecutionCompositionAccess &access) {
+  using Reply = core::Result<AdmittedActiveTcpReset>;
+  AdmittedActiveTcpReset reset;
+  const auto admit = [&](const Composition &view) -> core::Result<void> {
+    if (!view.ros2_control_runtime_handle) return core::Result<void>::Ok();
     std::shared_ptr<void> permit;
     if (access.enter_transport_effect) {
       auto acquired = access.enter_transport_effect(view.controllable_component_id.value());
-      if (!acquired.ok()) return Reply::Err(acquired.error());
+      if (!acquired.ok()) return core::Result<void>::Err(acquired.error());
       permit = std::move(acquired.value());
     }
-    members.emplace_back(&view, std::move(permit));
-    return Reply::Ok();
+    reset.members_.push_back({view.ros2_control_runtime_handle, std::move(permit)});
+    return core::Result<void>::Ok();
   };
   auto result = admit(composition);
-  if (!result.ok()) return result;
+  if (!result.ok()) return Reply::Err(result.error());
   for (const auto &participant : composition.participant_compositions) {
     result = admit(*participant);
+    if (!result.ok()) return Reply::Err(result.error());
+  }
+  return Reply::Ok(std::move(reset));
+}
+
+core::Result<void> AdmittedActiveTcpReset::Run() const {
+  for (const auto &member : members_) {
+    auto result = member.permit ? member.handle->ResetActiveTcpAdmitted() : member.handle->ResetActiveTcp();
     if (!result.ok()) return result;
   }
-  for (const auto &[view, permit] : members) {
-    result = permit ? view->ros2_control_runtime_handle->ResetActiveTcpAdmitted()
-                    : view->ros2_control_runtime_handle->ResetActiveTcp();
-    if (!result.ok()) return result;
-  }
-  return Reply::Ok();
+  return core::Result<void>::Ok();
 }
 
 core::Result<std::shared_ptr<StagedAdapterTransportRecovery>>

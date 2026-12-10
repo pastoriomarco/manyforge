@@ -40,6 +40,10 @@
 #include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 #include <manyforge_deployment/runtime_contract_registry.hpp>
 #include <manyforge_deployment/verified_retained_bundle.hpp>
+#include <manyforge_link_schema/host_liveness_generated.h>
+#include <manyforge_link_schema/execution_reply_generated.h>
+#include <manyforge_link_schema/host_management_encode.generated.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_roboplan/retained_execution_host.hpp>
 #include <manyforge_scene/logical_scene_value_codec.hpp>
 #include <map>
@@ -62,6 +66,7 @@
 #include "../../manyforge_component_manager/src/native_projection_rpc_internal.hpp"
 #include "../../manyforge_component_manager/src/selected_runtime_composition_rpc_internal.hpp"
 #include "../src/ros_managed_runtime_host.hpp"
+#include "execution_command_frames.hpp"
 
 namespace manyforge::roboplan_backend {
 namespace {
@@ -89,6 +94,115 @@ constexpr std::string_view kIntentDigest =
     "sha256:1111111111111111111111111111111111111111111111111111111111111111";
 constexpr std::string_view kZeroDigest =
     "sha256:0000000000000000000000000000000000000000000000000000000000000000";
+
+// The execution host's management answers (host_management.fbs), encoded as
+// ros_managed_runtime_host.cpp's ManagementAnswer does; the packet peers
+// below and the admission case send them.
+[[nodiscard]] std::string HostManagementAnswer(
+    const link::UnionIn<link::HostManagementMessage> message) {
+  link::Encoder encoder(link::catalog::kHostManagementFrameAnswerBytes,
+                        link::catalog::kHostManagementFrameAnswerOffsets,
+                        link::catalog::kHostManagementFrameReservedUpFront);
+  encoder.Begin();
+  link::HostManagementFrameIn frame;
+  frame.message = message;
+  const auto root = link::Encode(encoder, frame);
+  const auto bytes =
+      encoder.Finish(root, link::HostManagementFrameIdentifier());
+  if (encoder.failed() || bytes.empty())
+    throw std::runtime_error("test management answer cannot be encoded");
+  return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+}
+
+[[nodiscard]] std::string
+HostManagementReply(const link::HostManagementResult kind, const void *value) {
+  link::HostManagementReplyFrameIn reply;
+  reply.body = {kind, value};
+  return HostManagementAnswer({link::HostManagementMessage::reply, &reply});
+}
+
+// The host's answer to the Manager's Hello, naming `offer_digest`.
+[[nodiscard]] std::string
+EncodeTestHostReady(const component_manager::ExecutionHostUnitAdmission &admission,
+                    const core::RuntimeEpoch &epoch,
+                    const std::string_view offer_digest) {
+  link::HelloIn hello;
+  hello.role = link::Role::execution_host;
+  hello.application_start_id = epoch.value();
+  hello.schema_version = link::catalog::kHostManagementFrameSchemaVersion;
+  link::HostReadyIn ready;
+  ready.hello = &hello;
+  ready.runtime_unit_id = admission.product().runtime_unit_id().value();
+  ready.runtime_contract_offer_digest = offer_digest;
+  ready.product_identity = admission.product().product_identity().value();
+  ready.configuration_identity =
+      admission.product().configuration_identity().value();
+  return HostManagementAnswer({link::HostManagementMessage::ready, &ready});
+}
+
+[[nodiscard]] std::string
+EncodeTestHostReady(const component_manager::ExecutionHostUnitAdmission &admission,
+                    const core::RuntimeEpoch &epoch) {
+  return EncodeTestHostReady(admission, epoch,
+                             admission.runtime_contract_offer_digest());
+}
+
+// The host's status reply numbered `sequence`, naming `offer_digest`, with
+// the notice-drop counters when `drops` is given.
+[[nodiscard]] std::string EncodeTestHostStatus(
+    const component_manager::ExecutionHostUnitAdmission &admission,
+    const core::RuntimeEpoch &epoch, const std::uint64_t sequence,
+    const link::HostNoticeDropsIn *const drops,
+    const std::string_view offer_digest) {
+  link::HostStatusIn status;
+  status.runtime_unit_id = admission.product().runtime_unit_id().value();
+  status.runtime_epoch = epoch.value();
+  status.source_report_sequence = sequence;
+  status.critical_progress_sequence = 1U;
+  status.local_phase = link::RuntimeSourcePhase::serving;
+  status.source_health = link::RuntimeSourceHealth::healthy;
+  status.runtime_contract_offer_digest = offer_digest;
+  status.product_identity = admission.product().product_identity().value();
+  status.configuration_identity =
+      admission.product().configuration_identity().value();
+  status.ready_runtime_role_id = admission.product().runtime_role_id();
+  status.command_surface_state =
+      link::CommandSurfaceState::closed_no_active_effect;
+  status.notice_drops = drops;
+  return HostManagementReply(link::HostManagementResult::status, &status);
+}
+
+[[nodiscard]] std::string EncodeTestHostStatus(
+    const component_manager::ExecutionHostUnitAdmission &admission,
+    const core::RuntimeEpoch &epoch, const std::uint64_t sequence,
+    const link::HostNoticeDropsIn *const drops = nullptr) {
+  return EncodeTestHostStatus(admission, epoch, sequence, drops,
+                              admission.runtime_contract_offer_digest());
+}
+
+// The Manager's Hello on the liveness channel (fd 4), answered with the
+// host's own as ros_managed_runtime_host.cpp does.
+void AnswerLivenessHello(const int liveness_channel,
+                         const core::RuntimeEpoch &epoch) {
+  std::string packet(link::catalog::kHostLivenessFrameRequestBytes, '\0');
+  const auto count =
+      ::recv(liveness_channel, packet.data(), packet.size(), MSG_TRUNC);
+  if (count <= 0 || static_cast<std::size_t>(count) > packet.size())
+    throw std::runtime_error("liveness Hello missing or oversized");
+  packet.resize(static_cast<std::size_t>(count));
+  const auto *frame = component_manager::detail::VerifiedHostLivenessFrame(packet);
+  const auto *hello = frame == nullptr ? nullptr : frame->message_as_hello();
+  if (hello == nullptr ||
+      !component_manager::detail::HelloMatches(
+          *hello, link::Role::manager, epoch.value(),
+          link::catalog::kHostLivenessFrameSchemaVersion))
+    throw std::runtime_error("liveness Hello is malformed or foreign");
+  const auto answer = component_manager::detail::EncodeHostLivenessHello(
+      link::Role::execution_host, epoch.value());
+  if (::send(liveness_channel, answer.data(), answer.size(), MSG_NOSIGNAL) !=
+      static_cast<ssize_t>(answer.size()))
+    throw std::runtime_error("liveness Hello answer not sent atomically");
+}
 
 TEST(RetainedExecutionHostExit,
      ShutdownIncompleteStatusUsesDedicatedCatalogReasonOnly) {
@@ -659,7 +773,7 @@ ObserveUntilReport(component_manager::RetainedExecutionHostUnitAdapter &adapter,
                    const component_manager::RuntimeUnitConvergenceQueryDTO &query,
                    const core::RuntimeEpoch &epoch) {
   return PollUntil(
-      [&] { return adapter.ObserveProgress(query, epoch, 0U); },
+      [&] { return adapter.ObserveProgress(query, epoch); },
       [](const auto &report) { return report.has_value(); });
 }
 
@@ -669,13 +783,34 @@ ObserveUntilReport(component_manager::RetainedExecutionHostUnitAdapter &adapter,
   return ObserveUntilReport(adapter, *fixture.query, epoch).has_value();
 }
 
+// One command's JSON (normalized to its canonical bytes first, as the
+// cases write it readably) as the ExecutionCommand frame the execution
+// sockets carry (W2c, test/execution_command_frames.hpp).
+[[nodiscard]] std::string ExecutionCommandBytes(const std::string_view json) {
+  const auto frame = host_detail::CommandFrameText(
+      deployment::canonical_json(deployment::parse_strict_json_model_yaml(json).root()));
+  return {reinterpret_cast<const char *>(frame.data()), frame.size()};
+}
+
+// One verified ExecutionReply frame as its JSON (the link schema's view).
+[[nodiscard]] content_identity::CanonicalValue
+ExecutionReplyJson(const std::string_view bytes) {
+  flatbuffers::Verifier verifier(
+      reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
+  if (!link::ExecutionReplyBufferHasIdentifier(bytes.data()) ||
+      !link::VerifyExecutionReplyBuffer(verifier))
+    throw std::runtime_error("execution reply is not a verified frame");
+  return content_identity::parse_canonical_json(link::json_view::MessageToJson(
+      "ExecutionReply", reinterpret_cast<const std::uint8_t *>(bytes.data())));
+}
+
 [[nodiscard]] content_identity::CanonicalValue
 ExecutionPacket(const std::filesystem::path &socket_path,
                 std::string_view packet, bool normalize = true) {
+  // The execution sockets carry typed frames (W2c): the command's JSON is
+  // sent as its ExecutionCommand frame, raw bytes only when not normalized.
   const auto encoded =
-      normalize ? deployment::canonical_json(
-                      deployment::parse_strict_json_model_yaml(packet).root())
-                : std::string(packet);
+      normalize ? ExecutionCommandBytes(packet) : std::string(packet);
   struct Socket final {
     int fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     ~Socket() {
@@ -706,7 +841,7 @@ ExecutionPacket(const std::filesystem::path &socket_path,
   const auto count = ::recv(socket.fd, bytes.data(), bytes.size(), MSG_TRUNC);
   if (count <= 0 || static_cast<std::size_t>(count) > bytes.size())
     throw std::runtime_error("qualification reply absent/oversized");
-  return content_identity::parse_canonical_json(
+  return ExecutionReplyJson(
       std::string_view(bytes.data(), static_cast<std::size_t>(count)));
 }
 
@@ -1126,31 +1261,71 @@ TEST(ExecutionHostUnitAdmission,
             "7656d6dc0a4c97c941e6c87e3a9fcf77d23f209748b8400159aa092cd838ac6b");
   EXPECT_EQ(admission->runtime_contract_offer_digest(),
             fixture.query->plan.runtime_contract_offer_digest.value());
-  const core::RuntimeEpoch packet_epoch("execution-host-test-epoch");
-  const auto ready_packet = admission->expected_ready_packet(packet_epoch);
-  const auto status_packet =
-      admission->expected_status_packet(packet_epoch, 1U);
-  EXPECT_TRUE(ready_packet.starts_with("manyforge.execution-host-ready.v2 "));
+  // CHANGED-BY C7 (common.fbs:360 `Hello.application_start_id:string (required, capacity: 16)`)
+  // epoch "execution-host-test-epoch": over the 16-byte capacity; the wire form
+  // of an epoch is the application start's 16-hex text.
+  const core::RuntimeEpoch packet_epoch{std::string(kTestStartIdText)};
+  // The host's ready and status frames (host_management.fbs) name the offer
+  // digest, never the implementation revision; the production readers the
+  // adapter uses accept only the exact identity.
+  const auto ready_packet = EncodeTestHostReady(*admission, packet_epoch);
+  const auto *ready_frame =
+      component_manager::detail::VerifiedHostManagementFrame(ready_packet);
+  ASSERT_NE(ready_frame, nullptr);
+  ASSERT_NE(ready_frame->message_as_ready(), nullptr);
   EXPECT_TRUE(
-      status_packet.starts_with("manyforge.execution-host-status.v2 "));
-  EXPECT_NE(ready_packet.find(admission->runtime_contract_offer_digest()),
-            std::string::npos);
-  EXPECT_NE(status_packet.find(admission->runtime_contract_offer_digest()),
-            std::string::npos);
-  EXPECT_EQ(ready_packet.find(admission->implementation_revision()),
-            std::string::npos);
-  EXPECT_EQ(status_packet.find(admission->implementation_revision()),
-            std::string::npos);
-  // Exercise the production parser used by ObserveProgress, including the
-  // absent older packet and counts beyond the I-JSON integer width.
+      admission->ready_matches(packet_epoch, *ready_frame->message_as_ready()));
+  const auto foreign_ready = [&](const std::string &bytes,
+                                 const core::RuntimeEpoch &epoch) {
+    const auto *frame =
+        component_manager::detail::VerifiedHostManagementFrame(bytes);
+    EXPECT_NE(frame, nullptr);
+    EXPECT_NE(frame->message_as_ready(), nullptr);
+    return !admission->ready_matches(epoch, *frame->message_as_ready());
+  };
+  EXPECT_TRUE(foreign_ready(
+      EncodeTestHostReady(*admission, packet_epoch,
+                          admission->implementation_revision()),
+      packet_epoch));
+  EXPECT_TRUE(
+      foreign_ready(ready_packet, core::RuntimeEpoch("foreign-epoch")));
+  const auto status_of = [](const std::string &bytes) {
+    const auto *reply = component_manager::detail::HostManagementReplyOf(bytes);
+    return reply == nullptr ? nullptr : reply->body_as_status();
+  };
+  // The text status line's malformations, each inexpressible in the typed
+  // status (host_management.fbs:73-76 `HostNoticeDrops` with two `ulong`
+  // members, :110 `notice_drops:HostNoticeDrops (nullable)`; OD-470 typed host
+  // wire, generated encoder and verifier):
+  // CHANGED-BY C7 (host_management.fbs:73-76) " dropped_host_notice_lines=1": half a pair; the table carries both counters
+  // CHANGED-BY C7 (host_management.fbs:73-76) " dropped_host_notice_bytes=1 dropped_host_notice_lines=1": member order is not on the wire
+  // CHANGED-BY C7 (host_management.fbs:74 `ulong`) " dropped_host_notice_lines=01 ...": no leading zero in a `ulong`
+  // CHANGED-BY C7 (host_management.fbs:74 `ulong`) " dropped_host_notice_lines=-1 ...": no sign in a `ulong`
+  // CHANGED-BY C7 (host_management.fbs:75 `ulong`) " ... dropped_host_notice_bytes=+1": no sign in a `ulong`
+  // CHANGED-BY C7 (host_management.fbs:75 `ulong`) " ... dropped_host_notice_bytes=18446744073709551616": above the `ulong` range (its maximum is kept below)
+  // CHANGED-BY C7 (host_management.fbs:74 `ulong`) " dropped_host_notice_lines= ...": no empty `ulong`
+  // CHANGED-BY C7 (host_management.fbs:73-76) " ... dropped_host_notice_bytes=1 extra": no member beyond the table's
+  // CHANGED-BY C7 (host_management.fbs:73-76) "  dropped_host_notice_lines=1 ..." (two spaces): no separators in a frame
+  // CHANGED-BY C7 (host_management.fbs:73-76) " ... dropped_host_notice_bytes=1 " (trailing space): no separators in a frame
+  // CHANGED-BY C7 (host_management.fbs:73-76) status line + " ": no separators in a frame
+  // Kept typed: the foreign epoch, the implementation revision for the offer
+  // digest and a ready frame read as a status reply.
+  // Exercise the production reader used by ObserveProgress, including the
+  // absent counter pair and counts beyond the I-JSON integer width.
+  const auto status_packet = EncodeTestHostStatus(*admission, packet_epoch, 1U);
+  ASSERT_NE(status_of(status_packet), nullptr);
   const auto old_report =
-      admission->parse_status_packet(packet_epoch, status_packet);
+      admission->read_status(packet_epoch, *status_of(status_packet));
   EXPECT_FALSE(old_report.dropped_host_notice_lines().has_value());
   EXPECT_FALSE(old_report.dropped_host_notice_bytes().has_value());
-  const auto full_report = admission->parse_status_packet(
-      packet_epoch, status_packet +
-                        " dropped_host_notice_lines=9007199254740992"
-                        " dropped_host_notice_bytes=18446744073709551615");
+  link::HostNoticeDropsIn full_drops;
+  full_drops.dropped_host_notice_lines = 9007199254740992ULL;
+  full_drops.dropped_host_notice_bytes = 18446744073709551615ULL;
+  const auto full_packet =
+      EncodeTestHostStatus(*admission, packet_epoch, 1U, &full_drops);
+  ASSERT_NE(status_of(full_packet), nullptr);
+  const auto full_report =
+      admission->read_status(packet_epoch, *status_of(full_packet));
   EXPECT_EQ(full_report.dropped_host_notice_lines(), 9007199254740992ULL);
   EXPECT_EQ(full_report.dropped_host_notice_bytes(), 18446744073709551615ULL);
   EXPECT_EQ(full_report.source_health(), old_report.source_health());
@@ -1158,38 +1333,27 @@ TEST(ExecutionHostUnitAdmission,
   EXPECT_EQ(full_report.ready_runtime_role_ids(),
             old_report.ready_runtime_role_ids());
   EXPECT_EQ(full_report.reason_codes(), old_report.reason_codes());
-  const auto zero_report = admission->parse_status_packet(
-      packet_epoch,
-      status_packet +
-          " dropped_host_notice_lines=0 dropped_host_notice_bytes=0");
+  link::HostNoticeDropsIn zero_drops;
+  const auto zero_packet =
+      EncodeTestHostStatus(*admission, packet_epoch, 1U, &zero_drops);
+  ASSERT_NE(status_of(zero_packet), nullptr);
+  const auto zero_report =
+      admission->read_status(packet_epoch, *status_of(zero_packet));
   EXPECT_EQ(zero_report.dropped_host_notice_lines(), 0U);
-  for (const std::string suffix :
-       {" dropped_host_notice_lines=1",
-        " dropped_host_notice_bytes=1 dropped_host_notice_lines=1",
-        " dropped_host_notice_lines=01 dropped_host_notice_bytes=1",
-        " dropped_host_notice_lines=-1 dropped_host_notice_bytes=1",
-        " dropped_host_notice_lines=1 dropped_host_notice_bytes=+1",
-        " dropped_host_notice_lines=1 "
-        "dropped_host_notice_bytes=18446744073709551616",
-        " dropped_host_notice_lines= dropped_host_notice_bytes=1",
-        " dropped_host_notice_lines=1 dropped_host_notice_bytes=1 extra",
-        "  dropped_host_notice_lines=1 dropped_host_notice_bytes=1",
-        " dropped_host_notice_lines=1 dropped_host_notice_bytes=1 "}) {
-    SCOPED_TRACE(suffix);
-    EXPECT_THROW(
-        admission->parse_status_packet(packet_epoch, status_packet + suffix),
-        component_manager::ExecutionHostUnitAdmissionError);
-  }
-  EXPECT_THROW(admission->parse_status_packet(
-                   core::RuntimeEpoch("foreign-epoch"), status_packet),
+  EXPECT_EQ(zero_report.dropped_host_notice_bytes(), 0U);
+  EXPECT_THROW(static_cast<void>(admission->read_status(
+                   core::RuntimeEpoch("foreign-epoch"),
+                   *status_of(status_packet))),
                component_manager::ExecutionHostUnitAdmissionError);
-  EXPECT_THROW(
-      admission->parse_status_packet(packet_epoch, status_packet + " "),
-      component_manager::ExecutionHostUnitAdmissionError);
-  EXPECT_THROW(
-      admission->parse_status_packet(
-          packet_epoch, admission->expected_ready_packet(packet_epoch)),
-      component_manager::ExecutionHostUnitAdmissionError);
+  const auto implementation_status =
+      EncodeTestHostStatus(*admission, packet_epoch, 1U, nullptr,
+                           admission->implementation_revision());
+  ASSERT_NE(status_of(implementation_status), nullptr);
+  EXPECT_THROW(static_cast<void>(admission->read_status(
+                   packet_epoch, *status_of(implementation_status))),
+               component_manager::ExecutionHostUnitAdmissionError);
+  // A ready frame is not a status reply.
+  EXPECT_EQ(status_of(ready_packet), nullptr);
   const auto arguments = admission->launch_arguments(3, packet_epoch);
   ASSERT_EQ(arguments.size(), 10U);
   EXPECT_EQ(arguments.front(), "--manyforge-managed-runtime-channel-fd");
@@ -1308,7 +1472,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   EXPECT_EQ(adapter.EnsureStopped(*fixture.query).state(),
             component_manager::ProcessPresenceState::kAbsent);
   EXPECT_FALSE(
-      adapter.ObserveProgress(*fixture.query, first_epoch, 0U).has_value());
+      adapter.ObserveProgress(*fixture.query, first_epoch).has_value());
   // One host per application start (Q1): its exit is reported to the Manager
   // and it is never launched again (OD-122 (1)).
   const auto exit = adapter.HostExit();
@@ -1318,6 +1482,56 @@ TEST(RetainedExecutionHostUnitAdapter,
   EXPECT_THROW(static_cast<void>(adapter.EnsureRunning(*fixture.query)),
                core::TypedError);
   EXPECT_EQ(adapter.ObserveProcess(*fixture.query).state(),
+            component_manager::ProcessPresenceState::kAbsent);
+}
+
+// OD-470 (bh) 115: an Apply's readiness evidence for a host it launched is
+// its ready handshake, rebuilt from the identity sealed at the launch with
+// no status exchange: the incarnation's first report, serving and healthy.
+TEST(RetainedExecutionHostUnitAdapter, EnsuredReadinessOfALaunchedHostIsItsReadyHandshake) {
+  NativeFixture fixture;
+  ASSERT_TRUE(fixture.product.has_value());
+  auto adapter = MakeAdapter(fixture, MANYFORGE_EXECUTION_HOST_TARGET_ROOT);
+  EXPECT_FALSE(adapter.EnsuredReadiness(*fixture.query).has_value());
+  const auto started = adapter.EnsureRunning(*fixture.query);
+  ASSERT_EQ(started.state(), component_manager::ProcessPresenceState::kPresent);
+  const auto ready = adapter.EnsuredReadiness(*fixture.query);
+  ASSERT_TRUE(ready.has_value());
+  EXPECT_EQ(ready->runtime_unit_id(), fixture.query->plan.runtime_unit_id.value());
+  EXPECT_EQ(ready->process_incarnation(), started.process_incarnation());
+  EXPECT_EQ(ready->source_report_sequence(), 1U);
+  EXPECT_EQ(ready->local_phase(), component_manager::RuntimeSourcePhase::kServing);
+  EXPECT_EQ(ready->source_health(), component_manager::RuntimeSourceHealth::kHealthy);
+  EXPECT_EQ(ready->product_identity(), fixture.query->plan.product_identity.value());
+  EXPECT_EQ(ready->configuration_identity(), fixture.query->plan.configuration_identity.value());
+  EXPECT_EQ(ready->offered_runtime_contract_offer_digest(),
+            fixture.query->plan.runtime_contract_offer_digest.value());
+  EXPECT_EQ(adapter.EnsureStopped(*fixture.query).state(),
+            component_manager::ProcessPresenceState::kAbsent);
+  EXPECT_FALSE(adapter.EnsuredReadiness(*fixture.query).has_value());
+}
+
+// OD-470 (bh) 115: for a host already running, EnsureRunning's exact-echo
+// Prepare replies prove it; the readiness evidence is the same incarnation's
+// ready report, unchanged by later status exchanges.
+TEST(RetainedExecutionHostUnitAdapter, EnsuredReadinessOfAnAlreadyRunningHostIsItsIncarnation) {
+  NativeFixture fixture;
+  ASSERT_TRUE(fixture.product.has_value());
+  auto adapter = MakeAdapter(fixture, MANYFORGE_EXECUTION_HOST_TARGET_ROOT);
+  const auto started = adapter.EnsureRunning(*fixture.query);
+  ASSERT_EQ(started.state(), component_manager::ProcessPresenceState::kPresent);
+  const core::RuntimeEpoch epoch(started.process_incarnation());
+  ASSERT_TRUE(ObserveUntilReport(adapter, *fixture.query, epoch).has_value());
+  const auto running = adapter.EnsureRunning(*fixture.query);
+  ASSERT_EQ(running.state(), component_manager::ProcessPresenceState::kPresent);
+  EXPECT_EQ(running.process_incarnation(), started.process_incarnation());
+  const auto ready = adapter.EnsuredReadiness(*fixture.query);
+  ASSERT_TRUE(ready.has_value());
+  EXPECT_EQ(ready->process_incarnation(), started.process_incarnation());
+  EXPECT_EQ(ready->source_report_sequence(), 1U);
+  EXPECT_EQ(ready->local_phase(), component_manager::RuntimeSourcePhase::kServing);
+  EXPECT_EQ(ready->source_health(), component_manager::RuntimeSourceHealth::kHealthy);
+  EXPECT_EQ(adapter.EnsureStopped(*fixture.query).state(),
             component_manager::ProcessPresenceState::kAbsent);
 }
 
@@ -1442,8 +1656,7 @@ public:
   ~LaneClient() { ::close(fd_); }
 
   void Send(std::string_view packet) const {
-    const auto encoded = deployment::canonical_json(
-        deployment::parse_strict_json_model_yaml(packet).root());
+    const auto encoded = ExecutionCommandBytes(packet);
     if (::send(fd_, encoded.data(), encoded.size(), MSG_NOSIGNAL) !=
         static_cast<ssize_t>(encoded.size()))
       throw std::runtime_error("lane client send failed");
@@ -1463,7 +1676,7 @@ public:
       throw std::runtime_error("lane client reply absent/oversized");
     if (count == 0)
       return std::nullopt;
-    return content_identity::parse_canonical_json(
+    return ExecutionReplyJson(
         std::string_view(bytes.data(), static_cast<std::size_t>(count)));
   }
 
@@ -1586,7 +1799,8 @@ TEST(RetainedExecutionHostUnitAdapter,
   const std::string model_read =
       R"({"api_version":"manyforge.execution_command.v5","command":"read_component_model"})";
   const std::string observation_read =
-      R"({"api_version":"manyforge.execution_command.v5","command":"observation"})";
+      R"({"api_version":"manyforge.execution_command.v5","command":"observation",)"
+      R"("after_application_start_id":null,"after_source_epoch":null,"after_source_sequence":null})";
   // Served on the observation lane (this fixture may answer it with an
   // owner error; the lane's own refusal would mean it was misrouted).
   const auto observed = [&](const content_identity::CanonicalValue &reply) {
@@ -2197,6 +2411,76 @@ TEST(RetainedExecutionHostUnitAdapter,
       ObserveUntilReport(adapter, *fixture.query, runtime_epoch).has_value());
 }
 
+// OD-506 (80), row M4: within one publication a full required set with a
+// new digest (here the Runner's new epoch) is installed by the host, which
+// then reports that digest, so the Manager's next renewals are deltas.
+TEST(RetainedExecutionHostUnitAdapter,
+     AFullLivenessSetWithANewDigestIsInstalledWithinOnePublication) {
+  NativeFixture fixture;
+  const auto publication = PublishActiveFixture(fixture);
+  auto adapter =
+      MakeAdapter(fixture, MANYFORGE_EXECUTION_HOST_TARGET_ROOT, publication);
+  const auto started = adapter.EnsureRunning(*fixture.query);
+  ASSERT_EQ(started.state(), component_manager::ProcessPresenceState::kPresent);
+
+  const auto &policy =
+      deployment::execution_runtime_contract::manager_liveness_policy();
+  const core::RuntimeUnitId manager_id("component-manager.liveness-digest-test");
+  const auto required_set = [&](const char *const runner_epoch) {
+    std::vector<core::RequiredManagerLivenessReceiverDTO> receivers{
+        {fixture.query->plan.runtime_unit_id,
+         core::RuntimeEpoch(started.process_incarnation()),
+         policy.runtime_policy_id, policy.runtime_policy_revision},
+        {core::RuntimeUnitId("program-runner.liveness-digest-test"),
+         core::RuntimeEpoch(runner_epoch), policy.runtime_policy_id,
+         policy.runtime_policy_revision}};
+    std::sort(receivers.begin(), receivers.end(),
+              [](const auto &left, const auto &right) {
+                return left.runtime_unit_id < right.runtime_unit_id;
+              });
+    return core::ManagerLivenessRequiredSetDTO{
+        fixture.bundle->value().cell_graph.cell_id,
+        publication.request.candidate_retained_bundle_id,
+        core::ComputeRequiredRuntimeSetDigest(receivers), manager_id,
+        receivers};
+  };
+  const auto renew = [&](const core::ManagerLivenessRequiredSetDTO &set,
+                         const std::uint64_t sequence) {
+    return adapter.RenewManagerLiveness(
+        {fixture.query->plan.runtime_unit_id, publication, set, policy,
+         core::ManagerHeartbeatDTO{set.cell_id, manager_id, sequence,
+                                   policy.runtime_policy_id,
+                                   policy.runtime_policy_revision},
+         std::nullopt});
+  };
+
+  const auto first_set = required_set("runner-epoch-1");
+  const auto first = renew(first_set, 1U);
+  EXPECT_EQ(first.required_runtime_set_digest,
+            first_set.required_runtime_set_digest);
+  EXPECT_EQ(first.status.state, core::ManagerLivenessStateDTO::kCurrent);
+
+  // The Runner restarted: same publication, another set digest. The full set
+  // goes out (the host reported the first digest) and the host installs it.
+  const auto second_set = required_set("runner-epoch-2");
+  ASSERT_NE(second_set.required_runtime_set_digest,
+            first_set.required_runtime_set_digest);
+  const auto second = renew(second_set, 2U);
+  EXPECT_EQ(second.required_runtime_set_digest,
+            second_set.required_runtime_set_digest);
+  EXPECT_EQ(second.status.state, core::ManagerLivenessStateDTO::kCurrent);
+  EXPECT_EQ(second.status.last_accepted_heartbeat_sequence, 2U);
+
+  // The next renewal is the host's own row (a delta) and names the same set.
+  const auto third = renew(second_set, 3U);
+  EXPECT_EQ(third.required_runtime_set_digest,
+            second_set.required_runtime_set_digest);
+  EXPECT_EQ(third.status.last_accepted_heartbeat_sequence, 3U);
+
+  EXPECT_EQ(adapter.EnsureStopped(*fixture.query).state(),
+            component_manager::ProcessPresenceState::kAbsent);
+}
+
 TEST(RetainedExecutionHostUnitAdapter,
      RejectsForeignProductOrMissingFixedTargetBeforeStartingAChild) {
   NativeFixture fixture;
@@ -2531,48 +2815,77 @@ int RunShutdownPacketProbe(const int ordinary, const int private_channel,
     for (std::size_t index = 0; index < fds.size(); ++index) {
       if ((fds[index].revents & POLLIN) == 0)
         continue;
-      std::string packet(rpc::kMaximumManagerLivenessRpcPacketBytes, '\0');
+      std::string packet(index == 1U
+                             ? link::catalog::kHostLivenessFrameRequestBytes
+                             : rpc::kMaximumManagedRuntimeRpcPacketBytes,
+                         '\0');
       const auto bytes =
           ::recv(fds[index].fd, packet.data(), packet.size(), MSG_TRUNC);
       if (bytes <= 0 || static_cast<std::size_t>(bytes) > packet.size())
         throw std::runtime_error("shutdown packet probe request invalid");
       packet.resize(static_cast<std::size_t>(bytes));
       std::string response;
+      const auto *management =
+          index == 1U ? nullptr : rpc::VerifiedHostManagementFrame(packet);
+      const auto *management_request =
+          management == nullptr ? nullptr : management->message_as_request();
       if (index == 1U) {
         // The peer exercises actual adapter framing/ownership only. This
         // serialized acknowledgement is not a Kernel/expiry qualification.
-        const auto request = rpc::DecodeManagerLivenessRpcRequest(packet);
-        const auto &set = request.required_set;
-        const auto receiver = std::find_if(
-            set.required_receivers.begin(), set.required_receivers.end(),
-            [&](const auto &row) {
-              return row.runtime_unit_id == request.receiver_runtime_unit_id;
-            });
-        if (receiver == set.required_receivers.end())
-          throw std::runtime_error("shutdown probe renewal identity mismatch");
-        const core::ManagerLivenessStatusDTO status{
-            set.cell_id,
-            receiver->runtime_unit_id,
-            receiver->runtime_epoch,
-            set.manager_runtime_unit_id,
-            receiver->runtime_policy_id,
-            receiver->runtime_policy_revision,
-            request.heartbeat.heartbeat_sequence,
-            request.heartbeat.heartbeat_sequence,
-            core::ManagerLivenessStateDTO::kCurrent,
-            false,
-            std::nullopt};
-        response = rpc::EncodeManagerLivenessRpcResponse(
-            core::ManagerLivenessObservationDTO{
-                status, set.active_bundle_id, set.required_runtime_set_digest});
-      } else if (rpc::IsNativeShutdownRpcPacket(packet)) {
+        // host_liveness.fbs: the Manager's Hello first, then renewals.
+        const auto *frame = rpc::VerifiedHostLivenessFrame(packet);
+        const auto *hello = frame == nullptr ? nullptr : frame->message_as_hello();
+        const auto *liveness_request =
+            frame == nullptr ? nullptr : frame->message_as_request();
+        const auto *renewal =
+            liveness_request == nullptr
+                ? nullptr
+                : liveness_request->body_as_manager_liveness_renewal();
+        if (hello != nullptr) {
+          if (!rpc::HelloMatches(*hello, link::Role::manager, epoch.value(),
+                                 link::catalog::kHostLivenessFrameSchemaVersion))
+            throw std::runtime_error("shutdown probe liveness Hello is foreign");
+          response = rpc::EncodeHostLivenessHello(link::Role::execution_host,
+                                                  epoch.value());
+        } else {
+          if (renewal == nullptr)
+            throw std::runtime_error("shutdown probe liveness packet invalid");
+          const auto request = rpc::ReadManagerLivenessRenewal(*renewal);
+          const auto &set = request.required_set;
+          const auto receiver = std::find_if(
+              set.required_receivers.begin(), set.required_receivers.end(),
+              [&](const auto &row) {
+                return row.runtime_unit_id == request.receiver_runtime_unit_id;
+              });
+          if (receiver == set.required_receivers.end())
+            throw std::runtime_error("shutdown probe renewal identity mismatch");
+          const core::ManagerLivenessStatusDTO status{
+              set.cell_id,
+              receiver->runtime_unit_id,
+              receiver->runtime_epoch,
+              set.manager_runtime_unit_id,
+              receiver->runtime_policy_id,
+              receiver->runtime_policy_revision,
+              request.heartbeat.heartbeat_sequence,
+              request.heartbeat.heartbeat_sequence,
+              core::ManagerLivenessStateDTO::kCurrent,
+              false,
+              std::nullopt};
+          response = rpc::EncodeManagerLivenessRenewalReply(
+              core::ManagerLivenessObservationDTO{
+                  status, set.active_bundle_id, set.required_runtime_set_digest});
+        }
+      } else if (const auto *query =
+                     management_request == nullptr
+                         ? nullptr
+                         : management_request->body_as_shutdown_progress()) {
         ++status_requests;
-        if (rpc::DecodeNativeShutdownRpcRequest(packet) != epoch.value())
+        if (query->runtime_epoch()->string_view() != epoch.value())
           throw std::runtime_error("shutdown packet probe epoch mismatch");
         if (mode == "silent")
           continue;
         auto observed = progress;
-        response = rpc::EncodeNativeShutdownRpcResponse(observed);
+        response = rpc::EncodeShutdownProgressReply(observed);
         if (mode == "late") {
           if (delayed_progress)
             throw std::runtime_error(
@@ -2582,11 +2895,14 @@ int RunShutdownPacketProbe(const int ordinary, const int private_channel,
                                        response};
           continue;
         }
-      } else if (packet == "shutdown") {
+      } else if (management_request != nullptr &&
+                 management_request->body_as_shutdown() != nullptr) {
         ++shutdown_packets;
         stopping = true;
-        response = "shutdown-accepted";
-      } else if (packet == "hello") {
+        const link::HostShutdownAcceptedIn accepted{};
+        response =
+            HostManagementReply(link::HostManagementResult::shutdown, &accepted);
+      } else if (management != nullptr && management->message_as_hello() != nullptr) {
         response = ready_packet;
       } else {
         const auto decoded = rpc::DecodeNativeProjectionRpcRequest(packet);
@@ -2649,11 +2965,12 @@ int RunSelectedAdapterPacketChild(const int argc, char **argv) {
     }
     if (!captured) throw std::runtime_error("site argv fixture capture failed");
   }
+  const auto liveness_channel =
+      std::stoi(arguments.at("--manyforge-managed-liveness-channel-fd"));
   if (std::filesystem::exists(run_root / "shutdown-probe.mode")) {
     return RunShutdownPacketProbe(
-        channel,
-        std::stoi(arguments.at("--manyforge-managed-liveness-channel-fd")),
-        run_root, epoch, admission->expected_ready_packet(epoch));
+        channel, liveness_channel,
+        run_root, epoch, EncodeTestHostReady(*admission, epoch));
   }
   std::uint64_t sequence = 0U;
   // Reply-late mode: the first request of the kind named in
@@ -2683,10 +3000,23 @@ int RunSelectedAdapterPacketChild(const int argc, char **argv) {
     if (static_cast<std::size_t>(count) > packet.size())
       throw std::runtime_error("managed packet fixture input oversized");
     packet.resize(static_cast<std::size_t>(count));
-    if (packet == "shutdown")
+    // host_management.fbs: the Hello, `status` and `shutdown`; the Apply and
+    // projection requests keep their own framing (as the host dispatches).
+    const auto *management = rpc::VerifiedHostManagementFrame(packet);
+    const auto *management_request =
+        management == nullptr ? nullptr : management->message_as_request();
+    if (management_request != nullptr &&
+        management_request->body_as_shutdown() != nullptr) {
+      const link::HostShutdownAcceptedIn accepted{};
+      const auto response =
+          HostManagementReply(link::HostManagementResult::shutdown, &accepted);
+      static_cast<void>(
+          ::send(channel, response.data(), response.size(), MSG_NOSIGNAL));
       return 0;
+    }
     std::string response;
-    if (packet == "hello") {
+    bool answer_liveness_hello = false;
+    if (management != nullptr && management->message_as_hello() != nullptr) {
       // Holds the ready handshake until the test releases it, so the
       // Manager-side launch stays in its "launching" phase.
       if (std::filesystem::exists(run_root / "ready-hold.mode")) {
@@ -2698,8 +3028,11 @@ int RunSelectedAdapterPacketChild(const int argc, char **argv) {
           std::this_thread::sleep_for(std::chrono::milliseconds(5));
         }
       }
-      response = admission->expected_ready_packet(epoch);
-    } else if (packet == "status") {
+      response = EncodeTestHostReady(*admission, epoch);
+      // The Manager greets the liveness channel once this answer arrives.
+      answer_liveness_hello = true;
+    } else if (management_request != nullptr &&
+               management_request->body_as_status() != nullptr) {
       // Status-fail mode: "close" closes the channel and stays alive until
       // signalled; "exit" exits without a reply.
       if (std::filesystem::exists(run_root / "status-fail.mode")) {
@@ -2707,7 +3040,7 @@ int RunSelectedAdapterPacketChild(const int argc, char **argv) {
         ::close(channel);
         for (;;) ::pause();
       }
-      response = admission->expected_status_packet(epoch, ++sequence);
+      response = EncodeTestHostStatus(*admission, epoch, ++sequence);
       hold_late_reply("status");
     } else if (rpc::IsKernelCellAdmissionRpcPacket(packet)) {
       // Packet peer only: a Reset authorization is accepted, anything else
@@ -2800,6 +3133,7 @@ int RunSelectedAdapterPacketChild(const int argc, char **argv) {
         static_cast<ssize_t>(response.size()))
       throw std::runtime_error(
           "managed packet fixture response not sent atomically");
+    if (answer_liveness_hello) AnswerLivenessHello(liveness_channel, epoch);
   }
 }
 
@@ -3205,7 +3539,7 @@ void ExpectEveryManagementCallAnswersOutstanding(
     EXPECT_EQ(error.code(), component_manager::kExecutionHostLateCode);
   }
   // The status observation sends nothing and reports no new evidence.
-  EXPECT_FALSE(adapter.ObserveProgress(*fixture.query, epoch, 0U).has_value());
+  EXPECT_FALSE(adapter.ObserveProgress(*fixture.query, epoch).has_value());
   EXPECT_LT(std::chrono::steady_clock::now() - started, std::chrono::seconds(1));
   EXPECT_EQ(adapter.ObserveProcess(*fixture.query).state(),
             component_manager::ProcessPresenceState::kPresent);
@@ -3232,7 +3566,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(10);
   while (!hold.Entered() && std::chrono::steady_clock::now() < deadline) {
-    static_cast<void>(adapter.ObserveProgress(*fixture.query, epoch, 0U));
+    static_cast<void>(adapter.ObserveProgress(*fixture.query, epoch));
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   ASSERT_TRUE(hold.Entered());
@@ -3241,7 +3575,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   // evidence; the host is kept and the outstanding reply is published.
   const auto observed = std::chrono::steady_clock::now();
   for (int tick = 0; tick < 3; ++tick)
-    EXPECT_FALSE(adapter.ObserveProgress(*fixture.query, epoch, 0U).has_value());
+    EXPECT_FALSE(adapter.ObserveProgress(*fixture.query, epoch).has_value());
   EXPECT_LT(std::chrono::steady_clock::now() - observed,
             std::chrono::milliseconds(100));
   const auto outstanding = adapter.HostReplyOutstanding();
@@ -3263,7 +3597,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   ASSERT_EQ(reset.wait_for(std::chrono::seconds(10)), std::future_status::ready);
   EXPECT_TRUE(reset.get().ok());
   // The status reply read behind it is the next observation's evidence.
-  EXPECT_TRUE(adapter.ObserveProgress(*fixture.query, epoch, 0U).has_value());
+  EXPECT_TRUE(adapter.ObserveProgress(*fixture.query, epoch).has_value());
   EXPECT_EQ(hold.Received("cell_admission"), 1U);
   EXPECT_FALSE(adapter.HostExit().has_value());
   EXPECT_EQ(adapter.EnsureStopped(*fixture.query).state(),
@@ -3368,7 +3702,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   const auto deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(10);
   while (std::chrono::steady_clock::now() < deadline) {
-    EXPECT_FALSE(adapter.ObserveProgress(*fixture.query, epoch, 0U).has_value());
+    EXPECT_FALSE(adapter.ObserveProgress(*fixture.query, epoch).has_value());
     outstanding = adapter.HostReplyOutstanding();
     if (outstanding && outstanding->waited > std::chrono::milliseconds(100))
       break;
@@ -3380,7 +3714,7 @@ TEST(RetainedExecutionHostUnitAdapter,
 
   // No reply can settle it: later observations send nothing.
   std::this_thread::sleep_for(std::chrono::milliseconds(200));
-  EXPECT_FALSE(adapter.ObserveProgress(*fixture.query, epoch, 0U).has_value());
+  EXPECT_FALSE(adapter.ObserveProgress(*fixture.query, epoch).has_value());
   const auto still = adapter.HostReplyOutstanding();
   ASSERT_TRUE(still.has_value());
   EXPECT_EQ(still->episode, outstanding->episode);
@@ -3414,7 +3748,7 @@ TEST(RetainedExecutionHostUnitAdapter,
       std::chrono::steady_clock::now() + std::chrono::seconds(10);
   while (!adapter.HostExit().has_value() &&
          std::chrono::steady_clock::now() < deadline) {
-    EXPECT_FALSE(adapter.ObserveProgress(*fixture.query, epoch, 0U).has_value());
+    EXPECT_FALSE(adapter.ObserveProgress(*fixture.query, epoch).has_value());
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   const auto exit = adapter.HostExit();
@@ -3630,7 +3964,7 @@ TEST(RetainedExecutionHostUnitAdapter,
   const auto settle_deadline =
       std::chrono::steady_clock::now() + std::chrono::seconds(10);
   while (!settled && std::chrono::steady_clock::now() < settle_deadline) {
-    settled = adapter.ObserveProgress(*fixture.query, epoch, 0U).has_value();
+    settled = adapter.ObserveProgress(*fixture.query, epoch).has_value();
     if (!settled) std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   ASSERT_TRUE(settled);

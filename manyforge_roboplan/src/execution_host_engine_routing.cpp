@@ -1,5 +1,8 @@
 #include "execution_host_engine_routing.hpp"
 
+#include <manyforge_link_schema/encoder.hpp>
+#include <manyforge_link_schema/l1_encode.generated.hpp>
+
 #include <algorithm>
 #include <condition_variable>
 #include <deque>
@@ -16,14 +19,24 @@ constexpr std::string_view kInvalidCode = "execution_command_invalid";
 constexpr std::string_view kCapacityExceededCode = "engine_link_capacity_exceeded";
 constexpr std::string_view kDeviceStalledCode = "io_device_stalled";
 
-LinkError HostError(const std::string_view code, std::string message,
-                    CanonicalValue::Object details) {
-  return LinkError{std::string(code), std::move(message), std::move(details),
-                   std::string(engine_link::kExecutionHostReceiver.producer)};
-}
+using CapacityElement = link::HistErrorDetailsEngineLinkCapacityExceededElement;
 
-LinkError Invalid(std::string message, CanonicalValue::Object details = {}) {
-  return HostError(kInvalidCode, std::move(message), std::move(details));
+/// The details' element name for a capacity row's kind (today's
+/// L1ElementName text, typed).
+CapacityElement CapacityElementOf(const ElementKind kind) noexcept {
+  switch (kind) {
+    case ElementKind::kRobot: return CapacityElement::robot;
+    case ElementKind::kGripper: return CapacityElement::gripper;
+    case ElementKind::kIo: return CapacityElement::io;
+    case ElementKind::kRules: return CapacityElement::rules;
+    case ElementKind::kValues: return CapacityElement::values;
+    case ElementKind::kFrames: return CapacityElement::frames;
+    case ElementKind::kPlanner: return CapacityElement::planner;
+    case ElementKind::kSimulator: return CapacityElement::simulator;
+    case ElementKind::kRun: return CapacityElement::run;
+    case ElementKind::kCell: break;
+  }
+  return CapacityElement::cell;
 }
 
 /// O10's row: one writing node or trigger on one device, in one run.
@@ -52,149 +65,111 @@ ElementKey CapacityKey(const ElementKey &element) {
 /// element (the planner keeps no order between jobs, contract §2 "Pool").
 ElementKey PoolKey(const RoutedRequest &routed) {
   if (routed.element.kind == ElementKind::kPlanner)
-    return ElementKey{ElementKind::kPlanner, {}, std::to_string(routed.request.request_id)};
+    return ElementKey{ElementKind::kPlanner, {}, std::to_string(routed.request.request_id())};
   return CapacityKey(routed.element);
+}
+
+/// `close_run`'s `accepted`, sent on arrival before its line takes it (the
+/// empty `{}` of today, l1_values.fbs `CloseRunAccepted`). A cold row: its
+/// encoder gets its space as the frame is built (OD-470 (u)).
+std::string CloseRunAccepted(const std::uint64_t request_id) {
+  link::CloseRunAcceptedIn value;
+  link::L1AcceptedFrameIn accepted;
+  accepted.request_id = request_id;
+  accepted.value = {link::L1Accepted::run_close_run, &value};
+  link::L1FrameIn root;
+  root.message = {link::L1Message::accepted, &accepted};
+  link::Encoder encoder(link::catalog::kL1FrameAnswerBytes, link::catalog::kL1FrameAnswerOffsets, false);
+  encoder.Begin();
+  const auto bytes = encoder.Finish(link::Encode(encoder, root), link::L1FrameIdentifier());
+  return std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size());
 }
 
 }  // namespace
 
-std::string_view ElementKindName(const ElementKind kind) noexcept {
-  switch (kind) {
-    case ElementKind::kRobot: return "robot";
-    case ElementKind::kGripper: return "gripper";
-    case ElementKind::kIo: return "io";
-    case ElementKind::kRules: return "rules";
-    case ElementKind::kValues: return "values";
-    case ElementKind::kFrames: return "frames";
-    case ElementKind::kPlanner: return "planner";
-    case ElementKind::kSimulator: return "simulator";
-    case ElementKind::kRun: return "run";
-    case ElementKind::kCell: return "cell";
-  }
-  return {};
+Refusal Refusal::Invalid(std::string message, const std::string_view command, const std::string_view element) {
+  Refusal refusal;
+  refusal.code_ = kInvalidCode;
+  refusal.message_ = std::move(message);
+  refusal.command_ = command;
+  refusal.element_name_ = element;
+  return refusal;
 }
 
-std::optional<ElementKind> ParseElementKind(const std::string_view name) noexcept {
-  for (const auto kind : {ElementKind::kRobot, ElementKind::kGripper, ElementKind::kIo,
-                          ElementKind::kRules, ElementKind::kValues, ElementKind::kFrames,
-                          ElementKind::kPlanner, ElementKind::kSimulator, ElementKind::kRun,
-                          ElementKind::kCell}) {
-    if (ElementKindName(kind) == name) return kind;
-  }
-  return std::nullopt;
+Refusal Refusal::CapacityExceeded(std::string message, const std::int64_t bound, const ElementKind element) {
+  Refusal refusal;
+  refusal.code_ = kCapacityExceededCode;
+  refusal.message_ = std::move(message);
+  refusal.kind_ = link::HistErrorDetails::engine_link_capacity_exceeded;
+  refusal.number_ = bound;
+  refusal.element_ = element;
+  return refusal;
 }
 
-std::optional<Route> RouteOf(const ElementKind kind, const std::string_view command) noexcept {
-  const auto any_of = [command](std::initializer_list<std::string_view> names) {
-    return std::find(names.begin(), names.end(), command) != names.end();
+Refusal Refusal::DeviceStalled(std::string message, std::string component_id, const std::int64_t outstanding) {
+  Refusal refusal;
+  refusal.code_ = kDeviceStalledCode;
+  refusal.message_ = std::move(message);
+  refusal.kind_ = link::HistErrorDetails::io_device_stalled;
+  refusal.component_id_ = std::move(component_id);
+  refusal.number_ = outstanding;
+  return refusal;
+}
+
+const LinkErrorIn &Refusal::in() {
+  error_.code = code_;
+  error_.message = message_;
+  error_.producer = engine_link::kExecutionHostReceiver.producer;
+  switch (kind_) {
+    case link::HistErrorDetails::engine_link_capacity_exceeded:
+      capacity_.bound = number_;
+      capacity_.element = CapacityElementOf(element_);
+      error_.details = {kind_, &capacity_};
+      break;
+    case link::HistErrorDetails::io_device_stalled:
+      stalled_.component_id = component_id_;
+      stalled_.outstanding = number_;
+      error_.details = {kind_, &stalled_};
+      break;
+    default:
+      fallback_ = {};
+      if (!command_.empty()) {
+        // Today's members, in RFC 8785 order (command, element).
+        members_[0] = {"command", command_};
+        members_[1] = {"element", element_name_};
+        fallback_.rest_members = link::Seq<link::ExecutionErrorDetailEntryIn>{members_.data(), members_.size()};
+      }
+      error_.details = {link::HistErrorDetails::fallback, &fallback_};
+      break;
+  }
+  return error_;
+}
+
+std::variant<RoutedRequest, Refusal> ParseRoutedRequest(ReceivedRequest request) {
+  const link::L1RequestFrame &frame = *request.l1();
+  const auto *row = link::catalog::L1RowOf(frame.body_type());
+  if (row == nullptr)
+    return Refusal::Invalid("the element serves no such engine-link command");
+  const ElementKind kind = row->element;
+  const std::string_view element_name = link::catalog::L1ElementName(kind);
+  ElementKey element{kind, {}, {}};
+  const bool targeted = kind == ElementKind::kRobot || kind == ElementKind::kGripper;
+  const bool component = targeted || kind == ElementKind::kIo;
+  // A member the kind does not take, or an empty one, is invalid.
+  const auto take = [](const flatbuffers::String *value, const bool taken, std::string &into) {
+    if (value == nullptr) return true;
+    if (!taken || value->size() == 0U) return false;
+    into = value->str();
+    return true;
   };
-  constexpr Route at_once{Disposition::kAtOnce, PoolClass::kStart, false};
-  constexpr Route line{Disposition::kLine, PoolClass::kStart, false};
-  constexpr Route start{Disposition::kPool, PoolClass::kStart, false};
-  switch (kind) {
-    case ElementKind::kRobot:
-      // Contract §2: admission, cancel, Stop, arm and disarm at once;
-      // planning on the pool.
-      if (any_of({"stop", "cancel", "arm", "disarm", "discard_preparation", "watch_value"}))
-        return at_once;
-      if (any_of({"submit", "reset", "apply_operation_recovery"}))
-        return start;
-      if (command == "prepare") return Route{Disposition::kPool, PoolClass::kPreparation, false};
-      return std::nullopt;
-    case ElementKind::kGripper:
-      // Servo: as a robot without Prepare and Arm. Pneumatic: one request on
-      // the gripper's line; its valves enter the device lines (S1.7).
-      if (any_of({"stop", "cancel", "query_target", "watch_gripper_status", "follow",
-                  "unfollow"}))
-        return at_once;
-      if (any_of({"submit", "reset", "apply_operation_recovery"})) return start;
-      if (command == "gripper_command") return line;
-      return std::nullopt;
-    case ElementKind::kIo:
-      // One line per device for writes; reads and watches never wait
-      // behind a write.
-      if (command == "set_io_output" || command == "set_io_outputs")
-        return Route{Disposition::kLine, PoolClass::kStart, true};
-      if (any_of({"query_target", "register_io_watch", "release_io_watch", "follow",
-                  "unfollow", "clear_outside_change", "cancel"}))
-        return at_once;
-      return std::nullopt;
-    case ElementKind::kRules:
-      if (any_of({"set_rule_active", "reset_rule_activation", "watch_value", "follow",
-                  "unfollow", "cancel"}))
-        return at_once;
-      return std::nullopt;
-    case ElementKind::kValues:
-      // Sequence order per run (`program_bbkey_publication.v2`).
-      if (command == "publish_program_bbkeys") return line;
-      if (any_of({"watch_value", "follow", "unfollow", "cancel"})) return at_once;
-      return std::nullopt;
-    case ElementKind::kFrames:
-      if (command == "query_target") return at_once;
-      return std::nullopt;
-    case ElementKind::kPlanner:
-      if (any_of({"plan_pick", "plan_place"}))
-        return Route{Disposition::kPool, PoolClass::kBackground, false};
-      if (any_of({"cancel", "release_planning_job"})) return at_once;
-      return std::nullopt;
-    case ElementKind::kSimulator:
-      if (any_of({"simulation_reset", "simulation_set_state", "simulation_step",
-                  "simulation_set_entity_pose"}))
-        return line;
-      if (command == "cancel") return at_once;
-      return std::nullopt;
-    case ElementKind::kRun:
-      if (command == "close_run") return line;
-      if (command == "read_manual_handover") return at_once;  // a read: never waits
-      if (any_of({"open_run", "start_program_selection",
-                  "release_program_selection", "release_halt", "stop_program_run",
-                  "stop_program_selection", "set_mock_io_run_paused",
-                  "check_program_node_motion_attention", "reset", "cell_admission_acquire",
-                  "cell_admission_release", "reset_active_tcp", "targets"}))
-        return at_once;
-      // Moves the robots: the planning pool, never the reader (OD-119).
-      if (command == "reset_robot_position") return start;
-      return std::nullopt;
-    case ElementKind::kCell:
-      if (command == "cell_stop") return at_once;
-      return std::nullopt;
-  }
-  return std::nullopt;
-}
-
-std::variant<RoutedRequest, LinkError> ParseRoutedRequest(Request request) {
-  const auto *kind_value = [&]() -> const CanonicalValue * {
-    for (const auto &[name, value] : request.element)
-      if (name == "kind") return &value;
-    return nullptr;
-  }();
-  if (kind_value == nullptr || !kind_value->is_string())
-    return Invalid("the engine-link request names no element kind");
-  const auto kind = ParseElementKind(kind_value->as_string());
-  CanonicalValue::Object details{{"command", CanonicalValue(request.command)},
-                                 {"element", CanonicalValue(kind_value->as_string())}};
-  if (!kind)
-    return Invalid("the execution host serves no element of this kind", std::move(details));
-  ElementKey element{*kind, {}, {}};
-  const bool targeted = *kind == ElementKind::kRobot || *kind == ElementKind::kGripper;
-  const bool component = targeted || *kind == ElementKind::kIo;
-  for (const auto &[name, value] : request.element) {
-    if (name == "kind") continue;
-    const bool known = (component && name == "component_id") ||
-                       (targeted && name == "command_target_id");
-    if (!known || !value.is_string() || value.as_string().empty())
-      return Invalid("the engine-link request's element has an invalid member",
-                     std::move(details));
-    (name == "component_id" ? element.component_id : element.command_target_id) =
-        value.as_string();
-  }
+  if (!take(frame.element()->component_id(), component, element.component_id) ||
+      !take(frame.element()->command_target_id(), targeted, element.command_target_id))
+    return Refusal::Invalid("the engine-link request's element has an invalid member", row->command,
+                            element_name);
   if ((component && element.component_id.empty()) ||
       (targeted && element.command_target_id.empty()))
-    return Invalid("the engine-link request's element misses a member", std::move(details));
-  const auto route = RouteOf(*kind, request.command);
-  if (!route)
-    return Invalid("the element serves no such engine-link command", std::move(details));
-  return RoutedRequest{std::move(request), std::move(element), *route};
+    return Refusal::Invalid("the engine-link request's element misses a member", row->command, element_name);
+  return RoutedRequest{std::move(request), std::move(element), row};
 }
 
 RunCapacities SizeRunCapacities(const core::ProgramExecutionTableDTO &table,
@@ -226,19 +201,21 @@ RunCapacities SizeRunCapacities(const core::ProgramExecutionTableDTO &table,
   return capacities;
 }
 
-std::size_t CapacityOf(const RunCapacities &capacities, const ElementKey &element) {
-  switch (element.kind) {
-    case ElementKind::kRobot:
-    case ElementKind::kGripper:
-    case ElementKind::kIo: {
+std::size_t CapacityOf(const RunCapacities &capacities,
+                       const link::catalog::CapacityClass capacity_class,
+                       const ElementKey &element) {
+  switch (capacity_class) {
+    case link::catalog::CapacityClass::kAddressed: {
       const auto row = capacities.addressed.find(CapacityKey(element));
       return row == capacities.addressed.end() ? 0U : row->second;
     }
-    case ElementKind::kRun:
+    case link::catalog::CapacityClass::kRunScope:
       return capacities.run_scope;
-    default:
-      return capacities.any_node;
+    case link::catalog::CapacityClass::kAnyNode:
+    case link::catalog::CapacityClass::kUncounted:
+      break;
   }
+  return capacities.any_node;
 }
 
 std::size_t PlannerPoolWorkers() noexcept {
@@ -304,17 +281,15 @@ struct RouterState {
 
   /// O10 then the capacity row, under `mutex`. Sets `newly_stalled` when
   /// this refusal made the device count as stalled.
-  std::optional<LinkError> AdmitLocked(const ReplyTicket &ticket, const std::optional<WriterKey> &writer,
-                                       std::optional<std::string> &newly_stalled) {
+  std::optional<Refusal> AdmitLocked(const ReplyTicket &ticket, const std::optional<WriterKey> &writer,
+                                     std::optional<std::string> &newly_stalled) {
     if (writer) {
       const auto row = writes.find(*writer);
       if (row != writes.end() && row->second >= kOutstandingWritesPerWriter) {
         if (stalled.insert(writer->device).second) newly_stalled = writer->device;
-        return HostError(kDeviceStalledCode,
-                         "the I/O device has two writes of this node outstanding; it counts "
-                         "as stalled",
-                         {{"component_id", CanonicalValue(writer->device)},
-                          {"outstanding", CanonicalValue(static_cast<double>(row->second))}});
+        return Refusal::DeviceStalled(
+            "the I/O device has two writes of this node outstanding; it counts as stalled", writer->device,
+            static_cast<std::int64_t>(row->second));
       }
     }
     if (ticket.capacity) {
@@ -323,22 +298,17 @@ struct RouterState {
       if (ticket.program_run_id) {
         const auto run = runs.find(*ticket.program_run_id);
         if (run == runs.end()) {
-          return HostError(kCapacityExceededCode, "the run has no open capacities on this host",
-                           {{"bound", CanonicalValue(0.0)},
-                            {"element", CanonicalValue(std::string(
-                                            ElementKindName(ticket.capacity->kind)))}});
+          return Refusal::CapacityExceeded("the run has no open capacities on this host", 0,
+                                           ticket.capacity->kind);
         }
-        bound = CapacityOf(run->second.capacities, *ticket.capacity);
+        bound = CapacityOf(run->second.capacities, ticket.capacity_class, *ticket.capacity);
         rows = &run->second.outstanding;
       }
       const auto row = rows->find(*ticket.capacity);
       const std::size_t outstanding = row == rows->end() ? 0U : row->second;
       if (outstanding >= bound) {
-        return HostError(kCapacityExceededCode,
-                         "the request is beyond its element's capacity for this run",
-                         {{"bound", CanonicalValue(static_cast<double>(bound))},
-                          {"element", CanonicalValue(std::string(
-                                          ElementKindName(ticket.capacity->kind)))}});
+        return Refusal::CapacityExceeded("the request is beyond its element's capacity for this run",
+                                         static_cast<std::int64_t>(bound), ticket.capacity->kind);
       }
       ++(*rows)[*ticket.capacity];
     }
@@ -379,9 +349,10 @@ struct RouterState {
 namespace {
 
 std::optional<WriterKey> WriterOf(const RoutedRequest &routed) {
-  if (!routed.route.device_write) return std::nullopt;
-  return WriterKey{routed.request.program_run_id, routed.element.component_id,
-                   routed.request.node ? routed.request.node->node_instance_id : std::string{}};
+  if (!routed.row->device_line) return std::nullopt;
+  const auto *node = routed.frame().node();
+  return WriterKey{routed.request.program_run_id(), routed.element.component_id,
+                   node != nullptr ? node->node_instance_id()->str() : std::string{}};
 }
 
 void RunLine(RouterState *state, Line *line, const std::stop_token stop) {
@@ -428,7 +399,7 @@ void RunPoolWorker(RouterState *state, const std::stop_token stop) {
       state->pool_ready.notify_all();
       continue;
     }
-    const std::uint64_t request_id = item.routed->request.request_id;
+    const std::uint64_t request_id = item.routed->request.request_id();
     const auto running = state->pool_running.emplace(request_id, std::stop_source{}).first;
     const std::stop_token item_stop = running->second.get_token();
     lock.unlock();
@@ -445,34 +416,20 @@ void RunPoolWorker(RouterState *state, const std::stop_token stop) {
 
 // ---------------------------------------------------------------------------
 
-bool Reply::Accepted(CanonicalValue::Object value) const {
-  for (auto &member : first_answer_) value.push_back(std::move(member));
-  first_answer_.clear();
-  return state_->sink.accepted(request_id_, std::move(value));
-}
+bool Reply::Accepted(std::string frame) const { return state_->sink.frame(std::move(frame)); }
 
-bool Reply::Result(CanonicalValue::Object value) {
+bool Reply::Result(std::string frame) {
   if (finished_) return false;
   finished_ = true;
-  for (auto &member : first_answer_) value.push_back(std::move(member));
-  first_answer_.clear();
   Release();
-  return state_->sink.result(request_id_, std::move(value));
+  return state_->sink.frame(std::move(frame));
 }
 
-bool Reply::Refuse(LinkError error) {
+bool Reply::Refuse(const LinkErrorIn &error) {
   if (finished_) return false;
   finished_ = true;
-  // A request refused after the element did something for it (an
-  // acknowledged Mock START) names that in the refusal's details.
-  for (auto &member : first_answer_) error.details.push_back(std::move(member));
-  first_answer_.clear();
   Release();
-  return state_->sink.refusal(request_id_, std::move(error));
-}
-
-void Reply::AddToFirstAnswer(CanonicalValue::Object members) {
-  for (auto &member : members) first_answer_.push_back(std::move(member));
+  return state_->sink.refusal(request_id_, error);
 }
 
 void Reply::Release() {
@@ -534,28 +491,31 @@ EngineRequestRouter::~EngineRequestRouter() {
   // The dropped items' Replies are destroyed here, outside the lock.
 }
 
-void EngineRequestRouter::Route(Request request) {
-  const std::uint64_t request_id = request.request_id;
+void EngineRequestRouter::Route(ReceivedRequest request) {
+  const std::uint64_t request_id = request.request_id();
   auto parsed = ParseRoutedRequest(std::move(request));
-  if (auto *error = std::get_if<LinkError>(&parsed)) {
-    state_->sink.refusal(request_id, std::move(*error));
+  if (auto *error = std::get_if<Refusal>(&parsed)) {
+    state_->sink.refusal(request_id, error->in());
     return;
   }
   auto routed = std::move(std::get<RoutedRequest>(parsed));
-  // `open_run` is the run's first frame: it is counted nowhere.
-  const bool counted = routed.request.command != "open_run";
+  // `open_run` is the run's first frame: it is counted nowhere (catalog
+  // capacity class `uncounted`).
+  const auto capacity_class = routed.row->capacity_class;
+  const bool counted = capacity_class != link::catalog::CapacityClass::kUncounted;
   const auto writer = WriterOf(routed);
   Reply reply(state_, request_id,
-              ReplyTicket{routed.request.program_run_id,
+              ReplyTicket{routed.request.program_run_id(),
                             counted ? std::optional(CapacityKey(routed.element)) : std::nullopt,
+                            capacity_class,
                             writer ? std::optional(ElementKey{ElementKind::kIo,
                                                               writer->device, {}})
                                    : std::nullopt,
                             writer ? writer->writer : std::string{}});
-  const Disposition disposition = routed.route.disposition;
-  const bool accepts_before_queue =
-      routed.request.command == "close_run" && routed.request.program_run_id.has_value();
-  std::optional<LinkError> refusal;
+  const Disposition disposition = routed.row->disposition;
+  const bool accepts_before_queue = routed.row->body == link::L1Request::run_close_run &&
+                                    routed.request.program_run_id().has_value();
+  std::optional<Refusal> refusal;
   std::optional<std::string> newly_stalled;
   Line *started_line = nullptr;
   {
@@ -568,7 +528,7 @@ void EngineRequestRouter::Route(Request request) {
           // Close can wait for Kernel retirement on its line. Announce it on
           // arrival, before that line can take it, and outside the router lock.
           lock.unlock();
-          static_cast<void>(reply.Accepted({}));
+          static_cast<void>(reply.Accepted(CloseRunAccepted(request_id)));
           lock.lock();
         }
         auto &slot = state_->lines[CapacityKey(routed.element)];
@@ -579,7 +539,7 @@ void EngineRequestRouter::Route(Request request) {
         slot->queue.push_back(LineItem{request_id, std::move(routed), std::move(reply), {}, {}});
         slot->ready.notify_one();
       } else if (disposition == Disposition::kPool) {
-        const auto pool_class = routed.route.pool_class;
+        const auto pool_class = routed.row->pool_class;
         const ElementKey key = PoolKey(routed);
         state_->pool_queues[key].push_back(
             PoolItem{state_->next_order++, pool_class, std::move(routed), std::move(reply), {}});
@@ -596,7 +556,7 @@ void EngineRequestRouter::Route(Request request) {
   }
   if (newly_stalled) state_->sink.device_stalled(*newly_stalled);
   if (refusal) {
-    reply.Refuse(std::move(*refusal));
+    reply.Refuse(refusal->in());
     return;
   }
   if (disposition == Disposition::kAtOnce)
@@ -629,7 +589,7 @@ std::optional<std::pair<RoutedRequest, Reply>> EngineRequestRouter::Withdraw(
   }
   for (auto queue = state_->pool_queues.begin(); queue != state_->pool_queues.end(); ++queue) {
     for (auto item = queue->second.begin(); item != queue->second.end(); ++item) {
-      if (!item->routed || item->routed->request.request_id != request_id) continue;
+      if (!item->routed || item->routed->request.request_id() != request_id) continue;
       std::pair<RoutedRequest, Reply> withdrawn(std::move(*item->routed), std::move(*item->reply));
       queue->second.erase(item);
       if (queue->second.empty()) state_->pool_queues.erase(queue);
@@ -685,17 +645,19 @@ std::shared_ptr<core::IPlanningPool> EngineRequestRouter::PlanningPool() const {
   return std::make_shared<RouterPlanningPool>(state_);
 }
 
-std::optional<LinkError> EngineRequestRouter::EnqueueDeviceWrite(
+std::optional<Refusal> EngineRequestRouter::EnqueueDeviceWrite(
     const std::string &device_component_id, const std::optional<std::uint64_t> program_run_id,
     std::string writer, std::function<void()> write) {
   const WriterKey key{program_run_id, device_component_id, std::move(writer)};
-  std::optional<LinkError> refusal;
+  std::optional<Refusal> refusal;
   std::optional<std::string> newly_stalled;
   Line *started_line = nullptr;
   {
     std::lock_guard lock(state_->mutex);
-    refusal = state_->AdmitLocked(ReplyTicket{program_run_id, std::nullopt, std::nullopt, {}},
-                                  key, newly_stalled);
+    refusal = state_->AdmitLocked(
+        ReplyTicket{program_run_id, std::nullopt, link::catalog::CapacityClass::kUncounted,
+                    std::nullopt, {}},
+        key, newly_stalled);
     if (!refusal) {
       auto &slot = state_->lines[ElementKey{ElementKind::kIo, device_component_id, {}}];
       if (!slot) {

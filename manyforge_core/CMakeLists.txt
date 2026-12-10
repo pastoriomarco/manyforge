@@ -66,7 +66,6 @@ add_library(manyforge_core
   src/execution_snapshot_publisher.cpp
   src/execution_stop_support.cpp
   src/execution_worker_signals.cpp
-  src/external_observed_state_provider.cpp
   src/io_signal_subsystem.cpp
   src/io_signal_descriptor.cpp
   src/io_signal_ingress.cpp
@@ -79,7 +78,6 @@ add_library(manyforge_core
   src/io_blackboard_snapshot.cpp
   src/kernel_event_publisher.cpp
   src/kernel_flight_recorder.cpp
-  src/kernel_event_factories.cpp
   src/kinematic_state_view_provider.cpp
   src/motion_target_resolution.cpp
   src/operation_intent.cpp
@@ -90,8 +88,6 @@ add_library(manyforge_core
   src/observed_robot_state_publication.cpp
   src/observed_state.cpp
   src/execution_progress_publication.cpp
-  src/trajectory_progress_projection.cpp
-  src/observed_robot_state_provider.cpp
   src/pose_math.cpp
   src/process_diagnostics.cpp
   src/resource_addressed_execution_kernel.cpp
@@ -106,7 +102,6 @@ add_library(manyforge_core
   src/resource_addressed_kernel_stop.cpp
   src/resource_addressed_kernel_cell_latch.cpp
   src/resolved_stop_base_plan_codec.cpp
-  src/resolved_stop_base_plan_decoder.cpp
   src/prepared_participant_stop_plan_codec.cpp
   src/prepared_planning_codec.cpp
   src/prepared_motion_evidence_codec.cpp
@@ -220,11 +215,6 @@ if(BUILD_TESTING)
   gtest_discover_tests(test_planner_backend_conformance
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
-  add_executable(test_version test/test_version.cpp)
-  target_link_libraries(test_version PRIVATE manyforge_core GTest::gtest_main)
-  gtest_discover_tests(test_version
-    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
-
   add_executable(test_process_diagnostics test/test_process_diagnostics.cpp)
   target_link_libraries(test_process_diagnostics PRIVATE
     manyforge_core GTest::gtest_main)
@@ -238,16 +228,14 @@ if(BUILD_TESTING)
   gtest_discover_tests(test_kinematic_state_view_provider
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
-  add_executable(test_external_observed_state_provider
-    test/test_external_observed_state_provider.cpp)
-  target_link_libraries(test_external_observed_state_provider PRIVATE
-    manyforge_core GTest::gtest_main)
-  gtest_discover_tests(test_external_observed_state_provider
-    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
-
   add_executable(test_contracts_compile test/test_contracts_compile.cpp)
   target_link_libraries(test_contracts_compile PRIVATE manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_contracts_compile
+    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
+
+  add_executable(test_generation_wake test/test_generation_wake.cpp)
+  target_link_libraries(test_generation_wake PRIVATE manyforge_core GTest::gtest_main)
+  gtest_discover_tests(test_generation_wake
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
   add_executable(test_execution_port test/test_execution_port.cpp)
@@ -662,13 +650,6 @@ if(BUILD_TESTING)
     manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_execution_progress_publication_timing PROPERTIES TIMEOUT 30)
 
-  add_executable(test_trajectory_progress_projection
-    test/test_trajectory_progress_projection.cpp)
-  target_link_libraries(test_trajectory_progress_projection PRIVATE
-    manyforge_core GTest::gtest_main)
-  gtest_discover_tests(test_trajectory_progress_projection
-    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
-
   add_executable(test_runtime_collision_lookahead_session
     test/test_runtime_collision_lookahead_session.cpp)
   target_link_libraries(test_runtime_collision_lookahead_session PRIVATE
@@ -707,13 +688,6 @@ if(BUILD_TESTING)
   add_executable(test_typed_error test/test_typed_error.cpp)
   target_link_libraries(test_typed_error PRIVATE manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_typed_error
-    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
-
-  add_executable(test_kernel_event_factories
-    test/test_kernel_event_factories.cpp)
-  target_link_libraries(test_kernel_event_factories PRIVATE
-    manyforge_core GTest::gtest_main)
-  gtest_discover_tests(test_kernel_event_factories
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
   add_executable(test_kernel_flight_recorder
@@ -857,12 +831,6 @@ if(BUILD_TESTING)
   target_link_libraries(test_collision_failure_archive PRIVATE
     manyforge_core GTest::gtest_main)
   gtest_discover_tests(test_collision_failure_archive
-    PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
-
-  add_executable(test_content_hash test/test_content_hash.cpp)
-  target_link_libraries(test_content_hash PRIVATE
-    manyforge_core GTest::gtest_main)
-  gtest_discover_tests(test_content_hash
     PROPERTIES TIMEOUT ${MANYFORGE_GTEST_TIMEOUT_SECONDS})
 
   add_executable(test_collision_world_snapshot

@@ -38,6 +38,12 @@ constexpr std::size_t kMaximumProgramChildren = 10000U;
 constexpr std::size_t kMaximumLookAheadMotions = 5U;
 constexpr double kMinimumBackgroundCycleS = 0.001;
 constexpr double kMaximumBackgroundCycleS = 1.0;
+// value_capacity (OD-470 (c)); the engine's ranges (program_values.hpp
+// kValueCapacity*), held for the maintainer's decision on the numbers.
+constexpr double kMinimumValueTextBytes = 64.0;
+constexpr double kMaximumValueTextBytes = 1048576.0;
+constexpr double kMinimumValueListItems = 1.0;
+constexpr double kMaximumValueListItems = 65536.0;
 
 [[noreturn]] void fail(std::string message) {
   throw ProgramContractError(std::move(message));
@@ -682,6 +688,28 @@ void verify_optional_top_level_shapes(const CanonicalValue::Object &root) {
            "1 seconds");
     }
   }
+  if (const auto *value = find_member(root, "value_capacity")) {
+    const auto &setting = require_object(*value, "program.value_capacity");
+    require_fields(setting, {}, {"text_bytes", "list_items"},
+                   "program.value_capacity");
+    const auto bounded = [&setting](const std::string_view member,
+                                    const double minimum, const double maximum,
+                                    const char *problem) {
+      if (const auto *item = find_member(setting, member)) {
+        const auto *number = std::get_if<double>(&item->storage());
+        if (number == nullptr || *number < minimum || *number > maximum ||
+            std::trunc(*number) != *number) {
+          fail(problem);
+        }
+      }
+    };
+    bounded("text_bytes", kMinimumValueTextBytes, kMaximumValueTextBytes,
+            "program.value_capacity.text_bytes: expected an integer from 64 "
+            "to 1048576");
+    bounded("list_items", kMinimumValueListItems, kMaximumValueListItems,
+            "program.value_capacity.list_items: expected an integer from 1 "
+            "to 65536");
+  }
 }
 
 // One declared blackboard key of type scene_resource.
@@ -711,6 +739,16 @@ declared_scene_resource_key(const CanonicalValue::Object &root,
          }) == 1;
 }
 
+} // namespace
+
+const CanonicalValue &build_node_catalog() {
+  static const CanonicalValue catalog =
+      parse_strict_json_model_yaml(detail::build_evidence::kNodeCatalog).root();
+  return catalog;
+}
+
+namespace {
+
 struct QualifiedExecutionCatalog final {
   std::string catalog_id;
   std::string content_version;
@@ -724,10 +762,7 @@ struct QualifiedExecutionCatalog final {
 // during Run/Stop. The retained catalog identity still has to match exactly.
 [[nodiscard]] const QualifiedExecutionCatalog &execution_catalog() {
   static const auto catalog = [] {
-    const auto root =
-        parse_strict_json_model_yaml(detail::build_evidence::kNodeCatalog)
-            .root();
-    const auto &object = require_object(root, "execution catalog");
+    const auto &object = require_object(build_node_catalog(), "execution catalog");
     QualifiedExecutionCatalog result{
         require_string(require_member(object, "catalog_id", "catalog"),
                        "catalog_id"),
@@ -2792,7 +2827,8 @@ extract_contract(const CanonicalValue &root_value,
       root,
       {"api_version", "program_revision", "program_profile", "catalog", "tree"},
       {"compatibility", "viewer", "scene", "parameters", "blackboard",
-       "execution_groups", "look_ahead_motions", "min_background_cycle_s"},
+       "execution_groups", "look_ahead_motions", "min_background_cycle_s",
+       "value_capacity"},
       "program");
   if (require_string(require_member(root, "api_version", "program"),
                      "program.api_version") != core::kProgramApiVersion) {

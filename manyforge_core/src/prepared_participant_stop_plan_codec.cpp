@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/motion_interrupt/stop_profile_mapper.hpp>
 #include <manyforge_core/prepared_participant_stop_plan_codec.hpp>
@@ -21,7 +22,6 @@ using content_identity::CanonicalValue;
 
 constexpr std::uint64_t kMaximumSafeUnsignedInteger = 9'007'199'254'740'991ULL;
 constexpr std::size_t kMaximumIdentityBytes = 128U;
-constexpr std::size_t kMaximumSourceJointRows = 256U;
 
 class ValidationError final : public std::invalid_argument {
  public:
@@ -266,249 +266,6 @@ void require_identifier(std::string_view value, std::string reason) {
   return CanonicalValue(std::move(fields));
 }
 
-void require_closed_object(const CanonicalValue& value,
-                           std::initializer_list<std::string_view> required,
-                           std::initializer_list<std::string_view> optional,
-                           std::string_view reason) {
-  if (!value.is_object()) {
-    fail(std::string(reason));
-  }
-  for (const auto name : required) {
-    if (value.find_object_member(name) == nullptr) {
-      fail(std::string(reason));
-    }
-  }
-  for (const auto& [name, unused] : value.as_object()) {
-    static_cast<void>(unused);
-    const auto known = [&](const auto& names) {
-      return std::find(names.begin(), names.end(), name) != names.end();
-    };
-    if (!known(required) && !known(optional)) {
-      fail(std::string(reason));
-    }
-  }
-}
-
-[[nodiscard]] const CanonicalValue& required_member(const CanonicalValue& value,
-                                                    std::string_view name,
-                                                    std::string_view reason) {
-  const auto* member = value.find_object_member(name);
-  if (member == nullptr) {
-    fail(std::string(reason));
-  }
-  return *member;
-}
-
-[[nodiscard]] std::string required_string(const CanonicalValue& value, std::string_view name,
-                                          std::string_view reason) {
-  const auto& member = required_member(value, name, reason);
-  if (!member.is_string()) {
-    fail(std::string(reason));
-  }
-  return member.as_string();
-}
-
-[[nodiscard]] bool required_bool(const CanonicalValue& value, std::string_view name,
-                                 std::string_view reason) {
-  const auto& member = required_member(value, name, reason);
-  if (!member.is_bool()) {
-    fail(std::string(reason));
-  }
-  return member.as_bool();
-}
-
-[[nodiscard]] double required_positive_number(const CanonicalValue& value, std::string_view name,
-                                              std::string_view reason) {
-  const auto& member = required_member(value, name, reason);
-  if (!member.is_number() || !std::isfinite(member.as_number()) || member.as_number() <= 0.0) {
-    fail(std::string(reason));
-  }
-  return member.as_number();
-}
-
-[[nodiscard]] MotionInterruptStopMode parse_profile_mode(std::string_view value) {
-  if (value == "spring_back_hold") {
-    return MotionInterruptStopMode::kSpringBackHold;
-  }
-  if (value == "spring_back_fast") {
-    return MotionInterruptStopMode::kSpringBackFast;
-  }
-  if (value == "soft_on_path") {
-    return MotionInterruptStopMode::kSoftOnPath;
-  }
-  if (value == "hard_deceleration") {
-    return MotionInterruptStopMode::kHardDeceleration;
-  }
-  fail("prepared Stop profile mode is invalid");
-}
-
-[[nodiscard]] CoordinateAccelerationDTO parse_acceleration(const CanonicalValue& value) {
-  require_closed_object(value, {"coordinate_kind"}, {"value_rad_s2", "value_m_s2"},
-                        "prepared Stop profile acceleration is invalid");
-  const auto kind = required_string(value, "coordinate_kind",
-                                    "prepared Stop profile acceleration kind is invalid");
-  if (kind == "angular_rad_s2") {
-    if (value.as_object().size() != 2U || value.find_object_member("value_m_s2") != nullptr) {
-      fail("prepared Stop profile acceleration fields are invalid");
-    }
-    return AngularAccelerationDTO{required_positive_number(
-        value, "value_rad_s2", "prepared Stop profile acceleration is invalid")};
-  }
-  if (kind == "linear_m_s2") {
-    if (value.as_object().size() != 2U || value.find_object_member("value_rad_s2") != nullptr) {
-      fail("prepared Stop profile acceleration fields are invalid");
-    }
-    return LinearAccelerationDTO{required_positive_number(
-        value, "value_m_s2", "prepared Stop profile acceleration is invalid")};
-  }
-  fail("prepared Stop profile acceleration kind is invalid");
-}
-
-[[nodiscard]] CoordinateVelocityDTO parse_velocity(const CanonicalValue& value) {
-  require_closed_object(value, {"coordinate_kind"}, {"value_rad_s", "value_m_s"},
-                        "prepared Stop profile velocity is invalid");
-  const auto kind =
-      required_string(value, "coordinate_kind", "prepared Stop profile velocity kind is invalid");
-  if (kind == "angular_rad_s") {
-    if (value.as_object().size() != 2U || value.find_object_member("value_m_s") != nullptr) {
-      fail("prepared Stop profile velocity fields are invalid");
-    }
-    return AngularVelocityDTO{required_positive_number(
-        value, "value_rad_s", "prepared Stop profile velocity is invalid")};
-  }
-  if (kind == "linear_m_s") {
-    if (value.as_object().size() != 2U || value.find_object_member("value_rad_s") != nullptr) {
-      fail("prepared Stop profile velocity fields are invalid");
-    }
-    return LinearVelocityDTO{
-        required_positive_number(value, "value_m_s", "prepared Stop profile velocity is invalid")};
-  }
-  fail("prepared Stop profile velocity kind is invalid");
-}
-
-[[nodiscard]] MotionInterruptStopProfileDTO parse_profile(const CanonicalValue& value) {
-  require_closed_object(value,
-                        {"profile_id", "stop_mode", "allow_natural_completion_on_short_path",
-                         "require_backend_confirmation"},
-                        {"deceleration_time_s", "max_stop_time_s", "per_joint_max_deceleration",
-                         "recoverable_substitution_mode", "fallback_stop_modes",
-                         "per_joint_settle_velocity_threshold", "diagnostics", "per_joint_max_jerk",
-                         "jerk_limits_enabled"},
-                        "prepared Stop profile object is invalid");
-
-  MotionInterruptStopProfileDTO profile;
-  profile.jerk_limits_enabled =
-      value.find_object_member("jerk_limits_enabled")
-          ? std::optional(required_bool(value, "jerk_limits_enabled",
-                                        "prepared Stop jerk activation is invalid"))
-          : std::nullopt;
-  if (const auto* limits = value.find_object_member("per_joint_max_jerk")) {
-    if (!limits->is_object() || limits->as_object().empty() ||
-        limits->as_object().size() > kMaximumSourceJointRows)
-      fail("prepared Stop jerk map is invalid");
-    for (const auto& [joint, limit] : limits->as_object()) {
-      if (!content_identity::is_source_symbol(joint)) fail("prepared Stop source joint is invalid");
-      const auto kind =
-          required_string(limit, "coordinate_kind", "prepared Stop jerk kind is invalid");
-      const bool angular = kind == "angular_rad_s3";
-      if (!angular && kind != "linear_m_s3") fail("prepared Stop jerk kind is invalid");
-      const std::string_view key = angular ? "value_rad_s3" : "value_m_s3";
-      require_closed_object(limit, {"coordinate_kind", key}, {}, "prepared Stop jerk is invalid");
-      const auto scalar = required_positive_number(limit, key, "prepared Stop jerk is invalid");
-      profile.per_joint_max_jerk.emplace(joint, angular ? CoordinateJerkDTO{AngularJerkDTO{scalar}}
-                                                        : CoordinateJerkDTO{LinearJerkDTO{scalar}});
-    }
-  }
-  profile.profile_id = required_string(value, "profile_id", "prepared Stop profile ID is invalid");
-  profile.stop_mode = parse_profile_mode(
-      required_string(value, "stop_mode", "prepared Stop profile mode is invalid"));
-  profile.allow_natural_completion_on_short_path =
-      required_bool(value, "allow_natural_completion_on_short_path",
-                    "prepared Stop profile natural-completion flag is invalid");
-  profile.require_backend_confirmation = required_bool(
-      value, "require_backend_confirmation", "prepared Stop profile confirmation flag is invalid");
-
-  if (value.find_object_member("deceleration_time_s") != nullptr) {
-    profile.deceleration_time_s = required_positive_number(
-        value, "deceleration_time_s", "prepared Stop profile duration is invalid");
-  }
-  if (value.find_object_member("max_stop_time_s") != nullptr) {
-    profile.max_stop_time_s = required_positive_number(
-        value, "max_stop_time_s", "prepared Stop profile maximum Stop time is invalid");
-    if (!max_stop_time_valid(profile.max_stop_time_s))
-      fail("prepared Stop profile maximum Stop time is invalid");
-  }
-  if (const auto* limits = value.find_object_member("per_joint_max_deceleration");
-      limits != nullptr) {
-    if (!limits->is_object() || limits->as_object().empty() ||
-        limits->as_object().size() > kMaximumSourceJointRows) {
-      fail("prepared Stop profile acceleration map is invalid");
-    }
-    for (const auto& [joint, limit] : limits->as_object()) {
-      if (!content_identity::is_source_symbol(joint))
-        fail("prepared Stop profile source joint is invalid");
-      profile.per_joint_max_deceleration.emplace(joint, parse_acceleration(limit));
-    }
-  }
-  const auto* legacy = value.find_object_member("recoverable_substitution_mode");
-  const auto* fallbacks = value.find_object_member("fallback_stop_modes");
-  if (legacy && fallbacks) fail("prepared Stop profile has conflicting fallback fields");
-  if (legacy) {
-    if (!legacy->is_string() || profile.stop_mode != MotionInterruptStopMode::kSoftOnPath ||
-        legacy->as_string() != "spring_back_hold")
-      fail("invalid legacy Stop fallback");
-    profile.fallback_stop_modes = {MotionInterruptStopMode::kSpringBackHold};
-  }
-  if (fallbacks) {
-    if (!fallbacks->is_array() || fallbacks->as_array().size() > 2U)
-      fail("prepared Stop fallback list is invalid");
-    for (const auto& mode : fallbacks->as_array()) {
-      if (!mode.is_string()) fail("prepared Stop fallback mode is invalid");
-      profile.fallback_stop_modes.push_back(parse_profile_mode(mode.as_string()));
-    }
-  }
-  if (const auto* thresholds = value.find_object_member("per_joint_settle_velocity_threshold");
-      thresholds != nullptr) {
-    if (!thresholds->is_object() || thresholds->as_object().empty() ||
-        thresholds->as_object().size() > kMaximumSourceJointRows) {
-      fail("prepared Stop profile settle-threshold map is invalid");
-    }
-    std::map<std::string, CoordinateVelocityDTO> parsed;
-    for (const auto& [joint, threshold] : thresholds->as_object()) {
-      if (!content_identity::is_source_symbol(joint))
-        fail("prepared Stop profile source joint is invalid");
-      parsed.emplace(joint, parse_velocity(threshold));
-    }
-    profile.per_joint_settle_velocity_threshold = std::move(parsed);
-  }
-  if (const auto* diagnostics = value.find_object_member("diagnostics"); diagnostics != nullptr) {
-    if (!diagnostics->is_object() ||
-        diagnostics->as_object().size() > kMaxInterruptStructuredValueEntries) {
-      fail("prepared Stop profile diagnostics are invalid");
-    }
-    for (const auto& [name, scalar] : diagnostics->as_object()) {
-      if (name.empty() || name.size() > kMaxInterruptStructuredValueKeyBytes) {
-        fail("prepared Stop profile diagnostic key is invalid");
-      }
-      if (scalar.is_bool()) {
-        profile.diagnostics.emplace(name, interrupt_structured_bool(scalar.as_bool()));
-      } else if (scalar.is_number() && std::isfinite(scalar.as_number())) {
-        profile.diagnostics.emplace(name, interrupt_structured_number(scalar.as_number()));
-      } else if (scalar.is_string() &&
-                 scalar.as_string().size() <= kMaxInterruptStructuredValueStringBytes) {
-        profile.diagnostics.emplace(name, interrupt_structured_string(scalar.as_string()));
-      } else {
-        fail("prepared Stop profile diagnostic value is invalid");
-      }
-    }
-  }
-  if (!motion_interrupt_stop_profile_field_error(profile).empty() ||
-      interrupt_structured_value_error(profile.diagnostics).has_value()) {
-    fail("prepared Stop profile fields are invalid");
-  }
-  return profile;
-}
-
 struct BaseWireRows final {
   CanonicalValue::Array escalation_stages;
 };
@@ -526,10 +283,10 @@ struct BaseWireRows final {
   return {stages->as_array()};
 }
 
+// `base_wire` is the verified base plan's rows (`base_wire_rows`), derived once
+// per Make/Verify/Encode call.
 [[nodiscard]] CanonicalValue plan_value(const PreparedParticipantStopPlanDTO& plan,
-                                        const ResolvedStopBasePlanDTO& base_plan,
-                                        bool include_digest) {
-  const auto base_wire = base_wire_rows(base_plan);
+                                        const BaseWireRows& base_wire, bool include_digest) {
   if (base_wire.escalation_stages.size() != plan.stage_commands.size()) {
     fail("prepared stage count differs from the base plan");
   }
@@ -571,27 +328,14 @@ struct BaseWireRows final {
     fields.emplace_back("participant_stop_invocation_plan_digest",
                         CanonicalValue(plan.participant_stop_invocation_plan_digest.value()));
   }
-  return detail::stop_fallback_wire_fields(CanonicalValue(std::move(fields)), false);
+  return detail::stop_fallback_wire_fields(CanonicalValue(std::move(fields)));
 }
 
 [[nodiscard]] ContentDigest computed_digest(const PreparedParticipantStopPlanDTO& plan,
-                                            const ResolvedStopBasePlanDTO& base_plan) {
+                                            const BaseWireRows& base_wire) {
   return ContentDigest(content_identity::framed_sha256(kParticipantStopInvocationPlanIdentityDomain,
                                                        kPreparedParticipantStopPlanApiVersion,
-                                                       plan_value(plan, base_plan, false)));
-}
-
-[[nodiscard]] bool legacy_digest(const PreparedParticipantStopPlanDTO& plan,
-                                 const ResolvedStopBasePlanDTO& base) {
-  try {
-    const auto wire = detail::stop_fallback_wire_fields(plan_value(plan, base, false), true);
-    return content_identity::digest_equal(
-        content_identity::framed_sha256(kParticipantStopInvocationPlanIdentityDomain,
-                                        kPreparedParticipantStopPlanApiVersion, wire),
-        plan.participant_stop_invocation_plan_digest.value());
-  } catch (const std::invalid_argument&) {
-    return false;
-  }
+                                                       plan_value(plan, base_wire, false)));
 }
 
 void validate_context(const PreparedParticipantStopPlanContextDTO& context) {
@@ -633,42 +377,32 @@ void validate_context(const PreparedParticipantStopPlanContextDTO& context) {
   }
 }
 
-[[nodiscard]] PreparedParticipantStopPlanContextDTO context_from_plan(
-    const PreparedParticipantStopPlanDTO& plan, MotionInterruptNodeCategory node_category) {
-  return {plan.operation_id,
-          plan.operation_revision,
-          plan.participant_id,
-          plan.program_revision,
-          plan.program_binding_id,
-          plan.program_run_id,
-          plan.participant_stop_profile,
-          plan.participant_stop_profile_purpose,
-          plan.motion_interrupt_scope_id,
-          node_category};
-}
-
 }  // namespace
 
-Result<MotionInterruptStopProfileDTO> DecodeMotionInterruptStopProfile(std::string_view bytes) {
-  try {
-    return Result<MotionInterruptStopProfileDTO>::Ok(
-        parse_profile(content_identity::parse_canonical_json(bytes)));
-  } catch (const ValidationError& error) {
-    return reject<MotionInterruptStopProfileDTO>(error.what());
-  } catch (const std::exception&) {
-    return reject<MotionInterruptStopProfileDTO>("canonical_decoding_failed");
+namespace detail {
+struct VerifiedParticipantStopPlanMint final {
+  struct Sealed final {
+    PreparedParticipantStopPlanDTO plan;
+    std::string canonical;
+  };
+  [[nodiscard]] static VerifiedParticipantStopPlan Mint(PreparedParticipantStopPlanDTO plan,
+                                                        std::string canonical) {
+    auto sealed = std::make_shared<const Sealed>(Sealed{std::move(plan), std::move(canonical)});
+    const auto* bytes = &sealed->canonical;
+    return VerifiedParticipantStopPlan(
+        std::shared_ptr<const PreparedParticipantStopPlanDTO>(sealed, &sealed->plan), bytes);
   }
-}
+};
+}  // namespace detail
 
-Result<PreparedParticipantStopPlanDTO> MakePreparedParticipantStopPlan(
+Result<VerifiedParticipantStopPlan> MakePreparedParticipantStopPlan(
     const ResolvedStopBasePlanDTO& verified_base_plan,
     PreparedParticipantStopPlanContextDTO context,
     std::span<const RuntimeResourceBindingDTO> resources,
     std::span<const HardStopResourceLimitDTO> retained_default_limits) {
   try {
-    if (!VerifyResolvedStopBasePlan(verified_base_plan).ok()) {
-      fail("resolved Stop base plan is not verified");
-    }
+    // One verification and encoding of the base plan serves the whole Make.
+    const auto base_wire = base_wire_rows(verified_base_plan);
     validate_context(context);
 
     std::optional<JsonObjectDTO> mapped_parameters;
@@ -682,10 +416,8 @@ Result<PreparedParticipantStopPlanDTO> MakePreparedParticipantStopPlan(
           !nominal.containment_command.provider_contract_ref.has_value() ||
           nominal.containment_command.provider_contract_ref->contract_schema_id.value() !=
               kMotionControlledStopContractSchemaId ||
-          (nominal.containment_command.provider_contract_ref->contract_schema_revision.value() !=
-               kMotionControlledStopContractSchemaRevision &&
-           nominal.containment_command.provider_contract_ref->contract_schema_revision.value() !=
-               "sha256:f6ac4acc7a4aa33a30eb3180c917b3b60d1469fa6ed4820c5fe2d68c0c2a8f84")) {
+          nominal.containment_command.provider_contract_ref->contract_schema_revision.value() !=
+              kMotionControlledStopContractSchemaRevision) {
         fail("participant profile does not select the qualified motion contract");
       }
       if (!context.participant_stop_profile->fallback_stop_modes.empty()) {
@@ -740,10 +472,8 @@ Result<PreparedParticipantStopPlanDTO> MakePreparedParticipantStopPlan(
               StopContainmentCommandKind::kMotionControlledStop) {
             const auto& contract = *resolved.containment_command.provider_contract_ref;
             if (contract.contract_schema_id.value() != kMotionControlledStopContractSchemaId ||
-                (contract.contract_schema_revision.value() !=
-                     kMotionControlledStopContractSchemaRevision &&
-                 contract.contract_schema_revision.value() !=
-                     "sha256:f6ac4acc7a4aa33a30eb3180c917b3b60d1469fa6ed4820c5fe2d68c0c2a8f84"))
+                contract.contract_schema_revision.value() !=
+                    kMotionControlledStopContractSchemaRevision)
               fail("controlled default does not select the qualified motion contract");
             const auto profile = map_motion_controlled_stop_contract_parameters_to_profile(
                 *resolved.default_contract_parameters, resources, "deployment_default");
@@ -757,64 +487,18 @@ Result<PreparedParticipantStopPlanDTO> MakePreparedParticipantStopPlan(
       }
       plan.stage_commands.push_back(std::move(prepared));
     }
-    plan.participant_stop_invocation_plan_digest = computed_digest(plan, verified_base_plan);
-    const auto bytes = content_identity::canonical_json(plan_value(plan, verified_base_plan, true));
+    plan.participant_stop_invocation_plan_digest = computed_digest(plan, base_wire);
+    auto bytes = content_identity::canonical_json(plan_value(plan, base_wire, true));
     if (bytes.size() > content_identity::kMaximumCanonicalJsonBytes) {
       fail("prepared participant Stop plan exceeds the canonical byte bound");
     }
     static_cast<void>(content_identity::parse_canonical_json(bytes));
-    return Result<PreparedParticipantStopPlanDTO>::Ok(std::move(plan));
+    return Result<VerifiedParticipantStopPlan>::Ok(
+        detail::VerifiedParticipantStopPlanMint::Mint(std::move(plan), std::move(bytes)));
   } catch (const ValidationError& error) {
-    return reject<PreparedParticipantStopPlanDTO>(error.what());
+    return reject<VerifiedParticipantStopPlan>(error.what());
   } catch (const std::exception&) {
-    return reject<PreparedParticipantStopPlanDTO>("canonicalization_failed");
-  }
-}
-
-Result<void> VerifyPreparedParticipantStopPlan(
-    const ResolvedStopBasePlanDTO& verified_base_plan, const PreparedParticipantStopPlanDTO& plan,
-    std::span<const RuntimeResourceBindingDTO> resources,
-    std::span<const HardStopResourceLimitDTO> retained_default_limits,
-    MotionInterruptNodeCategory node_category) {
-  auto expected =
-      MakePreparedParticipantStopPlan(verified_base_plan, context_from_plan(plan, node_category),
-                                      resources, retained_default_limits);
-  if (!expected.ok()) {
-    return Result<void>::Err(expected.error());
-  }
-  auto comparable = plan;
-  comparable.participant_stop_invocation_plan_digest =
-      expected.value().participant_stop_invocation_plan_digest;
-  if (expected.value() != comparable ||
-      (plan.participant_stop_invocation_plan_digest !=
-           expected.value().participant_stop_invocation_plan_digest &&
-       !legacy_digest(plan, verified_base_plan))) {
-    return Result<void>::Err(
-        ErrorDTO{"prepared_participant_stop_plan_digest_mismatch",
-                 "the prepared participant Stop plan differs from its verified referents",
-                 {{"reason", "prepared_participant_stop_plan_mismatch"}}});
-  }
-  return Result<void>::Ok();
-}
-
-Result<std::string> EncodePreparedParticipantStopPlan(
-    const ResolvedStopBasePlanDTO& verified_base_plan, const PreparedParticipantStopPlanDTO& plan,
-    std::span<const RuntimeResourceBindingDTO> resources,
-    std::span<const HardStopResourceLimitDTO> retained_default_limits,
-    MotionInterruptNodeCategory node_category) {
-  const auto verified = VerifyPreparedParticipantStopPlan(verified_base_plan, plan, resources,
-                                                          retained_default_limits, node_category);
-  if (!verified.ok()) {
-    return Result<std::string>::Err(verified.error());
-  }
-  try {
-    auto wire = plan_value(plan, verified_base_plan, true);
-    if (plan.participant_stop_invocation_plan_digest != computed_digest(plan, verified_base_plan) &&
-        legacy_digest(plan, verified_base_plan))
-      wire = detail::stop_fallback_wire_fields(wire, true);
-    return Result<std::string>::Ok(content_identity::canonical_json(wire));
-  } catch (const std::exception&) {
-    return reject<std::string>("canonical_encoding_failed");
+    return reject<VerifiedParticipantStopPlan>("canonicalization_failed");
   }
 }
 

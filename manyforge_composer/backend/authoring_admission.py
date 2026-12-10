@@ -524,29 +524,36 @@ class AuthoringAdmissionCoordinator:
         new Draft. A Run or resume sent to Headless directly does not take this
         lock (as before); it is admitted by Headless/Runner, which compare the
         caller's Draft revision with Applied, and only Applied ever runs.
+
+        The Headless reads (editability, ``validate``) are made before the
+        lock, which is never held across an HTTP call (W15, OD-470 (z)); under
+        it the memory-held facts are checked again and the commit rechecks the
+        workspace identity the edit was prepared against.
         """
 
         if session not in {"program", "deployment", "scenario"}:
             raise ValueError("a Draft edit commits a Draft session or the whole Scenario")
         if not callable(install):
             raise TypeError("Draft edit install must be callable")
+        self._require_workspace_open(workspace)
+        self._require_mutation_ready()
+        if not self._draft_edit_allowed():
+            raise refused_before_effect(
+                409,
+                {
+                    "code": "authoring_not_ready",
+                    "message": (
+                        "editing the Draft requires Idle or a Program run "
+                        "whose motion is confirmed stopped"
+                    ),
+                },
+            )
+        if validate is not None:
+            validate()
         with self._local_mutation_lock:
             self._require_workspace_open(workspace)
             self._settle_pending_local_claim()
             self._require_mutation_ready()
-            if not self._draft_edit_allowed():
-                raise refused_before_effect(
-                    409,
-                    {
-                        "code": "authoring_not_ready",
-                        "message": (
-                            "editing the Draft requires Idle or a Program run "
-                            "whose motion is confirmed stopped"
-                        ),
-                    },
-                )
-            if validate is not None:
-                validate()
             context = AuthoringOperationContext(
                 operation=operation_kind,
                 application_start_id=envelope.application_start_id,

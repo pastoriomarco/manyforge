@@ -236,19 +236,24 @@ def verify_active_node_environment(
     _validate_source(projection["source"])
 
     raw_catalog = _object(projection["catalog"], "node environment catalog")
-    try:
-        catalog = NodeCatalog.from_data(
-            raw_catalog,
-            source="<active-headless-node-catalog>",
-        )
-    except CatalogValidationError as error:
-        raise _invalid(f"active node catalog failed validation: {error}") from error
-
     local_environment = state.node_environment
+    if raw_catalog == local_environment.catalog.raw_data:
+        # The build-qualified catalog, validated at startup: validating equal
+        # content again yields the same catalog (workflow item, OD-470 (z)).
+        catalog = local_environment.catalog
+    else:
+        # Validated first, so an invalid catalog keeps its own refusal.
+        try:
+            NodeCatalog.from_data(
+                raw_catalog,
+                source="<active-headless-node-catalog>",
+            )
+        except CatalogValidationError as error:
+            raise _invalid(f"active node catalog failed validation: {error}") from error
+        raise _invalid("active catalog does not match the build-qualified catalog")
+
     local_manifest = local_environment.manifest
     raw_manifest = _object(projection["manifest"], "node environment manifest")
-    if raw_catalog != local_environment.catalog.raw_data:
-        raise _invalid("active catalog does not match the build-qualified catalog")
     if raw_manifest != local_manifest.to_dict():
         raise _invalid("active manifest does not match the build-qualified environment")
     if (

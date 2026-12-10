@@ -668,6 +668,11 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// selected target. Setters still require that explicit returned selector.
   [[nodiscard]] Result<RuntimeScaleControlStatusDTO> present_runtime_scale_control(
       const RuntimeScaleControlSelectorDTO& selector) const;
+  /// The prequalified live Stop participants N_max (configuration; the
+  /// run's capacity `stop_participants`, OD-505 (72) A).
+  [[nodiscard]] std::size_t max_live_stop_participants() const noexcept {
+    return prequalified_max_live_stop_participants_;
+  }
 
   [[nodiscard]] AuthoringAdmissionDTO GetAuthoringAdmission() const override;
   [[nodiscard]] Result<void> SetRouteRecoveryPending(bool pending);
@@ -1285,6 +1290,13 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   void set_global_io_rule_state_locked(std::size_t index, IoGlobalRuleState state,
       std::optional<IoRuleAcquisitionKeyDTO> acquisition = {},
       std::optional<ErrorDTO> unavailable_reason = {});
+  /// OD-515 (A1): row `index`'s current state is owed to the I/O service.
+  void owe_rule_state_locked(std::size_t index);
+  /// Hands the owed rule states to `io_signal_service_`; no Kernel lock held.
+  [[nodiscard]] Result<void> hand_over_rule_states();
+  /// After an entry's last unlock: when rule states are owed, schedule the
+  /// service's evaluation pass, which hands them over first.
+  void notify_rule_states_owed();
   /// The row can't watch: retire its registration, withdraw its key, gate.
   [[nodiscard]] Result<void> unwatch_global_io_rule_locked(std::size_t index, ErrorDTO reason);
   [[nodiscard]] std::optional<ErrorDTO> global_io_rule_hold_locked(std::size_t index,
@@ -1581,11 +1593,6 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   /// §4.2 node display state (stored hold, else derived stopping/faulted).
   [[nodiscard]] ProgramNodeHoldStateDTO node_display_state_locked(
       const ProgramCycleClaimRun& run, std::uint32_t node_index) const noexcept;
-  /// §4.2 "cell stopping": `stopping_count_ > 0`.
-  [[nodiscard]] bool cell_stopping_locked() const noexcept;
-  /// §4.2 Halt releasable: frozen at Halt or runner loss and nothing in the
-  /// run stopping or uncontained.
-  [[nodiscard]] bool halt_releasable_locked(const ProgramCycleClaimRun& run) const noexcept;
   /// §4.2 manual handover allowed: `frozen == kNone` (plus the existing
   /// producer-held rule, checked by the caller).
   [[nodiscard]] bool manual_handover_allowed_locked() const noexcept;
@@ -1632,6 +1639,20 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   std::optional<IoRuleAppliedContextDTO> global_io_rule_applied_context_;
   std::shared_ptr<IIoSignalService> global_io_rule_service_;
   std::vector<GlobalIoRuleRuntime> global_io_rules_;
+  /// OD-515 (A1): each row's latest state not yet handed to the I/O service,
+  /// sized with `global_io_rules_` at install (guarded by `state_mutex_`);
+  /// the flag is set with an entry and cleared by the hand-over.
+  std::vector<std::optional<IoRuleStateSlotDTO>> rule_states_owed_;
+  std::atomic<bool> rule_states_owed_any_{false};
+  /// The hand-over's buffer, reserved at install with the owed table (C2:
+  /// no allocation after configuration). Filled under `state_mutex_`, read
+  /// by the service after the unlock while `busy`; a replaced buffer lives
+  /// until its hand-over ends.
+  struct RuleStateHandover final {
+    std::vector<IoRuleStateSlotDTO> states;
+    std::atomic<bool> busy{false};
+  };
+  std::shared_ptr<RuleStateHandover> rule_state_handover_;
   /// D8: waits on rule states, by id (guarded by `state_mutex_`).
   std::map<std::uint64_t, RuleStateWatch> rule_state_watches_;
   std::uint64_t last_rule_state_watch_id_{};
@@ -1667,7 +1688,9 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
   // 3.8); motion takeover acceptance still advances under it. Speed scaling
   // never takes it: Execute reads the speed setting in the state_mutex_
   // section that inserts its operation.
-  mutable KernelMutex<std::mutex> submission_mutex_;
+  /// OD-499 (57) F11: its release owes the reconcile lane a pass when the
+  /// lane's manual settlement found it held.
+  mutable KernelOwingMutex submission_mutex_;
   mutable KernelMutex<std::mutex> operation_recovery_mutex_;
   mutable KernelStateMutex state_mutex_;
   /// Raised (state_mutex_) at every change of an operation's state, residence
@@ -1711,10 +1734,6 @@ class ResourceAddressedExecutionKernel final : public IAddressedOperationOwner,
       bool allow_node_release = false) const;
   [[nodiscard]] ProgramExecutionScopeStateDTO program_execution_scope_locked(
       const ProgramCycleClaimRun& run) const;
-  // Whether a captured node can have physical effects. Unknown capture or
-  // index is treated as effectful, so containment is never skipped.
-  [[nodiscard]] bool program_node_effectful_locked(const ProgramRunNumber& program_run_id,
-                                                   std::size_t index) const;
   // The request replay ledgers, indexed by request id. Each holds at most
   // `request_replay_capacity` entries: the runtime-scale ledger evicts its
   // oldest entry at capacity, the other two leave with the historical

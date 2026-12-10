@@ -79,6 +79,12 @@ the Program runner itself, so a key declared `read` still receives its
 - A stored value that the applied Program no longer accepts (for example a
   pose outside a narrowed `allowed_frames`) is dropped with a notice when the
   run starts, and the run still starts from `initial:`.
+- A value is bounded in size: by default one text holds at most 64 KiB of
+  UTF-8 (a list of texts: all its texts together) and one list at most 4096
+  items. A write or an edit beyond that is refused
+  (`program_value_capacity_exceeded`) and nothing is written. A stored value
+  beyond it is not dropped: it refuses the run start, naming every such key.
+  Reset the stored values to their initial values, then start again.
 - Stored values follow the Program the runner actually activates. An Apply
   that a later one replaced before the runner activated it has no effect on
   them.

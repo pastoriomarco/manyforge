@@ -97,7 +97,7 @@ blackboard:
     owner: program
 catalog:
   api_version: manyforge.node_catalog.v4
-  content_version: 5.1.0
+  content_version: 5.2.0
 compatibility:
   assistant: required
   requires:
@@ -107,7 +107,7 @@ compatibility:
   - ur5
   - vision-pick
 program_profile: manyforge-cell-v1
-program_revision: sha256:d4b5702a97088a100acca63ce93810d65979837f9e8027ded58ee7b43a50e872
+program_revision: sha256:4b5247cbaaea2c461876e2600488af232a93cc154e97ef7be7bafec03830e447
 scene:
 - pose:
     frame_ref:

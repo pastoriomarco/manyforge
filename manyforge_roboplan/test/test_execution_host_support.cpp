@@ -185,6 +185,113 @@ TEST(NativeSchedulerTest, ScheduleAndCancelAllocationCount) {
   scheduler.close_admission_and_discard();
 }
 
+// OD-499 (51) (h): a wake made once posts without allocating (a ROS
+// callback's hand-off to its lane); each post runs the callback once on its
+// lane, posts before the run merge into it, and a run whose owner went does
+// nothing.
+TEST(NativeSchedulerTest, AWakePostsWithoutAllocatingAndRunsOncePerPendingPost) {
+  SimpleScheduler scheduler;
+  std::atomic<int> runs{0};
+  std::atomic<bool> inside{false};
+  std::atomic<bool> release{true};
+  const auto wake = scheduler.make_wake(
+      [&] {
+        inside.store(true);
+        while (!release.load()) std::this_thread::sleep_for(std::chrono::microseconds(100));
+        runs.fetch_add(1);
+      },
+      SchedulerPriority::ControllerCommand);
+  auto owner = std::make_shared<int>(0);
+  const std::weak_ptr<const void> held = owner;
+  std::size_t allocations = 0U;
+  for (int round = 1; round <= 1000; ++round) {
+    allocations += AllocationsDuring([&] { wake->post(held); });
+    ASSERT_TRUE(wait_until_true([&] { return runs.load() == round; }));
+  }
+  EXPECT_EQ(allocations, 0U);
+  // A post during a run makes one more run; further posts before that run
+  // starts merge into it.
+  release.store(false);
+  inside.store(false);
+  wake->post(held);
+  ASSERT_TRUE(wait_until_true([&] { return inside.load(); }));
+  for (int nth = 0; nth < 10; ++nth) wake->post(held);
+  release.store(true);
+  ASSERT_TRUE(wait_until_true([&] { return runs.load() == 1002; }));
+  scheduler.drain(SchedulerPriority::ControllerCommand);
+  EXPECT_EQ(runs.load(), 1002);
+  // The owner went: a post runs nothing.
+  const auto before = runs.load();
+  owner.reset();
+  wake->post(held);
+  std::atomic<bool> after{false};
+  scheduler.schedule(0, [&] { after.store(true); }, SchedulerPriority::ControllerCommand);
+  ASSERT_TRUE(wait_until_true([&] { return after.load(); }));
+  EXPECT_EQ(runs.load(), before);
+  scheduler.close_admission_and_discard();
+}
+
+// A posted wake runs before the lane's due tasks; once admission closed, a
+// post is dropped, and a wake still linked is released with the scheduler.
+TEST(NativeSchedulerTest, AWakeRunsBeforeDueTasksAndClosedAdmissionDropsIt) {
+  std::weak_ptr<IScheduledWake> linked;
+  {
+    SimpleScheduler scheduler;
+    std::atomic<bool> parked{false};
+    std::atomic<bool> release{false};
+    ReleaseOnExit release_on_exit{release};
+    std::mutex order_mutex;
+    std::vector<int> order;
+    scheduler.schedule(0, [&] {
+      parked.store(true);
+      while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }, SchedulerPriority::ControllerCommand);
+    ASSERT_TRUE(wait_until_true([&] { return parked.load(); }));
+    auto owner = std::make_shared<int>(0);
+    const auto wake = scheduler.make_wake(
+        [&] {
+          std::lock_guard lock(order_mutex);
+          order.push_back(2);
+        },
+        SchedulerPriority::ControllerCommand);
+    scheduler.schedule(1, [&] {
+      std::lock_guard lock(order_mutex);
+      order.push_back(1);
+    }, SchedulerPriority::ControllerCommand);
+    wake->post(owner);
+    release.store(true);
+    ASSERT_TRUE(wait_until_true([&] {
+      std::lock_guard lock(order_mutex);
+      return order.size() == 2U;
+    }));
+    {
+      std::lock_guard lock(order_mutex);
+      EXPECT_EQ(order, (std::vector<int>{2, 1}));
+    }
+    // Linked behind a parked lane, then released by the scheduler's end.
+    release.store(false);
+    parked.store(false);
+    scheduler.schedule(0, [&] {
+      parked.store(true);
+      while (!release.load()) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }, SchedulerPriority::ControllerCommand);
+    ASSERT_TRUE(wait_until_true([&] { return parked.load(); }));
+    auto other = scheduler.make_wake([] {}, SchedulerPriority::ControllerCommand);
+    other->post(owner);
+    linked = other;
+    other.reset();
+    EXPECT_FALSE(linked.expired());  // it holds itself while linked
+    scheduler.close_admission_and_discard();
+    EXPECT_TRUE(linked.expired());
+    // Closed: dropped.
+    wake->post(owner);
+    release.store(true);
+    EXPECT_TRUE(scheduler.drain_all_for(std::chrono::seconds(5)));
+    std::lock_guard lock(order_mutex);
+    EXPECT_EQ(order.size(), 2U);
+  }
+}
+
 TEST(NativeSchedulerTest, SimpleSchedulerHonorsFutureDeadline) {
   SimpleScheduler scheduler;
   std::atomic<bool> fired{false};

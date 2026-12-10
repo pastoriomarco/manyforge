@@ -8,11 +8,12 @@
 // Run, the tree's composites and S2.3's NodeActionFactory with its real node
 // actions and value store) against a scripted execution host. The host
 // answers every request from REAL producer samples (C13, OD-431:
-// test/fixtures/real_producers/l1, loaded with real_producer_fixtures.hpp;
+// test/fixtures/real_producers/l1, loaded with real_producer_fixtures.hpp and
+// read into verified L1 frames by the test-only json_view, link_frame_support;
 // only the ids the host would assign are rewritten: the request id, a fact's
 // `request_id` subject and the operation id). A seed drives:
 //   - the order in which answers and facts that are due in the same engine
-//     turn are posted to the inbox (one request's own frames keep their
+//     turn arrive at the loop (one request's own frames keep their
 //     order, as the link keeps them, contract §4 R1 to R3);
 //   - injected delays: how many engine turns each answer frame takes;
 //   - machine speed: how much fake monotonic time passes per turn;
@@ -47,6 +48,7 @@
 #include "engine_test_support.hpp"
 #include "node_action_test_support.hpp"
 #include "real_producer_fixtures.hpp"
+#include "typed_values_support.hpp"
 
 #include "manyforge_program_engine/json_text.hpp"
 
@@ -97,13 +99,11 @@ struct Perturbation {
 
 // --- The Program under test. -----------------------------------------------
 
+/// A leaf's captured attempt request: its typed parameters (the catalog
+/// defaults, then the authored ones), its value sources and its derived
+/// Active TCP key (OD-493).
 struct LeafDecl {
-  std::string node_id;
-  Object parameters;
-  std::vector<std::pair<std::string, ValueSourceSpec>> sources;
-  std::vector<std::string> reads;
-  /// The robot's Active TCP key a `tcp_endpoint: current` motion reads.
-  std::optional<std::string> derived_active_tcp_key;
+  AttemptInputRequest inputs;
 };
 
 struct HarnessProgram {
@@ -136,10 +136,12 @@ class ProgramBuilder {
  public:
   explicit ProgramBuilder(HarnessProgram &program) : program_(program) {}
 
-  NodeSpec Node(const std::string &id, const std::string &node_id, Object parameters,
-                std::vector<std::pair<std::string, ValueSourceSpec>> sources = {},
-                std::vector<std::string> reads = {}) {
-    program_.leaves[id] = LeafDecl{node_id, std::move(parameters), std::move(sources), std::move(reads), std::nullopt};
+  NodeSpec Node(const std::string &id, const std::string &node_id, Object parameters) {
+    LeafDecl leaf;
+    leaf.inputs.kind = params::KindOf(node_id).value_or(link::NodeParameters::NONE);
+    leaf.inputs.node_instance_id = id;
+    leaf.inputs.parameters = TypedParameters(node_id, std::move(parameters));
+    program_.leaves[id] = std::move(leaf);
     NodeSpec node;
     node.node_instance_id = id;
     node.node_id = node_id;
@@ -237,21 +239,9 @@ struct TreeShape {
 
 // --- The scripted host: real producer samples. -------------------------------
 
-/// The execution host link: records each request and gives it the next id.
-class SeededHost final : public RequestSender {
- public:
-  std::variant<std::uint64_t, el::LinkError> Send(el::Request request) override {
-    request.request_id = next_++;
-    requests.emplace(request.request_id, request);
-    fresh.push_back(request.request_id);
-    return request.request_id;
-  }
-  std::map<std::uint64_t, el::Request> requests;
-  std::vector<std::uint64_t> fresh;
-
- private:
-  std::uint64_t next_{1U};
-};
+/// The execution host link is a FakeSender (engine_test_support.hpp): it
+/// records each request as its link carries it and gives it the next id.
+using SeededHost = FakeSender;
 
 inline void SetRequestId(Object &object, const std::string_view member, const std::uint64_t id) {
   for (auto &[name, value] : object)
@@ -273,48 +263,68 @@ inline void SetOperationIds(Object &value, const std::uint64_t operation) {
     }
 }
 
-/// One real sample addressed to `request`.
-[[nodiscard]] inline ReceiverAnswer Sample(const std::string &fixture, const std::uint64_t request) {
-  el::ReceiverFrame frame = test_fixtures::LoadL1Frame(fixture);
-  if (auto *result = std::get_if<el::Result>(&frame)) {
-    result->request_id = request;
-    if (auto *value = std::get_if<Object>(&result->outcome))
-      SetOperationIds(*value, 1000U + request);
-    return *result;
+/// Real sample `fixture` as the verified L1 frame the host sends; with
+/// `request`, addressed to it (a result's `request_id`, a fact's
+/// `request_id` subject; the operation id one per request), its result
+/// value read as the request's union arm `arm`. Built from the sample's
+/// fact, subject and value through the typed support (link_frame_support,
+/// typed_values_support: the value completed to the schema's shape; the
+/// samples' envelopes predate the current L1 schema, see the S9b-B report).
+[[nodiscard]] inline HeldEvent Sample(const std::string &fixture, const std::optional<std::uint64_t> request = std::nullopt,
+                                      const std::string &arm = {}) {
+  const Object frame = test_fixtures::LoadFixtureObject("l1", fixture);
+  const std::string type = Member(frame, "type").as_string();
+  const std::uint64_t id = request.value_or(0U);
+  if (type == "result" && !Member(frame, "ok").as_bool()) {
+    const Object &error = Member(frame, "error").as_object();
+    return RefusalFrame(LinkId::kExecutionHost, id, Member(error, "code").as_string(),
+                        Member(error, "details").as_object(), Member(error, "message").as_string(),
+                        Member(error, "producer").as_string());
   }
-  if (auto *fact = std::get_if<el::Fact>(&frame)) {
-    SetRequestId(fact->subject, "request_id", request);
-    SetOperationIds(fact->value, 1000U + request);
-    return *fact;
+  Object value = Member(frame, "value").as_object();
+  if (request.has_value())
+    SetOperationIds(value, 1000U + id);
+  if (type == "fact") {
+    // Test-input correction: the `cell` sample predates the typed CellValue,
+    // whose `runtime_faults` is a RuntimeFaults table (l1_values.fbs), not an
+    // array; it takes the table's neutral value (the samples' staleness is in
+    // the S9b-B report).
+    if (Member(frame, "fact").as_string() == "cell")
+      std::erase_if(value, [](const auto &member) { return member.first == "runtime_faults"; });
+    Object subject = Member(frame, "subject").as_object();
+    if (request.has_value())
+      SetRequestId(subject, "request_id", id);
+    return CompleteFactFrameOf(LinkId::kExecutionHost, Member(frame, "fact").as_string(), std::move(subject),
+                               std::move(value));
   }
-  if (auto *accepted = std::get_if<el::Accepted>(&frame)) {
-    accepted->request_id = request;
-    return *accepted;
-  }
-  ADD_FAILURE() << "fixture " << fixture << " is no answer frame";
-  return el::Result{};
+  return CompleteResultFrame(LinkId::kExecutionHost, id, arm, std::move(value));
 }
 
 /// The host's frames for one request, in link order, from real samples.
-[[nodiscard]] inline std::deque<ReceiverAnswer> AnswersFor(const el::Request &request,
-                                                           const std::optional<std::string> &override_fixture) {
-  std::deque<ReceiverAnswer> frames;
+[[nodiscard]] inline std::deque<HeldEvent> AnswersFor(const SentRequest &request,
+                                                      const std::optional<std::string> &override_fixture) {
+  std::deque<HeldEvent> frames;
   if (override_fixture.has_value()) {
-    frames.push_back(Sample(*override_fixture, request.request_id));
+    frames.push_back(Sample(*override_fixture, request.request_id, request.arm));
     return frames;
   }
   if (request.command == "submit") {
-    // A motion: the operation's F4 while it executes, then its end.
+    // A motion: its `accepted` (the host admits the operation; ordering R1:
+    // its F4 only after it, EventLoop::Admit), the operation's F4 while it
+    // executes, then its end. No sample of a submit's `accepted` exists: its
+    // value is the schema's neutral SubmitAccepted (typed_values_support.hpp).
+    frames.push_back(AcceptedOf(RequestRef{LinkId::kExecutionHost, request.request_id}, request.arm,
+                                completion::Completed(completion::ArmTable("L1Accepted", request.arm), {})));
     frames.push_back(Sample("operation_assessment_pending", request.request_id));
-    frames.push_back(Sample("motion_succeeded", request.request_id));
+    frames.push_back(Sample("motion_succeeded", request.request_id, request.arm));
     return frames;
   }
-  if (request.command == "set_io_output" || request.command == "set_io_outputs") {
-    frames.push_back(Sample("set_io_output_succeeded", request.request_id));
+  if (request.command == "set_io_output") {
+    frames.push_back(Sample("set_io_output_succeeded", request.request_id, request.arm));
     return frames;
   }
   ADD_FAILURE() << "the scripted host has no real producer sample for command '" << request.command << "'";
-  frames.push_back(Sample("host_refusal", request.request_id));
+  frames.push_back(Sample("host_refusal", request.request_id, request.arm));
   return frames;
 }
 
@@ -389,22 +399,29 @@ class HarnessObserver final : public RunObserver, public AfterResultSink {
     Line(id, "enter " + Name(attempt));
   }
 
-  void OnRequestSent(const NodeAttempt &attempt, const RequestRef request, const std::string_view command,
-                     const Object &element) override {
+  // `sent` is what the host recorded of it (the frame as its link carries
+  // it, read back through its JSON view).
+  void OnRequestSent(const NodeAttempt &attempt, const RequestRef request, const OutgoingRequest &) override {
     const std::string &id = attempt.node_instance_id;
+    const SentRequest *sent = host_.Find(request.request_id);
+    const std::string command = sent != nullptr ? sent->command : "?";
     const auto open = open_.find(id);
     if (open == open_.end() || open->second != attempt.node_attempt_id)
-      Violation("E2: " + Name(attempt) + " sent '" + std::string(command) + "' while not its branch's open attempt");
-    std::string members = "?";
-    if (const auto found = host_.requests.find(request.request_id); found != host_.requests.end())
-      members = Json(Normalized(CanonicalValue(found->second.members), operations_));
-    Line(id, "send " + Name(attempt) + " " + std::string(command) + " element=" + Json(element) +
-                 " members=" + members);
+      Violation("E2: " + Name(attempt) + " sent '" + command + "' while not its branch's open attempt");
+    if (sent == nullptr) {
+      Line(id, "send " + Name(attempt) + " ? (not recorded by the host)");
+      return;
+    }
+    Line(id, "send " + Name(attempt) + " " + command + " element=" + Json(sent->element) +
+                 " members=" + Json(Normalized(CanonicalValue(sent->members), operations_)));
   }
 
   void AfterResult(const NodeAttempt &attempt, const LinkId, OutgoingRequest request) override {
-    Line(attempt.node_instance_id, "after " + Name(attempt) + " " + request.command + " element=" +
-                                       Json(request.element) + " members=" + Json(Normalized(CanonicalValue(request.members), operations_)));
+    const link::NodeAddressIn node{attempt.node_attempt_id, attempt.node_instance_id};
+    const SentRequest after = Recorded(request, 0U, attempt.program_run_id, &node);
+    Line(attempt.node_instance_id, "after " + Name(attempt) + " " + after.command + " element=" +
+                                       Json(after.element) + " members=" +
+                                       Json(Normalized(CanonicalValue(after.members), operations_)));
   }
 
   void OnLeafFinished(const NodeAttempt &attempt, const LeafEnd end, const bool ended_by_parent,
@@ -416,13 +433,13 @@ class HarnessObserver final : public RunObserver, public AfterResultSink {
     else
       open_.erase(open);
     Line(id, "end " + Name(attempt) + " " + EndText(end) + (ended_by_parent ? " by_parent" : "") +
-                 (failure != nullptr ? " code=" + failure->code + " message=" + failure->message : ""));
+                 (failure != nullptr ? " code=" + std::string(failure->code()) + " message=" + std::string(failure->message()) : ""));
   }
 
   void OnCompositeFailed(const NodeSpec &node, const NodeFailure &failure) override {
     const auto found = shape_.composite_branch.find(node.node_instance_id);
     const std::string branch = found == shape_.composite_branch.end() ? "root" : found->second;
-    Append(branch, "composite_failed " + node.node_instance_id + " code=" + failure.code);
+    Append(branch, "composite_failed " + node.node_instance_id + " code=" + std::string(failure.code()));
   }
 
   void OnTreeFinished(const TreeEnd end) override { tree_end = end; }
@@ -514,65 +531,43 @@ inline RunRecord RunOnce(const HarnessProgram &program, const Perturbation &pert
   auto opened = ValueStore::Open(Program(program.keys, program.parameters), RunId{7}, nullptr, {}, &events,
                                  &rig.frames);
   if (!std::holds_alternative<std::unique_ptr<ValueStore>>(opened)) {
-    ADD_FAILURE() << program.name << ": the store was refused: " << std::get<TypedError>(opened).message;
+    ADD_FAILURE() << program.name << ": the store was refused: " << std::get<TypedError>(opened).message();
     return record;
   }
   rig.store = std::get<std::unique_ptr<ValueStore>>(std::move(opened));
   rig.services.store = rig.store.get();
   for (const auto &[component, command_target] : program.active_tcp_targets) {
     // The host's F7 entry names the robot it is for (an id the host fills).
-    const el::Fact f7 = std::get<el::Fact>(test_fixtures::LoadL1Frame("system_value_active_tcp_pending"));
-    Object entry;
-    for (const auto &[name, value] : f7.value)
-      if (name == "entry" && value.is_object())
-        entry = value.as_object();
+    const Object f7 = test_fixtures::LoadFixtureObject("l1", "system_value_active_tcp_pending");
+    Object entry = Member(Member(f7, "value").as_object(), "entry").as_object();
     test_fixtures::ReplaceFixtureMember(entry, "target",
                                         Obj({{"command_target_id", Text(command_target)},
                                              {"component_id", Text(component)}}));
+    const OwnedTable typed("TcpEntryReference", CanonicalValue(std::move(entry)));
     bool declared = false;
-    const auto wrote = rig.store->WriteActiveTcp(component, command_target, CanonicalValue(std::move(entry)), declared);
+    const auto wrote =
+        rig.store->WriteActiveTcp(component, command_target, typed.as<link::TcpEntryReference>(), declared);
     EXPECT_TRUE(std::holds_alternative<InputWrite>(wrote) && declared)
         << program.name << ": the Active TCP of " << component << "/" << command_target << " was not written";
   }
 
   FakeClock clock;
-  CountingWaiter waiter;
-  EngineInbox inbox{clock, waiter};
   RecordingLog log;
   SeededHost host;
   OperationNames operations;
   HarnessObserver observer(shape, host, operations, record);
   rig.services.after_result = &observer;
 
-  std::map<std::string, std::set<std::string>> catalog;
+  // The rules are the build's own catalog (Rig: CatalogParameterRules::Build).
   for (const auto &[id, leaf] : program.leaves) {
-    for (const auto &[name, value] : leaf.parameters) {
-      static_cast<void>(value);
-      catalog[leaf.node_id].insert(name);
-    }
-    for (const auto &[path, source] : leaf.sources) {
-      static_cast<void>(source);
-      catalog[leaf.node_id].insert(path.substr(0, path.find_first_of(".[")));
-    }
     LeafCapture capture;
-    capture.inputs.node_id = leaf.node_id;
-    capture.inputs.node_instance_id = id;
-    capture.inputs.parameters = leaf.parameters;
-    capture.inputs.value_sources = leaf.sources;
-    capture.inputs.blackboard_read_parameters = leaf.reads;
-    capture.inputs.derived_active_tcp_key = leaf.derived_active_tcp_key;
+    capture.inputs = leaf.inputs;
     capture.hold_scope = "root";
     rig.captures[id] = std::move(capture);
   }
-  for (const auto &[node_id, names] : catalog) {
-    std::vector<CatalogParameter> parameters;
-    for (const auto &name : names)
-      parameters.push_back(CatalogParameter{name, false, std::nullopt});
-    rig.rules.parameters[node_id] = std::move(parameters);
-  }
-  rig.factory = std::make_unique<NodeActionFactory>(rig.services, rig.keys, rig.captures);
+  rig.factory = std::make_unique<NodeActionFactory>(rig.services, rig.keys, rig.captures, program.root);
 
-  EventLoop loop(clock, inbox, log);
+  EventLoop loop(clock, log);
   loop.AttachLink(LinkId::kExecutionHost, host);
   RunSetup setup;
   setup.program_run_id = 7U;
@@ -581,8 +576,8 @@ inline RunRecord RunOnce(const HarnessProgram &program, const Perturbation &pert
   setup.observer = &observer;
   auto run_opened = loop.OpenRun(std::move(setup));
   if (!std::holds_alternative<::manyforge::program_engine::Run *>(run_opened)) {
-    ADD_FAILURE() << program.name << ": the run was refused: " << std::get<TypedError>(run_opened).code << " "
-                  << std::get<TypedError>(run_opened).message;
+    ADD_FAILURE() << program.name << ": the run was refused: " << std::get<TypedError>(run_opened).code() << " "
+                  << std::get<TypedError>(run_opened).message();
     return record;
   }
   ::manyforge::program_engine::Run *run = std::get<::manyforge::program_engine::Run *>(run_opened);
@@ -591,11 +586,11 @@ inline RunRecord RunOnce(const HarnessProgram &program, const Perturbation &pert
   // The answers in flight: one chain per request (its frames in link order).
   struct Chain {
     std::uint64_t due{0U};
-    std::deque<ReceiverAnswer> frames;
+    std::deque<HeldEvent> frames;
   };
-  std::vector<Chain> chains;
+  // A deque: a chain's frames own their bytes and are moved, never copied.
+  std::deque<Chain> chains;
   std::uint64_t turn = 0U;
-  std::uint64_t seq = 0U;
   const auto delay = [&]() -> std::uint64_t {
     if (reference)
       return 0U;
@@ -607,14 +602,15 @@ inline RunRecord RunOnce(const HarnessProgram &program, const Perturbation &pert
     for (std::uint64_t i = 0U; i < perturbation.noise_facts; ++i) {
       Chain noise;
       noise.due = random.Below(30U);
-      noise.frames.push_back(std::get<el::Fact>(test_fixtures::LoadL1Frame(i % 2U == 0U ? "cell_pending"
-                                                                                         : "rule_state_pending")));
+      noise.frames.push_back(Sample(i % 2U == 0U ? "cell_pending" : "rule_state_pending"));
       chains.push_back(std::move(noise));
     }
   }
+  std::size_t harvested = 0U;
   const auto harvest = [&] {
-    for (const std::uint64_t id : host.fresh) {
-      const el::Request &request = host.requests.at(id);
+    for (; harvested < host.sent.size(); ++harvested) {
+      const SentRequest &request = host.sent[harvested];
+      const std::uint64_t id = request.request_id;
       std::optional<std::string> override_fixture;
       if (request.node.has_value()) {
         const std::uint64_t ordinal =
@@ -633,7 +629,6 @@ inline RunRecord RunOnce(const HarnessProgram &program, const Perturbation &pert
       chain.frames = AnswersFor(request, override_fixture);
       chains.push_back(std::move(chain));
     }
-    host.fresh.clear();
   };
 
   const auto deliver_due = [&] {
@@ -648,10 +643,11 @@ inline RunRecord RunOnce(const HarnessProgram &program, const Perturbation &pert
         for (std::size_t i = due.size(); i > 1U; --i)
           std::swap(due[i - 1U], due[random.Below(i)]);
       for (const std::size_t i : due) {
-        ReceiverAnswer frame = std::move(chains[i].frames.front());
+        const HeldEvent frame = std::move(chains[i].frames.front());
         chains[i].frames.pop_front();
-        std::visit([&seq](auto &f) { f.seq = ++seq; }, frame);
-        std::visit([&inbox](auto &f) { inbox.PostFrame(LinkId::kExecutionHost, std::move(f)); }, frame);
+        // The link port's read step (OD-470 (aw) N1): the link rules, then
+        // handled at once.
+        Deliver(loop, frame);
         ++record.frames_posted;
         chains[i].due = turn + delay();
       }

@@ -1,6 +1,9 @@
 // The gateway core's event follower, mirrors and subscriptions,
-// against a fake execution host on a temporary run root. No sleeps: the tests
-// synchronize on the host's accept/recv and on the subscription's messages.
+// against a stand-in execution host on a temporary run root that speaks the
+// typed stream (execution_events.fbs, marked packets) as the real host does;
+// test_gateway_events_host.cpp runs the follower against the real host
+// stream. No sleeps: the tests synchronize on the host's accept/recv and on
+// the subscription's messages.
 
 #include <gtest/gtest.h>
 
@@ -21,6 +24,9 @@
 #include <thread>
 #include <vector>
 
+#include <manyforge_private_stream/packet_framing.hpp>
+
+#include "gateway_event_frames.hpp"
 #include "manyforge_headless/gateway_events.hpp"
 
 namespace manyforge::headless::gateway {
@@ -33,12 +39,6 @@ using namespace std::chrono_literals;
 
 V N(double number) { return V(number); }
 V S(const char *text) { return V(text); }
-
-V Message(const char *type, O fields) {
-  fields.emplace_back("api_version", S("manyforge.execution_event_stream.v5"));
-  fields.emplace_back("type", S(type));
-  return V(std::move(fields));
-}
 
 /// A resident row's published recovery assessment (v5, OD-396).
 V Assessment(double revision, const char *status = "waiting",
@@ -79,22 +79,6 @@ V State(double change, A entries = {}, A jobs = {},
              {"planning_jobs", V(std::move(jobs))}});
 }
 
-V Snapshot(double cursor, V state = State(0)) {
-  return Message("snapshot", O{{"cursor", N(cursor)},
-                               {"reason", S("subscribed")},
-                               {"state", std::move(state)}});
-}
-V StateMessage(V state) { return Message("state", O{{"state", std::move(state)}}); }
-V Event(double sequence) {
-  return Message("event", O{{"event", V(O{{"payload", V(O{})},
-                                          {"record_kind", S("operation_terminal")},
-                                          {"sequence", N(sequence)}})}});
-}
-V Heartbeat(double cursor) { return Message("heartbeat", O{{"cursor", N(cursor)}}); }
-V Progress(A rows) {
-  return Message("progress", O{{"operation_progress", V(std::move(rows))}});
-}
-
 std::string Type(const EventMessage &message) {
   EXPECT_NE(message, nullptr);
   if (message == nullptr) return "<none>";
@@ -106,29 +90,42 @@ std::string Code(const EventMessage &message) {
   return message->find_object_member("code")->as_string();
 }
 
-/// One accepted subscriber connection of the fake host.
+namespace cat = link::catalog;
+namespace ps = private_stream;
+namespace tf = test_frames;
+constexpr std::string_view kStartId = "00000000000000ab";
+
+/// One accepted subscriber connection of the stand-in host.
 class Connection {
  public:
   explicit Connection(int fd) : fd_(fd) {}
   ~Connection() { Close(); }
-  /// The subscribe packet's `after_cursor` (checks the whole packet).
-  double ReadSubscribe() {
-    std::string buffer(4096, '\0');
-    const auto count = ::recv(fd_, buffer.data(), buffer.size(), 0);
-    EXPECT_GT(count, 0);
-    buffer.resize(static_cast<std::size_t>(std::max<ssize_t>(count, 0)));
-    const auto packet = content_identity::parse_canonical_json(buffer);
-    EXPECT_EQ(packet.as_object().size(), 3U);
-    EXPECT_EQ(packet.find_object_member("api_version")->as_string(),
-              "manyforge.execution_command.v5");
-    EXPECT_EQ(packet.find_object_member("command")->as_string(), "subscribe_events");
-    return packet.find_object_member("after_cursor")->as_number();
+  /// The client's opening (its hello of this start and schema version as
+  /// Headless, then its subscribe), answered with the host's hello as the
+  /// host does; returns the subscribe's `after_cursor`.
+  std::uint64_t ReadSubscribe(const std::string &host_hello = tf::HelloFrame()) {
+    {
+      const auto &hello = ReadOpening();
+      EXPECT_EQ(hello.message_type(), link::ExecutionEventMessage::hello);
+      if (const auto *client = hello.message_as_hello()) {
+        EXPECT_EQ(client->role(), link::Role::headless);
+        EXPECT_EQ(client->application_start_id()->string_view(), kStartId);
+        EXPECT_EQ(client->schema_version(), cat::kExecutionEventFrameSchemaVersion);
+      }
+    }
+    const auto &subscribe = ReadOpening();
+    EXPECT_EQ(subscribe.message_type(), link::ExecutionEventMessage::subscribe);
+    const auto *frame = subscribe.message_as_subscribe();
+    const std::uint64_t after = frame != nullptr ? frame->after_cursor() : ~0ULL;
+    if (!host_hello.empty()) SendBytes(host_hello);
+    return after;
   }
-  void SendBytes(const std::string &bytes) {
-    ASSERT_EQ(::send(fd_, bytes.data(), bytes.size(), MSG_NOSIGNAL),
-              static_cast<ssize_t>(bytes.size()));
+  /// One message as marked packets (a connection sized for `maximum`
+  /// bytes: a small one sends a message as many packets).
+  void SendBytes(const std::string &bytes,
+                 const std::size_t maximum = cat::kExecutionEventFrameAnswerBytes) {
+    EXPECT_EQ(ps::SendMessage(fd_, -1, bytes, maximum, std::nullopt), ps::MessageSent::kSent);
   }
-  void Send(const V &message) { SendBytes(content_identity::canonical_json(message)); }
   /// Waits until the follower closed this connection.
   void ExpectClosed() {
     char byte = 0;
@@ -140,7 +137,25 @@ class Connection {
   }
 
  private:
+  /// One verified client frame (kept in `opening_` until the next read).
+  const link::ExecutionEventFrame &ReadOpening() {
+    opening_.clear();
+    bool over = false;
+    EXPECT_EQ(ps::ReadMessage(fd_, -1, opening_, cat::kExecutionEventFrameRequestBytes, over,
+                              ps::FramingClock::now() + std::chrono::seconds(30)),
+              ps::PacketRead::kLast);
+    EXPECT_FALSE(over);
+    const auto *frame = VerifiedEventFrame(opening_);
+    EXPECT_NE(frame, nullptr);
+    if (frame == nullptr) {
+      static const std::string empty = tf::HeartbeatFrame(0);
+      return *VerifiedEventFrame(empty);
+    }
+    return *frame;
+  }
+
   int fd_;
+  std::string opening_;
 };
 
 /// A private run root with a listening `execution-events.sock`.
@@ -182,53 +197,46 @@ ExecutionEventsOptions FastOptions() {
   return options;
 }
 
+std::unique_ptr<ExecutionEvents> Follower(const FakeHost &host,
+                                          ExecutionEventsOptions options = FastOptions()) {
+  return std::make_unique<ExecutionEvents>(host.root(), kStartId, options);
+}
+
 constexpr auto kLong = std::chrono::nanoseconds(30s);
 
 // ---------------------------------------------------------------------------
-// Message validation.
+// The typed opening and frame check (shared with the Manager).
 // ---------------------------------------------------------------------------
 
-TEST(DecodeEventStreamMessage, ValidatesTheEnvelopeAndRaisesAnErrorsCode) {
-  EXPECT_EQ(DecodeEventStreamMessage(content_identity::canonical_json(Event(3)))
-                .find_object_member("event")
-                ->find_object_member("sequence")
-                ->as_number(),
-            3.0);
-  const std::vector<V> bad{
-      Message("event", O{{"event", V(O{{"sequence", N(-1)}})}}),
-      Message("snapshot", O{{"state", V(O{})}}),  // No cursor.
-      Message("gap", O{{"reason", S("owner_epoch_changed")}}),
-      Message("unknown", O{}),
-      Message("progress", O{{"operation_progress", V(O{})}}),
-      Message("state", O{{"state", V(A{})}}),
-      V(O{{"api_version", S("other")}, {"type", S("heartbeat")}, {"cursor", N(1)}}),
-  };
-  for (const auto &message : bad) {
-    try {
-      static_cast<void>(DecodeEventStreamMessage(content_identity::canonical_json(message)));
-      ADD_FAILURE() << content_identity::canonical_json(message);
-    } catch (const GatewayError &error) {
-      EXPECT_EQ(error.code(), "execution_event_stream_invalid");
-    }
-  }
-  for (const std::string text : {"not json", "[]", "{\"b\":1,\"a\":2}"}) {
-    try {
-      static_cast<void>(DecodeEventStreamMessage(text));
-      ADD_FAILURE() << text;
-    } catch (const GatewayError &error) {
-      EXPECT_EQ(error.code(), "execution_event_stream_invalid");
-    }
-  }
+TEST(EventStreamFrames, TheOpeningIsAHelloThenASubscribe) {
+  const auto hello = EncodeEventStreamHello(link::Role::manager, kStartId);
+  const auto *frame = VerifiedEventFrame(hello);
+  ASSERT_NE(frame, nullptr);
+  ASSERT_EQ(frame->message_type(), link::ExecutionEventMessage::hello);
+  EXPECT_EQ(frame->message_as_hello()->role(), link::Role::manager);
+  EXPECT_EQ(frame->message_as_hello()->application_start_id()->string_view(), kStartId);
+  EXPECT_EQ(frame->message_as_hello()->schema_version(), cat::kExecutionEventFrameSchemaVersion);
+  const auto subscribe = EncodeEventStreamSubscribe(42);
+  frame = VerifiedEventFrame(subscribe);
+  ASSERT_NE(frame, nullptr);
+  ASSERT_EQ(frame->message_type(), link::ExecutionEventMessage::subscribe);
+  EXPECT_EQ(frame->message_as_subscribe()->after_cursor(), 42U);
+  // A start id over the schema's capacity is refused, typed.
   try {
-    static_cast<void>(DecodeEventStreamMessage(content_identity::canonical_json(Message(
-        "error", O{{"error", V(O{{"code", S("execution_event_subscribers_full")},
-                                 {"details", V(O{})},
-                                 {"message", S("full")}})}}))));
+    static_cast<void>(EncodeEventStreamHello(link::Role::headless, std::string(17, 'a')));
     ADD_FAILURE();
   } catch (const GatewayError &error) {
-    EXPECT_EQ(error.code(), "execution_event_subscribers_full");
-    EXPECT_STREQ(error.what(), "full");
+    EXPECT_EQ(error.code(), "execution_event_stream_invalid");
   }
+}
+
+TEST(EventStreamFrames, OnlyAVerifiedFrameIsRead) {
+  EXPECT_EQ(VerifiedEventFrame("{\"type\":\"event\"}"), nullptr);
+  EXPECT_EQ(VerifiedEventFrame(""), nullptr);
+  auto event = tf::EventFrame(1);
+  EXPECT_NE(VerifiedEventFrame(event), nullptr);
+  event.resize(event.size() / 2U);
+  EXPECT_EQ(VerifiedEventFrame(event), nullptr);
 }
 
 // ---------------------------------------------------------------------------
@@ -401,46 +409,93 @@ TEST(PushedOperationMirror, MalformedPlanningJobsMakeBothCopiesUnavailable) {
 }
 
 // ---------------------------------------------------------------------------
-// The follower against a fake host.
+// The follower against the stand-in host.
 // ---------------------------------------------------------------------------
+
+tf::StateFacts Facts(std::uint64_t change, std::vector<tf::Resident> resident = {},
+                     std::vector<tf::Job> jobs = {}) {
+  tf::StateFacts facts;
+  facts.change = change;
+  facts.resident = std::move(resident);
+  facts.jobs = std::move(jobs);
+  return facts;
+}
 
 TEST(ExecutionEvents, DeliversSnapshotEventStateAndProgressInOrder) {
   FakeHost host;
-  ExecutionEvents events(host.root(), FastOptions());
-  const auto subscription = events.Subscribe();
-  events.Start();
+  const auto events = Follower(host);
+  const auto subscription = events->Subscribe();
+  events->Start();
   auto connection = host.Accept();
-  EXPECT_EQ(connection->ReadSubscribe(), 0.0);
-  connection->Send(Snapshot(0));
-  connection->Send(Event(1));
-  connection->Send(StateMessage(State(5, A{Entry(4)}, A{Job("job", "planning")})));
-  connection->Send(Progress(A{V(O{{"operation_id", N(4)}})}));
-  connection->Send(Heartbeat(1));
-  EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
-  EXPECT_TRUE(events.Connected());
+  EXPECT_EQ(connection->ReadSubscribe(), 0U);
+  connection->SendBytes(tf::SnapshotFrame(0));
+  connection->SendBytes(tf::EventFrame(1));
+  connection->SendBytes(
+      tf::StateFrame(Facts(5, {{4, 2}}, {{"job", link::PlanningJobState::planning}})));
+  connection->SendBytes(tf::ProgressFrame(4));
+  connection->SendBytes(tf::HeartbeatFrame(1));
+  const auto snapshot = subscription->Next(kLong);
+  EXPECT_EQ(Type(snapshot), "snapshot");
+  // The JSON view of the typed frame (the consumers' shapes).
+  EXPECT_EQ(snapshot->find_object_member("cursor")->as_number(), 0.0);
+  EXPECT_EQ(snapshot->find_object_member("reason")->as_string(), "subscribed");
+  EXPECT_TRUE(snapshot->find_object_member("state")
+                  ->find_object_member("execution_owner_ready")
+                  ->as_bool());
+  EXPECT_TRUE(events->Connected());
   const auto event = subscription->Next(kLong);
   EXPECT_EQ(event->find_object_member("event")->find_object_member("sequence")->as_number(), 1.0);
+  EXPECT_EQ(event->find_object_member("event")->find_object_member("record_kind")->as_string(),
+            "active_tcp_changed");
   EXPECT_EQ(Type(subscription->Next(kLong)), "state");
   // The mirrors are updated before the message is handed out.
-  EXPECT_TRUE(events.OperationEnvelope(4, 5));
-  EXPECT_EQ(events.PlanningJobState("job"), std::optional<std::string>("planning"));
-  EXPECT_EQ(Type(subscription->Next(kLong)), "progress");
+  EXPECT_EQ(events->RecoveryAssessmentRevision(4), std::optional<std::uint64_t>(2));
+  EXPECT_EQ(events->PlanningJobState("job"), std::optional<std::string>("planning"));
+  ExpectCode([&] { static_cast<void>(events->OperationEnvelope(4, 6)); }, kEventMirrorBehind);
+  const auto progress = subscription->Next(kLong);
+  EXPECT_EQ(Type(progress), "progress");
+  EXPECT_EQ(progress->find_object_member("operation_progress")
+                ->as_array()
+                .at(0)
+                .find_object_member("operation_id")
+                ->as_number(),
+            4.0);
   EXPECT_EQ(Type(subscription->Next(kLong)), "heartbeat");
   EXPECT_EQ(subscription->Next(0ns), nullptr);
-  events.Close();
+  events->Close();
   EXPECT_EQ(subscription->Next(kLong), nullptr);  // Closed with the follower.
+}
+
+TEST(ExecutionEvents, AMessageOfManyPacketsIsGatheredWhole) {
+  FakeHost host;
+  const auto events = Follower(host);
+  const auto subscription = events->Subscribe();
+  events->Start();
+  auto connection = host.Accept();
+  connection->ReadSubscribe();
+  // 64 resident rows over packets of at most 1 KiB (a 4 KiB send buffer).
+  std::vector<tf::Resident> rows;
+  for (std::uint64_t id = 1; id <= 64; ++id) rows.push_back({id, id});
+  const auto snapshot = tf::SnapshotFrame(0, Facts(9, rows));
+  ASSERT_GT(snapshot.size(), 4U * 1024U);
+  connection->SendBytes(snapshot, 4096U);
+  connection->SendBytes(tf::EventFrame(1));
+  EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
+  EXPECT_EQ(events->RecoveryAssessmentRevision(64), std::optional<std::uint64_t>(64));
+  EXPECT_EQ(Type(subscription->Next(kLong)), "event");
+  events->Close();
 }
 
 TEST(ExecutionEvents, ResumesStrictlyAfterTheLastDeliveredCursor) {
   FakeHost host;
-  ExecutionEvents events(host.root(), FastOptions());
-  const auto subscription = events.Subscribe();
-  events.Start();
+  const auto events = Follower(host);
+  const auto subscription = events->Subscribe();
+  events->Start();
   auto first = host.Accept();
-  EXPECT_EQ(first->ReadSubscribe(), 0.0);
-  first->Send(Snapshot(0, State(3, A{Entry(4)})));
-  first->Send(Event(1));
-  first->Send(Event(2));
+  EXPECT_EQ(first->ReadSubscribe(), 0U);
+  first->SendBytes(tf::SnapshotFrame(0, Facts(3, {{4, 1}})));
+  first->SendBytes(tf::EventFrame(1));
+  first->SendBytes(tf::EventFrame(2));
   first->Close();
   EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
   EXPECT_EQ(Type(subscription->Next(kLong)), "event");
@@ -450,82 +505,126 @@ TEST(ExecutionEvents, ResumesStrictlyAfterTheLastDeliveredCursor) {
   EXPECT_EQ(Code(lost), "execution_owner_unavailable");
   EXPECT_EQ(lost->find_object_member("message")->as_string(), "event stream closed");
   // Unavailable, never stale, until the next snapshot.
-  ExpectCode([&] { static_cast<void>(events.OperationEnvelope(4, 0)); },
+  ExpectCode([&] { static_cast<void>(events->OperationEnvelope(4, 0)); },
              kEventMirrorUnavailable);
   auto second = host.Accept();
-  EXPECT_EQ(second->ReadSubscribe(), 2.0);
-  second->Send(Snapshot(2, State(4, A{Entry(4)})));
+  EXPECT_EQ(second->ReadSubscribe(), 2U);
+  second->SendBytes(tf::SnapshotFrame(2, Facts(4, {{4, 1}})));
   EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
-  EXPECT_TRUE(events.OperationEnvelope(4, 4));
-  events.Close();
+  EXPECT_EQ(events->RecoveryAssessmentRevision(4), std::optional<std::uint64_t>(1));
+  events->Close();
 }
 
 TEST(ExecutionEvents, ASilentLinkIsDeadAndReconnects) {
   FakeHost host;
   auto options = FastOptions();
   options.dead_link = 50ms;
-  ExecutionEvents events(host.root(), options);
-  const auto subscription = events.Subscribe();
-  events.Start();
+  const auto events = Follower(host, options);
+  const auto subscription = events->Subscribe();
+  events->Start();
   auto first = host.Accept();
   first->ReadSubscribe();
-  first->Send(Heartbeat(6));
+  first->SendBytes(tf::HeartbeatFrame(6));
   EXPECT_EQ(Type(subscription->Next(kLong)), "heartbeat");
   const auto lost = subscription->Next(kLong);
   EXPECT_EQ(Code(lost), "execution_event_stream_dead");
-  EXPECT_FALSE(events.Connected());
+  EXPECT_FALSE(events->Connected());
   auto second = host.Accept();
-  EXPECT_EQ(second->ReadSubscribe(), 6.0);
-  events.Close();
+  EXPECT_EQ(second->ReadSubscribe(), 6U);
+  events->Close();
 }
 
-TEST(ExecutionEvents, AnErrorMessageEndsTheLinkWithItsCode) {
+TEST(ExecutionEvents, AnErrorFrameEndsTheLinkWithItsTypedError) {
   FakeHost host;
-  ExecutionEvents events(host.root(), FastOptions());
-  const auto subscription = events.Subscribe();
-  events.Start();
+  const auto events = Follower(host);
+  const auto subscription = events->Subscribe();
+  events->Start();
   auto first = host.Accept();
   first->ReadSubscribe();
-  first->Send(Snapshot(0));
-  first->Send(Message("error", O{{"error", V(O{{"code", S("execution_event_subscribers_full")},
-                                               {"details", V(O{})},
-                                               {"message", S("full")}})}}));
+  first->SendBytes(tf::SnapshotFrame(0));
+  // A cut text: the frame names the History record keeping it whole.
+  first->SendBytes(tf::ErrorFrame("execution_event_stream_failed", "journal read failed", true,
+                                  "0000000000000007-000001"));
   EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
+  const auto lost = subscription->Next(kLong);
+  EXPECT_EQ(Code(lost), "execution_event_stream_failed");
+  EXPECT_EQ(lost->find_object_member("message")->as_string(), "journal read failed");
+  EXPECT_TRUE(lost->find_object_member("truncated")->as_bool());
+  EXPECT_EQ(lost->find_object_member("history_event_id")->as_string(),
+            "0000000000000007-000001");
+  EXPECT_FALSE(events->Connected());
+  auto second = host.Accept();
+  EXPECT_EQ(second->ReadSubscribe(), 0U);
+  events->Close();
+}
+
+TEST(ExecutionEvents, TheFullRefusalEndsTheLinkAndItReconnects) {
+  FakeHost host;
+  const auto events = Follower(host);
+  const auto subscription = events->Subscribe();
+  events->Start();
+  // The host reads the opening of a subscriber beyond its bound and answers
+  // only its error frame (no hello).
+  auto refused = host.Accept();
+  refused->ReadSubscribe("");
+  refused->SendBytes(tf::ErrorFrame("execution_event_subscribers_full", "full"));
   const auto lost = subscription->Next(kLong);
   EXPECT_EQ(Code(lost), "execution_event_subscribers_full");
   EXPECT_EQ(lost->find_object_member("message")->as_string(), "full");
+  EXPECT_EQ(lost->find_object_member("truncated"), nullptr);
+  EXPECT_EQ(lost->find_object_member("history_event_id"), nullptr);
   auto second = host.Accept();
-  EXPECT_EQ(second->ReadSubscribe(), 0.0);
-  events.Close();
+  EXPECT_EQ(second->ReadSubscribe(), 0U);
+  second->SendBytes(tf::SnapshotFrame(0));
+  EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
+  events->Close();
+}
+
+TEST(ExecutionEvents, TheHostsHelloComesFirstOfThisSchemaVersion) {
+  FakeHost host;
+  const auto events = Follower(host);
+  const auto subscription = events->Subscribe();
+  events->Start();
+  auto first = host.Accept();
+  first->ReadSubscribe(tf::HelloFrame(cat::kExecutionEventFrameSchemaVersion + 1U));
+  EXPECT_EQ(Code(subscription->Next(kLong)), "link_schema_version_mismatch");
+  auto second = host.Accept();
+  second->ReadSubscribe("");
+  second->SendBytes(tf::SnapshotFrame(0));  // No hello first.
+  EXPECT_EQ(Code(subscription->Next(kLong)), "execution_event_stream_invalid");
+  events->Close();
 }
 
 TEST(ExecutionEvents, AnInvalidMessageOrTableIsNotDeliveredAndNotPassed) {
   FakeHost host;
-  ExecutionEvents events(host.root(), FastOptions());
-  const auto subscription = events.Subscribe();
-  events.Start();
+  const auto events = Follower(host);
+  const auto subscription = events->Subscribe();
+  events->Start();
   auto first = host.Accept();
   first->ReadSubscribe();
-  first->Send(Snapshot(0, State(1, A{Entry(4)})));
-  first->Send(Event(3));
+  first->SendBytes(tf::SnapshotFrame(0, Facts(1, {{4, 1}})));
+  first->SendBytes(tf::EventFrame(3));
   first->SendBytes("{\"type\":\"event\"}");
   EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
   EXPECT_EQ(Type(subscription->Next(kLong)), "event");
   EXPECT_EQ(Code(subscription->Next(kLong)), "execution_event_stream_invalid");
   auto second = host.Accept();
-  EXPECT_EQ(second->ReadSubscribe(), 3.0);
-  second->Send(Snapshot(3));
-  second->Send(Event(4));
-  second->Send(StateMessage(WithOperations(V(O{{"change", N(6)}}))));
+  EXPECT_EQ(second->ReadSubscribe(), 3U);
+  second->SendBytes(tf::SnapshotFrame(3, Facts(1, {{4, 1}})));
+  second->SendBytes(tf::EventFrame(4));
+  // A table listing more operations than it counts.
+  auto invalid = Facts(6, {{4, 1}});
+  invalid.resident_total = 0U;
+  second->SendBytes(tf::StateFrame(invalid));
   EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
   EXPECT_EQ(Type(subscription->Next(kLong)), "event");
   const auto lost = subscription->Next(kLong);
   EXPECT_EQ(Code(lost), "execution_event_stream_invalid");
-  ExpectCode([&] { static_cast<void>(events.OperationEnvelope(4, 0)); },
+  ExpectCode([&] { static_cast<void>(events->OperationEnvelope(4, 0)); },
              kEventMirrorUnavailable);
   auto third = host.Accept();
-  EXPECT_EQ(third->ReadSubscribe(), 4.0);
-  events.Close();
+  EXPECT_EQ(third->ReadSubscribe(), 4U);
+  events->Close();
 }
 
 double Sequence(const EventMessage &message) {
@@ -537,25 +636,25 @@ TEST(ExecutionEvents, AFullSubscriptionResumesOnItsOwnConnectionLosingNothing) {
   FakeHost host;
   auto options = FastOptions();
   options.subscription_capacity = 2;
-  ExecutionEvents events(host.root(), options);
-  const auto lagging = events.Subscribe();
-  const auto other = events.Subscribe();
-  events.Start();
+  const auto events = Follower(host, options);
+  const auto lagging = events->Subscribe();
+  const auto other = events->Subscribe();
+  events->Start();
   auto shared = host.Accept();
-  EXPECT_EQ(shared->ReadSubscribe(), 0.0);
-  shared->Send(Snapshot(5));
+  EXPECT_EQ(shared->ReadSubscribe(), 0U);
+  shared->SendBytes(tf::SnapshotFrame(5));
   EXPECT_EQ(Type(other->Next(kLong)), "snapshot");
   EXPECT_EQ(Type(lagging->Next(kLong)), "snapshot");
-  for (const double sequence : {6.0, 7.0, 8.0}) {
+  for (const std::uint64_t sequence : {6U, 7U, 8U}) {
     // `lagging` holds 6 and 7; 8 finds it full (it is handed out first).
-    shared->Send(Event(sequence));
-    EXPECT_EQ(Sequence(other->Next(kLong)), sequence);
+    shared->SendBytes(tf::EventFrame(sequence));
+    EXPECT_EQ(Sequence(other->Next(kLong)), static_cast<double>(sequence));
   }
   // Its own connection, after the last message its consumer took.
   auto own = host.Accept();
-  EXPECT_EQ(own->ReadSubscribe(), 5.0);
-  own->Send(Snapshot(5));
-  for (const double sequence : {6.0, 7.0, 8.0}) own->Send(Event(sequence));
+  EXPECT_EQ(own->ReadSubscribe(), 5U);
+  own->SendBytes(tf::SnapshotFrame(5));
+  for (const std::uint64_t sequence : {6U, 7U, 8U}) own->SendBytes(tf::EventFrame(sequence));
   const auto lost = lagging->Next(kLong);
   EXPECT_EQ(Type(lost), "disconnected");
   EXPECT_EQ(Code(lost), kEventSubscriptionOverflow);
@@ -565,9 +664,9 @@ TEST(ExecutionEvents, AFullSubscriptionResumesOnItsOwnConnectionLosingNothing) {
     EXPECT_EQ(Sequence(lagging->Next(kLong)), sequence);
   // The other subscription and the shared connection are undisturbed, and
   // the shared connection no longer feeds `lagging`.
-  shared->Send(Event(9));
+  shared->SendBytes(tf::EventFrame(9));
   EXPECT_EQ(Sequence(other->Next(kLong)), 9.0);
-  own->Send(Event(9));
+  own->SendBytes(tf::EventFrame(9));
   EXPECT_EQ(Sequence(lagging->Next(kLong)), 9.0);
   EXPECT_EQ(lagging->Next(0ns), nullptr);
   EXPECT_EQ(other->Next(0ns), nullptr);
@@ -575,9 +674,9 @@ TEST(ExecutionEvents, AFullSubscriptionResumesOnItsOwnConnectionLosingNothing) {
   own->Close();
   EXPECT_EQ(Code(lagging->Next(kLong)), "execution_owner_unavailable");
   auto again = host.Accept();
-  EXPECT_EQ(again->ReadSubscribe(), 9.0);
-  EXPECT_TRUE(events.Connected());
-  events.Close();
+  EXPECT_EQ(again->ReadSubscribe(), 9U);
+  EXPECT_TRUE(events->Connected());
+  events->Close();
   EXPECT_EQ(lagging->Next(kLong), nullptr);  // Closed with the follower too.
 }
 
@@ -585,13 +684,13 @@ TEST(ExecutionEvents, ALinkLossOnAFullSubscriptionResumesItOnItsOwnConnection) {
   FakeHost host;
   auto options = FastOptions();
   options.subscription_capacity = 2;
-  ExecutionEvents events(host.root(), options);
-  const auto subscription = events.Subscribe();
-  events.Start();
+  const auto events = Follower(host, options);
+  const auto subscription = events->Subscribe();
+  events->Start();
   auto first = host.Accept();
   first->ReadSubscribe();
-  first->Send(Snapshot(0));
-  first->Send(Event(1));
+  first->SendBytes(tf::SnapshotFrame(0));
+  first->SendBytes(tf::EventFrame(1));
   first->Close();  // Its `disconnected` finds the queue full.
   // The shared connection resumes after 1, the subscription after 0 (it
   // took nothing): its backlog is read again. (Taken only after both
@@ -599,29 +698,29 @@ TEST(ExecutionEvents, ALinkLossOnAFullSubscriptionResumesItOnItsOwnConnection) {
   auto a = host.Accept();
   auto b = host.Accept();
   EXPECT_EQ(Code(subscription->Next(kLong)), "execution_owner_unavailable");
-  const double a_cursor = a->ReadSubscribe();
-  const double b_cursor = b->ReadSubscribe();
-  EXPECT_EQ(std::min(a_cursor, b_cursor), 0.0);
-  EXPECT_EQ(std::max(a_cursor, b_cursor), 1.0);
-  auto &own = a_cursor == 0.0 ? a : b;
-  own->Send(Snapshot(0));
-  own->Send(Event(1));
+  const auto a_cursor = a->ReadSubscribe();
+  const auto b_cursor = b->ReadSubscribe();
+  EXPECT_EQ(std::min(a_cursor, b_cursor), 0U);
+  EXPECT_EQ(std::max(a_cursor, b_cursor), 1U);
+  auto &own = a_cursor == 0U ? a : b;
+  own->SendBytes(tf::SnapshotFrame(0));
+  own->SendBytes(tf::EventFrame(1));
   EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
   EXPECT_EQ(Sequence(subscription->Next(kLong)), 1.0);
-  events.Close();
+  events->Close();
 }
 
 TEST(ExecutionEvents, AResyncRereadsOneSubscriptionFromBeforeItsLastMessage) {
   FakeHost host;
-  ExecutionEvents events(host.root(), FastOptions());
-  const auto resyncing = events.Subscribe();
-  const auto other = events.Subscribe();
-  events.Start();
+  const auto events = Follower(host);
+  const auto resyncing = events->Subscribe();
+  const auto other = events->Subscribe();
+  events->Start();
   auto shared = host.Accept();
   shared->ReadSubscribe();
-  shared->Send(Snapshot(0));
-  shared->Send(Event(1));
-  shared->Send(Event(2));
+  shared->SendBytes(tf::SnapshotFrame(0));
+  shared->SendBytes(tf::EventFrame(1));
+  shared->SendBytes(tf::EventFrame(2));
   EXPECT_EQ(Type(other->Next(kLong)), "snapshot");
   EXPECT_EQ(Sequence(other->Next(kLong)), 1.0);
   EXPECT_EQ(Sequence(other->Next(kLong)), 2.0);
@@ -633,10 +732,10 @@ TEST(ExecutionEvents, AResyncRereadsOneSubscriptionFromBeforeItsLastMessage) {
   EXPECT_EQ(Type(lost), "disconnected");
   EXPECT_EQ(Code(lost), "execution_event_stream_invalid");
   auto own = host.Accept();
-  EXPECT_EQ(own->ReadSubscribe(), 0.0);
-  own->Send(Snapshot(0));
-  own->Send(Event(1));
-  own->Send(Event(2));
+  EXPECT_EQ(own->ReadSubscribe(), 0U);
+  own->SendBytes(tf::SnapshotFrame(0));
+  own->SendBytes(tf::EventFrame(1));
+  own->SendBytes(tf::EventFrame(2));
   EXPECT_EQ(Type(resyncing->Next(kLong)), "snapshot");
   EXPECT_EQ(Sequence(resyncing->Next(kLong)), 1.0);
   EXPECT_EQ(Sequence(resyncing->Next(kLong)), 2.0);
@@ -644,17 +743,17 @@ TEST(ExecutionEvents, AResyncRereadsOneSubscriptionFromBeforeItsLastMessage) {
   resyncing->Resync();
   EXPECT_EQ(Type(resyncing->Next(kLong)), "disconnected");
   auto again = host.Accept();
-  EXPECT_EQ(again->ReadSubscribe(), 1.0);
+  EXPECT_EQ(again->ReadSubscribe(), 1U);
   own->ExpectClosed();
-  again->Send(Snapshot(1));
-  again->Send(Event(2));
+  again->SendBytes(tf::SnapshotFrame(1));
+  again->SendBytes(tf::EventFrame(2));
   EXPECT_EQ(Type(resyncing->Next(kLong)), "snapshot");
   EXPECT_EQ(Sequence(resyncing->Next(kLong)), 2.0);
   // The other subscription saw none of it.
-  shared->Send(Event(3));
+  shared->SendBytes(tf::EventFrame(3));
   EXPECT_EQ(Sequence(other->Next(kLong)), 3.0);
   EXPECT_EQ(other->Next(0ns), nullptr);
-  events.Close();
+  events->Close();
 }
 
 TEST(ExecutionEvents, ConsecutiveResyncsBackOffUntilTheConsumerAppliesAMessage) {
@@ -662,12 +761,12 @@ TEST(ExecutionEvents, ConsecutiveResyncsBackOffUntilTheConsumerAppliesAMessage) 
   auto options = FastOptions();
   options.backoff_initial = 100ms;
   options.backoff_maximum = 200ms;
-  ExecutionEvents events(host.root(), options);
-  const auto resyncing = events.Subscribe();
-  events.Start();
+  const auto events = Follower(host, options);
+  const auto resyncing = events->Subscribe();
+  events->Start();
   auto shared = host.Accept();
   shared->ReadSubscribe();
-  shared->Send(Snapshot(0));
+  shared->SendBytes(tf::SnapshotFrame(0));
   EXPECT_EQ(Type(resyncing->Next(kLong)), "snapshot");
   // Each resync's connection opens no earlier than its delay.
   const auto resync_after = [&](std::chrono::milliseconds delay,
@@ -678,8 +777,8 @@ TEST(ExecutionEvents, ConsecutiveResyncsBackOffUntilTheConsumerAppliesAMessage) 
     EXPECT_EQ(Type(resyncing->Next(kLong)), "disconnected");
     auto own = host.Accept();
     EXPECT_GE(std::chrono::steady_clock::now() - started, delay);
-    EXPECT_EQ(own->ReadSubscribe(), 0.0);
-    own->Send(Snapshot(0));
+    EXPECT_EQ(own->ReadSubscribe(), 0U);
+    own->SendBytes(tf::SnapshotFrame(0));
     EXPECT_EQ(Type(resyncing->Next(kLong)), "snapshot");
     return own;
   };
@@ -690,7 +789,7 @@ TEST(ExecutionEvents, ConsecutiveResyncsBackOffUntilTheConsumerAppliesAMessage) 
   // Asking again after the snapshot: it was applied, the delay starts over.
   EXPECT_EQ(resyncing->Next(0ns), nullptr);
   auto fourth = resync_after(100ms, 1);
-  events.Close();
+  events->Close();
 }
 
 TEST(ExecutionEvents, AResyncDelayLeavesTheOtherSubscriptionsServed) {
@@ -698,25 +797,25 @@ TEST(ExecutionEvents, AResyncDelayLeavesTheOtherSubscriptionsServed) {
   auto options = FastOptions();
   options.backoff_initial = 30s;
   options.backoff_maximum = 30s;
-  ExecutionEvents events(host.root(), options);
-  const auto resyncing = events.Subscribe();
-  const auto other = events.Subscribe();
-  events.Start();
+  const auto events = Follower(host, options);
+  const auto resyncing = events->Subscribe();
+  const auto other = events->Subscribe();
+  events->Start();
   auto shared = host.Accept();
   shared->ReadSubscribe();
-  shared->Send(Snapshot(0));
+  shared->SendBytes(tf::SnapshotFrame(0));
   EXPECT_EQ(Type(resyncing->Next(kLong)), "snapshot");
   EXPECT_EQ(Type(other->Next(kLong)), "snapshot");
   resyncing->Resync();
   EXPECT_EQ(Type(resyncing->Next(kLong)), "disconnected");
   // The follower waits for the resync's connection in its poll, not asleep.
-  shared->Send(Event(1));
-  shared->Send(Event(2));
+  shared->SendBytes(tf::EventFrame(1));
+  shared->SendBytes(tf::EventFrame(2));
   EXPECT_EQ(Sequence(other->Next(std::chrono::nanoseconds(5s))), 1.0);
   EXPECT_EQ(Sequence(other->Next(std::chrono::nanoseconds(5s))), 2.0);
   EXPECT_EQ(resyncing->Next(0ns), nullptr);
   const auto closing = std::chrono::steady_clock::now();
-  events.Close();
+  events->Close();
   EXPECT_LT(std::chrono::steady_clock::now() - closing, 5s);
 }
 
@@ -724,15 +823,15 @@ TEST(ExecutionEvents, CloseEndsTheFollowerAtOnce) {
   {
     // Waiting on a quiet link (dead-link limit 3 s).
     FakeHost host;
-    ExecutionEvents events(host.root(), FastOptions());
-    const auto subscription = events.Subscribe();
-    events.Start();
+    const auto events = Follower(host);
+    const auto subscription = events->Subscribe();
+    events->Start();
     auto connection = host.Accept();
     connection->ReadSubscribe();
-    connection->Send(Snapshot(0));
+    connection->SendBytes(tf::SnapshotFrame(0));
     EXPECT_EQ(Type(subscription->Next(kLong)), "snapshot");
     const auto started = std::chrono::steady_clock::now();
-    events.Close();
+    events->Close();
     EXPECT_LT(std::chrono::steady_clock::now() - started, 1s);
   }
   {
@@ -740,12 +839,12 @@ TEST(ExecutionEvents, CloseEndsTheFollowerAtOnce) {
     FakeHost host(false);
     auto options = FastOptions();
     options.backoff_initial = options.backoff_maximum = 60s;
-    ExecutionEvents events(host.root(), options);
-    const auto subscription = events.Subscribe();
-    events.Start();
+    const auto events = Follower(host, options);
+    const auto subscription = events->Subscribe();
+    events->Start();
     EXPECT_EQ(Code(subscription->Next(kLong)), "execution_owner_unavailable");
     const auto started = std::chrono::steady_clock::now();
-    events.Close();
+    events->Close();
     EXPECT_LT(std::chrono::steady_clock::now() - started, 1s);
   }
 }

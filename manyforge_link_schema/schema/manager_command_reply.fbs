@@ -1,0 +1,468 @@
+include "manager_command.fbs";
+include "manager_source.fbs";
+
+namespace manyforge.link;
+// M3 manager-command.sock REPLIES (manyforge.manager_command_response.v3;
+// C7, OD-470 (p)): Manager -> client, one reply per connection.
+// The request schema is manager_command.fbs ("MFM3").
+//
+// Today's JSON (MD = manyforge_headless/src/manager_daemon.cpp, 0.4.1 tree
+// worktrees/e2e-fix-1203; inventory I-163..I-220):
+// - ok:true: `{api_version, ok:true, ...members of the command's reply}`; the
+//   reply carries no `command`: its shape follows from the request.
+// - ok:false: `{api_version, error, ok:false}`, plus `request_key` on an
+//   `apply` refusal (ApplyDetailedErrorResponse MD:2400-2412).
+// - `scene_commit` is the exception: its reply is always the commit result,
+//   `ok` = the commit's success, the refusal inside it (MD:2300-2333; I-208).
+//
+// Generated decoders replace the hand checks of today's clients (S7):
+// manager.py:96-185 (_manager_error, the reply re-checks), gateway
+// GOL:299-325 (gateway_owner_link.cpp reply check), execution_host_posix.cpp:
+// 563-671 (host client) and manager.py:71-90 / gateway_core.cpp:385-400
+// (null-optional erasing: absent and null are distinct fields here).
+
+// =========================================================================
+// Refusal
+// =========================================================================
+
+/// The reference row's location (program_reference_diagnostic_value,
+/// manyforge_deployment/include/manyforge_deployment/program_reference_diagnostics.hpp:14-31).
+enum ReferenceDiagnosticDocument : ubyte { program }
+table ReferenceDiagnosticLocation {
+  document:ReferenceDiagnosticDocument;
+  node_instance_id:string (nullable);
+  parameter:string (nullable);
+  path:string (required);
+}
+
+/// `reference_kind` (program_reference_validator.cpp:212-215, 229-231,
+/// 577-578: the reference kind without "_reference").
+enum ReferenceKind : ubyte { target, signal, frame, collision_body }
+
+/// The reference a qualified ambiguity candidate names: {component_id,
+/// frame_id} or {component_id, collision_body_id}
+/// (program_reference_validator.cpp:270-288).
+table ReferenceCandidateReference {
+  component_id:string (required);
+  frame_id:string (omittable);
+  collision_body_id:string (omittable);
+}
+/// A qualified candidate of `reference_ambiguous` (program_reference_validator.cpp:
+/// 263-294): a frame candidate (compiled_frame_name) or a collision-body
+/// candidate (compiled_collision_body_names).
+table ReferenceAmbiguityCandidate {
+  compiled_collision_body_names:[string] (omittable);
+  compiled_frame_name:string (omittable);
+  model_instance_id:string (required);
+  model_revision:string (required);
+  reference:ReferenceCandidateReference (required);
+}
+
+/// `required_parameters`: always `{}` today (program_reference_validator.cpp:751).
+table ReferenceRequiredParameters {}
+
+/// A diagnostic's `payload`: the members each code writes
+/// (program_reference_validator.cpp emit sites 204, 229, 241, 248, 312, 353,
+/// 508, 558, 570, 584, 661, 764, 805, 826, 872, 899, 909, 977, 1107). The
+/// member set is closed; which members a code carries is the validator's
+/// (one table, not a union: the code is the row's sibling member, so a
+/// `kind`-tagged union cannot express today's JSON).
+table ReferenceDiagnosticPayload {
+  actual_direction:IoSignalDirection = null (omittable);
+  candidate_ids:[string] (omittable);
+  candidates:[ReferenceAmbiguityCandidate] (omittable);
+  capability_id:string (omittable);
+  collision_body_id:string (omittable);
+  command_target_id:string (omittable);
+  component_id:string (omittable);
+  edge:string (omittable);
+  element_id:string (omittable);
+  expected_direction:IoSignalDirection = null (omittable);
+  frame_id:string (omittable);
+  identity:string (omittable);
+  message:string (omittable);
+  missing_members:[string] (omittable);
+  reference_kind:ReferenceKind = null (omittable);
+  required_parameters:ReferenceRequiredParameters (omittable);
+  scene_resource_id:string (omittable);
+  signal_name:string (omittable);
+  target_component_id:string (omittable);
+}
+
+/// One reference diagnostic (program_reference_diagnostics.hpp:14-31).
+table ReferenceDiagnostic {
+  code:string (required);
+  location:ReferenceDiagnosticLocation (required);
+  payload:ReferenceDiagnosticPayload (required);
+}
+
+/// `error.reference_validation` (AttachReferenceDiagnostics,
+/// manager_reference_diagnostics_internal.hpp:16-34): the validator's sorted
+/// prefix that fits kMaximumManagerReferenceRefusalBytes = 48 KiB
+/// (manager_reference_diagnostics_internal.hpp:14; the encoder's prefix rule,
+/// program_reference_diagnostics.hpp:43-66), `total_count` all of them.
+/// Consumer: manager.py:116-122 (validate_reference_refusal).
+table ReferenceValidation {
+  diagnostics:[ReferenceDiagnostic] (required);
+  total_count:ulong;
+  truncated:bool;
+}
+
+/// A Manager refusal's `error` (ResponseErrorValue MD:2252-2266): details are
+/// always strings (I-163); `reference_validation` only with
+/// `program_reference_validation_failed` (MD:2354-2398, I-164/I-165).
+/// Differs from LinkError (details are text) and ExecutionError (producer
+/// always written, reference_validation).
+table ManagerCommandError {
+  code:string (required);
+  details:[TextEntry] (required, json_map);
+  message:string (required);
+  producer:string (required);
+  reference_validation:ReferenceValidation (omittable);
+}
+
+/// ok:false (DetailedErrorResponse MD:2335-2347, ApplyDetailedErrorResponse
+/// MD:2400-2412, CaughtErrorResponse, ApplyErrorResponseFromJournalEvidence
+/// MD:4682-4699).
+table ManagerCommandRefusal {
+  error:ManagerCommandError (required);
+  /// `apply` refusals only: the request's key.
+  request_key:string (omittable);
+}
+
+// =========================================================================
+// Apply family
+// =========================================================================
+
+/// One family of DeploymentRecordDiff (MD:2434-2470): ids, sorted.
+table DeploymentRecordDiff {
+  added:[string] (required);
+  changed:[string] (required);
+  removed:[string] (required);
+}
+/// `diff` (DeploymentGraphDiff MD:2472-2510): the six record families.
+table DeploymentGraphDiff {
+  component_attachments:DeploymentRecordDiff (required);
+  control_bindings:DeploymentRecordDiff (required);
+  control_domains:DeploymentRecordDiff (required);
+  controllable_components:DeploymentRecordDiff (required);
+  model_instances:DeploymentRecordDiff (required);
+  runtime_units:DeploymentRecordDiff (required);
+}
+
+/// deployment::to_string(ApplyComponentDisposition) (apply_component_delta.cpp:188-200).
+enum ApplyComponentDisposition : ubyte { retain, add, remove, replace }
+/// impact.components[] (MD:2541-2556).
+table ApplyComponentChange {
+  controllable_component_id:string (required);
+  disposition:ApplyComponentDisposition;
+  replacement_reasons:[string] (required);
+}
+
+/// A resolved rule side member (member_value,
+/// manyforge_deployment/src/cell_collision_rule_members.cpp:36-49),
+/// discriminated by `kind`.
+union ResolvedCollisionMember {
+  link:CollisionRuleLinkSelection,
+  attached_object:CollisionRuleAttachedObjectSelection,
+  scene_objects:CollisionRuleSceneObjectsSelection
+}
+/// A rule with its resolved sides (state_value cell_collision_rule_members.cpp:85-91);
+/// `rule` encoded by encode_collision_rules (the cell rules' codec).
+table CollisionRuleResolution {
+  a:[ResolvedCollisionMember] (required, json_tag: "kind");
+  b:[ResolvedCollisionMember] (required, json_tag: "kind");
+  rule:CollisionRule (required);
+}
+enum CollisionRuleChangeKind : ubyte { added, changed, removed }
+/// impact.collision_rules[] (cell_collision_rule_changes,
+/// cell_collision_rule_members.cpp:216-251): now null iff removed, was null
+/// iff added.
+table CollisionRuleChange {
+  change:CollisionRuleChangeKind;
+  now:CollisionRuleResolution (nullable);
+  rule_id:string (required);
+  was:CollisionRuleResolution (nullable);
+}
+
+/// A mesh depth report's member (cell_collision_rule_members.cpp:270-284),
+/// discriminated by `kind`.
+union MeshDepthMember {
+  link:CollisionRuleLinkSelection,
+  scene_object:CollisionRuleSceneObjectSelection
+}
+enum MeshDepthReportCode : ubyte { mesh_not_closed }
+/// impact.mesh_depth_reports[] (cell_mesh_depth_reports,
+/// cell_collision_rule_members.cpp:253-353; OD-363): exactly one of
+/// collision_rule_id / signal_id (the report's source).
+table MeshDepthReport {
+  code:MeshDepthReportCode;
+  collision_rule_id:string (omittable);
+  member:MeshDepthMember (required, json_tag: "kind");
+  mesh_uri:string (required);
+  signal_id:string (omittable);
+}
+
+/// impact.program (MD:2575-2588).
+table ApplyImpactProgram {
+  executable:bool;
+  non_executable:NonExecutableOutcome (nullable);
+  program_revision:string (nullable);
+}
+
+/// `impact` (DeploymentApplyImpact MD:2515-2591; I-195). `impact_digest` is
+/// sha256 over its canonical JSON (MD:2593-2596), computed by the Manager.
+table DeploymentApplyImpact {
+  attachment_changed_components:[string] (required);
+  collision_rules:[CollisionRuleChange] (required);
+  component_delta_digest:string (required);
+  components:[ApplyComponentChange] (required);
+  destructive:bool;
+  detached_components:[string] (required);
+  mesh_depth_reports:[MeshDepthReport] (required);
+  program:ApplyImpactProgram (required);
+  shared_scene_projection_changed:bool;
+}
+
+/// `deployment_candidate_preview` reply (DeploymentCandidatePreviewResponse
+/// MD:2599-2612; I-194). Consumer manager.py:240-253.
+table DeploymentCandidatePreviewReply {
+  candidate_receipt:DeploymentCandidateReceipt (required);
+  converged:bool;
+  diff:DeploymentGraphDiff (required);
+  impact:DeploymentApplyImpact (required);
+}
+
+/// `replay_status` of an Apply reply (MD:2641-2643).
+enum ApplyReplayStatus : ubyte { accepted_new, replayed_exact }
+/// `state` of an Apply / Apply status reply (MD:2645-2652, 2752-2756): a
+/// success still settling reads pending (OD-387).
+enum ApplyResultState : ubyte { pending, succeeded, failed, unknown_effect }
+
+/// `apply` reply (ApplyResponse MD:2615-2653; I-201). Consumer manager.py:255-287.
+table ApplyReply {
+  apply_generation:ulong;
+  apply_id:ulong;
+  /// Set iff state is succeeded.
+  candidate_projection_revision:ProjectionRevision (nullable);
+  /// Always null on ok:true (MD:2632).
+  error:ManagerCommandError (nullable);
+  replay_status:ApplyReplayStatus;
+  request_key:string (required);
+  state:ApplyResultState;
+}
+
+/// ToString(ManagerApplyPhase) (manyforge_component_manager
+/// manager_apply_journal.cpp:2720-2738): the derived progress phase.
+enum ApplyProgressPhase : ubyte {
+  accepted, fence_acquired, fence_accepted, runtime_converged, composed, published, settled, unknown
+}
+/// apply_completion.cpp:85-93.
+enum ApplyEffectBoundary : ubyte { before_effect, unknown }
+/// apply_completion.cpp:95-103.
+enum ApplyEffectDisposition : ubyte { known, unknown }
+/// manager_named_apply_coordinator.cpp:1719-1726.
+enum FailedApplyAcknowledgement : ubyte { available, acknowledged, unavailable }
+
+/// The retained failure (MD:2715-2735; ManagerApplyFailureEvidenceDTO
+/// apply_completion.hpp:108-122 without intent_digest).
+table ApplyFailure {
+  cause_code:string (required);
+  cause_details:[TextEntry] (required, json_map);
+  code:string (required);
+  effect_boundary:ApplyEffectBoundary;
+  effect_disposition:ApplyEffectDisposition;
+  message:string (required);
+  phase:ApplyProgressPhase;
+  producer:string (required);
+}
+/// `last_progress` (MD:2743-2747).
+table ApplyLastProgress {
+  phase:ApplyProgressPhase;
+  record_digest:string (required);
+}
+/// The accepted preparation's compact identity (ApplyPreparedActivationValue
+/// MD:2656-2671): program_binding_id null exactly for a non-executable Program.
+table ApplyPreparedActivationIdentity {
+  captured_input_digest:string (required);
+  deployment_revision:string (required);
+  prepared_activation_id:string (required);
+  program_binding_id:string (nullable);
+}
+
+/// `apply_status` / `apply_acknowledge` reply (ApplyStatusResponse
+/// MD:2685-2758; I-203). Consumers manager.py:289-347.
+table ApplyStatusReply {
+  apply_generation:ulong;
+  apply_id:ulong;
+  /// Set iff state is succeeded.
+  candidate_projection_revision:ProjectionRevision (nullable);
+  /// Always null on ok:true (MD:2741).
+  error:ManagerCommandError (nullable);
+  failure:ApplyFailure (nullable);
+  failure_acknowledgement:FailedApplyAcknowledgement;
+  last_progress:ApplyLastProgress (required);
+  phase:ApplyProgressPhase;
+  prepared_activation:ApplyPreparedActivationIdentity (required);
+  request_key:string (required);
+  scene_initialization:SceneInitialization;
+  state:ApplyResultState;
+}
+
+/// `apply_release_for_new` reply (MD:7706-7720; I-204). Consumer manager.py:349-364.
+table ApplyReleaseForNewReply {
+  /// Always null on ok:true (MD:7712).
+  error:ManagerCommandError (nullable);
+  /// {apply_generation, apply_id} of the released failed Apply, or null.
+  released:NamedApplyTransaction (nullable);
+}
+
+// =========================================================================
+// Scene and pose-source replies
+// =========================================================================
+
+/// `scene_runtime_observer_open` reply (SceneRuntimeObserverOpenResponse
+/// MD:2102-2128). Consumer manager_scene_runtime.py:284-300.
+table SceneRuntimeObserverOpenReply {
+  bindings:[PoseObserverBinding] (required);   // the request's bindings (no fixed bound: OD-470 (be) 108)
+  cell_id:string (required);
+  runtime_identity:SceneRuntimeIdentity (required);
+  source_epoch:string (required);
+  source_epoch_order:ulong;
+  source_id:string (required);
+}
+
+/// ToString(PoseObservationDisposition) (scene_runtime_state_owner.cpp:245-261).
+enum PoseObservationDisposition : ubyte { apply_now, buffered, replaced_buffered, observed_only, duplicate }
+/// ToString(SceneRuntimePoseApplicationStatus) (scene_runtime_pose_projector.cpp:545-565).
+enum PoseApplicationStatus : ubyte {
+  not_requested, deferred_before_planning, deferred_between_nodes, buffered,
+  committed, already_applied, skipped_attached, unchanged
+}
+
+/// `scene_runtime_observe` reply (SceneRuntimeObserveResponse MD:2130-2175;
+/// 16 members with the envelope, I-218). Consumer manager_scene_runtime.py:55-72.
+table SceneRuntimeObserveReply {
+  disposition:PoseObservationDisposition;
+  fresh:bool;
+  initialization_generation:ulong;
+  object_id:string (required);
+  policy_id:string (required);
+  scene_application_status:PoseApplicationStatus;
+  scene_projection_revision:ProjectionRevision (nullable);
+  /// The scene request key of the commit the observation made, or null.
+  scene_request_id:string (nullable);
+  scene_runtime_source_generation:ulong;
+  scene_update_status:SceneUpdateStatus = null (nullable);
+  source_epoch:string (required);
+  source_epoch_order:ulong;
+  source_id:string (required);
+  source_sequence:ulong;
+}
+
+// =========================================================================
+// Run-start reads with the FULL status and graph
+// =========================================================================
+
+/// manager_status_projection.v2 with the FULL Manager source payload
+/// (ManagerStatusProjection APP:976-1012, APP = applied_program_projection.cpp;
+/// I-182). L2 carries its reduced form (OD-470 (y)); M3 serves Headless
+/// (/api/manager/status, headless_api_core.cpp).
+table ManagerCommandStatusProjection {
+  schema_version:string (required);
+  source:ManagerSectionSource (required);
+  status:ManagerSourcePayload (required);
+}
+table ManagerCommandStatusResult {
+  read:RunStartRead;
+  value:ManagerCommandStatusProjection (required);
+}
+
+/// manager_graph_projection.v2 with the FULL cell graph (ManagerGraphProjection
+/// APP:1013-1035; I-183).
+table ManagerCommandGraphProjection {
+  cell_graph:CellGraph (required);
+  graph_revision:string (required);
+  retained_bundle_id:string (required);
+  schema_version:string (required);
+  source:ManagerSectionSource (required);
+  component_simulator_dependencies:[ComponentSimulatorDependency] (omittable, capacity: 64);  // apply_fence_qualification.hpp:14
+}
+table ManagerCommandGraphResult {
+  read:RunStartRead;
+  value:ManagerCommandGraphProjection (required);
+}
+
+// =========================================================================
+// Shutdown
+// =========================================================================
+
+enum ManagerOperation : ubyte { shutdown_runtime }
+/// `shutdown_runtime` reply (SuccessResponse MD:2769-2790), sent after the
+/// stop sequence (MD:3911-3923; OD-298). The three generations are always
+/// null today (I-220).
+table ShutdownRuntimeReply {
+  manager_source_generation:ulong = null (nullable);
+  operation:ManagerOperation;
+  scene_runtime_source_generation:ulong = null (nullable);
+  scene_source_generation:ulong = null (nullable);
+}
+
+// =========================================================================
+// The reply
+// =========================================================================
+
+/// The reply value; its kind is the request's command (no member names it on
+/// the wire: json_tag ""). The run-start reads are RunStartReadResponse
+/// `{read, value}` (MD:2794-2803); except manager_status / manager_graph they
+/// reuse L2's result tables (l2.fbs; the same projections without artifacts).
+/// The scene replies reuse L2's (the same Manager response functions).
+union ManagerCommandResult {
+  deployment_candidate_preview:DeploymentCandidatePreviewReply,
+  apply:ApplyReply,
+  apply_status:ApplyStatusReply,
+  apply_acknowledge:ApplyStatusReply,
+  apply_release_for_new:ApplyReleaseForNewReply,
+  scene_commit:SceneSceneCommitResult,
+  scene_owner_read:SceneSceneOwnerReadResult,
+  scene_pose_query:SceneScenePoseQueryResult,
+  scene_runtime_owner_read:SceneSceneRuntimeOwnerReadResult,
+  scene_runtime_observer_open:SceneRuntimeObserverOpenReply,
+  scene_runtime_observe:SceneRuntimeObserveReply,
+  scene_runtime_latch_before_planning:SceneSceneRuntimeLatchBetweenNodesResult,
+  scene_runtime_latch_between_nodes:SceneSceneRuntimeLatchBetweenNodesResult,
+  shutdown_runtime:ShutdownRuntimeReply,
+  applied_binding:ManagerAppliedBindingResult,
+  applied_program:ManagerAppliedProgramResult,
+  applied_selection:ManagerAppliedSelectionResult,
+  applied_status:ManagerAppliedStatusResult,
+  cell_latch:ManagerCellLatchResult,
+  committed_activation:ManagerCommittedActivationResult,
+  component_frame_lookup:ManagerComponentFrameLookupResult,
+  manager_graph:ManagerCommandGraphResult,
+  manager_status:ManagerCommandStatusResult,
+  node_environment:ManagerNodeEnvironmentResult,
+  run_readiness:ManagerRunReadinessResult
+}
+
+/// The M3 reply. `result` iff ok (and for scene_commit always, its `ok` the
+/// commit's success); `refusal` iff not ok and not a scene_commit result.
+/// answer_bytes: kMaximumManagerMessageBytes = kMaximumArtifactMessageBytes =
+/// 16 MiB + 64 KiB (manyforge_headless/include/manyforge_headless/gateway_core.hpp:148;
+/// manyforge_content_identity/include/manyforge_content_identity/canonical_value.hpp:71-72);
+/// a larger reply is the Manager's `manager_command_response_oversized`
+/// refusal (MD:2885-2892, I-166). Today a reply over one packet
+/// (AtomicResponseCapacity, <= 400 KiB, MD:152-153) goes as NUL-prefixed
+/// continuation packets (packet_framing.hpp:3-12; MD:2867-2913).
+/// path "cold": as the request's (manager_command.fbs).
+table ManagerCommandReply (schema_version: "1", json_api_version: "manyforge.manager_command_response.v3",
+                           answer_bytes: "16842752", path: "cold") {
+  /// OD-470 (j): the link's schema version.
+  schema_version:uint;
+  ok:bool;
+  result:ManagerCommandResult (omittable, json_tag: "", json_inline);
+  refusal:ManagerCommandRefusal (omittable, json_inline);
+}
+
+root_type ManagerCommandReply;
+file_identifier "MFMC";

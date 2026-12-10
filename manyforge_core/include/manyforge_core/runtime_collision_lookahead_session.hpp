@@ -203,7 +203,6 @@ class RuntimeCollisionLookaheadSession final {
   // Only the owning ExecutionKernel calls this from a non-worker thread;
   // it cancels and joins before scheduler teardown.
   void detach();
-  [[nodiscard]] bool is_worker_thread() const noexcept;
   [[nodiscard]] static bool in_any_worker_thread() noexcept;
 
   RuntimeCollisionLookaheadSession(const RuntimeCollisionLookaheadSession&) = delete;

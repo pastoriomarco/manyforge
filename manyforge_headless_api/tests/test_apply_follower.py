@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from threading import Event
+from threading import Condition, Event
+import time
 from typing import Any
 
 import pytest
@@ -17,23 +18,44 @@ from manyforge_headless_api.tests.test_app import (
 )
 
 
-class _Outcomes:
-    """Manager's status answers for one Apply, then its projection."""
+class _Status:
+    """The Manager's pushed status: a change counter and its condition."""
 
-    def __init__(self, states: list[str], projected_after: int) -> None:
+    def __init__(self) -> None:
+        self.changed = Condition()
+        self.changes = 0
+
+    def push(self) -> None:
+        with self.changed:
+            self.changes += 1
+            self.changed.notify_all()
+
+
+class _Outcomes:
+    """Manager's status answers for one Apply, then its projection. Each
+    answer that is not yet the end is followed by a pushed status change (the
+    Manager moved on), unless ``pushes`` is off."""
+
+    def __init__(self, states: list[str], projected_after: int, pushes: bool = True) -> None:
         self.states = list(states)
         self.projected_after = projected_after
         self.events: list[str] = []
         self.woken = Event()
+        self.status = _Status()
+        self.pushes = pushes
 
     def observe(self, apply_id: int, apply_generation: int) -> dict[str, Any]:
         assert (apply_id, apply_generation) == (7, 1)
         state = self.states.pop(0) if len(self.states) > 1 else self.states[0]
         self.events.append(f"status:{state}")
+        if self.pushes:
+            self.status.push()
         return {"ok": True, "state": state}
 
     def activation(self) -> dict[str, Any]:
         self.events.append("projection")
+        if self.pushes:
+            self.status.push()
         if self.projected_after > 0:
             self.projected_after -= 1
             # Manager publishes its source just after the terminal record.
@@ -55,20 +77,32 @@ class _Outcomes:
         self.woken.set()
 
 
-def _follower(outcomes: _Outcomes) -> CommittedApplyFollower:
+def _follower(outcomes: _Outcomes, **reads: Any) -> CommittedApplyFollower:
     return CommittedApplyFollower(
-        observe_apply=outcomes.observe,
-        committed_activation=outcomes.activation,
+        observe_apply=reads.get("observe_apply", outcomes.observe),
+        committed_activation=reads.get("committed_activation", outcomes.activation),
         wake=outcomes.wake,
-        poll_seconds=0.001,
+        status_changed=outcomes.status.changed,
+        status_changes=lambda: outcomes.status.changes,
     )
 
 
 def test_a_committed_apply_wakes_the_runner_once_it_is_projected() -> None:
-    outcomes = _Outcomes(["pending", "pending", "succeeded"], projected_after=3)
+    # CHANGED-BY W2, OD-470 (z) (apply_follower.py:109-113: each read waits
+    # for the Manager's next pushed status change, no poll period): a follow
+    # ends as soon as the pushes let it, so the repeat is sent while the
+    # first is provably in flight (waiting after its first read), not after
+    # a poll period.
+    outcomes = _Outcomes(["pending", "pending", "succeeded"], projected_after=3, pushes=False)
     follower = _follower(outcomes)
     follower.follow(7, 1)
+    deadline = time.monotonic() + 5.0
+    while outcomes.events != ["status:pending"] and time.monotonic() < deadline:
+        time.sleep(0.001)
+    assert outcomes.events == ["status:pending"]
     follower.follow(7, 1)  # the same Apply is followed once
+    outcomes.pushes = True
+    outcomes.status.push()
     assert outcomes.woken.wait(5)
     follower.close()
     # The projection still naming only the previous Apply is waited out.
@@ -82,6 +116,21 @@ def test_a_committed_apply_wakes_the_runner_once_it_is_projected() -> None:
         "projection",
         "wake",
     ]
+
+
+def test_a_pending_apply_is_read_again_only_when_the_pushed_status_changes() -> None:
+    """W2 (OD-470 (z)): no poll period; the Manager's next status change
+    wakes the next read."""
+
+    outcomes = _Outcomes(["pending", "succeeded"], projected_after=0, pushes=False)
+    follower = _follower(outcomes)
+    follower.follow(7, 1)
+    assert not outcomes.woken.wait(0.3)
+    assert outcomes.events == ["status:pending"]
+    outcomes.status.push()
+    assert outcomes.woken.wait(5)
+    follower.close()
+    assert outcomes.events == ["status:pending", "status:succeeded", "projection", "wake"]
 
 
 @pytest.mark.parametrize("state", ["failed", "unknown_effect"])
@@ -106,14 +155,9 @@ def test_an_apply_already_superseded_by_a_later_one_wakes_at_once() -> None:
             "apply_generation": 1,
         }
 
-    follower = CommittedApplyFollower(
-        observe_apply=outcomes.observe,
-        committed_activation=superseded,
-        wake=outcomes.wake,
-        poll_seconds=5,
-    )
+    follower = _follower(outcomes, committed_activation=superseded)
     follower.follow(7, 1)
-    # Found on the first read: no poll period passes before the wake.
+    # Found on the first read: no status change is waited for.
     assert outcomes.woken.wait(2)
     follower.close()
     assert outcomes.events == ["status:succeeded", "projection", "wake"]
@@ -142,15 +186,12 @@ def test_unreadable_apply_status_is_followed_until_it_is_final() -> None:
         if failures[0] > 0:
             failures[0] -= 1
             outcomes.events.append("status:unavailable")
+            # The Manager answering again is a status change.
+            outcomes.status.push()
             raise HeadlessApiError("manager_unavailable", "Manager is not reachable")
         return outcomes.observe(apply_id, apply_generation)
 
-    follower = CommittedApplyFollower(
-        observe_apply=observe,
-        committed_activation=outcomes.activation,
-        wake=outcomes.wake,
-        poll_seconds=0.001,
-    )
+    follower = _follower(outcomes, observe_apply=observe)
     follower.follow(7, 1)
     assert outcomes.woken.wait(5)
     follower.close()
@@ -173,11 +214,13 @@ def test_closing_the_service_ends_a_follow_that_has_no_end_yet(stage: str) -> No
         read.set()
         return {"apply_id": 6, "apply_generation": 1}
 
+    status = _Status()
     follower = CommittedApplyFollower(
         observe_apply=observe,
         committed_activation=activation,
         wake=woken.set,
-        poll_seconds=0.001,
+        status_changed=status.changed,
+        status_changes=lambda: status.changes,
     )
     follower.follow(7, 1)
     assert read.wait(5)
@@ -222,7 +265,6 @@ def test_a_forwarded_apply_wakes_the_runner_without_any_client_polling() -> None
     manager = _CommittingManager()
     service = _service(core, manager, program_runner=runner)
     assert service.apply_follower is not None
-    service.apply_follower._poll = 0.001  # noqa: SLF001
 
     class _Request:
         request_key = "c0" + "00" * 7 + "00" * 7 + "01"

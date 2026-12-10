@@ -20,21 +20,6 @@ const std::string kResetKeyRetry = "40000000000000060000000000000007";
 const std::string kSceneKey = "k-refuse-scene";
 const std::string kStaleWriteKey = "k-stale-write";
 
-void RefuseHost(CycleRig &rig, const std::string &command, const std::string &code, Object details = {},
-                const std::string &message = "refused") {
-  const el::Request *sent = rig.Last(command);
-  if (sent == nullptr) {
-    ADD_FAILURE() << "no host request `" << command << "` to refuse";
-    return;
-  }
-  el::Result result;
-  result.seq = ++rig.engine.seq;
-  result.request_id = sent->request_id;
-  result.outcome = el::LinkError{code, message, std::move(details), "kernel"};
-  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, result);
-  rig.engine.Settle();
-}
-
 [[nodiscard]] std::string FailureCode(const CycleRig &rig) {
   const CanonicalValue failure = Member(FrameOf(rig.owner), "failure");
   return failure.is_object() ? Member(failure.as_object(), "code").as_string() : std::string();
@@ -65,11 +50,8 @@ void AnswerCloseAndRules(CycleRig &rig, std::set<std::uint64_t> &answered) {
       }
     for (const auto &request : rig.manager.sent)
       if (request.command == "close_run" && answered.insert(request.request_id).second) {
-        el::Result result;
-        result.seq = ++rig.engine.seq;
-        result.request_id = request.request_id;
-        result.outcome = Object{};
-        rig.engine.inbox.PostFrame(LinkId::kManager, result);
+        Deliver(rig.engine.loop, ResultFrame(LinkId::kManager, request.request_id, request.arm,
+                                             cycle_rig::CompletedResult(LinkId::kManager, request.arm, {})));
         progress = true;
       }
     if (progress)
@@ -77,7 +59,6 @@ void AnswerCloseAndRules(CycleRig &rig, std::set<std::uint64_t> &answered) {
   }
 }
 
-}  // namespace
 
 // KEEP-AS-REFERENCE test_failed_start_without_a_host_run_resets_once_per_press:
 // a start that failed without a host run (the engine's analogue is a
@@ -91,7 +72,7 @@ TEST(RuntimeRef8H06, AFailedStartWithoutAHostRunResetsOncePerPress) {
   rig.StartToClaim();
   rig.AnswerHost("cell_admission_acquire", rig.StartClaim());
   rig.AnswerManager(CycleRig::Applied());
-  RefuseHost(rig, "open_run", "program_run_open_refused", {}, "the host did not open the run");
+  rig.RefuseHost("open_run", "program_run_open_refused", {}, "the host did not open the run");
   ASSERT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
 
   std::set<std::uint64_t> answered;
@@ -102,7 +83,7 @@ TEST(RuntimeRef8H06, AFailedStartWithoutAHostRunResetsOncePerPress) {
   EXPECT_TRUE(rig.Sent("stop_program_run").empty());
   AnswerCloseAndRules(rig, answered);
   ASSERT_EQ(rig.Sent("cell_admission_release").size(), 1U);
-  RefuseHost(rig, "cell_admission_release", "settlement_validator_unavailable", {},
+  rig.RefuseHost("cell_admission_release", "settlement_validator_unavailable", {},
              "settlement validator is unavailable");
   EXPECT_EQ(rig.owner.state(), CycleState::kTerminalAwaitingReset);
   EXPECT_EQ(FailureCode(rig), "settlement_validator_unavailable");
@@ -112,10 +93,8 @@ TEST(RuntimeRef8H06, AFailedStartWithoutAHostRunResetsOncePerPress) {
   ASSERT_FALSE(rig.replies.accepted.empty());
   EXPECT_EQ(rig.replies.accepted.back().first, 3U);
   AnswerCloseAndRules(rig, answered);
-  const el::Request *release = rig.Last("cell_admission_release");
-  ASSERT_NE(release, nullptr);
-  rig.engine.Answer(release->request_id);
-  rig.engine.Settle();
+  ASSERT_NE(rig.Last("cell_admission_release"), nullptr);
+  rig.AnswerRelease();
   EXPECT_EQ(rig.Sent("cell_admission_release").size(), 2U);
   EXPECT_TRUE(rig.Sent("stop_program_run").empty());
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
@@ -141,12 +120,12 @@ TEST(RuntimeRef8H06, ARefusedSceneRequestIsARowAndItsReplayIsRefusedAgain) {
   rig.Post(2U, "prepare_applied_scene", request, kSceneKey);
   ASSERT_FALSE(rig.replies.refused.empty());
   EXPECT_EQ(rig.replies.refused.back().first, 2U);
-  EXPECT_EQ(rig.replies.refused.back().second.code, "authoring_not_ready");
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "authoring_not_ready");
 
   rig.Post(3U, "prepare_applied_scene", request, kSceneKey);
   ASSERT_FALSE(rig.replies.refused.empty());
   EXPECT_EQ(rig.replies.refused.back().first, 3U);
-  EXPECT_EQ(rig.replies.refused.back().second.code, "authoring_not_ready");
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "authoring_not_ready");
 
   const std::vector<Object> rows = EndedRows(rig, kSceneKey);
   ASSERT_EQ(rows.size(), 1U);  // one row: the replay is not a second one
@@ -176,19 +155,20 @@ TEST(RuntimeRef8H06, AStaleRuntimeWriteIsRefusedBeforeAcceptanceAsARow) {
   rig.Post(2U, "write_runtime_blackboard", write, kStaleWriteKey);
   ASSERT_FALSE(rig.replies.refused.empty());
   EXPECT_EQ(rig.replies.refused.back().first, 2U);
-  EXPECT_EQ(rig.replies.refused.back().second.code, "program_runtime_control_stale");
-  EXPECT_EQ(Member(rig.replies.refused.back().second.details, "expected_run_revision"), IntegerValue(9));
-  EXPECT_EQ(Member(rig.replies.refused.back().second.details, "current_run_revision"), IntegerValue(1));
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "program_runtime_control_stale");
+  EXPECT_EQ(Member(PresentedDetails(rig.replies.refused.back().second), "expected_run_revision"), IntegerValue(9));
+  EXPECT_EQ(Member(PresentedDetails(rig.replies.refused.back().second), "current_run_revision"), IntegerValue(1));
 
   // The replay is refused again and runs nothing; one row, with no acceptance time.
   rig.Post(3U, "write_runtime_blackboard", write, kStaleWriteKey);
   ASSERT_FALSE(rig.replies.refused.empty());
   EXPECT_EQ(rig.replies.refused.back().first, 3U);
-  EXPECT_EQ(rig.replies.refused.back().second.code, "program_runtime_control_stale");
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "program_runtime_control_stale");
   const std::vector<Object> rows = EndedRows(rig, kStaleWriteKey);
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_TRUE(Member(rows[0], "accepted_at_ns").is_null());
   EXPECT_EQ(Member(Member(rows[0], "end").as_object(), "code"), Text("program_runtime_control_stale"));
 }
 
+}  // namespace
 }  // namespace manyforge::program_engine::test

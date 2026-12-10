@@ -90,6 +90,25 @@ def test_scanner_finds_codes_at_error_construction_sites(tmp_path: Path) -> None
     }
 
 
+def test_scanner_finds_kernel_refusals_and_catalog_constants(tmp_path: Path) -> None:
+    # `RefuseKernel("code", ...)` (execution_host_reply.hpp) and a generated
+    # constant named through its namespace (`codes::k<CamelCode>`); a constant
+    # the catalog does not hold, another namespace's `k` name and a test file
+    # are not uses.
+    _write(tmp_path, "manyforge_core/resources/error_catalog.tsv",
+           "example_constant_refused\tExample\t\nexample_aliased_refused\tExample\t\n"
+           "example_test_constant\tExample\t\n")
+    _write(tmp_path, "manyforge_example/src/owner.cpp",
+           'return RefuseKernel("example_kernel_refused", "no");\n'
+           "return Error(codes::kExampleConstantRefused);\n"
+           "auto c = core::error_codes::kExampleAliasedRefused;\n"
+           "auto b = catalog::kExampleBytes + codes::kExampleNotCatalogued;\n")
+    _write(tmp_path, "manyforge_example/test/test_owner.cpp",
+           "return Error(codes::kExampleTestConstant);\n")
+    assert set(checker.used_codes(tmp_path)) == {
+        "example_kernel_refused", "example_constant_refused", "example_aliased_refused"}
+
+
 def test_listed_indirect_codes_count_while_their_producer_has_them(tmp_path: Path) -> None:
     # Every listed code is seen in this repository, so it needs its row.
     used = checker.used_codes()

@@ -5,9 +5,13 @@
 // One ROS-free C++ client for the Manager command socket and the execution
 // host sockets, one function per effect, and the followers and mirrors
 // Headless uses. Headless calls it in-process through `manyforge_headless_py`
-// and wraps it as a thin HTTP/WebSocket adapter. The wire protocols are the existing ones: RFC 8785
-// canonical JSON over same-user Unix SEQPACKET sockets, one request per
-// connection. The Program engine's kept, ordered links to its receivers are
+// and wraps it as a thin HTTP/WebSocket adapter. Every socket is a same-user
+// Unix SEQPACKET socket with one request per connection. The execution
+// host's sockets (`execution-*.sock`) carry the typed ExecutionCommand /
+// ExecutionReply frames, one packet each way (OD-470 (b), (s)); the core
+// encodes and decodes them once with the schema's generated codecs and gives
+// its callers today's canonical JSON (OD-470 (br)). The Manager command
+// socket carries RFC 8785 canonical JSON. The Program engine's kept, ordered links to its receivers are
 // the engine link (`manyforge_private_stream/engine_link.hpp`), which this
 // library links for the engine; only their first connect goes through
 // PinnedRunRoot::Connect.
@@ -15,8 +19,9 @@
 // Rules (AGENTS.md concurrency rules):
 // - Owners decide admission, replay and refusals; the core translates and
 //   attributes, it does not re-validate requests. A reply is checked for its
-//   transport envelope (canonical bytes, version, boolean `ok`, the command
-//   kind it answers); an owner refusal (`ok:false`) is returned to the caller
+//   transport envelope (the host's: a verified frame of the link's schema
+//   version; the Manager's: canonical bytes, boolean `ok`; both: the version
+//   and the command kind it answers); an owner refusal (`ok:false`) is returned to the caller
 //   as the owner's reply, never re-interpreted.
 // - No lock is held across a socket call or a wait on another thread; every
 //   mirror has one leaf lock held for a memory copy.
@@ -137,9 +142,9 @@ inline constexpr std::size_t kMaximumManagerResponseBytes =
 /// reader parses within (`content_identity::kMaximumCanonicalJsonBytes`,
 /// spec 210 v1: 16 MiB) and the largest stored Program artifact
 /// (deployment `kMaxArtifactEncodedBytes`). A reply over
-/// kMaximumManagerResponseBytes (one packet) goes as continuation packets
+/// kMaximumManagerResponseBytes (one packet) goes as several marked packets
 /// (`manyforge_private_stream/packet_framing.hpp`); a smaller reply is one
-/// packet as before. An applied selection carries the Program, its binding
+/// last-marked packet. An applied selection carries the Program, its binding
 /// and their derived facts, so a valid selection can exceed this bound while
 /// each artifact is within it (reported for decision, S1.10).
 /// = content_identity::kMaximumArtifactMessageBytes: the largest artifact
@@ -149,15 +154,38 @@ inline constexpr std::size_t kMaximumManagerMessageBytes =
     content_identity::kMaximumArtifactMessageBytes;
 inline constexpr std::string_view kManagerSocketFile = "manager-command.sock";
 
-/// Encodes `command` canonically, sends it on `leaf`, waits for the one reply
-/// (with no time limit, or with `limit` on the connect, the send and the
-/// receive each, the former socket timeout of the pose sources' Manager
-/// client) and returns it after the envelope checks (canonical
-/// bytes, object root, `response_version`, boolean `ok`). Throws GatewayError
-/// with the protocol's existing codes:
+/// The execution host's request frame (OD-470 (b), (s), (j)): `command`,
+/// today's JSON form {"api_version": kExecutionCommandApiVersion, "command",
+/// ...members}, as one ExecutionCommand (MFXC) through the schema's generated
+/// reader (strict: an unknown or missing member, a wrong type or a value over
+/// a schema capacity is refused), with the link's `schema_version`. Throws
+/// GatewayError execution_command_invalid (another api_version, a value the
+/// schema refuses) or execution_command_oversized (over
+/// kMaximumExecutionPacketBytes); nothing is sent then.
+[[nodiscard]] std::string EncodeExecutionCommand(CanonicalValue command);
+
+/// One execution host reply packet (ExecutionReply, MFXR) as today's JSON
+/// form (OD-470 (br)): verified against the schema (identifier, bounds),
+/// its `schema_version` checked (C22) and left out of the JSON, the rest
+/// written by the schema's generated writer ({api_version, ok, command and
+/// the reply's members} or {api_version, ok:false, error, ...}). Throws
+/// GatewayError execution_command_response_invalid (not a verified frame of
+/// the schema) or link_schema_version_mismatch (another schema version).
+[[nodiscard]] CanonicalValue DecodeExecutionReply(std::string_view frame);
+
+/// Encodes `command` (the host's: EncodeExecutionCommand; the Manager's:
+/// canonically), sends it on `leaf`, waits for the one reply (with no time
+/// limit, or with `limit` on the connect, the send and the receive each, the
+/// former socket timeout of the pose sources' Manager client; a readable
+/// `stop_fd` ends a host reply's wait with the typed `application_stopping`,
+/// V-M2) and returns it after the envelope checks (the host's:
+/// DecodeExecutionReply; the Manager's: canonical bytes, object root, boolean
+/// `ok`; both: `response_version`). Throws GatewayError with the protocol's
+/// existing codes:
 ///   host:    execution_command_invalid, execution_command_oversized,
 ///            execution_command_transport_failure,
-///            execution_owner_unavailable, execution_command_response_invalid
+///            execution_owner_unavailable, execution_command_response_invalid,
+///            link_schema_version_mismatch
 ///   manager: manager_command_invalid, manager_command_oversized,
 ///            manager_command_transport_failure,
 ///            manager_command_unavailable, manager_command_response_invalid
@@ -165,10 +193,11 @@ inline constexpr std::string_view kManagerSocketFile = "manager-command.sock";
                                       std::string_view leaf,
                                       OwnerProtocol protocol,
                                       std::string_view response_version,
-                                      const CanonicalValue &command,
+                                      CanonicalValue command,
                                       std::chrono::milliseconds connect_limit,
                                       std::optional<std::chrono::milliseconds>
-                                          limit = std::nullopt);
+                                          limit = std::nullopt,
+                                      int stop_fd = -1);
 
 // ---------------------------------------------------------------------------
 // Callers and attribution.
@@ -223,6 +252,10 @@ struct GatewayConfig {
   std::optional<std::filesystem::path> manager_run_root;
   AttributionTransport attribution{AttributionTransport::kInternal};
   std::chrono::milliseconds connect_limit{10000};
+  /// When set, the wait for a host reply also ends once this descriptor is
+  /// readable (the Manager's application stop, V-M2): `application_stopping`.
+  /// Polled, never read.
+  int stop_fd{-1};
 };
 
 /// The one client. Thread-safe and lock-free: it keeps no per-call state;

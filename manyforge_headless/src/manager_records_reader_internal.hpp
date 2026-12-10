@@ -12,6 +12,12 @@
 // start (another epoch) or an ended subscription is subscribed again at the
 // next answer.
 //
+// Wire (OD-470 (p), (j)): p4.fbs `P4Frame` ("MFP4"). Each side's first
+// message is its Hello; the engine's must be the Program engine's of this
+// schema version, else the Manager reports it, sends its error frame and the
+// subscription ends. Then each message is verified and its record's kind is
+// its union type (no JSON dispatch).
+//
 // Thread `mf_records`: waits on its condition for a subscription to make,
 // then on the engine's next message. Its lock is a leaf lock for memory only
 // (the requested epoch, the subscription to close); no lock across a read.
@@ -21,10 +27,16 @@
 #include "manyforge_headless/history_records.hpp"
 #include "manyforge_headless/program_link.hpp"
 
-#include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_link_schema/encoder.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/p4_encode.generated.hpp>
+
+#include <flatbuffers/flatbuffers.h>
 
 #include <chrono>
 #include <condition_variable>
+#include <cstdint>
 #include <cstdio>
 #include <ctime>
 #include <filesystem>
@@ -33,6 +45,7 @@
 #include <optional>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <utility>
 
@@ -110,6 +123,13 @@ class ProgramRecordsReader final {
   }
 
   void Follow(gateway::ProgramRunnerLink::Subscription &subscription) noexcept {
+    // OD-470 (j): the first message each way is a Hello.
+    link::HelloIn hello;
+    hello.role = link::Role::manager;
+    hello.application_start_id = application_start_id_;
+    hello.schema_version = link::catalog::kP4FrameSchemaVersion;
+    static_cast<void>(subscription.Send(EncodeMessage(link::P4Message::hello, &hello)));
+    bool greeted = false;
     for (;;) {
       std::optional<std::string> message;
       try {
@@ -119,21 +139,43 @@ class ProgramRecordsReader final {
         return;  // The engine ended the subscription (or Close).
       }
       if (!message.has_value()) continue;
-      try {
-        const auto frame = content_identity::parse_canonical_json(
-            *message, content_identity::CanonicalJsonParseLimits{
-                          gateway::kMaximumProgramRecordMessageBytes,
-                          content_identity::kMaximumCanonicalJsonDepth,
-                          content_identity::kMaximumCanonicalJsonNodes});
-        const auto *schema = frame.find_object_member("schema_version");
-        const auto *record = frame.find_object_member("record");
-        if (schema == nullptr || !schema->is_string() ||
-            schema->as_string() != gateway::kProgramRecordsStreamApiVersion ||
-            record == nullptr) {
-          historian_.ReportDeliveryFailure("program_records_frame_invalid",
-                                           "a P4 frame is not the v1 shape");
-          continue;
+      const link::P4Frame *frame = Verified(*message);
+      if (frame == nullptr) {
+        historian_.ReportDeliveryFailure(std::string(kFrameInvalid), "a P4 frame does not verify");
+        continue;
+      }
+      if (const link::ErrorFrame *ended = frame->message_as_error()) {
+        // The engine ends the subscription after it (a second subscriber,
+        // the Manager's Hello of another schema version).
+        historian_.ReportDeliveryFailure(
+            std::string(kFrameInvalid),
+            "the Program engine ended the records subscription: " + ended->error()->code()->str());
+        return;
+      }
+      if (!greeted) {
+        const link::Hello *hello = frame->message_as_hello();
+        if (hello == nullptr || hello->role() != link::Role::program_runner) {
+          Refuse(subscription, kFrameInvalid, "the first P4 frame is not the Program engine's hello");
+          return;
         }
+        if (hello->schema_version() != link::catalog::kP4FrameSchemaVersion) {
+          // OD-470 (j), (v).
+          Refuse(subscription, manyforge::core::error_codes::kLinkSchemaVersionMismatch,
+                 "the Manager reads P4 schema version " +
+                     std::to_string(link::catalog::kP4FrameSchemaVersion) +
+                     ", the Program engine sends version " + std::to_string(hello->schema_version()));
+          return;
+        }
+        greeted = true;
+        continue;
+      }
+      const link::P4RecordFrame *record = frame->message_as_record();
+      if (record == nullptr) {
+        historian_.ReportDeliveryFailure(std::string(kFrameInvalid),
+                                         "a P4 frame after the hello is not a record");
+        continue;
+      }
+      try {
         for (auto &event : ProgramRecordEvents(
                  *record, application_start_id_, MonotonicNs(), WallText(),
                  [this](const std::string &code, const std::string &text) {
@@ -141,9 +183,52 @@ class ProgramRecordsReader final {
                  }))
           static_cast<void>(historian_.TryEnqueue(std::move(event)));
       } catch (const std::exception &error) {
-        historian_.ReportDeliveryFailure("program_records_frame_invalid", error.what());
+        historian_.ReportDeliveryFailure(std::string(kFrameInvalid), error.what());
       }
     }
+  }
+
+  static constexpr std::string_view kFrameInvalid =
+      manyforge::core::error_codes::kProgramRecordsFrameInvalid;
+
+  /// The verified frame, else null (p4.fbs, the root's generated options).
+  static const link::P4Frame *Verified(const std::string &message) noexcept {
+    const auto *data = reinterpret_cast<const std::uint8_t *>(message.data());
+    flatbuffers::Verifier::Options options;
+    options.max_depth = link::catalog::kP4FrameVerifierMaxDepth;
+    options.max_tables = link::catalog::kP4FrameVerifierMaxTables;
+    flatbuffers::Verifier verifier(data, message.size(), options);
+    return link::VerifyP4FrameBuffer(verifier) ? link::GetP4Frame(data) : nullptr;
+  }
+
+  /// One cold message of P4's Manager side (its Hello, its error frame).
+  /// P4 declares no answer bound (p4.fbs P4Frame): the encoder takes the
+  /// link's one bound, far above either message.
+  static std::string EncodeMessage(const link::P4Message type, const void *value) {
+    link::Encoder encoder(link::catalog::kP4FrameRequestBytes,
+                          link::catalog::kP4FrameRequestOffsets, false);
+    link::P4FrameIn root;
+    root.message = {type, value};
+    encoder.Begin();
+    const auto bytes = encoder.Finish(link::Encode(encoder, root), link::P4FrameIdentifier());
+    return std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+  }
+
+  /// A defect of the engine's first frame: reported, then the Manager's
+  /// error frame ends the subscription (OD-470 (j), (s)).
+  void Refuse(gateway::ProgramRunnerLink::Subscription &subscription,
+              const std::string_view code, const std::string &message) {
+    historian_.ReportDeliveryFailure(std::string(code), message);
+    // Neither code has a details shape of its own: the fallback arm, empty.
+    link::HistErrorDetailsFallbackIn none;
+    link::LinkErrorIn error;
+    error.code = code;
+    error.message = message;
+    error.details = {link::HistErrorDetails::fallback, &none};
+    error.producer = "component_manager";
+    link::ErrorFrameIn ended;
+    ended.error = &error;
+    static_cast<void>(subscription.Send(EncodeMessage(link::P4Message::error, &ended)));
   }
 
   static std::int64_t MonotonicNs() {

@@ -431,6 +431,8 @@ export interface ProgramFlightRecorderAttempt {
   startedUtcNs: string;
   finishedUtcNs: string;
   errorCode: string | null;
+  /** Its error text is a cut copy (`truncated`, OD-498 (e)). */
+  errorCut: boolean;
 }
 
 /** A run's last attempts saved at a failure, Stop, Halt or alarm (OD-455, `program_flight_recorder.v1`). */

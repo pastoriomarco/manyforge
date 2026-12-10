@@ -32,12 +32,12 @@ from manyforge_behavior.catalog_schema import (
 
 
 EXPECTED_API_VERSION = "manyforge.node_catalog.v4"
-EXPECTED_CONTENT_VERSION = "5.1.0"
+EXPECTED_CONTENT_VERSION = "5.2.0"
 BUILTIN_CATALOG_ID = "manyforge_builtin"
 # The one engine key of `runners` (catalog v4; `py_trees` in v3, OD-412).
 RUNNER_ENGINE_ID = "program_engine"
 EXPECTED_BUILTIN_CATALOG_DIGEST = (
-    "sha256:eca00404ba0e96fe1b701b37c920627eb9cfa6e75014cae88da526b816aa0799"
+    "sha256:6de06067234d7800bb542a64beb267640e8f1a43d2b3d0839e2db31cffc77061"
 )
 SEMVER_RE = re.compile(r"^\d+\.\d+\.\d+$")
 _PROGRAM_PROFILE_RE = re.compile(r"^manyforge-cell-v(\d+)$")
@@ -149,6 +149,19 @@ _CELL_CAPABILITIES = {
     "simulator.control.step",
     "simulator.entity_state.set",
 }
+# OD-505 (73) R3: the cell-global capabilities a `simulator.control` node may
+# require (the configured simulator owner's; activation_deployment_compiler_internal.cpp:94-98).
+# A catalog naming any other cell-global capability for that owner is refused
+# here, where the catalog is built, so the engine never meets one at a run.
+SIMULATOR_CELL_CAPABILITIES = frozenset(
+    {
+        "simulator.control.pause",
+        "simulator.control.play",
+        "simulator.control.reset",
+        "simulator.control.step",
+        "simulator.entity_state.set",
+    }
+)
 _DOMAIN_CAPABILITIES = {
     "component.lifecycle.disable",
     "component.lifecycle.enable",
@@ -844,6 +857,16 @@ class NodeCatalog:
             label=f"{label}.required_capabilities",
         )
         execution = self._parse_execution(raw["execution"], f"{label}.execution")
+        if execution.owner_api == "simulator.control":
+            for index, requirement in enumerate(requirements):
+                if (
+                    requirement.scope == "cell_global"
+                    and requirement.capability_id not in SIMULATOR_CELL_CAPABILITIES
+                ):
+                    raise CatalogValidationError(
+                        f"{label}.required_capabilities[{index}]: the simulator owner "
+                        f"declares no cell-global capability {requirement.capability_id!r}"
+                    )
         if kind != "leaf" and execution.timing_accepted:
             raise CatalogValidationError(
                 f"{label}.execution.timing: composites and decorators accept no timing"

@@ -2,8 +2,8 @@
 // preview cases of manyforge_behavior/tests/test_production_ports.py, on the
 // engine's PreviewNode (node_preview.hpp) with the real Program Binding view
 // (run_starter.cpp), read from a fixture copied from the other files. The
-// catalog is the one test_node_preview.cpp builds, cut to the motion kinds
-// these cases use. No sleep; no effect is made (the store is compared).
+// rules are the build's catalog (OD-493). No sleep; no effect is made (the
+// store is compared).
 
 #include "node_action_test_support.hpp"
 
@@ -35,106 +35,74 @@ const std::string kKey = "0123456789abcdef0123456789abcdef";
   return Obj({{"component_id", Text(component)}, {"frame_id", Text(frame)}});
 }
 
-// --- The catalog (test_node_preview.cpp's, the motion kinds of these cases). ---
-
-[[nodiscard]] CanonicalValue Parameter(const char *id, CanonicalValue schema) {
-  return Obj({{"id", Text(id)}, {"schema", std::move(schema)}});
-}
-
-[[nodiscard]] CanonicalValue Open() { return Obj({{"type", Text("object")}, {"additional_properties", Flag(true)}}); }
-
-[[nodiscard]] CanonicalValue Catalog() {
-  const CanonicalValue joint = Obj({{"type", Text("object")},
-                                    {"properties", Obj({{"joint_name", Obj({{"type", Text("string")}})},
-                                                        {"position_rad", Obj({{"type", Text("float")}})}})},
-                                    {"required", Arr({Text("joint_name"), Text("position_rad")})}});
-  const CanonicalValue capability = Arr({Obj({{"capability_id", Text("execution.trajectory.execute")},
-                                              {"scope", Text("target_binding")},
-                                              {"target_parameter", Text("target")}})});
-  const CanonicalValue execution = Obj({{"awaits_result", Flag(true)}, {"cancellable", Flag(true)},
-                                        {"owner_api", Text("kernel.operation")}});
-  const auto common = [&](CanonicalValue::Array extra) {
-    CanonicalValue::Array parameters{
-        Parameter("target", Open()),
-        Parameter("base_frame", Open()),
-        Parameter("tcp_endpoint", Open()),
-        Parameter("velocity_scale", Obj({{"type", Text("float")},
-                                         {"constraints", Obj({{"min_exclusive", Num(0.0)}, {"max_inclusive", Num(1.0)}})}})),
-        Parameter("planner", Obj({{"type", Text("object")},
-                                  {"properties", Obj({{"planner_id", Obj({{"type", Text("string")}})}})},
-                                  {"additional_properties", Flag(false)}})),
-        Parameter("collision_rules", Obj({{"type", Text("array")}})),
-        Parameter("target_mode", Obj({{"type", Text("enum")}, {"values", Arr({Text("absolute"), Text("relative")})}}))};
-    for (auto &parameter : extra)
-      parameters.push_back(std::move(parameter));
-    return Arr(std::move(parameters));
-  };
-  // The interrupt moves' own parameters (InterruptMove's).
-  const auto motion = [&](const char *id, CanonicalValue goal_schema, const bool interrupt = false) {
-    CanonicalValue::Array own{Parameter("goal", std::move(goal_schema))};
-    if (interrupt) {
-      own.push_back(Parameter("stop_mode", Obj({{"type", Text("string")}})));
-      own.push_back(Parameter("priority", Obj({{"type", Text("int")}})));
-      own.push_back(Parameter("on_signal", Obj({{"type", Text("string")}})));
-    }
-    return Obj({{"id", Text(id)},
-                 {"parameters", common(std::move(own))},
-                 {"required_capabilities", capability},
-                 {"execution", execution}});
-  };
-  return Obj({{"api_version", Text("manyforge.node_catalog.v4")},
-              {"entries",
-               Arr({motion("motion.move_to_joint_target", Obj({{"type", Text("array")}, {"items", joint}})),
-                    motion("motion.move_to_pose", Open()),
-                    motion("motion.move_until_signal", Open(), true),
-                    motion("motion.probe_search", Open(), true),
-                    Obj({{"id", Text("logic.set_value")},
-                         {"parameters", Arr({Parameter("key", Obj({{"type", Text("string")}})),
-                                             Parameter("value", Obj({{"type", Text("float")}}))})},
-                         {"blackboard", Obj({{"reads", Arr({})}, {"writes", Arr({Obj({{"key_parameter", Text("key")}})})}})},
-                         {"execution", Obj({{"awaits_result", Flag(false)}, {"cancellable", Flag(false)},
-                                            {"owner_api", Text("orchestration.blackboard")}})}})})}});
-}
-
 // --- The Program Binding (the fixture of test_ref2_test_production_ports.cpp). ---
 
 [[nodiscard]] CanonicalValue BindingValue() {
   const CanonicalValue schema = Obj({{"command_schema_id", Text("gripper.command_position")},
                                      {"command_schema_revision", Text(kSchemaId)}});
   const auto frame_row = [](const std::string &component, const std::string &frame) {
-    return Obj({{"reference", FrameOf(component, frame)}, {"model_instance_id", Text("model." + component)}});
+    return Obj({{"reference", FrameOf(component, frame)},
+                {"compiled_frame_name", Text(component + "/" + frame)},
+                {"model_instance_id", Text("model." + component)},
+                {"model_revision", Text("revision")}});
   };
-  const CanonicalValue arm = Obj({{"target", Target("robot.1", "arm.command")},
-                                  {"capability_bindings", Arr({Obj({{"capability_id", Text("execution.trajectory.execute")}}),
-                                                               Obj({{"capability_id", Text("execution.reset")}}),
-                                                               Obj({{"capability_id", Text("execution.stop.soft")}})})},
-                                  {"frame_references", Arr({FrameOf("robot.1", "base"), FrameOf("robot.1", "tcp")})},
-                                  {"collision_body_references",
-                                   Arr({Obj({{"component_id", Text("robot.1")}, {"collision_body_id", Text("tool_collision")}})})},
-                                  {"pneumatic_io", CanonicalValue()}});
-  const CanonicalValue tool = Obj({{"target", Target("tool.1", "gripper.command")},
-                                   {"capability_bindings", Arr({Obj({{"capability_id", Text("tool.gripper.command")}, {"command_schema", schema}})})},
-                                   {"frame_references", Arr({FrameOf("tool.1", "tcp"), FrameOf("tool.1", "tip")})},
-                                   {"collision_body_references", Arr({})},
-                                   {"pneumatic_io", CanonicalValue()}});
-  const CanonicalValue output = Obj({{"reference", Obj({{"component_id", Text("io.2")}, {"signal_name", Text("valve.a")}})},
-                                     {"value_type", Text("bool")},
-                                     {"direction", Text("output")},
-                                     {"transition_capability", Text("sampled_only")}});
-  return Obj({{"program_binding_id", Text(kBindingId)},
+  const auto capability_row = [](const char *capability, CanonicalValue command_schema = CanonicalValue()) {
+    return Obj({{"capability_definition_revision", Text("1")},
+                {"capability_id", Text(capability)},
+                {"capability_provider_binding", CanonicalValue()},
+                {"command_schema", std::move(command_schema)},
+                {"control_binding", CanonicalValue()}});
+  };
+  const auto target_row = [](CanonicalValue target, CanonicalValue capabilities, CanonicalValue frames,
+                             CanonicalValue bodies) {
+    return Obj({{"target", std::move(target)},
+                {"capability_bindings", std::move(capabilities)},
+                {"frame_references", std::move(frames)},
+                {"collision_body_references", std::move(bodies)},
+                {"frame_associations", Arr({})},
+                {"resource_role_bindings", Arr({})},
+                {"signal_references", Arr({})}});
+  };
+  const auto signal_row = [](const char *component, const char *signal, const char *direction) {
+    return Obj({{"reference", Obj({{"component_id", Text(component)}, {"signal_name", Text(signal)}})},
+                {"target", Target(component, "io")},
+                {"runtime_unit_id", Text(std::string(component) + ".unit")},
+                {"signal_descriptor_digest", Text(Digest('f'))},
+                {"value_type", Text("bool")},
+                {"direction", Text(direction)},
+                {"transition_capability", Text("sampled_only")}});
+  };
+  const CanonicalValue arm = target_row(
+      Target("robot.1", "arm.command"),
+      Arr({capability_row("execution.trajectory.execute"), capability_row("execution.reset"),
+           capability_row("execution.stop.soft")}),
+      Arr({FrameOf("robot.1", "base"), FrameOf("robot.1", "tcp")}),
+      Arr({Obj({{"component_id", Text("robot.1")}, {"collision_body_id", Text("tool_collision")}})}));
+  const CanonicalValue tool = target_row(Target("tool.1", "gripper.command"),
+                                         Arr({capability_row("tool.gripper.command", schema)}),
+                                         Arr({FrameOf("tool.1", "tcp"), FrameOf("tool.1", "tip")}), Arr({}));
+  return Obj({{"api_version", Text("manyforge.program_binding.v1")},
+              {"program_binding_id", Text(kBindingId)},
               {"program_revision", Text(kRevisionId)},
               {"graph_revision", Text(kGraphId)},
               {"retained_bundle_id", Text(kBundleId)},
+              {"node_environment", Obj({{"catalog_digest", Text(Digest('1'))}, {"catalog_id", Text("catalog")},
+                                        {"content_version", Text("1")}, {"environment_digest", Text(Digest('2'))}})},
+              {"node_policies", Arr({})},
+              {"provenance", Obj({{"binding_compiler_contract_digest", Text(Digest('3'))},
+                                  {"resolved_output_records", Arr({})},
+                                  {"source_records", Arr({})}})},
+              {"collision_rule_bodies", Arr({})},
+              {"component_bindings", Arr({})},
               {"frame_bindings", Arr({frame_row("robot.1", "base"), frame_row("robot.1", "tcp"), frame_row("tool.1", "tcp"),
                                       frame_row("tool.1", "tip")})},
               {"collision_body_bindings",
-               Arr({Obj({{"reference", Obj({{"component_id", Text("robot.1")}, {"collision_body_id", Text("tool_collision")}})}})})},
+               Arr({Obj({{"reference", Obj({{"component_id", Text("robot.1")}, {"collision_body_id", Text("tool_collision")}})},
+                         {"compiled_collision_body_names", Arr({})},
+                         {"model_instance_id", Text("model.robot.1")},
+                         {"model_revision", Text("revision")}})})},
               {"target_bindings", Arr({arm, tool})},
-              {"signal_bindings",
-               Arr({output, Obj({{"reference", Obj({{"component_id", Text("io.3")}, {"signal_name", Text("part")}})},
-                                 {"value_type", Text("bool")},
-                                 {"direction", Text("input")},
-                                 {"transition_capability", Text("sampled_only")}})})}});
+              {"signal_bindings", Arr({signal_row("io.2", "valve.a", "output"), signal_row("io.3", "part", "input")})}});
 }
 
 
@@ -168,18 +136,35 @@ const std::string kKey = "0123456789abcdef0123456789abcdef";
 [[nodiscard]] Object Targets() {
   const CanonicalValue command = Obj({{"command_schema_id", Text("gripper.command_position")},
                                       {"command_schema_revision", Text(kSchemaId)},
+                                      // The schema's required members (shared.fbs TargetCommandDescriptor).
+                                      {"manual_control", Obj({{"program_binding_id", Text(kBindingId)}, {"program_revision", Text(kRevisionId)}})},
+                                      {"target", Target("tool.1", "gripper.command")},
                                       {"target_descriptor", CanonicalValue(Descriptor())}});
   const CanonicalValue target_row = Obj({{"command_target_id", Text("gripper.command")},
                                          {"operation_capability_id", Text("tool.gripper.command")},
                                          {"presentation", Text("gripper")},
                                          {"command", command}});
-  const CanonicalValue component = Obj({{"controllable_component_id", Text("tool.1")}, {"targets", Arr({target_row})}});
-  return {{"identity", Obj({{"cell_id", Text("cell-1")}, {"graph_revision", Text(kGraphId)}, {"retained_bundle_id", Text(kBundleId)}})},
+  const CanonicalValue component = Obj({{"availability", Obj({{"command_eligible", Flag(true)}, {"reason", CanonicalValue()}})},
+                                        {"controllable_component_id", Text("tool.1")},
+                                        {"targets", Arr({target_row})}});
+  return {{"identity", Obj({{"active_publication_generation", Int(1)}, {"application_start_id", Text("start-1")},
+                            {"cell_id", Text("cell-1")}, {"control_management_mode", Text("component_lifecycle")},
+                            {"graph_revision", Text(kGraphId)}, {"retained_bundle_id", Text(kBundleId)},
+                            {"schema_version", Text("manyforge.execution_identity.v3")}})},
           {"targets", Obj({{"schema_version", Text("manyforge.execution_targets.v5")}, {"components", Arr({component})}})}};
 }
 
+/// The view the run start reads: the Applied binding (the L2
+/// ProgramBindingDocument) and the host's `targets` read, both built from
+/// their canonical JSON.
 [[nodiscard]] std::unique_ptr<ProgramBindingView> ReadBinding() {
-  auto read = ProgramBindingView::Read(BindingValue(), Targets(), 3U);
+  namespace jv = link::json_view;
+  flatbuffers::FlatBufferBuilder binding;
+  binding.Finish(jv::FromJson(binding, jv::TableIndex("ProgramBindingDocument"), BindingValue()));
+  flatbuffers::FlatBufferBuilder targets;
+  targets.Finish(jv::FromJson(targets, jv::TableIndex("TargetsReply"), Obj(Targets())));
+  auto read = ProgramBindingView::Read(*flatbuffers::GetRoot<link::ProgramBindingDocument>(binding.GetBufferPointer()),
+                                       flatbuffers::GetRoot<link::TargetsReply>(targets.GetBufferPointer()), 3U);
   if (auto *found = std::get_if<std::unique_ptr<ProgramBindingView>>(&read))
     return std::move(*found);
   ADD_FAILURE() << "the fixture Program Binding does not read";
@@ -215,7 +200,18 @@ const std::string kKey = "0123456789abcdef0123456789abcdef";
 /// The interrupt move's parameters: the ordinary motion plus the interrupt
 /// fields the captured Program carries.
 [[nodiscard]] Object InterruptMove(const char *node_id) {
+  // An interrupt move has no target mode and its goal is a stored pose with
+  // its frame (node_parameters.fbs MotionMoveUntilSignalParameters,
+  // MotionProbeSearchParameters; StoredPose `frame_ref` required): the
+  // robot's base frame.
   Object parameters = PoseMove();
+  std::erase_if(parameters, [](const auto &member) { return member.first == "target_mode"; });
+  for (auto &[name, value] : parameters)
+    if (name == "goal") {
+      Object goal = value.as_object();
+      goal.emplace_back("frame_ref", Obj({{"kind", Text("target_frame")}, {"frame", FrameOf("robot.1", "base")}}));
+      value = CanonicalValue(std::move(goal));
+    }
   parameters.emplace_back("stop_mode", Text("soft_on_path"));
   parameters.emplace_back("priority", Int(0));
   parameters.emplace_back("on_signal", Text("success"));
@@ -233,6 +229,11 @@ const std::string kKey = "0123456789abcdef0123456789abcdef";
   return Member(Member(operation.as_object(), "participants").as_array().at(0).as_object(), "payload").as_object();
 }
 
+/// The preview's typed operation as L1 carries it (null when none).
+[[nodiscard]] CanonicalValue OperationOf(const std::optional<intent::OperationIntent> &operation) {
+  return operation.has_value() ? OperationJson(*operation) : CanonicalValue();
+}
+
 [[nodiscard]] Object Without(Object payload, const std::set<std::string> &names) {
   std::erase_if(payload, [&names](const auto &member) { return names.contains(member.first); });
   return payload;
@@ -245,14 +246,10 @@ struct PreviewWorld {
   explicit PreviewWorld(const char *node_id, Object parameters, const std::string &id = "move")
       : view(ReadBinding()),
         store(OpenStore(Program({Key(NodeOutcomeKey(id), "string", KeyAccess::kRead, Text(std::string(kNodeOutcomeNone))),
-                                 Key("speed", "float64", KeyAccess::kReadWrite, Num(0.5))}))),
-        catalog(Catalog()) {
-    auto read = CatalogParameterRules::FromCatalog(catalog);
-    if (auto *found = std::get_if<std::shared_ptr<const CatalogParameterRules>>(&read))
-      rules = *found;
-    leaf.inputs.node_id = node_id;
+                                 Key("speed", "float64", KeyAccess::kReadWrite, Num(0.5))}))) {
+    leaf.inputs.kind = params::KindOf(node_id).value_or(link::NodeParameters::NONE);
     leaf.inputs.node_instance_id = id;
-    leaf.inputs.parameters = std::move(parameters);
+    leaf.inputs.parameters = TypedParameters(node_id, std::move(parameters));
   }
 
   [[nodiscard]] NodePreviewRequest Request() const {
@@ -267,13 +264,11 @@ struct PreviewWorld {
   }
 
   [[nodiscard]] std::variant<NodePreviewOutcome, TypedError> Preview(const NodePreviewRequest &request) {
-    return PreviewNode(NodePreviewCapture{*store, *rules, catalog, *view, leaf}, request);
+    return PreviewNode(NodePreviewCapture{*store, CatalogParameterRules::Build(), *view, leaf}, request);
   }
 
   std::unique_ptr<ProgramBindingView> view;
   std::unique_ptr<ValueStore> store;
-  CanonicalValue catalog;
-  std::shared_ptr<const CatalogParameterRules> rules;
   LeafCapture leaf;
 };
 
@@ -288,7 +283,7 @@ struct PreviewWorld {
   const LeafStep entered = action->Enter(context);
   if (!entered.running()) {
     ADD_FAILURE() << "the node did not start: "
-                  << (entered.failure().has_value() ? entered.failure()->code + " " + entered.failure()->message
+                  << (entered.failure().has_value() ? std::string(entered.failure()->code()) + " " + std::string(entered.failure()->message())
                                                    : std::string("no failure"));
     return std::nullopt;
   }
@@ -327,10 +322,11 @@ TEST(NodePreview, PreviewUsesTheExecutionMotionBuilderExactly) {
     ASSERT_FALSE(exact.unavailable.has_value());
     EXPECT_EQ(exact.node_id, kase.node_id);
     EXPECT_EQ(exact.target, Target("robot.1", "arm.command"));
-    const Object &payload = PayloadOf(exact.operation);
+    const CanonicalValue operation = OperationOf(exact.operation);
+    const Object &payload = PayloadOf(operation);
     EXPECT_NE(Member(payload, "move_id"), Member(executed, "move_id"));
     EXPECT_EQ(Without(payload, {"move_id"}), Without(executed, {"move_id"}));
-    EXPECT_EQ(Member(Member(exact.operation.as_object(), "request_context").as_object(), "request_key"), Text(kKey));
+    EXPECT_EQ(Member(Member(operation.as_object(), "request_context").as_object(), "request_key"), Text(kKey));
     EXPECT_EQ(world.store->CurrentValues().size(), values_before);  // nothing written
   }
 }
@@ -359,7 +355,7 @@ TEST(NodePreview, PreviewRefusesNonMotionNodesAndUnboundFrames) {
     PreviewWorld world("motion.move_to_pose", parameters);
     const auto previewed = world.Preview(world.Request());
     ASSERT_TRUE(std::holds_alternative<TypedError>(previewed));
-    EXPECT_NE(std::get<TypedError>(previewed).message.find("absent from the Program Binding"), std::string::npos);
+    EXPECT_NE(std::get<TypedError>(previewed).message().find("absent from the Program Binding"), std::string::npos);
   }
 }
 
@@ -382,7 +378,8 @@ TEST(NodePreview, InterruptMovePreviewKeepsTheOriginalNodeContext) {
     ASSERT_TRUE(std::holds_alternative<NodePreviewOutcome>(previewed));
     const NodePreviewOutcome &outcome = std::get<NodePreviewOutcome>(previewed);
     ASSERT_FALSE(outcome.unavailable.has_value());
-    const Object &participant = Member(outcome.operation.as_object(), "participants").as_array().at(0).as_object();
+    const CanonicalValue operation = OperationOf(outcome.operation);
+    const Object &participant = Member(operation.as_object(), "participants").as_array().at(0).as_object();
     EXPECT_EQ(Without(Member(participant, "payload").as_object(), {"move_id"}),
               Without(Member(executed_participant, "payload").as_object(), {"move_id"}));
     EXPECT_TRUE(Member(participant, "action_span").is_null());

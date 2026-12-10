@@ -117,6 +117,29 @@ def test_loop_records_only_when_served_and_logs_changes(tmp_path: Path) -> None:
     assert logger.lines[1].startswith(probe.NOT_SERVED)
 
 
+def test_run_probes_at_once_then_per_period_and_ends_when_stopping(tmp_path: Path) -> None:
+    # OD-470 (az): the blocking HTTP runs on the probe's own thread, not in a
+    # ROS timer callback; same cadence (at once, then each period).
+    site = _load(tmp_path, probe_period_ms=10)
+    sink, logger = _Sink(), _Logger()
+    stopping = threading.Event()
+    probed = threading.Event()
+
+    def fetch(*args):
+        if sink.samples >= 2:
+            probed.set()
+        return _listing("gemma")(*args)
+
+    loop = probe.ProbeLoop(site, {}, sink, logger, fetch)
+    thread = threading.Thread(target=loop.run, args=(stopping,), daemon=True)
+    thread.start()
+    assert probed.wait(5.0)
+    stopping.set()
+    thread.join(5.0)
+    assert not thread.is_alive()
+    assert sink.samples >= 3
+
+
 def test_real_http_fetch_against_a_local_server(tmp_path: Path) -> None:
     class Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self):

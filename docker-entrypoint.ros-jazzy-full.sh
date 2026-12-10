@@ -71,7 +71,8 @@ if [ -d "$MANYFORGE_BUILD_DIR" ] && [ ! -w "$MANYFORGE_BUILD_DIR" ]; then
     exit 1
 fi
 
-PINOCCHIO_CMAKE_DIR=$(find "$MANYFORGE_VENV" /usr -name "pinocchioConfig.cmake" -printf '%h\n' 2>/dev/null | head -1 || true)
+# The first match ends the search (-quit), as `head -1` took it before.
+PINOCCHIO_CMAKE_DIR=$(find "$MANYFORGE_VENV" /usr -name "pinocchioConfig.cmake" -printf '%h\n' -quit 2>/dev/null || true)
 if [ -n "${PINOCCHIO_CMAKE_DIR:-}" ]; then
     PINOCCHIO_PREFIX=$(dirname "$(dirname "$(dirname "$PINOCCHIO_CMAKE_DIR")")")
     export CMAKE_PREFIX_PATH="/usr/local:${PINOCCHIO_PREFIX}:${CMAKE_PREFIX_PATH:-}"

@@ -51,6 +51,10 @@ class CanonicalValue final {
   [[nodiscard]] const std::string &as_string() const;
   [[nodiscard]] const Array &as_array() const;
   [[nodiscard]] const Object &as_object() const;
+  /// Moves the members out (an owner that rewrites one member of a value it
+  /// no longer needs, without copying the others); the value is left an
+  /// empty object.
+  [[nodiscard]] Object take_object() &&;
   [[nodiscard]] const CanonicalValue *find_object_member(std::string_view name) const noexcept;
 
   friend bool operator==(const CanonicalValue &, const CanonicalValue &) = default;

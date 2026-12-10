@@ -8,26 +8,24 @@ namespace manyforge::program_engine {
 namespace {
 
 namespace codes = core::error_codes;
-namespace el = engine_link;
-using Object = CanonicalValue::Object;
 
-[[nodiscard]] const CanonicalValue *Member(const Object &object, const std::string_view name) {
-  for (const auto &[member, value] : object)
-    if (member == name)
-      return &value;
-  return nullptr;
+[[nodiscard]] TypedError Error(const std::string_view code, const std::string_view message) {
+  return TypedError::Plain(code, message);
 }
 
-[[nodiscard]] TypedError Error(const std::string_view code, std::string message) {
-  TypedError error;
-  error.code = std::string(code);
-  error.message = std::move(message);
-  return error;
+[[nodiscard]] std::string Text(const flatbuffers::String *text) {
+  return text != nullptr ? text->str() : std::string();
 }
+
+// The reads' empty commands (their input views, encoded inside Send).
+const link::ManagerAppliedSelectionCommandIn kSelectionCommand{};
+const link::ManagerNodeEnvironmentCommandIn kEnvironmentCommand{};
+const link::ManagerManagerGraphCommandIn kManagerGraphCommand{};
+const link::TargetsCommandIn kTargetsCommand{};
 
 }  // namespace
 
-void PutMember(Object &object, const std::string_view name, CanonicalValue value) {
+void PutMember(CanonicalValue::Object &object, const std::string_view name, CanonicalValue value) {
   for (auto &[member, current] : object)
     if (member == name) {
       current = std::move(value);
@@ -36,61 +34,65 @@ void PutMember(Object &object, const std::string_view name, CanonicalValue value
   object.emplace_back(std::string(name), std::move(value));
 }
 
-AppliedReads::AppliedReads(OwnerRequests &requests, std::optional<Object> selection,
+OutgoingRequest ManagerRead(const link::L2Request type, const void *body) noexcept {
+  OutgoingRequest request;
+  request.frame = OutgoingRequest::L2{link::L2ElementIn{}, {type, body}};
+  return request;
+}
+
+AppliedReads::AppliedReads(OwnerRequests &requests, std::optional<SelectionIdentities> selection,
                            const bool node_environment, Done done, OwnerAnswerSink *route,
                            const bool availability_facts)
     : requests_(requests), route_(route), with_environment_(node_environment),
-      with_availability_facts_(availability_facts), done_(std::move(done)) {
-  if (selection.has_value()) {
-    result_.applied = std::move(*selection);
-    step_ = Step::kProgram;
+      with_availability_facts_(availability_facts), done_(std::move(done)), expected_(std::move(selection)) {}
+
+void AppliedReads::Start() { Send(Step::kSelection, link::L2Request::manager_applied_selection, &kSelectionCommand); }
+
+SelectionIdentities AppliedReads::Identities() const {
+  SelectionIdentities identities;
+  if (const link::AppliedSelection *selection = result_.applied.selection()) {
+    identities.graph_revision = Text(selection->graph_revision());
+    identities.node_environment_digest = Text(selection->node_environment_digest());
+    identities.program_binding_id = Text(selection->program_binding_id());
+    identities.program_revision = Text(selection->program_revision());
+    identities.retained_bundle_id = Text(selection->retained_bundle_id());
+    identities.scenario_id = Text(selection->scenario_id());
+    identities.record_digest = Text(selection->source()->record_digest());
   }
-}
-
-void AppliedReads::Start() {
-  if (step_ == Step::kSelection)
-    Send(Step::kSelection, "applied_selection", {});
-  else
-    Next();
-}
-
-std::optional<CanonicalValue> AppliedReads::Identity(const std::string_view name) const {
-  const CanonicalValue *value = Member(result_.applied, name);
-  if (value == nullptr || !value->is_string() || value->as_string().empty())
-    return std::nullopt;
-  return *value;
+  return identities;
 }
 
 void AppliedReads::Next() {
   // The step after the one whose answer was taken (or the first artifact).
+  const SelectionIdentities identities = Identities();
   switch (step_) {
     case Step::kSelection:
     case Step::kProgram: {
-      const auto revision = Identity("program_revision");
-      if (!revision.has_value()) {
+      if (identities.program_revision.empty()) {
         Finish(Error(codes::kProgramNotSelected, "the Applied selection names no Program"));
         return;
       }
-      Send(Step::kProgram, "applied_program", {{"program_revision", *revision}});
+      const link::ManagerAppliedProgramCommandIn command{identities.program_revision};
+      Send(Step::kProgram, link::L2Request::manager_applied_program, &command);
       return;
     }
     case Step::kBinding: {
-      const auto binding = Identity("program_binding_id");
-      if (!binding.has_value()) {
+      if (identities.program_binding_id.empty()) {
         Finish(Error(codes::kProgramNotSelected, "the Applied selection names no Program binding"));
         return;
       }
-      Send(Step::kBinding, "applied_binding", {{"program_binding_id", *binding}});
+      const link::ManagerAppliedBindingCommandIn command{identities.program_binding_id};
+      Send(Step::kBinding, link::L2Request::manager_applied_binding, &command);
       return;
     }
-    case Step::kModelMap: {
-      const auto bundle = Identity("retained_bundle_id");
-      if (!bundle.has_value()) {
-        Finish(Error(codes::kProgramAppliedSelectionInvalid,
-                     "the Applied selection names no retained bundle"));
-        return;
-      }
-      Send(Step::kModelMap, "retained_model_map", {{"retained_bundle_id", *bundle}});
+    case Step::kFrameFacts: {
+      // The frame facts the Manager computes for this Applied capture
+      // (OD-470 (x); runtime.py `program_frame_facts`), by the selection's
+      // identities; the Manager refuses identities that are not its own.
+      const link::FrameFactsIdentitiesIn command{identities.graph_revision, identities.program_binding_id,
+                                                 identities.program_revision, identities.record_digest,
+                                                 identities.retained_bundle_id};
+      Send(Step::kFrameFacts, link::L2Request::manager_program_frame_facts, &command);
       return;
     }
     case Step::kEnvironment:
@@ -98,16 +100,16 @@ void AppliedReads::Next() {
         Finish(std::move(result_));
         return;
       }
-      Send(Step::kEnvironment, "node_environment", {});
+      Send(Step::kEnvironment, link::L2Request::manager_node_environment, &kEnvironmentCommand);
       return;
     case Step::kManagerGraph:
-      Send(Step::kManagerGraph, "manager_graph", {});
+      Send(Step::kManagerGraph, link::L2Request::manager_manager_graph, &kManagerGraphCommand);
       return;
     case Step::kTargets: {
       step_ = Step::kTargets;
-      auto sent = requests_.Send(0U, LinkId::kExecutionHost,
-                                 OutgoingRequest{{{"kind", CanonicalValue(std::string("run"))}}, "targets", {}, false},
-                                 route_ != nullptr ? *route_ : *this);
+      OutgoingRequest request;
+      request.frame = OutgoingRequest::L1{link::ElementIn{}, {link::L1Request::run_targets, &kTargetsCommand}};
+      auto sent = requests_.Send(0U, request, route_ != nullptr ? *route_ : *this);
       if (std::holds_alternative<TypedError>(sent))
         Finish(std::move(result_));  // the host link is down: no targets
       return;
@@ -118,82 +120,88 @@ void AppliedReads::Next() {
   }
 }
 
-void AppliedReads::Send(const Step step, std::string command, Object members) {
+void AppliedReads::Send(const Step step, const link::L2Request type, const void *body) {
   step_ = step;
-  auto sent = requests_.Send(0U, LinkId::kManager,
-                             OutgoingRequest{{{"kind", CanonicalValue(std::string("manager"))}},
-                                             std::move(command), std::move(members), false},
-                             route_ != nullptr ? *route_ : *this);
+  auto sent = requests_.Send(0U, ManagerRead(type, body), route_ != nullptr ? *route_ : *this);
   if (auto *refused = std::get_if<TypedError>(&sent))
     Finish(std::move(*refused));
 }
 
-void AppliedReads::OnAnswer(const RequestRef, const ReceiverAnswer &frame) {
-  const auto *result = std::get_if<el::Result>(&frame);
-  if (result == nullptr || step_ == Step::kDone)
+void AppliedReads::OnAnswer(const RequestRef, const LinkFrame &frame) {
+  if (!frame.is_result() || step_ == Step::kDone)
     return;
+  const link::LinkError *refusal = frame.refusal();
   if (step_ == Step::kTargets) {
     // The host's answer or its refusal: the host ports' fact, not a failure.
-    if (result->ok())
-      result_.targets = std::get<Object>(result->outcome);
+    if (refusal == nullptr)
+      if (const auto *result = frame.l1_result())
+        if (const auto *targets = result->value_as_run_targets())
+          result_.targets.Keep(frame.message(), targets);
     Finish(std::move(result_));
     return;
   }
-  if (!result->ok()) {
-    const auto &error = std::get<el::LinkError>(result->outcome);
-    TypedError cause = Error(error.code, error.message);
-    cause.details = error.details;
-    cause.producer = error.producer;
-    Finish(std::move(cause));
+  if (refusal != nullptr) {
+    Finish(TypedError::Of(frame.message(), *refusal));
     return;
   }
-  // The manager element's reads answer `{read, value}` (S1.10).
-  const Object &reply = std::get<Object>(result->outcome);
-  const CanonicalValue *inner = Member(reply, "read") != nullptr ? Member(reply, "value") : nullptr;
-  const Object &value = inner != nullptr && inner->is_object() ? inner->as_object() : reply;
+  // The answer of the read this step sent (its result arm); kept whole.
+  const auto *result = frame.l2_result();
+  using Part = AppliedProgram::Part;
+  const auto keep = [&](const Part part, const void *value, const Step next) {
+    if (value == nullptr) {
+      Finish(Error(codes::kExecutionCommandResponseInvalid, "the Manager answered another read"));
+      return false;
+    }
+    result_.applied.Keep(part, frame.message(), value);
+    step_ = next;
+    return true;
+  };
+  bool kept = false;
   switch (step_) {
-    case Step::kSelection:
-      result_.applied = value;
-      step_ = Step::kProgram;
-      break;
-    case Step::kProgram: {
-      const CanonicalValue *program = Member(value, "program");
-      if (program == nullptr) {
-        Finish(Error(codes::kExecutionCommandResponseInvalid, "applied_program omitted its Program"));
+    case Step::kSelection: {
+      const auto *read = result != nullptr ? result->value_as_manager_applied_selection() : nullptr;
+      kept = keep(Part::kSelection, read != nullptr ? read->value() : nullptr, Step::kProgram);
+      // OD-499 (60) P1: the caller's identities must be the Applied
+      // selection's; the artifacts and the selection's own members (the
+      // assistant projection) then come from that one selection.
+      if (kept && expected_.has_value() && Identities() != *expected_) {
+        Finish(Error(codes::kProgramRunAppliedSelectionStale, "Applied Program changed before the node availability check"));
         return;
       }
-      PutMember(result_.applied, "program", *program);
-      step_ = Step::kBinding;
+      break;
+    }
+    case Step::kProgram: {
+      const auto *read = result != nullptr ? result->value_as_manager_applied_program() : nullptr;
+      kept = keep(Part::kProgram, read != nullptr ? read->value() : nullptr, Step::kBinding);
       break;
     }
     case Step::kBinding: {
-      const CanonicalValue *binding = Member(value, "program_binding");
-      if (binding == nullptr) {
-        Finish(Error(codes::kExecutionCommandResponseInvalid,
-                     "applied_binding omitted its Program binding"));
-        return;
-      }
-      PutMember(result_.applied, "program_binding", *binding);
-      step_ = Step::kModelMap;
+      const auto *read = result != nullptr ? result->value_as_manager_applied_binding() : nullptr;
+      kept = keep(Part::kBinding, read != nullptr ? read->value() : nullptr, Step::kFrameFacts);
       break;
     }
-    case Step::kModelMap:
-      PutMember(result_.applied, "retained_model_map", CanonicalValue(value));
-      step_ = Step::kEnvironment;
+    case Step::kFrameFacts: {
+      const auto *read = result != nullptr ? result->value_as_manager_program_frame_facts() : nullptr;
+      kept = keep(Part::kFrameFacts, read != nullptr ? read->value() : nullptr, Step::kEnvironment);
       break;
-    case Step::kEnvironment:
-      result_.node_environment = value;
-      step_ = with_availability_facts_ ? Step::kManagerGraph : Step::kDone;
+    }
+    case Step::kEnvironment: {
+      const auto *read = result != nullptr ? result->value_as_manager_node_environment() : nullptr;
+      kept = keep(Part::kNodeEnvironment, read != nullptr ? read->value() : nullptr,
+                  with_availability_facts_ ? Step::kManagerGraph : Step::kDone);
       break;
-    case Step::kManagerGraph:
-      PutMember(result_.applied, "manager_graph", CanonicalValue(value));
-      step_ = Step::kTargets;
+    }
+    case Step::kManagerGraph: {
+      const auto *read = result != nullptr ? result->value_as_manager_manager_graph() : nullptr;
+      kept = keep(Part::kManagerGraph, read != nullptr ? read->value() : nullptr, Step::kTargets);
       break;
+    }
     case Step::kTargets:
     case Step::kDone:
       return;
   }
-  Next();
+  if (kept)
+    Next();
 }
 
 void AppliedReads::OnLinkLost(const RequestRef, const LinkLost &lost) {

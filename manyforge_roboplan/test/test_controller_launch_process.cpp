@@ -2801,6 +2801,34 @@ TEST(ControllerLaunchSupervisor,
   EXPECT_TRUE(alive(successor.process->pid()));
 }
 
+// OD-470 (bh): a launch leader's unexpected exit is cleaned up at the exit
+// itself (its pidfd wakes the supervisor's spawner thread), with no status
+// read and no other call: reading status causes no effect.
+TEST(ControllerLaunchSupervisor, AnUnexpectedExitIsCleanedUpAtTheExitWithNoStatusRead) {
+  FakeLaunch fake;
+  const auto scheduler = std::make_shared<SimpleScheduler>();
+  const auto clock = std::make_shared<WallClock>();
+  ControllerLaunchSupervisor supervisor(2s);
+  supervisor.install_exit_cleanup(scheduler, clock);
+  const auto launched = supervisor.ensure(
+      ros2_control_launch_command(mock_artifacts(fake.root())), fake.root() / "exit.artifacts");
+  ASSERT_TRUE(fake.wait_for(fake.out(launched.process->pid(), ".args")));
+  EXPECT_EQ(launched.process->cleanup_observation().state,
+            ControllerLaunchCleanupState::kNotRequested);
+  ASSERT_EQ(::kill(launched.process->pid(), SIGKILL), 0);
+  for (int attempt = 0; attempt < 500 && launched.process->cleanup_observation().state !=
+                                              ControllerLaunchCleanupState::kDrained;
+       ++attempt)
+    std::this_thread::sleep_for(10ms);
+  const auto cleaned = launched.process->cleanup_observation();
+  EXPECT_EQ(cleaned.state, ControllerLaunchCleanupState::kDrained);
+  ASSERT_TRUE(cleaned.receipt);
+  EXPECT_EQ(cleaned.receipt->leader_pid, launched.process->pid());
+  ASSERT_TRUE(launched.process->exit_evidence());
+  EXPECT_EQ(launched.process->exit_evidence()->signal, std::optional<int>(SIGKILL));
+  supervisor.install_exit_cleanup(nullptr, nullptr);
+}
+
 TEST(ControllerLaunchSupervisor,
      BackgroundCleanupKeepsStatusResponsiveThroughoutTenSecondGrace) {
   FakeLaunch fake;

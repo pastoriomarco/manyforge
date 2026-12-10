@@ -48,9 +48,9 @@ std::string ResourceAddressedExecutionKernel::operation_containing_stage_id(
   for (const auto& row : operation.participants) {
     const auto& stop = row.stop;
     if (stop.phase != StopPhase::kStopped || stop.containing_stage == kNoStopStage ||
-        stop.plan == nullptr || stop.containing_stage >= stop.plan->stage_commands.size())
+        stop.plan == nullptr || stop.containing_stage >= (*stop.plan)->stage_commands.size())
       continue;
-    return stop.plan->stage_commands[stop.containing_stage]
+    return (*stop.plan)->stage_commands[stop.containing_stage]
         .resolved_stage.stop_escalation_stage_id.value();
   }
   return {};
@@ -71,8 +71,8 @@ bool ResourceAddressedExecutionKernel::requested_controlled_stop_succeeded(
         const auto& stop = row.stop;
         if (stop.phase != StopPhase::kStopped || stop.escalated || stop.error) return false;
         if (row.payload_kind != OperationParticipantPayloadKind::kMotion || !row.fault_stop_plan ||
-            !row.fault_stop_plan->participant_stop_profile ||
-            row.fault_stop_plan->participant_stop_profile_purpose !=
+            !(*row.fault_stop_plan)->participant_stop_profile ||
+            (*row.fault_stop_plan)->participant_stop_profile_purpose !=
                 ParticipantStopProfilePurposeDTO::kFault)
           return false;
         bool succeeded = false;
@@ -82,10 +82,10 @@ bool ResourceAddressedExecutionKernel::requested_controlled_stop_succeeded(
           const auto& stage = result.request;
           if (result.error || result.outcome != ParticipantStopStageOutcomeDTO::kSucceeded ||
               result.attempt_disposition != StopStageAttemptDispositionDTO::kDispatched ||
-              stage.participant_stop_plan != *row.fault_stop_plan ||
-              stage.stage_index >= stage.participant_stop_plan.stage_commands.size())
+              !row.fault_stop_plan->matches(stage.participant_stop_plan) ||
+              stage.stage_index >= stage.participant_stop_plan->stage_commands.size())
             return false;
-          const auto& command = stage.participant_stop_plan.stage_commands[stage.stage_index];
+          const auto& command = stage.participant_stop_plan->stage_commands[stage.stage_index];
           if (command.resolved_stage.containment_command.command_kind !=
                   StopContainmentCommandKind::kMotionControlledStop ||
               command.resolved_stage.command_qualification.stop_action_class !=
@@ -992,8 +992,10 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
   const ScopeExit release_recovery_borrow([&] {
     {
       std::lock_guard state_lock(state_mutex_);
-      if (auto* operation = find_active_operation_locked(operation_id))
+      if (auto* operation = find_active_operation_locked(operation_id)) {
         operation->recovery_effect_in_flight = false;
+        NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
+      }
     }
   });
   // Copy the semantic destination before recovery clears the subordinate.
@@ -1092,8 +1094,10 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
     result = engine->apply_recovery_action(participant_request);
   } catch (...) {
     std::lock_guard state_lock(state_mutex_);
-    if (auto* operation = find_active_operation_locked(operation_id))
+    if (auto* operation = find_active_operation_locked(operation_id)) {
       operation->recovery_effect_in_flight = false;
+      NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
+    }
     retain_current_recovery(OperationRecoveryReplayEntry{
         operation_id, expected_operation_revision, request,
         KernelRecoveryActionResultDTO{
@@ -1116,7 +1120,10 @@ ResourceAddressedExecutionKernel::apply_operation_recovery_action(
   {
     std::unique_lock state_lock(state_mutex_);
     auto* operation = find_active_operation_locked(operation_id);
-    if (operation != nullptr) operation->recovery_effect_in_flight = false;
+    if (operation != nullptr) {
+      operation->recovery_effect_in_flight = false;
+      NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
+    }
     if (operation == nullptr ||
         operation->state.operation_revision != expected_operation_revision ||
         operation->state.stop_event_id != stop_event_id ||
@@ -1363,8 +1370,10 @@ Result<KernelRecoveryActionResultDTO> ResourceAddressedExecutionKernel::close_op
   }
   const ScopeExit release_borrow([&] {
     std::lock_guard state_lock(state_mutex_);
-    if (auto* operation = find_active_operation_locked(operation_id))
+    if (auto* operation = find_active_operation_locked(operation_id)) {
       operation->recovery_effect_in_flight = false;
+      NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
+    }
   });
   KernelRecoveryActionResultDTO result{request.request_key, request.action, true, {}, std::nullopt};
   const auto unresolved = [&](std::string message) {

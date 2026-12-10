@@ -77,6 +77,10 @@ enum class FaultCode : std::uint8_t {
   /// A ROS connection inside ManyForge (a transport executor) failed;
   /// Recover rebuilds it.
   kRosTransportFailed,
+  /// An I/O device's answers and samples came faster than its device tick
+  /// applied them and one was lost to the full inbox (C3, OD-499 (51) (a));
+  /// Recover restarts its model.
+  kIoInboxFull,
 };
 
 enum class FaultOperatorAction : std::uint8_t {
@@ -304,15 +308,9 @@ inline constexpr std::string_view kComponentRebootingReason = "component_rebooti
 
 [[nodiscard]] std::optional<ComponentLifecycle> parse_component_lifecycle(
     std::string_view wire) noexcept;
-[[nodiscard]] std::optional<ComponentActivity> parse_component_activity(
-    std::string_view wire) noexcept;
-[[nodiscard]] std::optional<StreamFreshness> parse_stream_freshness(std::string_view wire) noexcept;
-[[nodiscard]] std::optional<Capability> parse_capability(std::string_view wire) noexcept;
 [[nodiscard]] std::optional<ComponentAction> parse_component_action(
     std::string_view wire) noexcept;
-[[nodiscard]] std::optional<ActionOutcome> parse_action_outcome(std::string_view wire) noexcept;
 [[nodiscard]] std::optional<FaultCode> parse_fault_code(std::string_view wire) noexcept;
-[[nodiscard]] std::optional<StopCode> parse_stop_code(std::string_view wire) noexcept;
 [[nodiscard]] std::optional<FaultOperatorAction> parse_fault_operator_action(
     std::string_view wire) noexcept;
 [[nodiscard]] std::optional<CellLatchCauseKind> parse_cell_latch_cause_kind(

@@ -49,6 +49,7 @@ from manyforge_operator.filesystem_roots import (
     launch_filesystem_roots,
 )
 from scripts.lib.export_retention import create_host_ros_log_session, run_session
+from scripts.lib import startup_progress
 from scripts.lib.workbench_session import Session
 
 
@@ -772,8 +773,9 @@ def _operator_manager_ready(manager: dict[str, Any]) -> bool:
             and source.get("known_gaps") == [] and payload.get("manager_ready") is True)
 
 
-def _program_runner_health() -> dict[str, Any]:
-    """The runner's health over its command socket in the Manager run root."""
+def _program_runner_health(application_start_id: str) -> dict[str, Any]:
+    """The runner's health over its command socket in the Manager run root;
+    its Hello names ``application_start_id``, the one Headless reports."""
 
     if str(HEADLESS_BUILD) not in sys.path:
         sys.path.insert(0, str(HEADLESS_BUILD))
@@ -784,7 +786,9 @@ def _program_runner_health() -> dict[str, Any]:
 
     try:
         return ProgramRunnerClient(
-            STATE_ROOT / "current/manager-run", timeout_seconds=1.0
+            STATE_ROOT / "current/manager-run",
+            application_start_id=application_start_id,
+            timeout_seconds=1.0,
         ).health()
     except ProgramRunnerClientError as error:
         raise WorkbenchError(f"{error.code}: {error}") from error
@@ -812,7 +816,11 @@ def query_operator_status(*, headless_port: int,
     with HeadlessHttpClient(f"http://127.0.0.1:{headless_port}", timeout_seconds=1.0) as client:
         headless = _owner_answer(client.health)
         manager = _owner_answer(client.manager_status)
-    runner = _owner_answer(_program_runner_health)
+    # Headless first: its health names the application start the runner's
+    # Hello carries (OD-516 (1)); the runner is probed only after it answered.
+    start = headless.get("application_start_id") if headless is not None else None
+    runner = (_owner_answer(lambda: _program_runner_health(start))
+              if isinstance(start, str) else None)
     with HeadlessHttpClient(f"http://127.0.0.1:{composer_port}", timeout_seconds=1.0) as client:
         composer = _owner_answer(client.health)
     services = {
@@ -883,6 +891,8 @@ class Workbench:
         self._vite_command: tuple[str, ...] | None = None
         self.vite: subprocess.Popen[bytes] | None = None
         self._ready_reported = False
+        # Start-up phases already written to the output (OD-485 (a)).
+        self._phases_reported: set[str] = set()
         self.stop_requested = False
         # SIGTERM/SIGINT received; each one after the first is passed on to
         # the Manager, where a second stop request forces its stop (OD-187).
@@ -1141,8 +1151,6 @@ class Workbench:
                 str(paths["manager_run"]),
                 "--execution-run-root",
                 str(paths["execution_run"]),
-                "--cycle-journal-path",
-                str(self.runtime_root / "program-cycle.sqlite3"),
                 "--manager-liveness-socket",
                 str(runner_socket),
                 "--cell-id",
@@ -1260,7 +1268,8 @@ class Workbench:
         )
 
     def _report_ready(self) -> None:
-        """Print the ready line once the owners report ready.
+        """Print each start-up phase as reached, then the ready line once the
+        owners report ready.
 
         Reporting only: it never decides anything about the application and
         never stops a process; the Manager supervises them (spec 3.3).
@@ -1270,9 +1279,16 @@ class Workbench:
             return
         try:
             if self._built_gui:
-                if not query_operator_status(headless_port=self.headless_port,
-                                             composer_port=self.composer_port,
-                                             scenario_id=self.scenario_id)["ready"]:
+                status = query_operator_status(headless_port=self.headless_port,
+                                               composer_port=self.composer_port,
+                                               scenario_id=self.scenario_id)
+                # Each start-up phase once, as this read first shows it
+                # reached; the launcher prints them live (OD-485 (a)).
+                for phase in startup_progress.reached(status):
+                    if phase["startup_phase"] not in self._phases_reported:
+                        self._phases_reported.add(phase["startup_phase"])
+                        print(startup_progress.line(phase), flush=True)
+                if not status["ready"]:
                     return
                 self._timing["readiness_elapsed_seconds"] = time.monotonic() - self._readiness_started
                 self._timing_path.write_text(_json(self._timing) + "\n", encoding="utf-8")

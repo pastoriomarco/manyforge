@@ -9,7 +9,7 @@ import {
 import type { HistorianDetail, HistorianEvent, HistorianRetention, ProgramNodeCounts } from '../types/headless';
 import { parseProgramRunEnd } from '../api/parsers/components';
 import { parseProgramNodeCounts } from '../api/parsers/historian';
-import { NodeCountsTable } from './ProgramHistoryRecords';
+import { ErrorCutHint, NodeCountsTable } from './ProgramHistoryRecords';
 import { localText, runEndPresentation, utcText, type RunEndPresentation } from '../state/componentPresentation';
 import { copyToClipboard } from '../utils/clipboard';
 import type { NoticeHistoryRef } from '../state/workbenchNotices';
@@ -761,6 +761,7 @@ export function ExecutionHistoryPanel({
                 </span>
               </header>
               <HistoryRunEnd payload={selectedDetail.event.payload} />
+              <HistoryErrorCut payload={selectedDetail.event.payload} />
               <HistoryNodeCounts event={selectedDetail.event} />
               <HistoryReferences payload={selectedDetail.event.payload} onUse={applyReference} />
               <div className="history-detail-sections">
@@ -820,6 +821,13 @@ function HistoryNodeCounts({ event }: { event: HistorianEvent }) {
     return <p className="error-state notice severity-error" role="alert">{reason instanceof Error ? reason.message : String(reason)}</p>;
   }
   return <NodeCountsTable counts={counts} />;
+}
+
+/** OD-498 (e): a recorded error whose text History marked `truncated`. */
+function HistoryErrorCut({ payload }: { payload: Record<string, unknown> }) {
+  const { error } = payload;
+  if (typeof error !== 'object' || error === null || (error as Record<string, unknown>).truncated !== true) return null;
+  return <p className="muted">Error text <ErrorCutHint /></p>;
 }
 
 function HistoryRunEnd({ payload }: { payload: Record<string, unknown> }) {

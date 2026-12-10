@@ -1,28 +1,52 @@
 name: ros-integration
 
-# ROS tier (OD-315): after each successful ros-image.yml run (a release tag
-# push) on the commit that image was built for, and on demand. Runs the ROS
-# integration graph (`test-all.sh ros`) and the ros2_control Mock-lane cell
-# (`test-all.sh ros-e2e`) in the reference ROS image ros-image.yml published for
-# the commit's inputs, pulled by digest. It never builds that image, so it does
-# not run nightly on dev, whose image inputs may have no published image.
+# ROS tier (OD-315) in the reference ROS image ros-image.yml published for the
+# commit's inputs, pulled by digest; this workflow never builds that image. It
+# runs after each successful ros-image.yml run, on the commit that run was for:
+# every push to dev (ros-image.yml builds the image first when the push changed
+# its inputs, OD-470 (ba)) and every release tag. Also on each push to main,
+# nightly on dev and on demand; a commit whose image inputs have no published
+# image fails with that reason (run ros-image.yml first).
+# Suites: the ROS integration graph (`test-all.sh ros`), the ros2_control
+# Mock-lane cell (`test-all.sh ros-e2e`), the 0.4.2 Mock-lane suites
+# (`test-all.sh e2e`: example Scenarios end to end, link contracts, edge
+# failures) and the stress loops (`test-all.sh stress`). Per push (a dev push
+# through ros-image.yml, or a main push) only the per-push subset of `e2e` and
+# the short `stress` run (MANYFORGE_TEST_SCOPE=push); a release tag, the
+# nightly run and a manual run run everything (MANYFORGE_TEST_SCOPE=nightly;
+# OD-470 (ab), (aj)).
 on:
   workflow_run:
     workflows: [ros-image]
     types: [completed]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "30 3 * * *"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# A workflow_run's own ref is the default branch; the triggering run's branch
+# or tag is its head_branch. A newer push to the same branch cancels the older.
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.workflow_run.head_branch || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  dev-changed:
+    uses: ./.github/workflows/nightly-dev-changed.yml
+    permissions:
+      contents: read
+      actions: read
+
   ros:
     name: ROS ${{ matrix.suite }} shard ${{ matrix.shard }}/${{ matrix.shards }} (AMD64 Docker)
-    if: github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success'
+    needs: dev-changed
+    if: >-
+      needs.dev-changed.outputs.run == 'true' &&
+      (github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success')
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     permissions:
@@ -31,32 +55,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - suite: ros
-            shard: 1
-            shards: 4
-          - suite: ros
-            shard: 2
-            shards: 4
-          - suite: ros
-            shard: 3
-            shards: 4
-          - suite: ros
-            shard: 4
-            shards: 4
-          - suite: ros-e2e
-            shard: 1
-            shards: 3
-          - suite: ros-e2e
-            shard: 2
-            shards: 3
-          - suite: ros-e2e
-            shard: 3
-            shards: 3
+        # Per push (a main push, or a dev push through ros-image.yml): e2e and
+        # stress. Otherwise every suite; ros runs in 4 and ros-e2e in 3 shards
+        # (test-all.sh MANYFORGE_TEST_SHARD_INDEX/COUNT; shard 1 saves the ccache).
+        include: ${{ fromJSON((github.event_name == 'push' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'dev')) && '[{"suite":"e2e","shard":1,"shards":1},{"suite":"stress","shard":1,"shards":1}]' || '[{"suite":"ros","shard":1,"shards":4},{"suite":"ros","shard":2,"shards":4},{"suite":"ros","shard":3,"shards":4},{"suite":"ros","shard":4,"shards":4},{"suite":"ros-e2e","shard":1,"shards":3},{"suite":"ros-e2e","shard":2,"shards":3},{"suite":"ros-e2e","shard":3,"shards":3},{"suite":"e2e","shard":1,"shards":1},{"suite":"stress","shard":1,"shards":1}]') }}
+    env:
+      MANYFORGE_TEST_SCOPE: ${{ (github.event_name == 'push' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_branch == 'dev')) && 'push' || 'nightly' }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha || '' }}
+          ref: ${{ github.event.workflow_run.head_sha || (github.event_name == 'schedule' && 'dev') || '' }}
 
       # Outside the read-only workspace mount, as absolute paths: the cache
       # actions refuse a path with `..` (the ccache was never saved before).
@@ -132,7 +140,7 @@ jobs:
             -e CMAKE_CXX_COMPILER_LAUNCHER=ccache \
             -e CCACHE_DIR=/ccache -e CCACHE_MAXSIZE=2G -e CCACHE_COMPILERCHECK=content \
             -e MANYFORGE_BUILD_DIR=/tmp/manyforge-build \
-            -e SUITE \
+            -e SUITE -e MANYFORGE_TEST_SCOPE \
             -e MANYFORGE_TEST_SHARD_INDEX \
             -e MANYFORGE_TEST_SHARD_COUNT \
             -v "${GITHUB_WORKSPACE}:/workspace:ro" \
@@ -151,10 +159,10 @@ jobs:
           key: ccache-ros-${{ matrix.suite }}-${{ github.run_id }}
 
       - name: Upload Mock-cell evidence
-        if: ${{ failure() && matrix.suite == 'ros-e2e' }}
+        if: ${{ failure() && (matrix.suite == 'ros-e2e' || matrix.suite == 'e2e') }}
         uses: actions/upload-artifact@v4
         with:
-          name: ros-e2e-evidence-shard-${{ matrix.shard }}
+          name: ${{ matrix.suite }}-evidence-shard-${{ matrix.shard }}
           path: ${{ env.BUILD_HOST_DIR }}/ros-e2e-evidence
           if-no-files-found: ignore
           retention-days: 7

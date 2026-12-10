@@ -19,10 +19,13 @@
 // the event loop starts; nothing reads it back to learn current state.
 //
 // Threads: every method except the writer's is called on the event loop
-// (run start, node and operator writes, the run owner's edits). The loop and
-// the writer share one slot, the latest state, under one mutex held for one
-// pointer exchange; a state is immutable once handed over, so the writer
-// encodes it with no lock held. The loop never waits for the writer.
+// (run start, node and operator writes, the run owner's edits). The loop
+// changes its state in place and hands the writer only the change (F7: no
+// copy of the rows or the audit list per write): one slot under one mutex,
+// held to merge one change into the pending one (memory only, bounded by the
+// row cap and the audit cap) or to take it. The writer keeps its own copy of
+// the document, applies the change and encodes it with no lock held. The
+// loop never waits for the writer.
 //
 // Byte layout: the file is written as RFC 8785 JSON (the runner wrote
 // `json.dumps(sort_keys=True, indent=1)`); the document, its members and
@@ -36,6 +39,7 @@
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <filesystem>
 #include <map>
 #include <memory>
@@ -70,11 +74,6 @@ inline constexpr std::size_t kMaximumRegisterFileBytes = 512U * 1024U * 1024U;
 inline constexpr std::string_view kReasonNotDeclared = "key_not_declared_persistent";
 inline constexpr std::string_view kReasonDeclarationChanged = "key_declaration_changed";
 inline constexpr std::string_view kReasonValueInvalid = "value_invalid";
-
-/// The complete declared structure (type and field types, not `initial:`):
-/// "sha256:" + SHA-256 of Python's compact ASCII JSON of
-/// {"fields": {name: type}, "type": type}.
-[[nodiscard]] std::string DeclarationFingerprint(const KeyDeclaration &declaration);
 
 /// Who made one value change (persistent_keys.py `PersistentKeyEdit`).
 struct RegisterEditIdentity {
@@ -211,9 +210,20 @@ class PersistentRegister {
     CanonicalValue sequence;
   };
   using Identity = std::pair<std::string, std::string>;
+  using Rows = std::map<Identity, std::shared_ptr<const Row>>;
+  /// The file's document.
   struct State {
-    std::map<Identity, std::shared_ptr<const Row>> rows;
-    std::shared_ptr<const std::vector<CanonicalValue>> edits;
+    Rows rows;
+    std::deque<CanonicalValue> edits;
+    std::uint64_t sequence{};
+    std::optional<RegisterActivation> activation;
+  };
+  /// The changes not yet written, merged: each changed row (null: removed),
+  /// the new audits (the newest kMaximumRegisterEdits), the latest sequence
+  /// and activation.
+  struct Delta {
+    Rows rows;
+    std::deque<CanonicalValue> audits;
     std::uint64_t sequence{};
     std::optional<RegisterActivation> activation;
   };
@@ -222,10 +232,11 @@ class PersistentRegister {
                      LogSink &log);
   [[nodiscard]] std::optional<TypedError> Load();
   void LogOlderFiles();
-  /// Replaces memory (a new immutable state) and hands it to the writer.
-  void Change(std::map<Identity, std::shared_ptr<const Row>> rows,
-              std::uint64_t sequence, std::vector<CanonicalValue> audits,
-              std::optional<RegisterActivation> activation);
+  /// The rows already changed in memory: the audits, sequence and
+  /// activation follow, and the change goes to the writer.
+  void Change(Delta delta);
+  /// Appends one audit, keeping the newest kMaximumRegisterEdits.
+  static void Keep(std::deque<CanonicalValue> &edits, CanonicalValue audit);
   [[nodiscard]] CanonicalValue Audit(const RegisterEditIdentity &edit,
                                      std::string_view action,
                                      std::string_view project_path,
@@ -242,15 +253,17 @@ class PersistentRegister {
   std::string application_start_id_;
   LogSink &log_;
   // Event loop only.
-  std::map<Identity, std::shared_ptr<const Row>> rows_;
-  std::shared_ptr<const std::vector<CanonicalValue>> edits_;
+  Rows rows_;
+  std::deque<CanonicalValue> edits_;
   std::uint64_t sequence_{0U};
   std::optional<RegisterActivation> activation_;
   std::vector<PersistentNotice> notices_;
   // The slot shared with the writer: one mutex, held for one exchange.
   std::mutex slot_mutex_;
   std::condition_variable_any slot_ready_;
-  std::shared_ptr<const State> latest_;
+  std::optional<Delta> pending_;
+  // The writer's own document (set before its thread starts).
+  State written_;
   std::jthread writer_;
 };
 

@@ -1,8 +1,9 @@
 #include "manyforge_program_engine/records_writer.hpp"
 
+#include <manyforge_link_schema/encoder.hpp>
+#include <manyforge_link_schema/p4_encode.generated.hpp>
+
 #include <algorithm>
-#include <cstdio>
-#include <ctime>
 #include <utility>
 #include <vector>
 
@@ -10,12 +11,40 @@ namespace manyforge::program_engine {
 namespace {
 
 constexpr std::uint64_t kMaximumCount = 9007199254740991ULL;
+/// An identity's bound (models.py MAX_IDENTITY_BYTES): a slot's node texts
+/// are reserved at it, so copying an entry in keeps their buffers.
+constexpr std::size_t kIdentityBytes = 256U;
+
+template <class Entry>
+[[nodiscard]] std::vector<Entry> Slots(const std::size_t count) {
+  std::vector<Entry> slots(count);
+  for (Entry &slot : slots) {
+    slot.attempt_facts.attempt.node_instance_id.reserve(kIdentityBytes);
+    slot.attempt_facts.node_id.reserve(kIdentityBytes);
+  }
+  return slots;
+}
 
 [[nodiscard]] std::uint64_t Saturated(const std::uint64_t a, const std::uint64_t b) {
   return a > kMaximumCount - std::min(b, kMaximumCount) ? kMaximumCount : a + b;
 }
 
 }  // namespace
+
+std::string EncodeP4Hello(const std::string_view application_start_id) {
+  link::HelloIn hello;
+  hello.role = link::Role::program_runner;
+  hello.application_start_id = application_start_id;
+  hello.schema_version = link::catalog::kP4FrameSchemaVersion;
+  link::P4FrameIn root;
+  root.message = {link::P4Message::hello, &hello};
+  // Cold, once per engine start: P4 declares no smaller bound than its one.
+  link::Encoder encoder(link::catalog::kP4FrameRequestBytes, link::catalog::kP4FrameRequestOffsets,
+                        link::catalog::kP4FrameReservedUpFront);
+  encoder.Begin();
+  const auto bytes = encoder.Finish(link::Encode(encoder, root), link::P4FrameIdentifier());
+  return std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+}
 
 RecordsWriter::RecordsWriter(std::string application_start_id,
                              RecordsChannel *channel, LogLineWriter lines,
@@ -29,7 +58,17 @@ RecordsWriter::RecordsWriter(std::string application_start_id,
               .record_capacity = std::max<std::size_t>(limits.record_capacity, 1U),
               .log_line_capacity = std::max<std::size_t>(limits.log_line_capacity, 1U),
               .frame_bytes = limits.frame_bytes},
-      writer_([this](const std::stop_token stop) { Write(stop); }) {}
+      // Capacities fixed here (C3), before the writer starts: the slots'
+      // identity texts reserved at their bound, the batch's views at its size.
+      entries_(Slots<Entry>(limits_.attempt_capacity)),
+      records_(limits_.record_capacity),
+      batch_(Slots<Entry>(std::min(limits_.attempt_batch, limits_.attempt_capacity))),
+      encoder_(limits_.frame_bytes),
+      writer_([this](const std::stop_token stop) {
+        batch_attempts_.reserve(batch_.size());
+        batch_events_.reserve(batch_.size());
+        Write(stop);
+      }) {}
 
 RecordsWriter::~RecordsWriter() {
   writer_.request_stop();
@@ -81,38 +120,55 @@ void RecordsWriter::Unreport(const Loss &loss) {
   unreported_->last_utc = std::max(unreported_->last_utc, loss.last_utc);
 }
 
-void RecordsWriter::Submit(Entry entry) noexcept {
+RecordsWriter::Entry *RecordsWriter::FreeSlotLocked() {
+  if (closed_ || entries_count_ >= entries_.size()) {
+    LoseLocked(attempts_, 1U, true);
+    return nullptr;
+  }
+  return &entries_[(entries_head_ + entries_count_++) % entries_.size()];
+}
+
+void RecordsWriter::SubmitAttempt(const AttemptRecordFacts &attempt) noexcept {
   try {
     {
       const std::lock_guard lock(mutex_);
-      if (closed_ || entries_.size() >= limits_.attempt_capacity) {
-        LoseLocked(attempts_, 1U, true);
+      Entry *slot = FreeSlotLocked();
+      if (slot == nullptr)
         return;
-      }
-      entries_.push_back(std::move(entry));
+      slot->attempt = true;
+      slot->attempt_facts = attempt;  // memory only: the slot's buffers kept
+    }
+    ready_.notify_one();
+  } catch (...) {
+    // No OOM engineering (core rules).
+  }
+}
+
+void RecordsWriter::SubmitRunEvent(RunEventFacts &&event) noexcept {
+  try {
+    {
+      const std::lock_guard lock(mutex_);
+      Entry *slot = FreeSlotLocked();
+      if (slot == nullptr)
+        return;
+      slot->attempt = false;
+      slot->event_facts = std::move(event);
     }
     ready_.notify_one();
   } catch (...) {
   }
 }
 
-void RecordsWriter::SubmitAttempt(CanonicalValue attempt) noexcept {
-  Submit(Entry{true, std::move(attempt)});
-}
-
-void RecordsWriter::SubmitRunEvent(CanonicalValue event) noexcept {
-  Submit(Entry{false, std::move(event)});
-}
-
-void RecordsWriter::SubmitRecord(CanonicalValue record) noexcept {
+void RecordsWriter::SubmitRecord(const std::span<const std::uint8_t> frame) noexcept {
   try {
     {
       const std::lock_guard lock(mutex_);
-      if (closed_ || records_.size() >= limits_.record_capacity) {
+      if (closed_ || records_count_ >= records_.size()) {
         LoseLocked(records_delivery_, 1U, false);
         return;
       }
-      records_.push_back(std::move(record));
+      records_[(records_head_ + records_count_++) % records_.size()].assign(
+          reinterpret_cast<const char *>(frame.data()), frame.size());
     }
     ready_.notify_one();
   } catch (...) {
@@ -125,13 +181,13 @@ void RecordsWriter::SubmitRecord(CanonicalValue record) noexcept {
 
 DeliveryHealth RecordsWriter::AttemptHealth() const {
   const std::lock_guard lock(mutex_);
-  return DeliveryHealth{attempts_.failed, attempts_.lost, entries_.size(),
+  return DeliveryHealth{attempts_.failed, attempts_.lost, entries_count_,
                         attempts_.sent, limits_.attempt_capacity, closed_};
 }
 
 DeliveryHealth RecordsWriter::RecordHealth() const {
   const std::lock_guard lock(mutex_);
-  return DeliveryHealth{records_delivery_.failed, records_delivery_.lost, records_.size(),
+  return DeliveryHealth{records_delivery_.failed, records_delivery_.lost, records_count_,
                         records_delivery_.sent, limits_.record_capacity, closed_};
 }
 
@@ -144,37 +200,12 @@ std::uint64_t RecordsWriter::dropped_log_lines() const {
 // The writer thread.
 // ---------------------------------------------------------------------------
 
-std::string RecordsWriter::Wall(const std::int64_t utc_ns) const {
-  // datetime.fromtimestamp(ns / 1e9, timezone.utc).isoformat().
-  const std::int64_t seconds = utc_ns >= 0 ? utc_ns / 1'000'000'000
-                                           : (utc_ns - 999'999'999) / 1'000'000'000;
-  const std::int64_t micros = (utc_ns - seconds * 1'000'000'000) / 1000;
-  const std::time_t time = static_cast<std::time_t>(seconds);
-  std::tm parts{};
-  ::gmtime_r(&time, &parts);
-  char text[64];
-  std::strftime(text, sizeof(text), "%Y-%m-%dT%H:%M:%S", &parts);
-  std::string wall(text);
-  if (micros != 0) {
-    char fraction[32];
-    std::snprintf(fraction, sizeof(fraction), ".%06lld",
-                  static_cast<long long>(micros));
-    wall += fraction;
-  }
-  return wall + "+00:00";
-}
-
-bool RecordsWriter::SendRecord(const CanonicalValue &record) {
-  if (channel_ == nullptr)
+bool RecordsWriter::Send(const std::span<const std::uint8_t> frame) {
+  // An empty frame: the record could not be encoded or passed P4's bound
+  // (HistoryEncoder): lost and counted by the caller.
+  if (channel_ == nullptr || frame.empty())
     return false;
-  const CanonicalValue frame(CanonicalValue::Object{
-      {"record", record},
-      {"schema_version", CanonicalValue(std::string(kRecordsStreamSchema))},
-  });
-  const std::string encoded = content_identity::canonical_json(frame);
-  if (encoded.size() > limits_.frame_bytes)
-    return false;  // Over P4's bound: lost and counted.
-  return channel_->Send(encoded);
+  return channel_->Send(std::string_view(reinterpret_cast<const char *>(frame.data()), frame.size()));
 }
 
 void RecordsWriter::WriteLines(std::deque<LogEntry> lines,
@@ -188,7 +219,32 @@ void RecordsWriter::WriteLines(std::deque<LogEntry> lines,
   }
 }
 
-void RecordsWriter::Deliver(std::deque<Entry> entries) {
+std::size_t RecordsWriter::DeliverEntries(const std::size_t first, const std::size_t count,
+                                          std::optional<HistoryEncoder::Loss> &loss) {
+  batch_attempts_.clear();
+  batch_events_.clear();
+  for (std::size_t i = first; i < first + count; ++i) {
+    if (batch_[i].attempt)
+      batch_attempts_.push_back(&batch_[i].attempt_facts);
+    else
+      batch_events_.push_back(&batch_[i].event_facts);
+  }
+  const auto frame = encoder_.Batch(application_start_id_, batch_attempts_, batch_events_, loss);
+  if (frame.empty() && count > 1U) {
+    // OD-505 (71): each attempt carries its deciding F4, so the entries may
+    // not fit one P4 frame together: each half goes in its own frame (an
+    // entry that alone does not fit is lost and counted, as before).
+    const std::size_t half = count / 2U;
+    const std::size_t delivered = DeliverEntries(first, half, loss);
+    return delivered + DeliverEntries(first + half, count - half, loss);
+  }
+  if (!Send(frame))
+    return 0U;
+  loss.reset();  // the losses it carried are reported
+  return count;
+}
+
+void RecordsWriter::Deliver(const std::size_t count) {
   std::optional<Loss> unreported;
   std::uint64_t lost = 0U;
   {
@@ -196,41 +252,22 @@ void RecordsWriter::Deliver(std::deque<Entry> entries) {
     unreported = std::exchange(unreported_, std::nullopt);
     lost = attempts_.lost;
   }
-  CanonicalValue::Array attempts;
-  CanonicalValue::Array run_events;
-  for (auto &entry : entries)
-    (entry.attempt ? attempts : run_events).push_back(std::move(entry.value));
-  CanonicalValue loss;
+  std::optional<HistoryEncoder::Loss> loss;
   if (unreported.has_value())
-    loss = CanonicalValue(CanonicalValue::Object{
-        {"count", CanonicalValue(static_cast<double>(unreported->count))},
-        {"first_lost_wall", CanonicalValue(Wall(unreported->first_utc))},
-        {"last_lost_wall", CanonicalValue(Wall(unreported->last_utc))},
-    });
-  const std::size_t count = entries.size();
-  bool sent = false;
-  try {
-    sent = SendRecord(CanonicalValue(CanonicalValue::Object{
-        {"application_start_id", CanonicalValue(application_start_id_)},
-        {"attempts", CanonicalValue(std::move(attempts))},
-        {"lost_since_last_batch", std::move(loss)},
-        {"run_events", CanonicalValue(std::move(run_events))},
-        {"schema_version", CanonicalValue(std::string(kNodeAttemptBatchSchema))},
-    }));
-  } catch (const std::exception &) {
-    sent = false;  // A record that cannot be encoded is lost and counted.
-  }
+    loss = HistoryEncoder::Loss{unreported->count, unreported->first_utc, unreported->last_utc};
+  const std::size_t delivered = DeliverEntries(0U, count, loss);
   bool notice = false;
   bool recovered = false;
   {
     const std::lock_guard lock(mutex_);
-    if (!sent) {
-      // The losses it carried go with the next batch.
-      if (unreported.has_value())
-        Unreport(*unreported);
-      LoseLocked(attempts_, count, true);
+    // The losses no frame carried go with the next batch.
+    if (loss.has_value() && unreported.has_value())
+      Unreport(*unreported);
+    if (delivered != 0U)
+      attempts_.sent = Saturated(attempts_.sent, delivered);
+    if (delivered != count) {
+      LoseLocked(attempts_, count - delivered, true);
     } else {
-      attempts_.sent = Saturated(attempts_.sent, count);
       recovered = attempts_.failed && lost == attempts_.lost;
       if (recovered)
         attempts_.failed = false;
@@ -246,13 +283,8 @@ void RecordsWriter::Deliver(std::deque<Entry> entries) {
            "Program node-attempt delivery recovered; prior gaps remain recorded", {});
 }
 
-void RecordsWriter::DeliverRecord(CanonicalValue record) {
-  bool sent = false;
-  try {
-    sent = SendRecord(record);
-  } catch (const std::exception &) {
-    sent = false;
-  }
+void RecordsWriter::DeliverRecord() {
+  const bool sent = Send(std::span(reinterpret_cast<const std::uint8_t *>(standalone_.data()), standalone_.size()));
   bool notice = false;
   bool recovered = false;
   {
@@ -278,45 +310,49 @@ void RecordsWriter::Write(const std::stop_token stop) {
   for (;;) {
     std::deque<LogEntry> lines;
     std::uint64_t dropped = 0U;
-    std::deque<Entry> batch;
-    std::optional<CanonicalValue> standalone;
+    std::size_t batch = 0U;
+    bool standalone = false;
     bool last = false;
     {
       std::unique_lock lock(mutex_);
       ready_.wait(lock, stop, [this] {
-        return !log_lines_.empty() || !entries_.empty() || !records_.empty();
+        return !log_lines_.empty() || entries_count_ != 0U || records_count_ != 0U;
       });
       lines.swap(log_lines_);
       dropped = std::exchange(dropped_lines_, 0U);
       if (stop.stop_requested()) {
         // Delivery never extends the shutdown: what is queued is lost.
         closed_ = true;
-        if (!entries_.empty())
-          LoseLocked(attempts_, entries_.size(), true);
-        if (!records_.empty())
-          LoseLocked(records_delivery_, records_.size(), false);
-        entries_.clear();
-        records_.clear();
+        if (entries_count_ != 0U)
+          LoseLocked(attempts_, entries_count_, true);
+        if (records_count_ != 0U)
+          LoseLocked(records_delivery_, records_count_, false);
+        entries_count_ = 0U;
+        records_count_ = 0U;
         last = true;
       } else {
-        const std::size_t take = std::min(limits_.attempt_batch, entries_.size());
-        for (std::size_t i = 0U; i < take; ++i) {
-          batch.push_back(std::move(entries_.front()));
-          entries_.pop_front();
+        // Swapped, not copied: each side keeps its buffers (memory only).
+        batch = std::min(batch_.size(), entries_count_);
+        for (std::size_t i = 0U; i < batch; ++i) {
+          std::swap(batch_[i], entries_[entries_head_]);
+          entries_head_ = (entries_head_ + 1U) % entries_.size();
         }
-        if (!records_.empty()) {
-          standalone = std::move(records_.front());
-          records_.pop_front();
+        entries_count_ -= batch;
+        if (records_count_ != 0U) {
+          standalone_.swap(records_[records_head_]);
+          records_head_ = (records_head_ + 1U) % records_.size();
+          --records_count_;
+          standalone = true;
         }
       }
     }
     WriteLines(std::move(lines), dropped);
     if (last)
       return;
-    if (!batch.empty())
-      Deliver(std::move(batch));
-    if (standalone.has_value())
-      DeliverRecord(std::move(*standalone));
+    if (batch != 0U)
+      Deliver(batch);
+    if (standalone)
+      DeliverRecord();
   }
 }
 

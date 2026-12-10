@@ -1,0 +1,139 @@
+// Composer `/ws/scene/viewer` (C7, OD-470 (p), (aa): "the high-rate live data
+// to the browser (status deltas, poses, scene data) is binary FlatBuffers"):
+// the viewer's live robot coordinates, spring compressions and outside
+// measured-robot poses (BEHAVIOUR-INVENTORY-042-interfaces.md I-682, I-683).
+// Internal: the Composer frontend is the only client
+// (frontend/src/hooks/useHeadlessState.ts:2364; inventory Final section 2c).
+// Browser-facing: the TypeScript reader is generated (flatc --ts and the S0b
+// type generator); field names are the JSON member names of 0.4.1.
+//
+// Transport today (0.4.1, worktrees/e2e-fix-1203): one WebSocket per browser
+// tab; JSON text both ways; credited: the browser sends a credit naming the
+// last frame it applied and its pose rate; Composer sends the newest frame
+// once it is newer, not sooner than 1/pose_rate_hz after the previous send
+// (manyforge_composer/backend/routes_viewer.py:97-138). One frame merges the
+// two Headless streams (execution_observations.fbs, viewer_poses.fbs;
+// execution_observation_stream.py:607-631). Under OD-470 (j) each side's
+// first message is a Hello. Closes stay as today: 1013 at the client limit
+// or when the source is unavailable (routes_viewer.py:86-91, :107-111); a
+// plain close on an invalid credit or 45 s without a credit (:127-131,
+// :147-162).
+//
+// Status deltas are not on this link: the browser's status stream is
+// browser_status.fbs (its own root relaying P2Frame bytes; OD-470 (aa), (bb)).
+//
+// Line numbers: 0.4.1 tree, read 2026-12-04. Paths relative to
+// worktrees/e2e-fix-1203; frontend paths under
+// manyforge_composer/frontend/src.
+include "execution_reply.fbs";
+include "viewer_poses.fbs";
+
+namespace manyforge.link;
+
+// ===========================================================================
+// browser -> Composer
+// ===========================================================================
+
+/// The credit's `schema_version` member. Today it has the same name as the
+/// Headless credit's (execution_observation_stream.py:17; inventory I-682
+/// "the same name ... but a different shape"); here it is this link's own
+/// enum. Producer hooks/useHeadlessState.ts:66, :2530.
+enum ViewerCreditSchema : ubyte { v2 (json: "manyforge.execution_observation_credit.v2") }
+
+/// The last frame the browser applied. Producer: the browser's credit
+/// (hooks/useHeadlessState.ts:2523-2531).
+/// Consumer: _credit_identity, manyforge_composer/backend/routes_viewer.py:44-63
+/// (exact keys; source_epoch non-empty, at most 2048 bytes; both sequences
+/// 0..2^53-1), then ExecutionObservationSource.grant_credit
+/// (execution_observation_stream.py:496-536), which compares it with the
+/// frame it offered (:629).
+table ViewerCreditCursor {
+  source_epoch:string (required);
+  source_sequence:ulong;
+  delivery_sequence:ulong;
+}
+
+/// The credit (I-682). Producer hooks/useHeadlessState.ts:2523-2531.
+/// Consumer routes_viewer.py:23-63, :127-138.
+table ViewerCredit {
+  /// Null: no frame applied yet (the first credit of a connection; a cursor
+  /// there is refused, execution_observation_stream.py:520-524).
+  last_applied:ViewerCreditCursor (nullable);
+  /// Send pacing, 5..60 (routes_viewer.py:38-40, applied at :134-137).
+  pose_rate_hz:ulong;
+  schema_version:ViewerCreditSchema;
+}
+
+// ===========================================================================
+// Composer -> browser
+// ===========================================================================
+
+/// The frame's `schema_version` member (execution_observation_stream.py:16;
+/// checked by the browser, hooks/useHeadlessState.ts:65, :158-160).
+enum ViewerFrameSchema : ubyte { v5 (json: "manyforge.execution_observation_frame.v5") }
+
+/// One frame (I-683). Producer: project_execution_observation
+/// (manyforge_composer/backend/execution_observation_stream.py:94-186) plus
+/// `delivery_sequence` and `outside_pose_sources` added at the offer
+/// (:619-626) and the outside rows' age advanced at the send (:553-556).
+/// Consumer: parseExecutionObservationFrame (hooks/useHeadlessState.ts:109-237;
+/// exact keys).
+table ViewerFrame {
+  schema_version:ViewerFrameSchema;
+  /// The execution host's application start (from the observation, :160-162).
+  application_start_id:string (required);
+  cell_id:string (required);
+  retained_bundle_id:string (required);
+  graph_revision:string (required);
+  source_epoch:string (required);
+  source_sequence:ulong;
+  /// Composer's monotonic clock when the observation was admitted, in us
+  /// (:656, :157).
+  received_at_monotonic_us:ulong;
+  /// Commanded coordinates per target (:131-137; 0..64 rows today, :133).
+  targets:[ObservationTargetRow] (required);
+  /// Render-only measured coordinates beside the commanded ones (:140-145).
+  measured_targets:[ObservationTargetRow] (required);
+  /// Present only while a spring pair is compressed, then 1..64 rows
+  /// (:146-156, :184-185; OD-358).
+  spring_compressions:[SpringCompression] (omittable);
+  /// Composer's frame counter: one more per newly published observation or
+  /// changed outside rows (:712, :769); the credit's cursor.
+  delivery_sequence:ulong;
+  /// The Headless viewer-pose rows of the same scene-runtime identity, empty
+  /// otherwise (:620-625), each `age_at_delivery_ns` advanced by Composer's
+  /// holding time (:621-623, :552-556). The browser accepts at most 64
+  /// (useHeadlessState.ts:201).
+  outside_pose_sources:[ViewerPoseSource] (required);
+}
+
+/// browser -> Composer after its Hello: `credit`.
+/// Composer -> browser after its Hello: `frame`.
+union ViewerLiveMessage {
+  hello:Hello,
+  credit:ViewerCredit,
+  frame:ViewerFrame,
+  error:ErrorFrame
+}
+
+/// request_bytes: the browser's credit, _MAXIMUM_CREDIT_BYTES = 4096
+/// (manyforge_composer/backend/routes_viewer.py:20, checked at :26).
+/// answer_bytes: none set. Today no constant bounds the frame Composer
+/// sends: its two inputs are each read under 4 MiB
+/// (manyforge_headless_api/client.py:59) and the frame is encoded without a
+/// bound (execution_observation_stream.py:307-316). Open for the maintainer
+/// (OD-470 (l)); see the hand-back.
+/// path "cold": display data only. The viewer renders it
+/// (execution_observation_stream.py:1 "render-only"; frontend
+/// state/runtimeScenePresentation.ts); no Stop, cancel, feedback or run status
+/// transition travels here; sends are paced by the browser's credit at
+/// 5..60 Hz (routes_viewer.py:38-40, :134-137).
+/// json_api_version "": the link's JSON has no envelope version (the members
+/// `schema_version` of the credit and the frame are fields above).
+table ViewerLiveFrame (schema_version: "1", json_api_version: "",
+                       request_bytes: "4096", path: "cold") {
+  message:ViewerLiveMessage (required, json_tag: "");
+}
+
+root_type ViewerLiveFrame;
+file_identifier "MFVL";

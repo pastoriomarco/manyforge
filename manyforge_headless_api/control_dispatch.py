@@ -170,15 +170,20 @@ class HeadlessExecutionControlDispatch:
             return None
         return "manual_operation_scope_stale"
 
-    def control_revision(self) -> int:
-        cycle = self._service.program_cycle_status()
+    def control_cycle(self) -> Mapping[str, Any]:
+        """The one Program status read of an ordinary command (W5, decision
+        129), made in its lane job: its freshness, availability and
+        manual-scope checks use it. It waits for the runner's answer, with no
+        time limit (decision 120)."""
+
+        cycle = self._service.program_cycle_status(before_command=True)
         revision = cycle.get("execution_control_revision")
         if type(revision) is not int or revision < 1:
             raise HeadlessApiError(
                 "execution_control_projection_invalid",
                 "Program owner omitted its execution-control revision",
             )
-        return revision
+        return cycle
 
     def _caller_context(
         self,
@@ -343,7 +348,11 @@ class HeadlessExecutionControlDispatch:
         self,
         request: ExecutionCommandRequestDTO,
         stamp: ExecutionIngressStamp,
+        cycle_before: Mapping[str, Any] | None,
     ) -> tuple[ExecutionIngressResult, Mapping[str, Any] | None]:
+        """``cycle_before``: the command's one Program status read (W5),
+        ``None`` for a Stop, which never waits for it."""
+
         envelope = request.command_envelope
         stop = is_stop_command(envelope.command_kind)
         attribution = TrustedAttribution(
@@ -384,7 +393,7 @@ class HeadlessExecutionControlDispatch:
         # semantic owner validates the exact target and current state, then
         # the state stream publishes the authoritative outcome.
         if not stop:
-            cycle_before = self._service.program_cycle_status(before_command=True)
+            assert cycle_before is not None
             allowed, reason = self._availability(cycle_before, envelope.command_kind)
             if not allowed:
                 return self._reduce_unavailable(request, cycle_before, reason)

@@ -33,7 +33,7 @@ describe('probe Stop warning', () => {
     };
     const program: ProgramAuthoringDocument = {
       api_version: 'manyforge.program.v5', program_profile: 'manyforge-cell-v1',
-      catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.1.0' },
+      catalog: { api_version: 'manyforge.node_catalog.v4', content_version: '5.2.0' },
       parameters: [],
       blackboard: { namespaces: [], keys: [] },
       schema_version: 'manyforge.composer_authoring_forest.v2', forest: [node], positions: {},

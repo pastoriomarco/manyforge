@@ -1,0 +1,644 @@
+// Round trip of every message type (C7, OD-470): for each table of the link
+// schemas, a sample JSON with every member present and one with every optional
+// member absent or null converts to FlatBuffers, passes flatc's verifier for
+// that table, and converts back to the identical canonical JSON. Then every
+// request, accepted, result and fact union value of L1, L2 and L3 and every
+// execution command and reply goes through its whole message (envelope
+// included) the same way. L2 D6: the typed documents the Manager builds from
+// its canonical JSON (FromCanonicalValue, Encoder::Adopt, `In::built`) read
+// back byte-identical from their enclosing message.
+
+#include "json_view.hpp"
+#include "manyforge_link_schema/l2_link_encode.generated.hpp"
+#include "manyforge_link_schema/link_catalog.generated.hpp"
+#include "manyforge_link_schema/manager_status_encode.generated.hpp"
+
+#include <gtest/gtest.h>
+
+#include <map>
+#include <span>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace jv = manyforge::link::json_view;
+using jv::CanonicalValue;
+using Object = CanonicalValue::Object;
+namespace ci = manyforge::content_identity;
+
+const jv::Catalog &C() { return jv::Descriptors(); }
+
+CanonicalValue Sample(int table, bool full, int depth);
+
+CanonicalValue AnyValue(bool full) {
+  if (!full) return CanonicalValue(nullptr);
+  return CanonicalValue(Object{{"a", CanonicalValue(CanonicalValue::Array{
+                                         CanonicalValue(1.0), CanonicalValue("x"), CanonicalValue(true),
+                                         CanonicalValue(nullptr)})}});
+}
+
+CanonicalValue Scalar(const jv::FieldDesc &f, bool full) {
+  using K = jv::FieldKind;
+  if (f.kind == K::kEnum) {
+    const auto &e = C().enums[f.ref];
+    return CanonicalValue(std::string(e.values[full ? e.count - 1U : 0U].json));
+  }
+  switch (f.kind) {
+    case K::kBool: return CanonicalValue(full);
+    case K::kF32: case K::kF64: return CanonicalValue(full ? 1.5 : 0.25);
+    case K::kU64:
+      // Beyond the JSON safe range: decimal text, as today's codec writes it.
+      return full ? CanonicalValue("18446744073709551615") : CanonicalValue(7.0);
+    case K::kI64: return full ? CanonicalValue("-9007199254740993") : CanonicalValue(-7.0);
+    case K::kI8: case K::kI16: case K::kI32: return CanonicalValue(-3.0);
+    default: return CanonicalValue(3.0);
+  }
+}
+
+/// The union value a sample takes: the last when full, else the first.
+const jv::EnumValueDesc &SampleArm(const jv::FieldDesc &f, bool full) {
+  const auto &u = C().enums[f.ref];
+  return u.values[full ? u.count - 1U : 1U];
+}
+
+/// The value of union field `f` named `json`, or nullptr.
+const jv::EnumValueDesc *ArmNamed(const jv::FieldDesc &f, std::string_view json) {
+  const auto &u = C().enums[f.ref];
+  for (std::size_t i = 1; i < u.count; ++i)
+    if (json == u.values[i].json) return &u.values[i];
+  return nullptr;
+}
+
+/// The value name each json_discriminator of table `t` names: one every union
+/// field sharing that discriminator has (e.g. a journal record's `intent` and
+/// `result` by `record_kind`), the last such when full, else the first.
+std::map<std::string, std::string> DiscriminatorChoices(const jv::TableDesc &t, bool full) {
+  std::map<std::string, std::string> chosen;
+  for (std::size_t i = 0; i < t.count; ++i) {
+    const auto &f = t.fields[i];
+    if (f.kind != jv::FieldKind::kUnion || f.discriminator[0] == '\0' || IsVector(f) ||
+        chosen.contains(f.discriminator))
+      continue;
+    const auto &u = C().enums[f.ref];
+    for (std::size_t k = 1; k < u.count; ++k) {
+      const auto &v = u.values[full ? u.count - k : k];
+      bool shared = true;
+      for (std::size_t j = 0; j < t.count; ++j) {
+        const auto &g = t.fields[j];
+        if (g.kind == jv::FieldKind::kUnion && !IsVector(g) && std::string_view(g.discriminator) == f.discriminator)
+          shared &= ArmNamed(g, v.json) != nullptr;
+      }
+      if (!shared) continue;
+      chosen.emplace(f.discriminator, v.json);
+      break;
+    }
+  }
+  return chosen;
+}
+
+/// A union value's JSON: its table, plus the tag when the field has one.
+/// `json_bare`: a one-field value is that field's JSON, any other value its
+/// object (common.fbs). A `json_discriminator` names the value in a sibling
+/// member, which Sample sets (a field) or adds (a view-only member).
+CanonicalValue UnionSample(const jv::FieldDesc &f, bool full, int depth, const jv::EnumValueDesc *arm = nullptr) {
+  const auto &v = arm != nullptr ? *arm : SampleArm(f, full);
+  auto json = Sample(v.table, full, depth + 1);
+  if ((f.flags & jv::kBare) != 0U)
+    return C().tables[v.table].count == 1U ? json.as_object().front().second : json;
+  if (f.tag[0] == '\0') return json;
+  Object members = json.as_object();
+  members.emplace_back(f.tag, CanonicalValue(std::string(v.json)));
+  return CanonicalValue(std::move(members));
+}
+
+CanonicalValue ElementSample(const jv::FieldDesc &f, bool full, int depth) {
+  using K = jv::FieldKind;
+  switch (f.kind) {
+    case K::kString: return CanonicalValue(full ? "sé" : "");
+    case K::kTable: {
+      const auto &t = C().tables[f.ref];
+      if (std::string_view(t.name) == "Value") return AnyValue(full);
+      auto json = Sample(f.ref, full, depth + 1);
+      if (t.bare) return json.as_object().front().second;  // json_bare: its only field's JSON
+      if (!t.tuple) return json;
+      CanonicalValue::Array items;
+      for (std::size_t i = 0; i < t.count; ++i) items.push_back(*json.find_object_member(t.fields[i].json));
+      return CanonicalValue(std::move(items));
+    }
+    case K::kUnion: return UnionSample(f, full, depth);
+    case K::kStruct: return Sample(f.ref, full, depth + 1);  // every member present
+    default: return Scalar(f, full);
+  }
+}
+
+CanonicalValue Sample(int table, bool full, int depth) {
+  const auto &t = C().tables[table];
+  Object out;
+  std::vector<std::string> inline_tags;
+  bool inline_used = false;
+  for (std::size_t i = 0; i < t.count; ++i)
+    if ((t.fields[i].flags & jv::kInline) != 0U && t.fields[i].kind == jv::FieldKind::kUnion)
+      inline_tags.emplace_back(t.fields[i].tag);
+  // Deep samples stop at optional members (recursive tables).
+  const bool deep = depth > 6;
+  const auto choices = DiscriminatorChoices(t, full);
+  const auto arm_of = [&](const jv::FieldDesc &f) -> const jv::EnumValueDesc * {
+    if (f.kind != jv::FieldKind::kUnion || f.discriminator[0] == '\0' || IsVector(f)) return nullptr;
+    const auto it = choices.find(f.discriminator);
+    return it == choices.end() ? nullptr : ArmNamed(f, it->second);
+  };
+  for (std::size_t i = 0; i < t.count; ++i) {
+    const auto &f = t.fields[i];
+    const bool is_inline = (f.flags & jv::kInline) != 0U;
+    if (is_inline) {
+      // One inline field per sample: the first.
+      if (inline_used && f.presence != jv::Presence::kRequired) continue;
+      inline_used = true;
+      const auto json = IsVector(f) ? CanonicalValue(CanonicalValue::Array{}) : ElementSample(f, full, depth);
+      for (const auto &m : json.as_object()) out.push_back(m);
+      continue;
+    }
+    bool tag_clash = false;
+    for (const auto &tag : inline_tags) tag_clash |= tag == f.json;
+    if (tag_clash) continue;
+    // A json_spread field has no member of its own (its JSON lives in sibling
+    // rows); covered by LinkSchemaRoundTrip.CatalogDefaultsSpread.
+    if (f.spread[0] != '\0') continue;
+    // json_rest: its entries are the object's members no field names.
+    if ((f.flags & jv::kRest) != 0U) {
+      if (full && !deep) {
+        const jv::FieldDesc value = C().tables[f.ref].fields[1];
+        out.emplace_back("zz_rest_a", ElementSample(value, true, depth + 1));
+        out.emplace_back("zz_rest_b", ElementSample(value, false, depth + 1));
+      }
+      continue;
+    }
+    if (f.presence == jv::Presence::kOmittable && (!full || deep)) continue;
+    if (f.presence == jv::Presence::kNullable && (!full || deep)) {
+      out.emplace_back(f.json, CanonicalValue(nullptr));
+      continue;
+    }
+    if (IsVector(f)) {
+      if ((f.flags & jv::kMap) != 0U) {
+        Object map;
+        if (full && !deep) {
+          const auto &entry = C().tables[f.ref];
+          jv::FieldDesc value = entry.fields[1];
+          // An enum key: its JSON names (the last and the first value).
+          std::string a = "a", b = "b";
+          if (entry.fields[0].kind == jv::FieldKind::kEnum) {
+            const auto &e = C().enums[entry.fields[0].ref];
+            a = e.values[e.count - 1U].json;
+            b = e.values[0].json;
+          }
+          // At most the field's capacity (the reader refuses past it).
+          if (f.capacity >= 1U) map.emplace_back(a, ElementSample(value, full, depth + 1));
+          if (b != a && f.capacity >= 2U) map.emplace_back(b, ElementSample(value, false, depth + 1));
+        }
+        out.emplace_back(f.json, CanonicalValue(std::move(map)));
+        continue;
+      }
+      CanonicalValue::Array items;
+      if (full && !deep) {
+        jv::FieldDesc element = f;
+        element.flags = static_cast<std::uint8_t>(f.flags & ~jv::kVector);
+        // At most the field's capacity (the reader refuses past it).
+        if (f.capacity >= 1U) items.push_back(ElementSample(element, true, depth));
+        if (f.capacity >= 2U) items.push_back(ElementSample(element, false, depth));
+      }
+      out.emplace_back(f.json, CanonicalValue(std::move(items)));
+      continue;
+    }
+    if (const auto *arm = arm_of(f)) {
+      out.emplace_back(f.json, UnionSample(f, full, depth, arm));
+      continue;
+    }
+    out.emplace_back(f.json, ElementSample(f, full, depth));
+  }
+  // A union chosen by a sibling member (json_discriminator): that member
+  // names the sampled value; added when it is no field (view-only member).
+  for (std::size_t i = 0; i < t.count; ++i) {
+    const auto &f = t.fields[i];
+    if (f.discriminator[0] == '\0' || IsVector(f)) continue;
+    bool present = false;
+    for (const auto &m : out) present |= m.first == f.json;
+    if (!present) continue;
+    const auto *arm = arm_of(f);
+    const CanonicalValue name(std::string((arm != nullptr ? *arm : SampleArm(f, full)).json));
+    bool set = false;
+    for (auto &m : out)
+      if (m.first == f.discriminator) {
+        m.second = name;
+        set = true;
+      }
+    if (!set) out.emplace_back(f.discriminator, name);
+  }
+  return CanonicalValue(std::move(out));
+}
+
+std::vector<std::uint8_t> Build(int table, const CanonicalValue &json) {
+  flatbuffers::FlatBufferBuilder b;
+  b.Finish(jv::FromJson(b, table, json));
+  return {b.GetBufferPointer(), b.GetBufferPointer() + b.GetSize()};
+}
+
+TEST(LinkSchemaRoundTrip, EveryTableFullAndMinimal) {
+  std::size_t checked = 0;
+  std::size_t structs = 0;
+  std::vector<std::string> failures;
+  for (std::size_t i = 0; i < C().table_count; ++i) {
+    const auto &t = C().tables[i];
+    if (t.struct_bytes != 0U) {  // a struct is a vector element only (its tables cover it)
+      ++structs;
+      continue;
+    }
+    for (const bool full : {true, false}) {
+      const auto json = std::string_view(t.name) == "Value" ? AnyValue(full)
+                                                            : Sample(static_cast<int>(i), full, 0);
+      const auto expected = t.tuple ? std::string() : ci::canonical_json(json);
+      try {
+        const auto buffer = Build(static_cast<int>(i), json);
+        if (!t.verify(buffer.data(), buffer.size())) {
+          failures.push_back(std::string(t.name) + (full ? " full" : " minimal") + ": flatc verifier refuses");
+          continue;
+        }
+        const auto back = jv::ToJson(flatbuffers::GetRoot<flatbuffers::Table>(buffer.data()), static_cast<int>(i));
+        if (!t.tuple && ci::canonical_json(back) != expected)
+          failures.push_back(std::string(t.name) + (full ? " full" : " minimal") + ": " + expected +
+                             " != " + ci::canonical_json(back));
+        ++checked;
+      } catch (const std::exception &error) {
+        failures.push_back(std::string(t.name) + (full ? " full" : " minimal") + ": " + error.what());
+      }
+    }
+  }
+  for (const auto &f : failures) ADD_FAILURE() << f;
+  EXPECT_EQ(checked, 2U * (C().table_count - structs));
+  EXPECT_EQ(structs, 1U);  // FactEdge
+}
+
+// --- whole messages ----------------------------------------------------------------
+
+const jv::EnumDesc &Union(std::string_view name) { return C().enums[jv::EnumIndex(name)]; }
+
+void ExpectMessage(std::string_view root, const Object &message, const jv::Hints &hints,
+                   std::vector<std::string> &failures, const std::string &label) {
+  const auto text = ci::canonical_json(CanonicalValue(message));
+  try {
+    const auto buffer = jv::MessageFromJson(root, text, hints);
+    const auto &t = C().tables[jv::TableIndex(root)];
+    if (!t.verify(buffer.data(), buffer.size())) {
+      failures.push_back(label + ": flatc verifier refuses");
+      return;
+    }
+    const auto back = jv::MessageToJson(root, buffer.data());
+    if (back != text) failures.push_back(label + ": " + text + " != " + back);
+  } catch (const std::exception &error) {
+    failures.push_back(label + ": " + error.what());
+  }
+}
+
+Object Members(int table, bool full) { return Sample(table, full, 0).as_object(); }
+
+void Frames(std::string_view prefix, std::vector<std::string> &failures, std::size_t &count) {
+  const std::string root = std::string(prefix) + "Frame";
+  const auto api = CanonicalValue(std::string(C().tables[jv::TableIndex(root)].json_api_version));
+  for (const bool full : {true, false}) {
+    const auto &requests = Union(std::string(prefix) + "Request");
+    for (std::size_t i = 1; i < requests.count; ++i) {
+      const auto &v = requests.values[i];
+      Object element{{"kind", CanonicalValue(v.element)}};
+      Object frame{{"api_version", api}, {"type", CanonicalValue("request")},
+                   {"request_id", CanonicalValue(12.0)},
+                   {"program_run_id", full ? CanonicalValue(7.0) : CanonicalValue(nullptr)},
+                   {"node", full ? CanonicalValue(Object{{"node_attempt_id", CanonicalValue(3.0)},
+                                                         {"node_instance_id", CanonicalValue("n")}})
+                                 : CanonicalValue(nullptr)},
+                   {"element", CanonicalValue(element)}, {"command", CanonicalValue(v.command)},
+                   {"members", CanonicalValue(Members(v.table, full))}};
+      ExpectMessage(root, frame, {{std::string(prefix) + "Request", v.name}}, failures,
+                    std::string(prefix) + " request " + v.name);
+      ++count;
+    }
+    for (const char *kind : {"Accepted", "Result"}) {
+      const std::string name = std::string(prefix) + kind;
+      if (jv::Descriptors().enum_count == 0U) break;
+      bool exists = false;
+      for (std::size_t e = 0; e < C().enum_count; ++e) exists |= name == C().enums[e].name;
+      if (!exists) continue;
+      const auto &u = Union(name);
+      for (std::size_t i = 1; i < u.count; ++i) {
+        const auto &v = u.values[i];
+        Object frame{{"api_version", api}, {"request_id", CanonicalValue(12.0)},
+                     {"value", CanonicalValue(Members(v.table, full))}};
+        if (std::string_view(kind) == "Accepted") {
+          frame.emplace_back("type", CanonicalValue("accepted"));
+        } else {
+          frame.emplace_back("type", CanonicalValue("result"));
+          frame.emplace_back("ok", CanonicalValue(true));
+        }
+        ExpectMessage(root, frame, {{name, v.name}}, failures, name + " " + v.name);
+        ++count;
+      }
+    }
+    bool has_facts = false;
+    for (std::size_t e = 0; e < C().enum_count; ++e) has_facts |= std::string(prefix) + "Fact" == C().enums[e].name;
+    if (has_facts) {
+      const auto &facts = Union(std::string(prefix) + "Fact");
+      for (std::size_t i = 1; i < facts.count; ++i) {
+        const auto &v = facts.values[i];
+        // OD-470 (bp) 145: every fact frame carries its delivery's edges (a
+        // vector of FactEdge structs): one set entry, one unused placeholder.
+        const auto edge = [](double row, double member, double element, double value) {
+          return CanonicalValue(Object{{"row", CanonicalValue(row)}, {"member", CanonicalValue(member)},
+                                       {"element", CanonicalValue(element)}, {"value", CanonicalValue(value)}});
+        };
+        Object frame{{"api_version", api}, {"type", CanonicalValue("fact")},
+                     {"edges", CanonicalValue(CanonicalValue::Array{
+                                   edge(0.0, 1.0, 2.0, 3.0),
+                                   edge(4294967295.0, 255.0, 4294967295.0, 4294967295.0)})},
+                     {"edge_count", CanonicalValue(1.0)},
+                     {"fact", CanonicalValue(v.json)}};
+        for (const auto &m : Members(v.table, full)) frame.push_back(m);
+        ExpectMessage(root, frame, {}, failures, std::string(prefix) + " fact " + v.name);
+        ++count;
+      }
+    }
+  }
+  // A refusal and the hello and error frames.
+  const Object error{{"code", CanonicalValue("c")}, {"details", CanonicalValue(Object{{"k", CanonicalValue("v")}})},
+                     {"message", CanonicalValue("m")}, {"producer", CanonicalValue("p")}};
+  ExpectMessage(root, {{"api_version", api}, {"type", CanonicalValue("result")},
+                       {"request_id", CanonicalValue(2.0)}, {"ok", CanonicalValue(false)},
+                       {"error", CanonicalValue(error)}},
+                {}, failures, std::string(prefix) + " refusal");
+  ExpectMessage(root, {{"api_version", api}, {"type", CanonicalValue("hello")},
+                       {"application_start_id", CanonicalValue("00000000000000ab")},
+                       {"role", CanonicalValue("execution_host")}, {"schema_version", CanonicalValue(1.0)},
+                       {"owner_routes", CanonicalValue(64.0)}},
+                {}, failures, std::string(prefix) + " hello");
+  ExpectMessage(root, {{"api_version", api}, {"type", CanonicalValue("error")}, {"error", CanonicalValue(error)}},
+                {}, failures, std::string(prefix) + " error");
+  count += 3U;
+  // L2, L3 (OD-470 (bo), (bp) 145): a run's route room at its open and close.
+  if (prefix != "L1") {
+    for (const bool closed : {false, true})
+      ExpectMessage(root, {{"api_version", api}, {"type", CanonicalValue("run_capacity")},
+                           {"program_run_id", CanonicalValue(7.0)}, {"routes", CanonicalValue(9.0)},
+                           {"closed", CanonicalValue(closed)}},
+                    {}, failures, std::string(prefix) + " run_capacity");
+    count += 2U;
+  }
+}
+
+/// json_spread (OD-470 (bb), decision 8): a catalog entry's typed defaults
+/// read from and written back into its parameter rows' `default` members, and
+/// a schema type's into its properties (node_catalog.yaml `parallel`,
+/// `pick_motion_options`).
+TEST(LinkSchemaRoundTrip, CatalogDefaultsSpread) {
+  const auto entry = ci::parse_canonical_json(
+      R"({"category":"control_flow","children":{"max":4096,"min":1},"description":"d",)"
+      R"("execution":{"awaits_result":true,"cancellable":true,"owner_api":"orchestration.composite"},)"
+      R"("id":"parallel","kind":"composite","name":"Parallel",)"
+      R"("parameters":[{"default":"all","id":"success_policy","required":false,)"
+      R"("schema":{"type":"enum","values":["all","one"]}}],)"
+      R"("required_capabilities":[],"runners":{"program_engine":{"implementation_id":"parallel"}}})");
+  // The defaults table holds exactly the type's defaulted properties, each
+  // present (a null default is JSON null): one property per field.
+  Object properties;
+  const auto &defaults = C().tables[jv::TableIndex("PickMotionOptionsDefaults")];
+  for (std::size_t i = 0; i < defaults.count; ++i) {
+    const auto &f = defaults.fields[i];
+    if (f.kind == jv::FieldKind::kEnum) {
+      const auto &e = C().enums[f.ref];
+      CanonicalValue::Array values;
+      for (std::size_t k = 0; k < e.count; ++k) values.emplace_back(std::string(e.values[k].json));
+      properties.emplace_back(f.json, CanonicalValue(Object{{"default", values.back()},
+                                                            {"type", CanonicalValue("enum")},
+                                                            {"values", CanonicalValue(std::move(values))}}));
+    } else {
+      ASSERT_EQ(f.kind, jv::FieldKind::kF64) << f.json;
+      properties.emplace_back(f.json, CanonicalValue(Object{{"default", CanonicalValue(0.35)},
+                                                            {"type", CanonicalValue("float")}}));
+    }
+  }
+  const CanonicalValue type(Object{
+      {"name", CanonicalValue("pick_motion_options")},
+      {"schema", CanonicalValue(Object{{"additional_properties", CanonicalValue(false)},
+                                       {"properties", CanonicalValue(std::move(properties))},
+                                       {"type", CanonicalValue("object")}})}});
+  for (const auto &[name, json] : {std::pair{"CatalogEntry", entry}, std::pair{"CatalogSchemaType", type}}) {
+    const int index = jv::TableIndex(name);
+    const auto buffer = Build(index, json);
+    ASSERT_TRUE(C().tables[index].verify(buffer.data(), buffer.size())) << name;
+    // The default lives in the typed `defaults` table, not in the row.
+    const auto *root = flatbuffers::GetRoot<flatbuffers::Table>(buffer.data());
+    bool has_defaults = false;
+    for (std::size_t i = 0; i < C().tables[index].count; ++i)
+      if (std::string_view(C().tables[index].fields[i].json) == "defaults")
+        has_defaults = root->GetPointer<const void *>(C().tables[index].fields[i].voffset) != nullptr;
+    EXPECT_TRUE(has_defaults) << name;
+    EXPECT_EQ(ci::canonical_json(jv::ToJson(root, index)), ci::canonical_json(json)) << name;
+  }
+}
+
+TEST(LinkSchemaRoundTrip, EveryEngineLinkMessage) {
+  std::vector<std::string> failures;
+  std::size_t count = 0;
+  for (const char *prefix : {"L1", "L2", "L3"}) Frames(prefix, failures, count);
+  for (const auto &f : failures) ADD_FAILURE() << f;
+  EXPECT_GT(count, 150U);
+}
+
+TEST(LinkSchemaRoundTrip, EveryExecutionCommandAndReply) {
+  // OD-470 (j): each root carries the link's schema version (one request per packet).
+  const CanonicalValue kSchemaVersion(1.0);
+  std::vector<std::string> failures;
+  for (const bool full : {true, false}) {
+    const auto &commands = Union("Command");
+    for (std::size_t i = 1; i < commands.count; ++i) {
+      const auto &v = commands.values[i];
+      Object message{{"api_version", CanonicalValue("manyforge.execution_command.v5")},
+                     {"schema_version", kSchemaVersion}, {"command", CanonicalValue(v.json)}};
+      for (const auto &m : Members(v.table, full)) message.push_back(m);
+      ExpectMessage("ExecutionCommand", message, {}, failures, std::string("command ") + v.name);
+    }
+    const auto &replies = Union("Reply");
+    for (std::size_t i = 1; i < replies.count; ++i) {
+      const auto &v = replies.values[i];
+      Object message{{"api_version", CanonicalValue("manyforge.execution_command_response.v7")},
+                     {"schema_version", kSchemaVersion}, {"command", CanonicalValue(v.json)},
+                     {"ok", CanonicalValue(true)}};
+      for (const auto &m : Members(v.table, full)) message.push_back(m);
+      ExpectMessage("ExecutionReply", message, {}, failures, std::string("reply ") + v.name);
+    }
+  }
+  // Refusals: ErrorResponse, the producer-less ErrorValue, a cell-admission
+  // refusal that keeps `command` (response v5).
+  const Object details{{"k", CanonicalValue("v")}};
+  Object error{{"code", CanonicalValue("c")}, {"details", CanonicalValue(details)},
+               {"message", CanonicalValue("m")}};
+  ExpectMessage("ExecutionReply",
+                {{"api_version", CanonicalValue("manyforge.execution_command_response.v7")},
+                 {"schema_version", kSchemaVersion}, {"ok", CanonicalValue(false)}, {"error", CanonicalValue(error)}},
+                {}, failures, "refusal without producer");
+  error.emplace_back("producer", CanonicalValue("kernel"));
+  ExpectMessage("ExecutionReply",
+                {{"api_version", CanonicalValue("manyforge.execution_command_response.v7")},
+                 {"schema_version", kSchemaVersion}, {"ok", CanonicalValue(false)}, {"error", CanonicalValue(error)}},
+                {}, failures, "refusal");
+  ExpectMessage("ExecutionReply",
+                {{"api_version", CanonicalValue("manyforge.execution_command_response.v5")},
+                 {"schema_version", kSchemaVersion}, {"command", CanonicalValue("cell_admission_get")},
+                 {"ok", CanonicalValue(false)},
+                 {"error", CanonicalValue(error)}},
+                {}, failures, "cell admission refusal");
+  for (const auto &f : failures) ADD_FAILURE() << f;
+}
+
+/// A vector of structs (FactEdge) takes exactly its members, each in range.
+TEST(LinkSchemaRoundTrip, FactEdgesAreStrict) {
+  const auto &fact = Union("L2Fact").values[1];
+  const auto frame = [&](const char *edge) {
+    Object message{{"api_version", CanonicalValue("manyforge.engine_link.v1")}, {"type", CanonicalValue("fact")},
+                   {"edge_count", CanonicalValue(1.0)},
+                   {"edges", CanonicalValue(CanonicalValue::Array{ci::parse_canonical_json(edge)})},
+                   {"fact", CanonicalValue(fact.json)}};
+    for (const auto &m : Members(fact.table, false)) message.push_back(m);
+    return ci::canonical_json(CanonicalValue(std::move(message)));
+  };
+  EXPECT_NO_THROW(static_cast<void>(
+      jv::MessageFromJson("L2Frame", frame(R"({"element":0,"member":0,"row":0,"value":0})"))));
+  for (const char *edge : {R"({"element":0,"member":0,"row":0})", R"({"element":0,"member":0,"row":0,"value":0,"x":1})",
+                           R"({"element":0,"member":256,"row":0,"value":0})", R"({"element":0,"member":0,"row":-1,"value":0})"})
+    EXPECT_THROW(static_cast<void>(jv::MessageFromJson("L2Frame", frame(edge))), jv::ViewError) << edge;
+}
+
+// --- L2 D6: typed documents built from the Manager's canonical JSON ---------------
+
+namespace ln = manyforge::link;
+
+/// An input whose `built` is `json` (table `name`) written by the production
+/// reader into the encoder's builder, as the Manager does at Apply.
+template <class In>
+In Built(ln::Encoder &e, std::string_view name, const CanonicalValue &json) {
+  In in{};
+  const auto offset = jv::FromCanonicalValue(e.builder(), jv::TableIndex(name), json);
+  in.built = e.Adopt(decltype(in.built)(offset.o));
+  return in;
+}
+
+CanonicalValue Full(std::string_view name) { return Sample(jv::TableIndex(name), true, 0); }
+
+/// The document read back from the verified message is the input, byte for byte.
+template <class T>
+void ExpectDocument(const T *document, std::string_view name, const CanonicalValue &input, bool full) {
+  ASSERT_NE(document, nullptr) << name;
+  EXPECT_EQ(jv::CanonicalJsonOf(document, name), ci::canonical_json(input)) << name << (full ? " full" : " minimal");
+}
+
+std::span<const std::uint8_t> FinishL2(ln::Encoder &e, const ln::L2ResultFrameIn &frame) {
+  ln::L2FrameIn root{};
+  root.message = {ln::L2Message::result, &frame};
+  const auto bytes = e.Finish(ln::Encode(e, root), ln::L2FrameIdentifier());
+  flatbuffers::Verifier verifier(bytes.data(), bytes.size());
+  EXPECT_TRUE(ln::VerifyL2FrameBuffer(verifier));
+  return bytes;
+}
+
+TEST(LinkSchemaDocuments, ProgramInsideTheAppliedProgramAnswer) {
+  for (const bool full : {true, false}) {
+    const auto program = Sample(jv::TableIndex("ProgramDocument"), full, 0);
+    ln::Encoder e(ln::catalog::kL2FrameAnswerBytes, ln::catalog::kL2FrameAnswerOffsets, false);
+    e.Begin();
+    const auto document = Built<ln::ProgramDocumentIn>(e, "ProgramDocument", program);
+    ln::AppliedProgramArtifactIn artifact{};
+    artifact.program = &document;
+    artifact.program_revision = "sha256:r";
+    ln::ManagerAppliedProgramResultIn result{};
+    result.read = ln::RunStartRead::applied_program;
+    result.value = &artifact;
+    ln::L2ResultFrameIn frame{};
+    frame.request_id = 2U;
+    frame.value = {ln::L2Result::manager_applied_program, &result};
+    const auto bytes = FinishL2(e, frame);
+    ASSERT_EQ(e.error(), ln::EncodeError::kNone);
+    ExpectDocument(ln::GetL2Frame(bytes.data())
+                       ->message_as_result()
+                       ->value_as_manager_applied_program()
+                       ->value()
+                       ->program(),
+                   "ProgramDocument", program, full);
+  }
+}
+
+// The node environment answer carries no catalog or manifest (l2.fbs
+// NodeEnvironmentProjection, OD-493): their identities only.
+
+/// The receipt is no L2 member: the Manager's own message carrying it is the
+/// status stream's manager section (ApplyRecord.prepared_activation).
+TEST(LinkSchemaDocuments, ReceiptInsideTheManagerStatusSection) {
+  for (const bool full : {true, false}) {
+    const auto receipt = Sample(jv::TableIndex("PreparedActivationReceipt"), full, 0);
+    ln::Encoder e(ln::catalog::kManagerStatusFrameAnswerBytes, ln::catalog::kManagerStatusFrameAnswerOffsets, false);
+    e.Begin();
+    const auto document = Built<ln::PreparedActivationReceiptIn>(e, "PreparedActivationReceipt", receipt);
+    const auto revision = Built<ln::ProjectionRevisionIn>(e, "ProjectionRevision", Full("ProjectionRevision"));
+    const auto fence = Built<ln::ApplyFenceIn>(e, "ApplyFence", Full("ApplyFence"));
+    const auto request = Built<ln::ApplyRequestIn>(e, "ApplyRequest", Full("ApplyRequest"));
+    const auto active = Built<ln::ManagerActiveIn>(e, "ManagerActive", Full("ManagerActive"));
+    const auto runtime = Built<ln::ManagerRuntimeIn>(e, "ManagerRuntime", Full("ManagerRuntime"));
+    ln::ApplyRecordIn record{};
+    record.candidate_graph_revision = "sha256:g";
+    record.candidate_retained_bundle_id = "sha256:b";
+    record.expected_active_projection_revision = &revision;
+    record.fence = &fence;
+    record.intent_digest = "sha256:i";
+    record.prepared_activation = &document;
+    record.request = &request;
+    ln::ManagerApplyIn apply{};
+    apply.records = {&record, 1U};
+    ln::ManagerSourcePayloadIn payload{};
+    payload.active = &active;
+    payload.api_version = "manyforge.manager_source.v2";
+    payload.apply = &apply;
+    payload.cell_id = "cell";
+    payload.runtime = &runtime;
+    ln::ManagerSectionStateIn state{};
+    state.generation = 1U;
+    state.payload = &payload;
+    ln::ManagerSectionIn section{};
+    section.section = &state;
+    ln::ManagerStatusSectionFrameIn section_frame{};
+    section_frame.section = {ln::ManagerStatusSectionValue::manager, &section};
+    ln::ManagerStatusFrameIn root{};
+    root.message = {ln::ManagerStatusMessage::section, &section_frame};
+    const auto bytes = e.Finish(ln::Encode(e, root), ln::ManagerStatusFrameIdentifier());
+    ASSERT_EQ(e.error(), ln::EncodeError::kNone);
+    flatbuffers::Verifier verifier(bytes.data(), bytes.size());
+    ASSERT_TRUE(ln::VerifyManagerStatusFrameBuffer(verifier));
+    ExpectDocument(ln::GetManagerStatusFrame(bytes.data())
+                       ->message_as_section()
+                       ->section_as_manager()
+                       ->section()
+                       ->payload()
+                       ->apply()
+                       ->records()
+                       ->Get(0)
+                       ->prepared_activation(),
+                   "PreparedActivationReceipt", receipt, full);
+  }
+}
+
+/// Encoder::Adopt: a document past the encoder's bound is refused (kOversized),
+/// and the refusal stays (Encode returns nothing).
+TEST(LinkSchemaDocuments, AnOversizedDocumentIsRefused) {
+  ln::Encoder e(256U, 64U, false);
+  e.Begin();
+  const auto document = Built<ln::ProgramDocumentIn>(e, "ProgramDocument", Full("ProgramDocument"));
+  EXPECT_TRUE(document.built.IsNull());
+  EXPECT_EQ(e.error(), ln::EncodeError::kOversized);
+}
+
+}  // namespace

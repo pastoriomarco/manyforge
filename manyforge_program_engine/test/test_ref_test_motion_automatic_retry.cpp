@@ -12,11 +12,18 @@
 
 #include "engine_test_support.hpp"
 #include "node_action_test_support.hpp"
+#include "typed_values_support.hpp"
 
+#include "manyforge_program_engine/attempt_inputs.hpp"
 #include "manyforge_program_engine/run_owner.hpp"
+
+#include <manyforge_deployment/program_value_path.hpp>
 
 #include <algorithm>
 #include <set>
+#include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace manyforge::program_engine::test {
 namespace {
@@ -36,7 +43,7 @@ using EngineRun = ::manyforge::program_engine::Run;
 
 [[nodiscard]] Object MoveParameters() {
   return {{"target", Target()},
-          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+          {"base_frame", Obj({{"component_id", Text("arm")}, {"frame_id", Text("base")}})},
           {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
           {"goal", Pose()},
           {"velocity_scale", Num(1.0)},
@@ -64,15 +71,31 @@ using EngineRun = ::manyforge::program_engine::Run;
   Object goal = Pose().as_object();
   for (auto &[member, value] : goal)
     if (member == "frame_ref")
-      value = Obj({{"kind", Text("target_frame")}});
+      value = Obj({{"kind", Text("target_frame")},
+                   {"frame", Obj({{"component_id", Text("arm")}, {"frame_id", Text("base")}})}});
   return With(MoveParameters(), "goal", Obj(std::move(goal)));
 }
 
 [[nodiscard]] Object InterruptParameters(Object extra = {}) {
-  Object parameters = With(MoveParameters(), "stop_mode", Text("soft_on_path"));
+  // Move until signal and Probe search have no automatic retry and no
+  // preempted_result (node_parameters.fbs MotionMoveUntilSignalParameters).
+  Object parameters;
+  for (auto &member : MoveParameters())
+    if (member.first != "automatic_retries" && member.first != "automatic_retry_delay_s" &&
+        member.first != "preempted_result")
+      parameters.push_back(std::move(member));
+  parameters = With(std::move(parameters), "stop_mode", Text("soft_on_path"));
   for (auto &[name, value] : extra)
     parameters = With(std::move(parameters), name, value);
   return parameters;
+}
+
+/// The last request sent. An Enter that sent nothing fails the test here
+/// (gtest reports the exception) instead of reading past the end.
+[[nodiscard]] RequestRef LastSent(const FakeContext &context) {
+  if (context.sent.empty())
+    throw std::logic_error("no request was sent");
+  return context.LastRef();
 }
 
 /// The pushed operation assessment (F4) with its retry eligibility.
@@ -80,8 +103,14 @@ using EngineRun = ::manyforge::program_engine::Run;
                                 const bool eligible_close = true,
                                 const std::string &execution_state = "Failed",
                                 const std::string &effect = "known_no_effect") {
-  return {{"recovery_assessment",
-           Obj({{"recovery_class", Text("planning_failed")},
+  // The closed RecoveryClass has no `planning_failed`: `failed_validation`,
+  // a class other than a Stop's, stands for it. The members not named here
+  // take their neutral values (typed_values_support.hpp).
+  // `resident` is a required member (l1_values.fbs OperationAssessmentValue):
+  // the failed operation is still live until it is closed.
+  return {{"resident", Flag(true)},
+          {"recovery_assessment",
+           Obj({{"recovery_class", Text("failed_validation")},
                 {"status", Text(status)},
                 {"execution_state", Text(execution_state)},
                 {"eligible_close", Flag(eligible_close)},
@@ -91,11 +120,28 @@ using EngineRun = ::manyforge::program_engine::Run;
                       {"effect", Text(effect)}})}})}};
 }
 
-[[nodiscard]] RunEvent AssessmentOf(const RequestRef ref, Object assessment) {
-  return FactOf(ref, std::string(el::kFactOperationAssessment), std::move(assessment));
+[[nodiscard]] HeldEvent AssessmentOf(const RequestRef ref, Object assessment) {
+  return CompleteFactOf(ref, "operation_assessment", std::move(assessment));
+}
+
+/// `assessment` (F4) with its recovery assessment's `name` set to `value`.
+[[nodiscard]] Object WithRecovery(Object assessment, const std::string &name, CanonicalValue value) {
+  for (auto &[member, current] : assessment)
+    if (member == "recovery_assessment")
+      current = Obj(With(current.as_object(), name, std::move(value)));
+  return assessment;
 }
 
 /// A failed result with its operation's own typed error.
+/// A result's operation preempted (`kind`) by operation `operation_id` of
+/// node `node`: the members the node reads, the rest completed.
+[[nodiscard]] CanonicalValue Preempted(const std::string &kind, const std::int64_t operation_id,
+                                       const std::string &node) {
+  return Obj({{"preemption", Obj({{"kind", Text(kind)},
+                                  {"by", Obj({{"operation_id", Int(operation_id)},
+                                              {"node_instance_id", Text(node)}})}})}});
+}
+
 [[nodiscard]] Object Failed(const std::string &code = "planning_failed",
                             const std::string &message = "no feasible path", Object details = {}) {
   return {{"outcome", Text("failed")},
@@ -103,11 +149,34 @@ using EngineRun = ::manyforge::program_engine::Run;
            Obj({{"code", Text(code)}, {"message", Text(message)}, {"details", Obj(std::move(details))}})}};
 }
 
-[[nodiscard]] RunEvent RefusedWith(const RequestRef ref, std::string code, std::string message, Object details = {}) {
-  el::Result result;
-  result.request_id = ref.request_id;
-  result.outcome = el::LinkError{std::move(code), std::move(message), std::move(details), "kernel"};
-  return LinkFrame{ref.link, result};
+/// `result` with its operation in `operation_state`, its residency and its
+/// participants, one per `(state, facts)`: the participant's own facts
+/// (shared.fbs OperationState, OperationParticipant). The host writes
+/// `resident` whenever it writes `operation` (execution_host_engine_elements.cpp:409-412).
+[[nodiscard]] Object WithParticipants(Object result, const std::string &operation_state, const bool resident,
+                                      const std::vector<std::pair<std::string, Object>> &participants) {
+  CanonicalValue::Array items;
+  std::int64_t ordinal = 0;
+  for (const auto &[state, facts] : participants) {
+    Object participant{{"participant_id", Obj({{"operation_id", Int(1)}, {"ordinal", Int(++ordinal)}})},
+                       {"state", Text(state)}};
+    for (const auto &member : facts)
+      participant.push_back(member);
+    items.push_back(Obj(std::move(participant)));
+  }
+  result = With(std::move(result), "resident", Flag(resident));
+  return With(std::move(result), "operation",
+              Obj({{"state", Text(operation_state)}, {"participants", CanonicalValue(std::move(items))}}));
+}
+
+/// A participant's terminal fact (shared.fbs ParticipantTerminalFact).
+[[nodiscard]] std::pair<std::string, Object> ParticipantFact(const std::string &state, const std::string &kind,
+                                                          const std::string &effect) {
+  return {state, {{"terminal_fact", Obj({{"kind", Text(kind)}, {"effect", Text(effect)}})}}};
+}
+
+[[nodiscard]] HeldEvent RefusedWith(const RequestRef ref, std::string code, std::string message, Object details = {}) {
+  return RefusalFrame(ref.link, ref.request_id, std::move(code), std::move(details), std::move(message), "kernel");
 }
 
 /// The operation's closes after its result: a failed one closed
@@ -115,13 +184,13 @@ using EngineRun = ::manyforge::program_engine::Run;
 /// the Kernel retires itself (OD-450), so none is sent for it.
 [[nodiscard]] std::size_t Acknowledged(const Rig &rig) {
   return static_cast<std::size_t>(std::count_if(rig.after.requests.begin(), rig.after.requests.end(),
-                                                [](const OutgoingRequest &r) {
+                                                [](const SentRequest &r) {
                                                   return r.command == "acknowledge_completed" ||
                                                          r.command == "apply_operation_recovery";
                                                 }));
 }
 
-[[nodiscard]] const Object &PayloadOf(const OutgoingRequest &submit) {
+[[nodiscard]] const Object &PayloadOf(const SentRequest &submit) {
   const auto &operation = Member(submit.members, "operation").as_object();
   return Member(Member(operation, "participants").as_array()[0].as_object(), "payload").as_object();
 }
@@ -130,14 +199,14 @@ using EngineRun = ::manyforge::program_engine::Run;
 /// answered; then the retry waits its delay (v2_owner.py `_after_close`).
 LeafStep AnswerClose(LeafAction &action, FakeContext &context, const bool accepted = true) {
   EXPECT_EQ(context.Last().command, "apply_operation_recovery");
-  return action.Resume(context, ResultOf(context.LastRef(), {{"result", Obj({{"accepted", Flag(accepted)}})}}));
+  return JudgeAct(action, context, CompleteResultOf(context, LastSent(context), {{"result", Obj({{"accepted", Flag(accepted)}})}}));
 }
 
 /// After the delay the retry's attention check (O5) is sent; its answer
 /// sends the fresh submit.
 LeafStep AnswerAttention(LeafAction &action, FakeContext &context) {
   EXPECT_EQ(context.Last().command, "check_program_node_motion_attention");
-  return action.Resume(context, ResultOf(context.LastRef(), {}));
+  return JudgeAct(action, context, CompleteResultOf(context, LastSent(context), {}));
 }
 
 /// Enters a move and fails it with `assessment` pushed first.
@@ -147,9 +216,9 @@ struct Move {
     entered = action->Enter(context);
   }
   LeafStep Fail(Object assessment, Object result = Failed()) {
-    const RequestRef ref = context.LastRef();
-    EXPECT_TRUE(action->Resume(context, AssessmentOf(ref, std::move(assessment))).running());
-    return action->Resume(context, ResultOf(ref, std::move(result)));
+    const RequestRef ref = LastSent(context);
+    EXPECT_TRUE(JudgeAct(*action, context, AssessmentOf(ref, std::move(assessment))).running());
+    return JudgeAct(*action, context, CompleteResultOf(context, ref, std::move(result)));
   }
   /// An eligible failure: its close is sent and accepted; the retry waits.
   LeafStep FailAndClose(Object assessment, Object result = Failed()) {
@@ -159,7 +228,7 @@ struct Move {
   /// The delay ran out at `at`: the attention check, answered; the submit.
   LeafStep RetryAt(const Nanoseconds at) {
     context.now = at;
-    EXPECT_TRUE(action->Resume(context, DeadlineReached{at}).running());
+    EXPECT_TRUE(JudgeAct(*action, context, DeadlineReached{at}).running());
     return AnswerAttention(*action, context);
   }
   Rig rig;
@@ -173,7 +242,7 @@ struct Move {
 
 [[nodiscard]] Object OwnerMove() {
   return {{"target", Target()},
-          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+          {"base_frame", Obj({{"component_id", Text("arm")}, {"frame_id", Text("base")}})},
           {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
           {"goal", Pose()},
           {"preempted_result", Text("failure")}};
@@ -226,8 +295,10 @@ struct OwnerRig {
     setup.leaves = {{"arm_move", arm}, {"tool_move", tool}};
     setup.groups = {{"arm", {"arm_move"}}, {"tools", {"tool_move"}}};
     setup.store = rig.store.get();
-    owner = std::make_unique<RunOwner>(std::move(setup), requests, progress, sink);
+    owner = std::make_unique<RunOwner>(std::move(setup), requests, keys, progress, sink);
+    owner->ReserveRows(rig.services.capacities);  // as a run start (OD-511)
     rig.services.held = owner.get();
+    rig.services.rows = owner.get();  // OD-513 (14)
     rig.services.after_result = owner.get();
     rig.services.questions = owner.get();
     rig.services.evidence = owner.get();
@@ -248,7 +319,7 @@ struct OwnerRig {
 
   [[nodiscard]] std::size_t SentCount(const std::string &command) const {
     return static_cast<std::size_t>(std::count_if(engine.host.sent.begin(), engine.host.sent.end(),
-                                                  [&](const el::Request &r) { return r.command == command; }));
+                                                  [&](const SentRequest &r) { return r.command == command; }));
   }
   [[nodiscard]] std::uint64_t Submit(const std::string &node) const {
     std::uint64_t id = 0U;
@@ -263,17 +334,29 @@ struct OwnerRig {
       count += request.command == "submit" && request.node.has_value() && request.node->node_instance_id == node;
     return count;
   }
+  /// The submit's `accepted`, once (the Kernel's order: accepted, then its
+  /// operation facts and result; EventLoop::Admit holds it).
+  void Accept(const std::uint64_t request) {
+    if (!accepted.insert(request).second)
+      return;
+    const SentRequest *sent = engine.host.Find(request);
+    ASSERT_NE(sent, nullptr);
+    const RequestRef ref{LinkId::kExecutionHost, request};
+    Deliver(engine.loop,
+            AcceptedOf(ref, sent->arm,
+                       completion::Completed(completion::ArmTable("L1Accepted", sent->arm), {})));
+  }
   void PushAssessment(const std::uint64_t request, Object value) {
-    engine.PostFact(std::string(el::kFactOperationAssessment),
-                    {{"request_id", IntegerValue(static_cast<std::int64_t>(request))}}, std::move(value));
+    Accept(request);
+    Deliver(engine.loop, CompleteFactOf(RequestRef{LinkId::kExecutionHost, request}, "operation_assessment",
+                                        std::move(value)));
     engine.Settle();
   }
   void Result(const std::uint64_t request, Object value) {
-    el::Result result;
-    result.seq = ++engine.seq;
-    result.request_id = request;
-    result.outcome = std::move(value);
-    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    Accept(request);
+    const SentRequest *sent = engine.host.Find(request);
+    ASSERT_NE(sent, nullptr);
+    Deliver(engine.loop, CompleteResultFrame(LinkId::kExecutionHost, request, sent->arm, std::move(value)));
     engine.Settle();
   }
 
@@ -282,10 +365,12 @@ struct OwnerRig {
   Rig rig;
   Engine engine;
   LoopOwnerRequests requests;
+  RunnerKeyMinter keys;
   Progress progress;
   StateSink sink;
   std::unique_ptr<RunOwner> owner;
   EngineRun *run{nullptr};
+  std::set<std::uint64_t> accepted;
 };
 
 /// A held failure keeps its operation live: the owner holds the node
@@ -314,7 +399,7 @@ TEST(MotionAutomaticRetryReference, IneligibleFailureClosesBeforeFailureReturnsT
   Move move;
   const LeafStep failed = move.Fail(Assessment(false));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "planning_failed");
+  EXPECT_EQ(failed.failure()->code(), "planning_failed");
   EXPECT_EQ(Acknowledged(move.rig), 1U);  // closed in the step of the result
   EXPECT_EQ(move.context.sent.size(), 1U);
 }
@@ -350,7 +435,7 @@ TEST(MotionAutomaticRetryReference, ARefusedCloseBeforeTheWaitReturnsTheFailureR
   // Refused: the failure returns, its operation retained; no retry.
   const LeafStep failed = AnswerClose(*move.action, move.context, false);
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "planning_failed");
+  EXPECT_EQ(failed.failure()->code(), "planning_failed");
   EXPECT_EQ(move.context.sent.size(), 2U);
 }
 
@@ -366,23 +451,29 @@ TEST(MotionAutomaticRetryReference, TheItemSevenGrammarAppliesToTheResolvedAttem
     EXPECT_EQ(move.context.sent.size(), step.running() ? 2U : 1U);
     return step.running();
   };
+  // `target_reference` is omittable, not nullable (node_parameters.fbs
+  // MotionMoveToPoseParameters): no reference is its absence.
   EXPECT_FALSE(retried(With(RelativeMove(), "target_mode", Text("relative"))));
-  EXPECT_FALSE(retried(With(With(RelativeMove(), "target_mode", Text("relative")), "target_reference",
-                            CanonicalValue())));
   EXPECT_TRUE(retried(With(With(RelativeMove(), "target_mode", Text("relative")), "target_reference",
-                           Obj({{"type", Text("scene")}}))));
+                           Obj({{"type", Text("scene_resource")}, {"scene_resource_id", Text("table")}}))));
 
   // The mode from a value source, resolved relative.
   Rig rig({OutcomeKey(), Key("mode", "string", KeyAccess::kReadWrite, Text("relative"))});
-  static_cast<void>(rig.Make("motion.move_to_pose", With(RelativeMove(), "target_mode", Text("absolute"))));
-  rig.captures.at("n1").inputs.value_sources = {
-      {"target_mode", ValueSourceSpec{"blackboard_key", std::string("mode"), std::nullopt, std::nullopt}}};
-  rig.factory = std::make_unique<NodeActionFactory>(rig.services, rig.keys, rig.captures);
-  auto action = rig.Again();
+  // The `target_mode` value source (a blackboard key), compiled as the
+  // capture compiles it (test_node_preview.cpp KeySource).
+  SourcedParameter mode;
+  mode.path = "target_mode";
+  mode.target = CompileValuePath(link::NodeParameters::motion_move_to_pose,
+                                 deployment::parse_value_path("target_mode")).value();
+  mode.parameter = ParameterIndex(link::NodeParameters::motion_move_to_pose, "target_mode").value();
+  mode.kind = SourceKind::kBlackboardKey;
+  mode.reference = "mode";
+  mode.value_type = link::ProgramValueType::string_;
+  auto action = rig.Make("motion.move_to_pose", With(RelativeMove(), "target_mode", Text("absolute")), "n1", {mode});
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  ASSERT_TRUE(action->Resume(context, AssessmentOf(context.LastRef(), Assessment())).running());
-  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), Failed())).failed());
+  ASSERT_TRUE(JudgeAct(*action, context, AssessmentOf(LastSent(context), Assessment())).running());
+  EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, LastSent(context), Failed())).failed());
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
@@ -405,7 +496,7 @@ TEST(MotionAutomaticRetryReference, DelayCountsOnTheProgramClockAndStandsStillWh
   Move move;
   ASSERT_TRUE(move.FailAndClose(Assessment()).running());
   move.context.now = kSecond * 3 / 4;  // 0.75 s of Program time
-  const LeafStep early = move.action->Resume(move.context, DeadlineReached{move.context.now});
+  const LeafStep early = JudgeAct(*move.action, move.context, DeadlineReached{move.context.now});
   ASSERT_TRUE(early.running());
   EXPECT_EQ(move.context.sent.size(), 2U);  // the submit and its close
   ASSERT_TRUE(early.wait()->deadline().has_value());
@@ -421,7 +512,7 @@ TEST(MotionAutomaticRetryReference, OperatorStopHoldPausesTheWaitAndAReleaseRest
   ASSERT_TRUE(move.FailAndClose(Assessment()).running());
   move.rig.held.held = 5 * kSecond;  // the Stop holds the node for five seconds
   move.context.now = 5 * kSecond + kSecond / 2;
-  EXPECT_TRUE(move.action->Resume(move.context, DeadlineReached{move.context.now}).running());
+  EXPECT_TRUE(JudgeAct(*move.action, move.context, DeadlineReached{move.context.now}).running());
   EXPECT_EQ(move.context.sent.size(), 2U);  // still waiting: the submit and its close
   EXPECT_TRUE(move.RetryAt(6 * kSecond).running());  // 1.0 s of Program time outside the hold
   ASSERT_EQ(move.context.sent.size(), 4U);
@@ -430,8 +521,8 @@ TEST(MotionAutomaticRetryReference, OperatorStopHoldPausesTheWaitAndAReleaseRest
   auto again = move.rig.Again();
   auto context = move.rig.Context();
   ASSERT_TRUE(again->Enter(context).running());
-  ASSERT_TRUE(again->Resume(context, AssessmentOf(context.LastRef(), Assessment())).running());
-  EXPECT_TRUE(again->Resume(context, ResultOf(context.LastRef(), Failed())).running());
+  ASSERT_TRUE(JudgeAct(*again, context, AssessmentOf(LastSent(context), Assessment())).running());
+  EXPECT_TRUE(JudgeAct(*again, context, CompleteResultOf(context, LastSent(context), Failed())).running());
 }
 
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_operator_retry_after_exhaustion_starts_a_new_series_with_the_full_budget
@@ -445,12 +536,12 @@ TEST(MotionAutomaticRetryReference, OperatorRetryAfterExhaustionStartsANewSeries
   auto again = move.rig.Again();
   auto context = move.rig.Context();
   ASSERT_TRUE(again->Enter(context).running());
-  ASSERT_TRUE(again->Resume(context, AssessmentOf(context.LastRef(), Assessment())).running());
-  ASSERT_TRUE(again->Resume(context, ResultOf(context.LastRef(), Failed())).running());
+  ASSERT_TRUE(JudgeAct(*again, context, AssessmentOf(LastSent(context), Assessment())).running());
+  ASSERT_TRUE(JudgeAct(*again, context, CompleteResultOf(context, LastSent(context), Failed())).running());
   ASSERT_TRUE(AnswerClose(*again, context).running());
-  ASSERT_TRUE(again->Resume(context, DeadlineReached{0}).running());
+  ASSERT_TRUE(JudgeAct(*again, context, DeadlineReached{0}).running());
   ASSERT_TRUE(AnswerAttention(*again, context).running());
-  EXPECT_TRUE(again->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("succeeded")}})).succeeded());
+  EXPECT_TRUE(JudgeAct(*again, context, CompleteResultOf(context, LastSent(context), {{"outcome", Text("succeeded")}})).succeeded());
 }
 
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_a_resident_operation_with_an_eligible_close_still_closes
@@ -460,7 +551,7 @@ TEST(MotionAutomaticRetryReference, AResidentOperationWithAnEligibleCloseStillCl
   assessment.emplace_back("resident", Flag(true));
   const LeafStep failed = move.Fail(std::move(assessment));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "planning_failed");
+  EXPECT_EQ(failed.failure()->code(), "planning_failed");
   EXPECT_EQ(Acknowledged(move.rig), 1U);
 }
 
@@ -479,21 +570,19 @@ TEST(MotionAutomaticRetryReference, ARunEndingDuringARetryWaitHasNothingResident
 // and waits for the close answer before ending interrupted.
 TEST(MotionAutomaticRetryReference, AnAbandonedActiveMoveIsCancelledThenClosedBeforeANewExecute) {
   Move move;
-  const RequestRef submit = move.context.LastRef();
+  const RequestRef submit = LastSent(move.context);
   const EndResult ending = move.action->End(move.context);
   ASSERT_FALSE(ending.ended());  // its Stop still settles
   ASSERT_EQ(move.context.sent.size(), 2U);
   EXPECT_EQ(move.context.Last().command, "cancel");
-  EXPECT_TRUE(move.action->Resume(move.context, ResultOf(move.context.LastRef(), {})).running());
+  EXPECT_TRUE(JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), {})).running());
   ASSERT_TRUE(
-      move.action->Resume(move.context, ResultOf(submit, {{"outcome", Text("interrupted")}})).running());
-  ASSERT_TRUE(move.action
-                  ->Resume(move.context, AssessmentOf(submit, Assessment(true, "retry_ready", true, "Stopped")))
+      JudgeAct(*move.action, move.context, CompleteResultOf(move.context, submit, {{"outcome", Text("interrupted")}})).running());
+  ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(submit, Assessment(true, "retry_ready", true, "Stopped")))
                   .running());
   ASSERT_EQ(move.context.Last().command, "apply_operation_recovery");
   EXPECT_TRUE(
-      move.action
-          ->Resume(move.context, ResultOf(move.context.LastRef(), {{"result", Obj({{"accepted", Flag(true)}})}}))
+      JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), {{"result", Obj({{"accepted", Flag(true)}})}}))
           .interrupted());
   auto again = move.rig.Again();
   auto context = move.rig.Context();
@@ -505,13 +594,11 @@ TEST(MotionAutomaticRetryReference, AnAbandonedActiveMoveIsCancelledThenClosedBe
 // Nothing closes it besides the cancel: no acknowledgement follows.
 TEST(MotionAutomaticRetryReference, AnAbandonedMoveNotEligibleToCloseIsLeftForReset) {
   Move move;
-  const RequestRef submit = move.context.LastRef();
+  const RequestRef submit = LastSent(move.context);
   ASSERT_FALSE(move.action->End(move.context).ended());
-  ASSERT_TRUE(move.action
-                  ->Resume(move.context, AssessmentOf(submit, Assessment(false, "retry_ready", false, "Stopped")))
+  ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(submit, Assessment(false, "retry_ready", false, "Stopped")))
                   .running());
-  EXPECT_TRUE(move.action
-                  ->Resume(move.context, ResultOf(submit, {{"outcome", Text("interrupted")}}))
+  EXPECT_TRUE(JudgeAct(*move.action, move.context, CompleteResultOf(move.context, submit, {{"outcome", Text("interrupted")}}))
                   .interrupted());
   EXPECT_EQ(Acknowledged(move.rig), 0U);
 }
@@ -519,13 +606,18 @@ TEST(MotionAutomaticRetryReference, AnAbandonedMoveNotEligibleToCloseIsLeftForRe
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_a_logically_preempted_move_ends_with_the_default_failure_and_its_outcome
 TEST(MotionAutomaticRetryReference, ALogicallyPreemptedMoveEndsWithTheDefaultFailureAndItsOutcome) {
   Move move;
-  const LeafStep failed = move.action->Resume(
+  const LeafStep failed = JudgeAct(*move.action,
       move.context,
-      ResultOf(move.context.LastRef(),
+      CompleteResultOf(move.context, LastSent(move.context),
                {{"outcome", Text("preempted")},
-                {"by", Obj({{"operation_id", Int(2)}, {"node_instance_id", Text("other")}})}}));
+                // OD-498 (a): the winner is read from the result's `operation.preemption.by`.
+                {"operation", Preempted("preempted", 2, "other")}}));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "motion_preempted");
+  EXPECT_EQ(failed.failure()->code(), "motion_preempted");
+  // OD-498 (a): the details name the winner from `operation.preemption.by`.
+  const Object details = PresentedDetails(*failed.failure());
+  ASSERT_TRUE(Member(details, "by").is_object());
+  EXPECT_EQ(Member(Member(details, "by").as_object(), "node_instance_id"), Text("other"));
   EXPECT_EQ(OutcomeOf(*move.rig.store), "preempted");
   EXPECT_EQ(move.context.sent.size(), 1U);  // nothing cancelled
   EXPECT_EQ(Acknowledged(move.rig), 0U);    // the Kernel owns the handover
@@ -534,28 +626,114 @@ TEST(MotionAutomaticRetryReference, ALogicallyPreemptedMoveEndsWithTheDefaultFai
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_a_newcomer_refused_by_priority_ends_at_once_with_its_configured_result
 TEST(MotionAutomaticRetryReference, ANewcomerRefusedByPriorityEndsAtOnceWithItsConfiguredResult) {
   Move move;
-  const LeafStep failed = move.action->Resume(
+  const LeafStep failed = JudgeAct(*move.action,
       move.context,
-      ResultOf(move.context.LastRef(),
+      CompleteResultOf(move.context, LastSent(move.context),
                {{"outcome", Text("refused_by_priority")},
-                {"by", Obj({{"operation_id", Int(1)}, {"node_instance_id", Text("winner")}})}}));
+                // OD-498 (a): the winner is read from the result's `operation.preemption.by`.
+                {"operation", Preempted("preempted", 1, "winner")}}));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "refused_by_priority");
-  // The winner is named.
-  bool named = failed.failure()->message.find("winner") != std::string::npos;
-  for (const auto &[name, value] : failed.failure()->details)
-    named = named || (value.is_object() && value.find_object_member("node_instance_id") != nullptr &&
-                      *value.find_object_member("node_instance_id") == Text("winner"));
-  EXPECT_TRUE(named);
+  EXPECT_EQ(failed.failure()->code(), "refused_by_priority");
+  // The winner is named, read from the result's `operation.preemption.by`
+  // (OD-498 (a)), as the typed details' `winner_*` members
+  // (error_details.fbs HistErrorDetailsRefusedByPriority).
+  const Object details = PresentedDetails(*failed.failure());
+  EXPECT_EQ(Member(details, "winner_node_instance_id"), Text("winner"));
+  EXPECT_EQ(Member(details, "winner_operation_id"), Text("1"));
   EXPECT_EQ(move.context.sent.size(), 1U);
   EXPECT_EQ(OutcomeOf(*move.rig.store), "refused_by_priority");
+}
+
+// OD-498 (a) G3-1 (owed by E-wave2): each restored motion outcome, its
+// pending descriptor (what Act applies while the tree is not scheduled,
+// decision 143) and its node result.
+struct JudgedOutcome {
+  explicit JudgedOutcome(Object result) {
+    EXPECT_TRUE(move.entered.running());
+    const HeldEvent event = CompleteResultOf(move.context, LastSent(move.context), std::move(result));
+    judged = Judge(*move.action, move.context, event);
+    pending = move.action->Pending();
+    step = move.action->Act(move.context);
+  }
+  Move move;
+  bool judged{false};
+  std::optional<PendingEffect> pending;
+  LeafStep step{LeafStep::Succeeded()};
+};
+
+TEST(MotionAutomaticRetryReference, HeldBeforeAdmissionIsNotStartedWithItsPendingDescriptor) {
+  JudgedOutcome held({{"outcome", Text("held_before_admission")}});
+  EXPECT_TRUE(held.judged);
+  ASSERT_TRUE(held.pending.has_value());
+  EXPECT_EQ(held.pending->kind, PendingEffectKind::kResultReady);
+  EXPECT_EQ(held.pending->outcome, PendingOutcome::kNotStarted);
+  EXPECT_EQ(held.pending->code, "program_node_stop_fence_active");
+  ASSERT_TRUE(held.step.not_started());
+  EXPECT_EQ(held.step.failure()->code(), "program_node_stop_fence_active");
+  EXPECT_EQ(held.move.context.sent.size(), 1U);  // nothing cancelled or closed
+  EXPECT_EQ(Acknowledged(held.move.rig), 0U);
+}
+
+TEST(MotionAutomaticRetryReference, StoppedByEarlierFailureNamesTheFailedNodeWithItsPendingDescriptor) {
+  JudgedOutcome stopped({{"outcome", Text("stopped_by_earlier_failure")},
+                         {"caused_by", Obj({{"node_attempt_id", Int(4)}, {"node_instance_id", Text("first")}})}});
+  EXPECT_TRUE(stopped.judged);
+  ASSERT_TRUE(stopped.pending.has_value());
+  EXPECT_EQ(stopped.pending->kind, PendingEffectKind::kFailurePending);
+  EXPECT_EQ(stopped.pending->outcome, PendingOutcome::kStoppedByEarlierFailure);
+  EXPECT_EQ(stopped.pending->code, "stopped_by_earlier_failure");
+  ASSERT_TRUE(stopped.step.stopped_by_earlier_failure());
+  EXPECT_EQ(stopped.step.failure()->code(), "stopped_by_earlier_failure");
+  const Object details = PresentedDetails(*stopped.step.failure());
+  ASSERT_TRUE(Member(details, "caused_by").is_object());
+  EXPECT_EQ(Member(Member(details, "caused_by").as_object(), "node_instance_id"), Text("first"));
+  EXPECT_EQ(stopped.move.context.sent.size(), 1U);
+}
+
+TEST(MotionAutomaticRetryReference, PreemptedSupersededAndRefusedByPriorityDescribeTheirFailureAndNameTheWinner) {
+  const std::vector<std::pair<std::string, std::string>> outcomes{
+      {"preempted", "motion_preempted"}, {"superseded", "motion_superseded"}, {"refused_by_priority", "refused_by_priority"}};
+  for (const auto &[outcome, code] : outcomes) {
+    JudgedOutcome ended({{"outcome", Text(outcome)}, {"operation", Preempted("preempted", 9, "winner")}});
+    EXPECT_TRUE(ended.judged) << outcome;
+    ASSERT_TRUE(ended.pending.has_value()) << outcome;
+    EXPECT_EQ(ended.pending->kind, PendingEffectKind::kFailurePending) << outcome;
+    EXPECT_EQ(ended.pending->outcome, PendingOutcome::kFailed) << outcome;
+    EXPECT_EQ(ended.pending->code, code) << outcome;
+    EXPECT_FALSE(ended.pending->sends_close) << outcome;  // the Kernel owns the handover
+    ASSERT_TRUE(ended.step.failed()) << outcome;
+    EXPECT_EQ(ended.step.failure()->code(), code) << outcome;
+    const Object details = PresentedDetails(*ended.step.failure());
+    if (outcome == "refused_by_priority") {
+      EXPECT_EQ(Member(details, "winner_node_instance_id"), Text("winner"));
+      EXPECT_EQ(Member(details, "winner_operation_id"), Text("9"));
+    } else {
+      ASSERT_TRUE(Member(details, "by").is_object()) << outcome;
+      EXPECT_EQ(Member(Member(details, "by").as_object(), "node_instance_id"), Text("winner")) << outcome;
+    }
+    EXPECT_EQ(OutcomeOf(*ended.move.rig.store), outcome);
+    EXPECT_EQ(ended.move.context.sent.size(), 1U) << outcome;  // never retried, nothing closed
+  }
+}
+
+TEST(MotionAutomaticRetryReference, APreemptedResultSetToSuccessDescribesASuccess) {
+  for (const std::string outcome : {"preempted", "superseded", "refused_by_priority"}) {
+    Move move(With(MoveParameters(), "preempted_result", Text("success")));
+    ASSERT_TRUE(move.entered.running());
+    const HeldEvent event = CompleteResultOf(move.context, LastSent(move.context), {{"outcome", Text(outcome)}});
+    EXPECT_TRUE(Judge(*move.action, move.context, event));
+    const auto pending = move.action->Pending();
+    ASSERT_TRUE(pending.has_value()) << outcome;
+    EXPECT_EQ(pending->kind, PendingEffectKind::kResultReady) << outcome;
+    EXPECT_EQ(pending->outcome, PendingOutcome::kSucceeded) << outcome;
+    EXPECT_TRUE(move.action->Act(move.context).succeeded()) << outcome;
+  }
 }
 
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_a_refused_by_priority_node_under_an_intervention_policy_returns_its_result
 TEST(MotionAutomaticRetryReference, ARefusedByPriorityNodeUnderAnInterventionPolicyReturnsItsResult) {
   Move move(With(With(MoveParameters(), "automatic_retries", Num(5.0)), "preempted_result", Text("success")));
-  EXPECT_TRUE(move.action
-                  ->Resume(move.context, ResultOf(move.context.LastRef(), {{"outcome", Text("refused_by_priority")}}))
+  EXPECT_TRUE(JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), {{"outcome", Text("refused_by_priority")}}))
                   .succeeded());
   EXPECT_EQ(move.context.sent.size(), 1U);
 }
@@ -568,9 +746,9 @@ TEST(MotionAutomaticRetryReference, ARejectedOutcomeWriteFailsTheNode) {
   auto context = rig.Context();
   LeafStep step = action->Enter(context);
   if (step.running())
-    step = action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("succeeded")}}));
+    step = JudgeAct(*action, context, CompleteResultOf(context, LastSent(context), {{"outcome", Text("succeeded")}}));
   ASSERT_TRUE(step.failed());
-  EXPECT_EQ(step.failure()->code, "owner_output_rejected");
+  EXPECT_EQ(step.failure()->code(), "owner_output_rejected");
 }
 
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_a_tree_reentry_is_a_new_node_attempt_with_its_own_automatic_budget
@@ -583,16 +761,17 @@ TEST(MotionAutomaticRetryReference, ATreeReentryIsANewNodeAttemptWithItsOwnAutom
   auto again = move.rig.Again();
   auto context = move.rig.Context();
   ASSERT_TRUE(again->Enter(context).running());
-  ASSERT_TRUE(again->Resume(context, AssessmentOf(context.LastRef(), Assessment())).running());
-  EXPECT_TRUE(again->Resume(context, ResultOf(context.LastRef(), Failed())).running());  // a fresh budget
+  ASSERT_TRUE(JudgeAct(*again, context, AssessmentOf(LastSent(context), Assessment())).running());
+  EXPECT_TRUE(JudgeAct(*again, context, CompleteResultOf(context, LastSent(context), Failed())).running());  // a fresh budget
 }
 
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_close_permission_decides_first_over_legacy_labels_and_allowed_actions
 TEST(MotionAutomaticRetryReference, ClosePermissionDecidesFirstOverLegacyLabelsAndAllowedActions) {
   Move move;
+  // The legacy labels are the typed recovery assessment's own members.
   Object assessment = Assessment(false, "reset_required", true, "InterventionRequired");
-  assessment.emplace_back("allowed_actions", Arr({}));
-  assessment.emplace_back("retry_admissible", Flag(false));
+  assessment = WithRecovery(std::move(assessment), "allowed_actions", Arr({}));
+  assessment = WithRecovery(std::move(assessment), "retry_admissible", Flag(false));
   EXPECT_TRUE(move.Fail(std::move(assessment)).failed());
   EXPECT_EQ(Acknowledged(move.rig), 1U);
 }
@@ -602,11 +781,10 @@ TEST(MotionAutomaticRetryReference, ClosePermissionDecidesFirstOverLegacyLabelsA
 TEST(MotionAutomaticRetryReference, NoClosePermissionWithUncertainEffectOrInterventionIsRetainedAtOnce) {
   {
     Move uncertain;  // effect uncertain, unassessed
-    const LeafStep failed = uncertain.action->Resume(
+    const LeafStep failed = JudgeAct(*uncertain.action,
         uncertain.context,
-        ResultOf(uncertain.context.LastRef(),
-                 With(Failed(), "terminal_facts", Arr({Obj({{"kind", Text("local_failure")},
-                                                            {"effect", Text("effect_uncertain")}})}))));
+        CompleteResultOf(uncertain.context, LastSent(uncertain.context),
+                 WithParticipants(Failed(), "failed", false, {ParticipantFact("failed", "local_failure", "effect_uncertain")})));
     EXPECT_TRUE(failed.failed());
     EXPECT_EQ(Acknowledged(uncertain.rig), 0U);
   }
@@ -623,8 +801,7 @@ TEST(MotionAutomaticRetryReference, NoClosePermissionWithUncertainEffectOrInterv
 TEST(MotionAutomaticRetryReference, AnUncertainFailureUnderAnInterventionPolicyIsHeldWithItsIdentity) {
   OwnerRig rig(RecoveryPolicy::kPauseForOperator);
   rig.Result(rig.Submit("tool_move"),
-             With(Failed(), "terminal_facts",
-                  Arr({Obj({{"kind", Text("local_failure")}, {"effect", Text("effect_uncertain")}})})));
+             WithParticipants(Failed(), "failed", false, {ParticipantFact("failed", "local_failure", "effect_uncertain")}));
   ExpectHeldWithTheOperationLive(rig);
 }
 
@@ -652,15 +829,15 @@ TEST(MotionAutomaticRetryReference, AHeldFailureAfterItsTerminalCleanupOffersCon
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_a_failed_move_with_retries_is_retried_after_its_terminal_cleanup
 TEST(MotionAutomaticRetryReference, AFailedMoveWithRetriesIsRetriedAfterItsTerminalCleanup) {
   Move move(With(With(MoveParameters(), "automatic_retries", Num(1.0)), "automatic_retry_delay_s", Num(0.0)));
-  const RequestRef first = move.context.LastRef();
+  const RequestRef first = LastSent(move.context);
   for (int i = 0; i < 150; ++i)  // the cleanup runs: no close permission yet
-    ASSERT_TRUE(move.action->Resume(move.context, AssessmentOf(first, Assessment(true, "waiting", false))).running());
+    ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(first, Assessment(true, "waiting", false))).running());
   EXPECT_EQ(Acknowledged(move.rig), 0U);
   EXPECT_EQ(move.context.sent.size(), 1U);  // nothing closed while the cleanup runs
   ASSERT_TRUE(move.FailAndClose(Assessment()).running());
   ASSERT_TRUE(move.RetryAt(0).running());
   EXPECT_EQ(move.context.sent.size(), 4U);
-  EXPECT_TRUE(move.action->Resume(move.context, ResultOf(move.context.LastRef(), {{"outcome", Text("succeeded")}}))
+  EXPECT_TRUE(JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), {{"outcome", Text("succeeded")}}))
                   .succeeded());
 }
 
@@ -677,12 +854,11 @@ TEST(MotionAutomaticRetryReference, APreemptedNodeUnderAnInterventionPolicyIsNei
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_raw_co_participant_facts_never_replace_the_selected_cause_and_permission
 TEST(MotionAutomaticRetryReference, RawCoParticipantFactsNeverReplaceTheSelectedCauseAndPermission) {
   Move move;
-  Object failed = With(Failed(), "terminal_facts",
-                       Arr({Obj({{"kind", Text("local_failure")}, {"effect", Text("no_effect")}}),
-                            Obj({{"kind", Text("computed_completion")}, {"effect", Text("effect_settled")}})}));
+  Object failed = WithParticipants(Failed(), "failed", true, {ParticipantFact("failed", "local_failure", "no_effect"),
+                                              ParticipantFact("stopped", "computed_completion", "effect_settled")});
   ASSERT_TRUE(move.FailAndClose(Assessment(), std::move(failed)).running());  // closed, then the retry waits
   ASSERT_TRUE(move.RetryAt(kSecond).running());
-  EXPECT_TRUE(move.action->Resume(move.context, ResultOf(move.context.LastRef(), {{"outcome", Text("succeeded")}}))
+  EXPECT_TRUE(JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), {{"outcome", Text("succeeded")}}))
                   .succeeded());
 }
 
@@ -690,14 +866,16 @@ TEST(MotionAutomaticRetryReference, RawCoParticipantFactsNeverReplaceTheSelected
 // CHANGED-BY D17: the reads go; the assessment is pushed before the result
 // and the node decides on the latest one at its result.
 // ===========================================================================
+// OD-499 (63) R5: cases on removed members (recovery_assessment_failure,
+// top-level status: unavailable) deleted (OD-493/C7).
 
 // CHANGED-BY D17 test_motion_automatic_retry.py::test_a_failure_arriving_before_its_assessment_settles_waits_read_only
 TEST(MotionAutomaticRetryReference, AFailureArrivingBeforeItsAssessmentSettlesWaitsReadOnly) {
   Move move;
-  const RequestRef ref = move.context.LastRef();
+  const RequestRef ref = LastSent(move.context);
   Object waiting{{"recovery_assessment", Obj({{"status", Text("waiting")}, {"allowed_actions", Arr({})}})}};
-  ASSERT_TRUE(move.action->Resume(move.context, AssessmentOf(ref, std::move(waiting))).running());
-  ASSERT_TRUE(move.action->Resume(move.context, AssessmentOf(ref, Assessment(false, "retry_ready", true, "Failed",
+  ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(ref, std::move(waiting))).running());
+  ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(ref, Assessment(false, "retry_ready", true, "Failed",
                                                                              "effect_uncertain")))
                   .running());
   EXPECT_EQ(Acknowledged(move.rig), 0U);
@@ -706,102 +884,28 @@ TEST(MotionAutomaticRetryReference, AFailureArrivingBeforeItsAssessmentSettlesWa
   EXPECT_EQ(move.context.Last().command, "apply_operation_recovery");
 }
 
-// CHANGED-BY D17 test_motion_automatic_retry.py::test_a_malformed_assessment_read_never_replaces_the_operation_failure
-TEST(MotionAutomaticRetryReference, AMalformedAssessmentReadNeverReplacesTheOperationFailure) {
-  Move move;
-  Object malformed{{"recovery_assessment_failure",
-                    Obj({{"reason_code", Text("owner_recovery_assessment_invalid")},
-                         {"message", Text("headless recovery assessment has no owner projection")}})}};
-  const LeafStep failed = move.Fail(std::move(malformed));
-  ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "planning_failed");  // the operation's own failure
-  EXPECT_EQ(move.context.sent.size(), 1U);
-}
-
-// CHANGED-BY D17 test_motion_automatic_retry.py::test_live_replay_a_read_failure_after_the_tree_failure_keeps_the_operation_reason
-TEST(MotionAutomaticRetryReference, LiveReplayAReadFailureAfterTheTreeFailureKeepsTheOperationReason) {
-  Move move;
-  const LeafStep failed =
-      move.Fail({{"recovery_assessment_failure", Obj({{"reason_code", Text("owner_recovery_assessment_invalid")}})}},
-                Failed("motion_replacement_recognition_lead_expired", "replacement recognition lead expired",
-                       {{"reason", Text("lead_expired")}}));
-  ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "motion_replacement_recognition_lead_expired");
-  // The runner names the owner's reason in the message (describe_owner_failure).
-  EXPECT_EQ(failed.failure()->message.rfind("replacement recognition lead expired (", 0), 0U);
-  EXPECT_EQ(Member(failed.failure()->details, "reason"), Text("lead_expired"));
-}
-
 // CHANGED-BY D17 test_motion_automatic_retry.py::test_a_read_failure_before_any_decision_reports_the_operation_reason
 TEST(MotionAutomaticRetryReference, AReadFailureBeforeAnyDecisionReportsTheOperationReason) {
   Move move;
-  const LeafStep failed = move.action->Resume(
-      move.context, ResultOf(move.context.LastRef(),
+  const LeafStep failed = JudgeAct(*move.action,
+      move.context, CompleteResultOf(move.context, LastSent(move.context),
                              Failed("motion_replacement_recognition_lead_expired",
                                     "replacement recognition lead expired", {{"reason", Text("lead_expired")}})));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "motion_replacement_recognition_lead_expired");
-  EXPECT_EQ(Member(failed.failure()->details, "reason"), Text("lead_expired"));
+  EXPECT_EQ(failed.failure()->code(), "motion_replacement_recognition_lead_expired");
+  EXPECT_EQ(Member(PresentedDetails(*failed.failure()), "reason"), Text("lead_expired"));
   EXPECT_EQ(move.context.sent.size(), 1U);
-}
-
-// CHANGED-BY D17 test_motion_automatic_retry.py::test_a_failed_read_of_a_stopped_operation_waits_and_never_closes
-// (both adapters): undecided after a Stop, the node waits for its result.
-TEST(MotionAutomaticRetryReference, AFailedReadOfAStoppedOperationWaitsAndNeverCloses) {
-  Move move;
-  const LeafStep step = move.action->Resume(
-      move.context, AssessmentOf(move.context.LastRef(),
-                                 {{"recovery_assessment_failure",
-                                   Obj({{"reason_code", Text("owner_recovery_assessment_invalid")}})}}));
-  EXPECT_TRUE(step.running());
-  EXPECT_EQ(Acknowledged(move.rig), 0U);
-  EXPECT_EQ(move.context.sent.size(), 1U);
-}
-
-// CHANGED-BY D17 test_motion_automatic_retry.py::test_a_decidable_reread_wins_over_a_read_failure_beside_it
-TEST(MotionAutomaticRetryReference, ADecidableRereadWinsOverAReadFailureBesideIt) {
-  Move move;
-  Object assessment = Assessment(false);
-  assessment.emplace_back("recovery_assessment_failure",
-                          Obj({{"reason_code", Text("owner_recovery_assessment_invalid")}}));
-  const LeafStep failed = move.Fail(std::move(assessment));
-  ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(Acknowledged(move.rig), 1U);
-  EXPECT_EQ(failed.failure()->code, "planning_failed");
-  EXPECT_EQ(failed.failure()->message, "no feasible path");
-}
-
-// CHANGED-BY D17 test_motion_automatic_retry.py::test_a_retired_reread_wins_over_a_read_failure_beside_it
-TEST(MotionAutomaticRetryReference, ARetiredRereadWinsOverAReadFailureBesideIt) {
-  Move move;
-  const LeafStep failed =
-      move.Fail({{"resident", Flag(false)},
-                 {"recovery_assessment_failure", Obj({{"reason_code", Text("owner_recovery_assessment_invalid")}})}});
-  ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "planning_failed");
-}
-
-// CHANGED-BY D17 test_motion_automatic_retry.py::test_a_transient_absence_still_rereads
-TEST(MotionAutomaticRetryReference, ATransientAbsenceStillRereads) {
-  Move move;
-  const RequestRef ref = move.context.LastRef();
-  ASSERT_TRUE(move.action->Resume(move.context, AssessmentOf(ref, {{"status", Text("unavailable")}})).running());
-  EXPECT_EQ(Acknowledged(move.rig), 0U);
-  const LeafStep failed = move.Fail(Assessment(false), Failed("motion_replacement_recognition_lead_expired"));
-  ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(Acknowledged(move.rig), 1U);
-  EXPECT_EQ(failed.failure()->code, "motion_replacement_recognition_lead_expired");
 }
 
 // CHANGED-BY D17 test_motion_automatic_retry.py::test_an_assessment_that_stays_undecided_is_reread_every_tick_without_giving_up
-// (both parameters: unassessed and unavailable).
+// (the unassessed parameter; the unavailable one was on a removed member,
+// OD-499 (63) R5).
 TEST(MotionAutomaticRetryReference, AnAssessmentThatStaysUndecidedIsRereadEveryTickWithoutGivingUp) {
-  for (const bool unavailable : {false, true}) {
+  {
     Move move;
-    const RequestRef ref = move.context.LastRef();
+    const RequestRef ref = LastSent(move.context);
     for (int i = 0; i < 150; ++i) {
-      Object undecided = unavailable ? Object{{"status", Text("unavailable")}} : Object{};
-      const LeafStep step = move.action->Resume(move.context, AssessmentOf(ref, std::move(undecided)));
+      const LeafStep step = JudgeAct(*move.action, move.context, AssessmentOf(ref, {}));
       ASSERT_TRUE(step.running());  // never gives up while undecided
       EXPECT_FALSE(step.wait()->deadline().has_value());
     }
@@ -810,14 +914,14 @@ TEST(MotionAutomaticRetryReference, AnAssessmentThatStaysUndecidedIsRereadEveryT
     ASSERT_TRUE(failed.failed());
     EXPECT_EQ(Acknowledged(move.rig), 1U);
     EXPECT_EQ(move.context.sent.size(), 1U);
-    EXPECT_EQ(failed.failure()->code, "planning_failed");
+    EXPECT_EQ(failed.failure()->code(), "planning_failed");
   }
 }
 
 // CHANGED-BY D17 test_motion_automatic_retry.py::test_a_transiently_unavailable_assessment_closes_once_it_is_readable
 TEST(MotionAutomaticRetryReference, ATransientlyUnavailableAssessmentClosesOnceItIsReadable) {
   Move move;
-  ASSERT_TRUE(move.action->Resume(move.context, AssessmentOf(move.context.LastRef(), {})).running());
+  ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(LastSent(move.context), {})).running());
   EXPECT_TRUE(move.Fail(Assessment(false)).failed());
   EXPECT_EQ(Acknowledged(move.rig), 1U);
 }
@@ -833,51 +937,18 @@ TEST(MotionAutomaticRetryReference, ASuccessfulReadShowingNoResidencyIsAlreadyRe
 // CHANGED-BY D17 test_motion_automatic_retry.py::test_an_abandoned_move_whose_assessment_stays_undecided_is_reread_until_it_closes
 TEST(MotionAutomaticRetryReference, AnAbandonedMoveWhoseAssessmentStaysUndecidedIsRereadUntilItCloses) {
   Move move;
-  const RequestRef submit = move.context.LastRef();
+  const RequestRef submit = LastSent(move.context);
   ASSERT_FALSE(move.action->End(move.context).ended());
   for (int i = 0; i < 150; ++i)
-    ASSERT_TRUE(move.action->Resume(move.context, AssessmentOf(submit, {})).running());
+    ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(submit, {})).running());
   EXPECT_EQ(move.context.sent.size(), 2U);  // the submit and its one cancel
-  ASSERT_TRUE(move.action
-                  ->Resume(move.context, AssessmentOf(submit, Assessment(true, "retry_ready", true, "Stopped")))
+  ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(submit, Assessment(true, "retry_ready", true, "Stopped")))
                   .running());
-  ASSERT_TRUE(move.action->Resume(move.context, ResultOf(submit, {{"outcome", Text("interrupted")}})).running());
+  ASSERT_TRUE(JudgeAct(*move.action, move.context, CompleteResultOf(move.context, submit, {{"outcome", Text("interrupted")}})).running());
   ASSERT_EQ(move.context.Last().command, "apply_operation_recovery");
   EXPECT_TRUE(
-      move.action
-          ->Resume(move.context, ResultOf(move.context.LastRef(), {{"result", Obj({{"accepted", Flag(true)}})}}))
+      JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), {{"result", Obj({{"accepted", Flag(true)}})}}))
           .interrupted());
-}
-
-// CHANGED-BY D17 test_motion_automatic_retry.py::test_a_stopped_move_whose_state_reads_keep_failing_waits_until_they_recover
-// OD-214: no time limit; the node waits for the stopped motion's result.
-TEST(MotionAutomaticRetryReference, AStoppedMoveWhoseStateReadsKeepFailingWaitsUntilTheyRecover) {
-  Move move;
-  const RequestRef submit = move.context.LastRef();
-  for (int i = 0; i < 50; ++i) {
-    const LeafStep step = move.action->Resume(move.context, AssessmentOf(submit, {{"status", Text("unavailable")}}));
-    ASSERT_TRUE(step.running());
-    EXPECT_FALSE(step.wait()->deadline().has_value());
-  }
-  EXPECT_TRUE(move.action->Resume(move.context, AssessmentOf(submit, {})).running());  // still undecided
-  EXPECT_EQ(Acknowledged(move.rig), 0U);
-  EXPECT_EQ(move.context.sent.size(), 1U);
-}
-
-// CHANGED-BY D17 test_motion_automatic_retry.py::test_a_failed_read_of_a_stopped_operation_waits_without_a_hold
-// (the three reads): never a failure to the tree, never a question.
-TEST(MotionAutomaticRetryReference, AFailedReadOfAStoppedOperationWaitsWithoutAHold) {
-  Move move;
-  const RequestRef submit = move.context.LastRef();
-  for (int i = 0; i < 6; ++i)
-    ASSERT_TRUE(move.action
-                    ->Resume(move.context,
-                             AssessmentOf(submit, {{"recovery_assessment_failure",
-                                                    Obj({{"reason_code", Text("owner_recovery_assessment_invalid")}})}}))
-                    .running());
-  EXPECT_TRUE(move.rig.questions.open.empty());
-  EXPECT_EQ(Acknowledged(move.rig), 0U);
-  EXPECT_EQ(move.context.sent.size(), 1U);
 }
 
 // ===========================================================================
@@ -896,7 +967,7 @@ TEST(MotionAutomaticRetryReference, AFailedReadOfAStoppedOperationWaitsWithoutAH
 TEST(MotionAutomaticRetryReference, InterruptAdapterUsesTheMapperForAContainedTrip) {
   Move move(InterruptParameters(), "motion.move_until_signal");
   ASSERT_TRUE(move.entered.running());
-  EXPECT_TRUE(move.action->Resume(move.context, ResultOf(move.context.LastRef(), Trip())).succeeded());
+  EXPECT_TRUE(JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), Trip())).succeeded());
   EXPECT_EQ(Acknowledged(move.rig), 0U);  // OD-450: the Kernel retires the completed operation
   EXPECT_EQ(OutcomeOf(*move.rig.store), "signal_trip");
 }
@@ -904,11 +975,10 @@ TEST(MotionAutomaticRetryReference, InterruptAdapterUsesTheMapperForAContainedTr
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_interrupt_adapter_closes_a_contained_trip_on_the_captured_stopped_assessment
 TEST(MotionAutomaticRetryReference, InterruptAdapterClosesAContainedTripOnTheCapturedStoppedAssessment) {
   Move move(InterruptParameters(), "motion.move_until_signal");
-  ASSERT_TRUE(move.action
-                  ->Resume(move.context, AssessmentOf(move.context.LastRef(),
+  ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(LastSent(move.context),
                                                       Assessment(false, "retry_ready", true, "Stopped")))
                   .running());
-  EXPECT_TRUE(move.action->Resume(move.context, ResultOf(move.context.LastRef(), Trip())).succeeded());
+  EXPECT_TRUE(JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), Trip())).succeeded());
   EXPECT_EQ(Acknowledged(move.rig), 0U);  // OD-450: the Kernel retires the completed operation
   EXPECT_EQ(OutcomeOf(*move.rig.store), "signal_trip");
 }
@@ -916,14 +986,13 @@ TEST(MotionAutomaticRetryReference, InterruptAdapterClosesAContainedTripOnTheCap
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_interrupt_adapter_retains_a_trip_whose_assessment_requires_intervention
 TEST(MotionAutomaticRetryReference, InterruptAdapterRetainsATripWhoseAssessmentRequiresIntervention) {
   Move move(InterruptParameters(), "motion.move_until_signal");
-  ASSERT_TRUE(move.action
-                  ->Resume(move.context, AssessmentOf(move.context.LastRef(),
+  ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(LastSent(move.context),
                                                       Assessment(false, "reset_required", false,
                                                                  "InterventionRequired")))
                   .running());
-  const LeafStep failed = move.action->Resume(move.context, ResultOf(move.context.LastRef(), Trip()));
+  const LeafStep failed = JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), Trip()));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "motion_interrupt_operation_retained");
+  EXPECT_EQ(failed.failure()->code(), "motion_interrupt_operation_retained");
   EXPECT_EQ(Acknowledged(move.rig), 0U);
 }
 
@@ -932,14 +1001,14 @@ TEST(MotionAutomaticRetryReference, InterruptAdapterRetainsATripWhoseAssessmentR
 TEST(MotionAutomaticRetryReference, F6aOnSignalFailureDefaultPolicyClosesThenFailsIntoTheTree) {
   for (const bool pending : {false, true}) {
     Move move(InterruptParameters({{"on_signal", Text("failure")}}), "motion.move_until_signal");
-    const RequestRef ref = move.context.LastRef();
+    const RequestRef ref = LastSent(move.context);
     if (pending) {
-      ASSERT_TRUE(move.action->Resume(move.context, AssessmentOf(ref, Assessment(false, "waiting", false, "Stopped")))
+      ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(ref, Assessment(false, "waiting", false, "Stopped")))
                       .running());
     }
-    const LeafStep failed = move.action->Resume(move.context, ResultOf(ref, Trip()));
+    const LeafStep failed = JudgeAct(*move.action, move.context, CompleteResultOf(move.context, ref, Trip()));
     ASSERT_TRUE(failed.failed());
-    EXPECT_NE(failed.failure()->code, "motion_interrupt_operation_retained");
+    EXPECT_NE(failed.failure()->code(), "motion_interrupt_operation_retained");
     EXPECT_EQ(Acknowledged(move.rig), 0U);  // OD-450: the Kernel retires the completed operation
     EXPECT_EQ(OutcomeOf(*move.rig.store), "signal_trip");
   }
@@ -960,12 +1029,12 @@ TEST(MotionAutomaticRetryReference, F6aOnSignalFailureWithInterventionPolicyHold
 TEST(MotionAutomaticRetryReference, F6aOnSignalSuccessSucceedsAfterTheStop) {
   for (const bool pending : {false, true}) {
     Move move(InterruptParameters({{"on_signal", Text("success")}}), "motion.move_until_signal");
-    const RequestRef ref = move.context.LastRef();
+    const RequestRef ref = LastSent(move.context);
     if (pending) {
-      ASSERT_TRUE(move.action->Resume(move.context, AssessmentOf(ref, Assessment(false, "waiting", false, "Stopped")))
+      ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(ref, Assessment(false, "waiting", false, "Stopped")))
                       .running());
     }
-    EXPECT_TRUE(move.action->Resume(move.context, ResultOf(ref, Trip())).succeeded());
+    EXPECT_TRUE(JudgeAct(*move.action, move.context, CompleteResultOf(move.context, ref, Trip())).succeeded());
     EXPECT_EQ(Acknowledged(move.rig), 0U);  // OD-450: the Kernel retires the completed operation
     EXPECT_EQ(OutcomeOf(*move.rig.store), "signal_trip");
   }
@@ -974,16 +1043,16 @@ TEST(MotionAutomaticRetryReference, F6aOnSignalSuccessSucceedsAfterTheStop) {
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_an_unconfirmed_stop_waits_for_the_component_then_gets_its_normal_result
 TEST(MotionAutomaticRetryReference, AnUnconfirmedStopWaitsForTheComponentThenGetsItsNormalResult) {
   Move move(InterruptParameters({{"on_signal", Text("success")}}), "motion.move_until_signal");
-  const RequestRef ref = move.context.LastRef();
+  const RequestRef ref = LastSent(move.context);
   for (int i = 0; i < 6; ++i) {
     const LeafStep step =
-        move.action->Resume(move.context, AssessmentOf(ref, Assessment(false, "waiting", false, "Stopped")));
+        JudgeAct(*move.action, move.context, AssessmentOf(ref, Assessment(false, "waiting", false, "Stopped")));
     ASSERT_TRUE(step.running());
     EXPECT_FALSE(step.wait()->deadline().has_value());  // no time limit
   }
   EXPECT_TRUE(move.rig.questions.open.empty());
   EXPECT_EQ(Acknowledged(move.rig), 0U);
-  EXPECT_TRUE(move.action->Resume(move.context, ResultOf(ref, Trip())).succeeded());
+  EXPECT_TRUE(JudgeAct(*move.action, move.context, CompleteResultOf(move.context, ref, Trip())).succeeded());
   EXPECT_EQ(Acknowledged(move.rig), 0U);  // OD-450: the Kernel retires the completed operation
   EXPECT_EQ(move.context.sent.size(), 1U);
   EXPECT_EQ(OutcomeOf(*move.rig.store), "signal_trip");
@@ -992,9 +1061,20 @@ TEST(MotionAutomaticRetryReference, AnUnconfirmedStopWaitsForTheComponentThenGet
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_interrupt_adapter_keeps_operator_stop_handling
 TEST(MotionAutomaticRetryReference, InterruptAdapterKeepsOperatorStopHandling) {
   Move move(InterruptParameters(), "motion.move_until_signal");
-  const LeafStep step = move.action->Resume(
-      move.context, ResultOf(move.context.LastRef(), {{"outcome", Text("interrupted")},
-                                                      {"attribution_class", Text("operator")}}));
+  const LeafStep step = JudgeAct(*move.action,
+      move.context,
+      CompleteResultOf(move.context, LastSent(move.context),
+                       WithParticipants({{"outcome", Text("interrupted")}}, "interrupted", true,
+                                        {{"stopped",
+                                          {{"stop", Obj({{"phase", Text("stopped")},
+                                                         {"attempt", Int(1)},
+                                                         {"stop_event_id", Int(1)},
+                                                         {"mode", Text("ordinary")},
+                                                         {"attribution_class", Text("operator")},
+                                                         {"plan_digest", CanonicalValue()},
+                                                         {"containing_stage_id", CanonicalValue()},
+                                                         {"containing_stage_index", CanonicalValue()},
+                                                         {"escalated", Flag(false)}})}}}})));
   EXPECT_TRUE(step.interrupted());  // the motion Stop handling, never a rule outcome
   EXPECT_EQ(OutcomeOf(*move.rig.store), "none");
 }
@@ -1003,7 +1083,7 @@ TEST(MotionAutomaticRetryReference, InterruptAdapterKeepsOperatorStopHandling) {
 TEST(MotionAutomaticRetryReference, InterruptAdapterKeepsOrdinaryStopHandling) {
   Move move(InterruptParameters(), "motion.move_until_signal");
   const LeafStep step =
-      move.action->Resume(move.context, ResultOf(move.context.LastRef(), {{"outcome", Text("interrupted")}}));
+      JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), {{"outcome", Text("interrupted")}}));
   EXPECT_TRUE(step.interrupted());
   EXPECT_EQ(OutcomeOf(*move.rig.store), "none");
 }
@@ -1011,14 +1091,15 @@ TEST(MotionAutomaticRetryReference, InterruptAdapterKeepsOrdinaryStopHandling) {
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_interrupt_adapter_holds_a_stop_before_its_rule_was_armed_as_any_stop
 TEST(MotionAutomaticRetryReference, InterruptAdapterHoldsAStopBeforeItsRuleWasArmedAsAnyStop) {
   Move move(InterruptParameters(), "motion.move_until_signal");
-  const LeafStep step = move.action->Resume(
+  const LeafStep step = JudgeAct(*move.action,
       move.context,
-      ResultOf(move.context.LastRef(),
+      CompleteResultOf(move.context, LastSent(move.context),
                {{"outcome", Text("interrupted")},
                 {"terminal_error", Obj({{"code", Text("operation_cancelled_pre_dispatch")},
-                                        {"message", Text("cancelled before dispatch")}})}}));
+                                        {"message", Text("cancelled before dispatch")},
+                                        {"details", Obj({})}})}}));
   ASSERT_TRUE(step.interrupted());  // held as any Stop, with the Stop's own reason
-  EXPECT_EQ(step.failure()->code, "operation_cancelled_pre_dispatch");
+  EXPECT_EQ(step.failure()->code(), "operation_cancelled_pre_dispatch");
   EXPECT_EQ(Acknowledged(move.rig), 0U);
   EXPECT_EQ(OutcomeOf(*move.rig.store), "none");
 }
@@ -1026,11 +1107,11 @@ TEST(MotionAutomaticRetryReference, InterruptAdapterHoldsAStopBeforeItsRuleWasAr
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_interrupt_adapter_fails_a_refused_arm_with_the_kernels_reason
 TEST(MotionAutomaticRetryReference, InterruptAdapterFailsARefusedArmWithTheKernelsReason) {
   Move move(InterruptParameters(), "motion.probe_search");
-  const LeafStep failed = move.action->Resume(
+  const LeafStep failed = JudgeAct(*move.action,
       move.context,
-      ResultOf(move.context.LastRef(), Failed("motion_interrupt_source_active_at_arm", "I/O rule is active at arm")));
+      CompleteResultOf(move.context, LastSent(move.context), Failed("motion_interrupt_source_active_at_arm", "I/O rule is active at arm")));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "motion_interrupt_source_active_at_arm");
+  EXPECT_EQ(failed.failure()->code(), "motion_interrupt_source_active_at_arm");
   EXPECT_EQ(move.context.sent.size(), 1U);
 }
 
@@ -1038,9 +1119,9 @@ TEST(MotionAutomaticRetryReference, InterruptAdapterFailsARefusedArmWithTheKerne
 TEST(MotionAutomaticRetryReference, InterruptAdapterKeepsResultMissingForACompletedMotionWithoutARule) {
   Move move(InterruptParameters(), "motion.move_until_signal");
   const LeafStep failed =
-      move.action->Resume(move.context, ResultOf(move.context.LastRef(), {{"outcome", Text("succeeded")}}));
+      JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), {{"outcome", Text("succeeded")}}));
   ASSERT_TRUE(failed.failed());  // ran to its end unwatched
-  EXPECT_EQ(failed.failure()->code, "motion_interrupt_result_missing");
+  EXPECT_EQ(failed.failure()->code(), "motion_interrupt_result_missing");
 }
 
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_interrupt_nodes_are_qualified_and_build_the_interrupt_adapter
@@ -1059,7 +1140,7 @@ TEST(MotionAutomaticRetryReference, InterruptAdapterMapsATripToItsAuthoredOutcom
   for (const std::string node_id : {"motion.move_until_signal", "motion.probe_search"})
     for (const bool success : {true, false}) {
       Move move(InterruptParameters({{"on_signal", Text(success ? "success" : "failure")}}), node_id);
-      const LeafStep step = move.action->Resume(move.context, ResultOf(move.context.LastRef(), Trip()));
+      const LeafStep step = JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), Trip()));
       EXPECT_EQ(step.succeeded(), success);
       EXPECT_EQ(step.failed(), !success);
       EXPECT_EQ(OutcomeOf(*move.rig.store), "signal_trip");
@@ -1073,7 +1154,7 @@ TEST(MotionAutomaticRetryReference, InterruptAdapterMapsNoTripToItsAuthoredOutco
   for (const std::string node_id : {"motion.move_until_signal", "motion.probe_search"})
     for (const bool success : {true, false}) {
       Move move(InterruptParameters({{"on_no_signal", Text(success ? "success" : "failure")}}), node_id);
-      const LeafStep step = move.action->Resume(move.context, ResultOf(move.context.LastRef(), NoTrip()));
+      const LeafStep step = JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), NoTrip()));
       EXPECT_EQ(step.succeeded(), success);
       EXPECT_EQ(OutcomeOf(*move.rig.store), "no_signal_trip");
     }
@@ -1082,13 +1163,13 @@ TEST(MotionAutomaticRetryReference, InterruptAdapterMapsNoTripToItsAuthoredOutco
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_interrupt_adapter_fails_a_source_loss_without_automatic_retry
 TEST(MotionAutomaticRetryReference, InterruptAdapterFailsASourceLossWithoutAutomaticRetry) {
   Move move(InterruptParameters(), "motion.move_until_signal");
-  const RequestRef ref = move.context.LastRef();
-  ASSERT_TRUE(move.action->Resume(move.context, AssessmentOf(ref, Assessment())).running());
-  const LeafStep failed = move.action->Resume(
-      move.context, ResultOf(ref, Failed("interrupt_source_unavailable", "the guard source station.io was lost")));
+  const RequestRef ref = LastSent(move.context);
+  ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(ref, Assessment())).running());
+  const LeafStep failed = JudgeAct(*move.action,
+      move.context, CompleteResultOf(move.context, ref, Failed("interrupt_source_unavailable", "the guard source station.io was lost")));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "interrupt_source_unavailable");
-  EXPECT_NE(failed.failure()->message.find("station.io"), std::string::npos);
+  EXPECT_EQ(failed.failure()->code(), "interrupt_source_unavailable");
+  EXPECT_NE(failed.failure()->message().find("station.io"), std::string::npos);
   EXPECT_EQ(OutcomeOf(*move.rig.store), "failed");
   EXPECT_EQ(move.context.sent.size(), 1U);
 }
@@ -1103,11 +1184,11 @@ TEST(MotionAutomaticRetryReference, InterruptAdapterNeverRetriesAnOrdinaryFailur
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_probe_search_refused_by_its_unavailable_contact_capability_fails
 TEST(MotionAutomaticRetryReference, ProbeSearchRefusedByItsUnavailableContactCapabilityFails) {
   Move move(InterruptParameters(), "motion.probe_search");
-  const LeafStep failed = move.action->Resume(
-      move.context, RefusedWith(move.context.LastRef(), "unsupported_capability",
+  const LeafStep failed = JudgeAct(*move.action,
+      move.context, RefusedWith(LastSent(move.context), "unsupported_capability",
                                 "execution.interrupt.contact_rule has no provider in the Applied cell"));
   ASSERT_TRUE(failed.failed());
-  EXPECT_NE(failed.failure()->message.find("execution.interrupt.contact_rule"), std::string::npos);
+  EXPECT_NE(failed.failure()->message().find("execution.interrupt.contact_rule"), std::string::npos);
   EXPECT_EQ(OutcomeOf(*move.rig.store), "failed");
   EXPECT_EQ(move.context.sent.size(), 1U);
   EXPECT_EQ(Acknowledged(move.rig), 0U);
@@ -1120,26 +1201,30 @@ TEST(MotionAutomaticRetryReference, ProbeSearchRefusedByItsUnavailableContactCap
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_a_motion_refused_by_a_holding_rule_fails_at_once
 TEST(MotionAutomaticRetryReference, AMotionRefusedByAHoldingRuleFailsAtOnce) {
   Move move;
-  const LeafStep failed = move.action->Resume(
-      move.context, RefusedWith(move.context.LastRef(), "rule_holds",
+  const LeafStep failed = JudgeAct(*move.action,
+      move.context, RefusedWith(LastSent(move.context), "rule_holds",
                                 "Rule curtain holds its scope (its condition holds)", {{"rule_id", Text("curtain")}}));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "rule_holds");
-  EXPECT_NE(failed.failure()->message.find("curtain"), std::string::npos);
+  EXPECT_EQ(failed.failure()->code(), "rule_holds");
+  EXPECT_NE(failed.failure()->message().find("curtain"), std::string::npos);
   EXPECT_EQ(move.context.sent.size(), 1U);  // no wait and no automatic retry
 }
 
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_a_cartesian_path_refused_as_a_moving_takeover_fails_at_once
 TEST(MotionAutomaticRetryReference, ACartesianPathRefusedAsAMovingTakeoverFailsAtOnce) {
-  Object parameters = With(MoveParameters(), "preempted_result", Text("success"));
+  // A Cartesian path has no `goal` (node_parameters.fbs MotionFollowCartesianPathParameters).
+  Object parameters;
+  for (auto &member : With(MoveParameters(), "preempted_result", Text("success")))
+    if (member.first != "goal")
+      parameters.push_back(std::move(member));
   parameters = With(std::move(parameters), "path", Arr({Pose(0.1), Pose(0.2)}));
   Move move(parameters, "motion.follow_cartesian_path");
   ASSERT_TRUE(move.entered.running());
-  const LeafStep failed = move.action->Resume(
-      move.context, RefusedWith(move.context.LastRef(), "cartesian_path_moving_takeover_refused",
+  const LeafStep failed = JudgeAct(*move.action,
+      move.context, RefusedWith(LastSent(move.context), "cartesian_path_moving_takeover_refused",
                                 "a Cartesian path cannot take over a robot that is still moving"));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "cartesian_path_moving_takeover_refused");
+  EXPECT_EQ(failed.failure()->code(), "cartesian_path_moving_takeover_refused");
   EXPECT_EQ(move.context.sent.size(), 1U);
 }
 
@@ -1156,31 +1241,31 @@ TEST(MotionAutomaticRetryReference, AHeldFailureOfARetiredOperationHoldsWithoutA
 
 [[nodiscard]] Object StoppedNewcomer(const std::string &effect = "no_effect",
                                      const std::string &kind = "cancelled_before_dispatch") {
-  return {{"outcome", Text("interrupted")},
-          {"terminal_error", Obj({{"code", Text("operation_stopped")},
-                                  {"message", Text("native operation was interrupted")}})},
-          {"terminal_facts", Arr({Obj({{"kind", Text(kind)}, {"effect", Text(effect)}})})}};
+  return WithParticipants({{"outcome", Text("interrupted")},
+                           {"terminal_error", Obj({{"code", Text("operation_stopped")},
+                                                   {"message", Text("native operation was interrupted")},
+                                                   {"details", Obj({})}})}},
+                          "stopped", false, {ParticipantFact("stopped", kind, effect)});
 }
 
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_a_newcomer_ended_by_the_stop_that_holds_it_holds_and_resubmits_on_resume
 TEST(MotionAutomaticRetryReference, ANewcomerEndedByTheStopThatHoldsItHoldsAndResubmitsOnResume) {
   Move move;
-  const LeafStep held = move.action->Resume(move.context, ResultOf(move.context.LastRef(), StoppedNewcomer()));
+  const LeafStep held = JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), StoppedNewcomer()));
   ASSERT_TRUE(held.interrupted());  // held (re-entered on Resume), not a failure
   EXPECT_EQ(Acknowledged(move.rig), 0U);
   auto again = move.rig.Again();
   auto context = move.rig.Context();
   ASSERT_TRUE(again->Enter(context).running());
   EXPECT_NE(context.attempt().node_attempt_id, move.context.attempt().node_attempt_id);
-  EXPECT_TRUE(again->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("succeeded")}})).succeeded());
+  EXPECT_TRUE(JudgeAct(*again, context, CompleteResultOf(context, LastSent(context), {{"outcome", Text("succeeded")}})).succeeded());
 }
 
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_a_moved_newcomer_ended_by_the_stop_that_holds_it_holds_and_resubmits_on_resume
 TEST(MotionAutomaticRetryReference, AMovedNewcomerEndedByTheStopThatHoldsItHoldsAndResubmitsOnResume) {
   Move move;
-  const OutgoingRequest first = move.context.Last();
-  ASSERT_TRUE(move.action
-                  ->Resume(move.context, ResultOf(move.context.LastRef(),
+  const SentRequest first = move.context.Last();
+  ASSERT_TRUE(JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context),
                                                   StoppedNewcomer("effect_settled", "preempted_by_addressed_stop")))
                   .interrupted());
   auto again = move.rig.Again();
@@ -1188,40 +1273,39 @@ TEST(MotionAutomaticRetryReference, AMovedNewcomerEndedByTheStopThatHoldsItHolds
   ASSERT_TRUE(again->Enter(context).running());
   // The same inputs; the element plans from the kept rest.
   EXPECT_EQ(Member(PayloadOf(context.Last()), "motion"), Member(PayloadOf(first), "motion"));
-  EXPECT_TRUE(again->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("succeeded")}})).succeeded());
+  EXPECT_TRUE(JudgeAct(*again, context, CompleteResultOf(context, LastSent(context), {{"outcome", Text("succeeded")}})).succeeded());
 }
 
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_a_moved_newcomer_stopping_until_the_old_stop_ends_holds_and_resubmits_on_resume
 TEST(MotionAutomaticRetryReference, AMovedNewcomerStoppingUntilTheOldStopEndsHoldsAndResubmitsOnResume) {
   Move move;
-  const RequestRef ref = move.context.LastRef();
+  const RequestRef ref = LastSent(move.context);
   for (int i = 0; i < 2; ++i)  // stopping: no result yet
-    ASSERT_TRUE(move.action->Resume(move.context, AssessmentOf(ref, {{"operation_state", Text("stopping")}})).running());
+    ASSERT_TRUE(JudgeAct(*move.action, move.context, AssessmentOf(ref, {{"operation", Obj({{"state", Text("stopping")}})}})).running());
   ASSERT_TRUE(
-      move.action->Resume(move.context, ResultOf(ref, StoppedNewcomer("effect_settled", "preempted_by_addressed_stop")))
+      JudgeAct(*move.action, move.context, CompleteResultOf(move.context, ref, StoppedNewcomer("effect_settled", "preempted_by_addressed_stop")))
           .interrupted());
   auto again = move.rig.Again();
   auto context = move.rig.Context();
   ASSERT_TRUE(again->Enter(context).running());
-  EXPECT_TRUE(again->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("succeeded")}})).succeeded());
+  EXPECT_TRUE(JudgeAct(*again, context, CompleteResultOf(context, LastSent(context), {{"outcome", Text("succeeded")}})).succeeded());
 }
 
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_a_moved_newcomer_whose_rest_is_refused_on_resume_fails_its_node
 TEST(MotionAutomaticRetryReference, AMovedNewcomerWhoseRestIsRefusedOnResumeFailsItsNode) {
   Move move;
-  ASSERT_TRUE(move.action
-                  ->Resume(move.context, ResultOf(move.context.LastRef(),
+  ASSERT_TRUE(JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context),
                                                   StoppedNewcomer("effect_settled", "preempted_by_addressed_stop")))
                   .interrupted());
   auto again = move.rig.Again();
   auto context = move.rig.Context();
   ASSERT_TRUE(again->Enter(context).running());
-  const LeafStep failed = again->Resume(
-      context, RefusedWith(context.LastRef(), "operation_recovery_invalid",
+  const LeafStep failed = JudgeAct(*again,
+      context, RefusedWith(LastSent(context), "operation_recovery_invalid",
                            "Cartesian continuation lacks exact original-path progress",
                            {{"reason", Text("cartesian_resume_progress_unavailable")}}));
   ASSERT_TRUE(failed.failed());
-  EXPECT_NE(failed.failure()->message.find("original-path progress"), std::string::npos);
+  EXPECT_NE(failed.failure()->message().find("original-path progress"), std::string::npos);
 }
 
 // KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_a_stopped_newcomer_whose_node_is_not_held_still_fails
@@ -1232,18 +1316,18 @@ TEST(MotionAutomaticRetryReference, AStoppedNewcomerWhoseNodeIsNotHeldStillFails
   for (const auto &[effect, kind] : std::vector<std::pair<std::string, std::string>>{
            {"no_effect", "cancelled_before_dispatch"}, {"effect_settled", "preempted_by_addressed_stop"}}) {
     Move move;
-    const LeafStep step = move.action->Resume(move.context, ResultOf(move.context.LastRef(), StoppedNewcomer(effect, kind)));
+    const LeafStep step = JudgeAct(*move.action, move.context, CompleteResultOf(move.context, LastSent(move.context), StoppedNewcomer(effect, kind)));
     ASSERT_TRUE(step.interrupted());
-    EXPECT_EQ(step.failure()->code, "operation_stopped");
+    EXPECT_EQ(step.failure()->code(), "operation_stopped");
   }
   // CHANGED-BY E4 (PHASE0-TEST-INVENTORY "Reclassified during S2.8": the
   // stopped newcomer with an uncertain effect is held, not failed).
   Move uncertain;
-  const LeafStep held = uncertain.action->Resume(
-      uncertain.context, ResultOf(uncertain.context.LastRef(), StoppedNewcomer("effect_uncertain", "local_failure")));
+  const LeafStep held = JudgeAct(*uncertain.action,
+      uncertain.context, CompleteResultOf(uncertain.context, LastSent(uncertain.context), StoppedNewcomer("effect_uncertain", "local_failure")));
   EXPECT_FALSE(held.failed());
   ASSERT_TRUE(held.interrupted());
-  EXPECT_EQ(held.failure()->code, "operation_stopped");
+  EXPECT_EQ(held.failure()->code(), "operation_stopped");
 }
 
 // ===========================================================================
@@ -1266,8 +1350,17 @@ struct PublishedMove {
   std::unique_ptr<FakeContext> context;
 };
 
-[[nodiscard]] Object HostAccepted() {
-  return {{"accepted_sequence", Text("1")}, {"source_epoch", Text("epoch-1")}, {"status", Text("accepted")}};
+/// The host's reply accepting the publication frame `request` sent (its
+/// sequence named).
+[[nodiscard]] Object HostAccepted(const SentRequest &request) {
+  const Object &frame = Member(request.members, "request").as_object();
+  return {{"accepted_sequence", Member(frame, "message_sequence")},
+          {"active_publication_generation", Member(frame, "active_publication_generation")},
+          {"cycle_generation", Member(frame, "cycle_generation")},
+          {"program_binding_id", Member(frame, "program_binding_id")},
+          {"program_run_id", Member(frame, "program_run_id")},
+          {"source_epoch", Text("epoch-1")},
+          {"status", Text("accepted")}};
 }
 
 // CHANGED-BY D23/E3 test_motion_automatic_retry.py::test_a_published_outcome_returns_the_result_after_the_host_answer
@@ -1275,11 +1368,11 @@ struct PublishedMove {
 TEST(MotionAutomaticRetryReference, APublishedOutcomeReturnsTheResultAfterTheHostAnswer) {
   PublishedMove move;
   const LeafStep waiting =
-      move.action->Resume(*move.context, ResultOf(move.context->LastRef(), {{"outcome", Text("succeeded")}}));
+      JudgeAct(*move.action, *move.context, CompleteResultOf(*move.context, LastSent(*move.context), {{"outcome", Text("succeeded")}}));
   ASSERT_TRUE(waiting.running());
   ASSERT_EQ(move.context->sent.size(), 2U);  // the submit and the publication frame
   EXPECT_EQ(OutcomeOf(*move.rig.store), "none");
-  const LeafStep done = move.action->Resume(*move.context, ResultOf(move.context->LastRef(), HostAccepted()));
+  const LeafStep done = JudgeAct(*move.action, *move.context, CompleteResultOf(*move.context, LastSent(*move.context), HostAccepted(move.context->Last())));
   EXPECT_TRUE(done.succeeded());
   EXPECT_EQ(OutcomeOf(*move.rig.store), "completed");
 }
@@ -1288,10 +1381,10 @@ TEST(MotionAutomaticRetryReference, APublishedOutcomeReturnsTheResultAfterTheHos
 TEST(MotionAutomaticRetryReference, AStopWhileTheOutcomeIsOnItsWayEndsWithTheRealResult) {
   PublishedMove move;
   ASSERT_TRUE(
-      move.action->Resume(*move.context, ResultOf(move.context->LastRef(), {{"outcome", Text("succeeded")}})).running());
+      JudgeAct(*move.action, *move.context, CompleteResultOf(*move.context, LastSent(*move.context), {{"outcome", Text("succeeded")}})).running());
   const EndResult ending = move.action->End(*move.context);  // forced Program End after the write
   ASSERT_FALSE(ending.ended());
-  const LeafStep done = move.action->Resume(*move.context, ResultOf(move.context->LastRef(), HostAccepted()));
+  const LeafStep done = JudgeAct(*move.action, *move.context, CompleteResultOf(*move.context, LastSent(*move.context), HostAccepted(move.context->Last())));
   EXPECT_TRUE(done.succeeded());
   EXPECT_EQ(OutcomeOf(*move.rig.store), "completed");
 }

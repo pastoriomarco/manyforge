@@ -7,7 +7,8 @@
 // here (the same fixture as test_ref2_test_production_ports.cpp, copied). A
 // fake link answers by hand; no sleep.
 
-#include "node_action_test_support.hpp"
+#include "operation_oracle_support.hpp"
+#include <manyforge_link_schema/schema_json.hpp>
 
 #include "manyforge_program_engine/run_starter.hpp"
 
@@ -38,22 +39,27 @@ const std::string kRevisionId = Digest('d');
 }
 
 /// A refusal of `ref` carrying its reason (the Kernel's refusal shape).
-[[nodiscard]] RunEvent RefusedWith(const RequestRef ref, std::string code, std::string reason) {
-  el::Result result = Refused(std::move(code), std::move(reason));
-  result.request_id = ref.request_id;
-  return LinkFrame{ref.link, result};
+[[nodiscard]] HeldEvent RefusedWith(const RequestRef ref, std::string code, std::string reason) {
+  return RefusalOf(ref, std::move(code), {{"reason", Text(std::move(reason))}});
 }
 
-/// The Manager's refusal of a scene commit with its projection status
-/// (manager_daemon.cpp CommandReply: carried in the refusal's details), as
-/// test_production_ports.py `_scene_rejection` answers (`not_attempted`).
-[[nodiscard]] RunEvent SceneRefusedWith(const RequestRef ref, std::string code, std::string reason,
-                                        std::string projection_status = "not_attempted") {
-  el::Result result = Refused(std::move(code), std::move(reason));
-  std::get<el::LinkError>(result.outcome).details.emplace_back("projection_status",
-                                                               CanonicalValue(std::move(projection_status)));
-  result.request_id = ref.request_id;
-  return LinkFrame{ref.link, result};
+/// The scene owner's failed commit of `ref` (OD-499 (47); manager_daemon.cpp
+/// SendSceneCommit): the commit's result with the owner's `error` and its
+/// typed `projection_status`, as test_production_ports.py `_scene_rejection`
+/// answers (`not_attempted`).
+[[nodiscard]] HeldEvent SceneRefusedWith(const RequestRef ref, std::string code, std::string reason,
+                                         std::string projection_status = "not_attempted") {
+  return ResultOf(ref, "scene_scene_commit",
+                  {{"committed_projection_revision", CanonicalValue()},
+                   {"error", Obj({{"code", Text(std::move(code))},
+                                  {"message", Text("refused")},
+                                  {"details", Obj({{"reason", Text(std::move(reason))}})},
+                                  {"producer", Text("manager")}})},
+                   {"projection_status", Text(std::move(projection_status))},
+                   {"replay_status", Text("accepted_new")},
+                   {"request_key", Text("key")},
+                   {"transaction_sequence", CanonicalValue()},
+                   {"update_status", CanonicalValue()}});
 }
 
 // --- The mutable descriptor and targets (production_ports.py `_preset_transport`). ---
@@ -108,12 +114,17 @@ void Drop(Object &object, const std::string &name) {
                              const std::string &command_revision = kSchemaId) {
   CanonicalValue::Array components;
   if (descriptor.has_value())
-    components.push_back(Obj({{"controllable_component_id", Text("tool.1")},
+    components.push_back(Obj({{"availability", Obj({{"command_eligible", Flag(true)}, {"reason", CanonicalValue()}})},
+                              {"controllable_component_id", Text("tool.1")},
                               {"targets", Arr({Obj({{"command_target_id", Text("gripper.command")},
                                                     {"operation_capability_id", Text("tool.gripper.command")},
                                                     {"presentation", Text("gripper")},
                                                     {"command", Obj({{"command_schema_id", Text("gripper.command_position")},
                                                                      {"command_schema_revision", Text(command_revision)},
+                                                                     // The schema's required members (shared.fbs TargetCommandDescriptor).
+                                                                     {"manual_control", Obj({{"program_binding_id", Text(kBindingId)},
+                                                                                             {"program_revision", Text(kRevisionId)}})},
+                                                                     {"target", Target("tool.1", "gripper.command")},
                                                                      {"target_descriptor", CanonicalValue(*descriptor)}})}})})}}));
   return {{"identity", CanonicalValue(identity)},
           {"targets", Obj({{"schema_version", Text("manyforge.execution_targets.v5")},
@@ -121,7 +132,10 @@ void Drop(Object &object, const std::string &name) {
 }
 
 [[nodiscard]] Object Identity() {
-  return {{"cell_id", Text("cell-1")}, {"graph_revision", Text(kGraphId)}, {"retained_bundle_id", Text(kBundleId)}};
+  return {{"active_publication_generation", Int(1)}, {"application_start_id", Text("start-1")},
+          {"cell_id", Text("cell-1")}, {"control_management_mode", Text("component_lifecycle")},
+          {"graph_revision", Text(kGraphId)}, {"retained_bundle_id", Text(kBundleId)},
+          {"schema_version", Text("manyforge.execution_identity.v1")}};
 }
 
 /// The Program Binding (the captured form run_starter.cpp reads): the robot's
@@ -132,39 +146,71 @@ void Drop(Object &object, const std::string &name) {
   const CanonicalValue schema = Obj({{"command_schema_id", Text("gripper.command_position")},
                                      {"command_schema_revision", Text(kSchemaId)}});
   const auto frame_row = [](const std::string &component, const std::string &frame) {
-    return Obj({{"reference", FrameOf(component, frame)}, {"model_instance_id", Text("model." + component)}});
+    return Obj({{"reference", FrameOf(component, frame)},
+                {"compiled_frame_name", Text(component + "/" + frame)},
+                {"model_instance_id", Text("model." + component)},
+                {"model_revision", Text("revision")}});
   };
-  const CanonicalValue arm = Obj({{"target", Target("robot.1", "arm.command")},
-                                  {"capability_bindings", Arr({Obj({{"capability_id", Text("execution.trajectory.execute")}}),
-                                                               Obj({{"capability_id", Text("execution.reset")}}),
-                                                               Obj({{"capability_id", Text("execution.stop.soft")}})})},
-                                  {"frame_references", Arr({FrameOf("robot.1", "base"), FrameOf("robot.1", "tcp")})},
-                                  {"collision_body_references",
-                                   Arr({Obj({{"component_id", Text("robot.1")}, {"collision_body_id", Text("tool_collision")}})})},
-                                  {"pneumatic_io", CanonicalValue()}});
-  const CanonicalValue tool = Obj({{"target", Target("tool.1", "gripper.command")},
-                                   {"capability_bindings", Arr({Obj({{"capability_id", Text("tool.gripper.command")}, {"command_schema", schema}})})},
-                                   {"frame_references", Arr({FrameOf("tool.1", "tcp"), FrameOf("tool.1", "tip")})},
-                                   {"collision_body_references", Arr({})},
-                                   {"pneumatic_io", pneumatic ? Obj({{"valves", Arr({})}}) : CanonicalValue()}});
-  const CanonicalValue output = Obj({{"reference", Obj({{"component_id", Text("io.2")}, {"signal_name", Text("valve.a")}})},
-                                     {"value_type", Text("bool")},
-                                     {"direction", Text("output")},
-                                     {"transition_capability", Text("sampled_only")}});
-  return Obj({{"program_binding_id", Text(kBindingId)},
+  const auto capability_row = [](const char *capability, CanonicalValue command_schema = CanonicalValue()) {
+    return Obj({{"capability_definition_revision", Text("1")},
+                {"capability_id", Text(capability)},
+                {"capability_provider_binding", CanonicalValue()},
+                {"command_schema", std::move(command_schema)},
+                {"control_binding", CanonicalValue()}});
+  };
+  const auto target_row = [](CanonicalValue target, CanonicalValue capabilities, CanonicalValue frames,
+                             CanonicalValue bodies) {
+    return Obj({{"target", std::move(target)},
+                {"capability_bindings", std::move(capabilities)},
+                {"frame_references", std::move(frames)},
+                {"collision_body_references", std::move(bodies)},
+                {"frame_associations", Arr({})},
+                {"resource_role_bindings", Arr({})},
+                {"signal_references", Arr({})}});
+  };
+  const auto signal_row = [](const char *component, const char *signal, const char *direction) {
+    return Obj({{"reference", Obj({{"component_id", Text(component)}, {"signal_name", Text(signal)}})},
+                {"target", Target(component, "io")},
+                {"runtime_unit_id", Text(std::string(component) + ".unit")},
+                {"signal_descriptor_digest", Text(Digest('f'))},
+                {"value_type", Text("bool")},
+                {"direction", Text(direction)},
+                {"transition_capability", Text("sampled_only")}});
+  };
+  const CanonicalValue arm = target_row(
+      Target("robot.1", "arm.command"),
+      Arr({capability_row("execution.trajectory.execute"), capability_row("execution.reset"),
+           capability_row("execution.stop.soft")}),
+      Arr({FrameOf("robot.1", "base"), FrameOf("robot.1", "tcp")}),
+      Arr({Obj({{"component_id", Text("robot.1")}, {"collision_body_id", Text("tool_collision")}})}));
+  Object tool = target_row(Target("tool.1", "gripper.command"), Arr({capability_row("tool.gripper.command", schema)}),
+                           Arr({FrameOf("tool.1", "tcp"), FrameOf("tool.1", "tip")}), Arr({}))
+                    .as_object();
+  // The view reads only whether the tool has pneumatic valves.
+  if (pneumatic)
+    tool.emplace_back("pneumatic_io", Obj({{"inputs", Arr({})}, {"outputs", Arr({})}}));
+  return Obj({{"api_version", Text("manyforge.program_binding.v1")},
+              {"program_binding_id", Text(kBindingId)},
               {"program_revision", Text(kRevisionId)},
               {"graph_revision", Text(kGraphId)},
               {"retained_bundle_id", Text(kBundleId)},
+              {"node_environment", Obj({{"catalog_digest", Text(Digest('1'))}, {"catalog_id", Text("catalog")},
+                                        {"content_version", Text("1")}, {"environment_digest", Text(Digest('2'))}})},
+              {"node_policies", Arr({})},
+              {"provenance", Obj({{"binding_compiler_contract_digest", Text(Digest('3'))},
+                                  {"resolved_output_records", Arr({})},
+                                  {"source_records", Arr({})}})},
+              {"collision_rule_bodies", Arr({})},
+              {"component_bindings", Arr({})},
               {"frame_bindings", Arr({frame_row("robot.1", "base"), frame_row("robot.1", "tcp"), frame_row("tool.1", "tcp"),
                                       frame_row("tool.1", "tip")})},
               {"collision_body_bindings",
-               Arr({Obj({{"reference", Obj({{"component_id", Text("robot.1")}, {"collision_body_id", Text("tool_collision")}})}})})},
-              {"target_bindings", Arr({arm, tool})},
-              {"signal_bindings",
-               Arr({output, Obj({{"reference", Obj({{"component_id", Text("io.3")}, {"signal_name", Text("part")}})},
-                                 {"value_type", Text("bool")},
-                                 {"direction", Text("input")},
-                                 {"transition_capability", Text("sampled_only")}})})}});
+               Arr({Obj({{"reference", Obj({{"component_id", Text("robot.1")}, {"collision_body_id", Text("tool_collision")}})},
+                         {"compiled_collision_body_names", Arr({})},
+                         {"model_instance_id", Text("model.robot.1")},
+                         {"model_revision", Text("revision")}})})},
+              {"target_bindings", Arr({arm, CanonicalValue(std::move(tool))})},
+              {"signal_bindings", Arr({signal_row("io.2", "valve.a", "output"), signal_row("io.3", "part", "input")})}});
 }
 
 /// A bench: one Rig whose binding is the Program Binding read at its start.
@@ -175,8 +221,17 @@ struct Bench {
     rig.services.binding = view.get();
   }
 
+  /// The view the run start reads: the Applied binding (the L2
+  /// ProgramBindingDocument) and the host's `targets` read, both built from
+  /// their canonical JSON.
   static std::unique_ptr<ProgramBindingView> Read(const Object &targets, const bool pneumatic) {
-    auto read = ProgramBindingView::Read(BindingValue(pneumatic), targets, 3U);
+    namespace jv = link::json_view;
+    flatbuffers::FlatBufferBuilder document;
+    document.Finish(jv::FromJson(document, jv::TableIndex("ProgramBindingDocument"), BindingValue(pneumatic)));
+    flatbuffers::FlatBufferBuilder reply;
+    reply.Finish(jv::FromJson(reply, jv::TableIndex("TargetsReply"), Obj(targets)));
+    auto read = ProgramBindingView::Read(*flatbuffers::GetRoot<link::ProgramBindingDocument>(document.GetBufferPointer()),
+                                         flatbuffers::GetRoot<link::TargetsReply>(reply.GetBufferPointer()), 3U);
     if (auto *found = std::get_if<std::unique_ptr<ProgramBindingView>>(&read))
       return std::move(*found);
     ADD_FAILURE() << "the fixture Program Binding does not read";
@@ -195,19 +250,14 @@ struct Bench {
           {"completion_timeout_s", Num(30.0)}};
 }
 
-[[nodiscard]] const CanonicalValue &M(const OutgoingRequest &request, const std::string_view name) {
+[[nodiscard]] const CanonicalValue &M(const SentRequest &request, const std::string_view name) {
   return Member(request.members, name);
 }
 
-[[nodiscard]] const CanonicalValue *FindMember(const Object &object, const std::string_view name) {
-  for (const auto &[member, value] : object)
-    if (member == name)
-      return &value;
-  return nullptr;
-}
+using manyforge::link::schema_json::FindMember;
 
 /// The one participant's payload of a submit.
-[[nodiscard]] const Object &Payload(const OutgoingRequest &request) {
+[[nodiscard]] const Object &Payload(const SentRequest &request) {
   const Object &operation = M(request, "operation").as_object();
   const Object &participant = Member(operation, "participants").as_array().at(0).as_object();
   return Member(participant, "payload").as_object();
@@ -424,10 +474,10 @@ TEST(SetTcpNode, SetTcpResultIsAppliedBeforeSuccess) {
   auto action = bench.rig.Make("motion.set_tcp", SetTcpInputs(FlangeEntry()), "set-tcp");
   auto context = bench.rig.Context("set-tcp");
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep done = action->Resume(
-      context, ResultOf(context.LastRef(),
-                        {{"outcome", Text("succeeded")},
-                         {"operation", Obj({{"operation_id", Int(101)}, {"operation_revision", Int(2)}})}}));
+  const LeafStep done = JudgeAct(*action,
+      context, ResultOf(context, context.LastRef(),
+                        SubmitResultOf({{"outcome", Text("succeeded")},
+                                        {"operation", FullOperation(101, 2, "completed")}})));
   EXPECT_TRUE(done.succeeded());
   EXPECT_TRUE(bench.rig.after.requests.empty());
 }
@@ -441,20 +491,41 @@ TEST(SetTcpNode, AdmittedSetTcpFailureKeepsItsCodeBeforeTheFailure) {
   auto action = bench.rig.Make("motion.set_tcp", SetTcpInputs(FlangeEntry()), "set-tcp");
   auto context = bench.rig.Context("set-tcp");
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep step = action->Resume(context, RefusedWith(context.LastRef(), "execution_rejected", "tcp_offset_not_applied"));
+  const LeafStep step = JudgeAct(*action, context, RefusedWith(context.LastRef(), "execution_rejected", "tcp_offset_not_applied"));
   ASSERT_TRUE(step.failed());
-  EXPECT_EQ(step.failure()->code, "execution_rejected");
+  EXPECT_EQ(step.failure()->code(), "execution_rejected");
 }
 
 // --- Scene commit (production_ports.py scene node cases). ---
 
-[[nodiscard]] Object SceneFacts(const std::optional<CanonicalValue> &generation = std::nullopt) {
-  Object facts{{"projection_revision", Obj({{"retained_bundle_id", Text(kBundleId)},
-                                               {"graph_revision", Text(kGraphId)},
-                                               {"scene_revision", Text("scene-1")}})}, {"attachments", Arr({})}};
-  if (generation.has_value())
-    facts.emplace_back("admission_generation", *generation);
-  return facts;
+/// The scene facts a commit reads (the Manager's `scene_revision` fact).
+void SceneFacts(FakeContext &context, CanonicalValue::Array attachments = {}) {
+  context.Keep(SceneRevisionFactKey(), "scene_revision", {},
+               {{"attachments", CanonicalValue(std::move(attachments))},
+                {"projection_revision",
+                 Obj({{"retained_bundle_id", Text(kBundleId)},
+                      {"graph_revision", Text(kGraphId)},
+                      {"scene_revision", Obj({{"content_hash", Text("scene-1")}, {"revision_id", Int(1)},
+                                              {"scene_id", Text("cell")}})}})},
+                {"scene_revision_id", Int(1)}},
+               LinkId::kManager);
+}
+
+/// The cell fact with its admission generation.
+void CellFacts(FakeContext &context, const std::int64_t admission_generation) {
+  context.Keep(CellFactKey(), "cell", {},
+               {{"admission_generation", Int(admission_generation)},
+                {"authoring_allowed", Flag(true)},
+                {"cell_latch", Obj({{"causes", Arr({})}, {"latched", Flag(false)}})},
+                {"component_states", Arr({})},
+                {"execution_blocks", Arr({})},
+                // OD-510 (6): the targets reply's publication, with the host's capacities.
+                {"publication_generation", Int(1)},
+                {"capacities", CellCapacities()},
+                {"rule_holds", Arr({})},
+                {"runtime_faults", Obj({{"operation_journal_write_fault", CanonicalValue()},
+                                        {"program_runner_loss", CanonicalValue()},
+                                        {"kernel_internal_fault", CanonicalValue()}})}});
 }
 
 [[nodiscard]] Object AttachParameters() {
@@ -475,11 +546,11 @@ TEST(SceneCommitNode, SceneNodeNeverRetriesARefusedCommit) {
     Bench bench;
     auto action = bench.rig.Make("scene.attach_carried_object", AttachParameters(), "attach");
     auto context = bench.rig.Context("attach");
-    context.facts[SceneRevisionFactKey()] = SceneFacts();
+    SceneFacts(context);
     ASSERT_TRUE(action->Enter(context).running());
-    const LeafStep step = action->Resume(context, SceneRefusedWith(context.LastRef(), code, reason));
+    const LeafStep step = JudgeAct(*action, context, SceneRefusedWith(context.LastRef(), code, reason));
     ASSERT_TRUE(step.failed());
-    EXPECT_EQ(step.failure()->code, code);
+    EXPECT_EQ(step.failure()->code(), code);
     EXPECT_EQ(context.sent.size(), 1U);
   }
 }
@@ -493,21 +564,18 @@ TEST(SceneCommitNode, SceneNodeFailureKeepsTheOwnerReason) {
                                {{"scene_resource_id", Text("graspable")}, {"target", Target("robot.1", "arm.command")}},
                                "detach");
   auto context = bench.rig.Context("detach");
-  context.facts[SceneRevisionFactKey()] = {
-      {"projection_revision", Obj({{"retained_bundle_id", Text(kBundleId)},
-                                               {"graph_revision", Text(kGraphId)},
-                                               {"scene_revision", Text("scene-1")}})},
-      {"attachments", Arr({Obj({{"scene_resource_id", Text("graspable")},
-                                {"controllable_component_id", Text("robot.1")},
-                                {"command_target_id", Text("arm.command")},
-                                {"carried_object_attachment_id", Text("attachment-1")},
-                                {"carried_object_attachment_revision", Text("revision-1")}})})}};
+  SceneFacts(context, {Obj({{"scene_resource_id", Text("graspable")},
+                             {"controllable_component_id", Text("robot.1")},
+                             {"command_target_id", Text("arm.command")},
+                             {"carried_object_attachment_id", Text("attachment-1")},
+                             {"carried_object_attachment_revision", Text("revision-1")}})});
   ASSERT_TRUE(action->Enter(context).running());
   const LeafStep step =
-      action->Resume(context, SceneRefusedWith(context.LastRef(), "invalid_request", "observed_state_unavailable_at_evaluation_time"));
+      JudgeAct(*action, context, SceneRefusedWith(context.LastRef(), "invalid_request", "observed_state_unavailable_at_evaluation_time"));
   ASSERT_TRUE(step.failed());
-  EXPECT_EQ(step.failure()->code, "invalid_request");
-  EXPECT_EQ(*FindMember(step.failure()->details, "reason"), Text("observed_state_unavailable_at_evaluation_time"));
+  EXPECT_EQ(step.failure()->code(), "invalid_request");
+  const Object details = PresentedDetails(*step.failure());
+  EXPECT_EQ(*FindMember(details, "reason"), Text("observed_state_unavailable_at_evaluation_time"));
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_scene_node_commit_key_follows_the_admission_generation
@@ -519,8 +587,8 @@ TEST(SceneCommitNode, SceneNodeCommitKeyFollowsTheAdmissionGeneration) {
   Bench bench;
   auto action = bench.rig.Make("scene.attach_carried_object", AttachParameters(), "attach");
   auto context = bench.rig.Context("attach");
-  context.facts[SceneRevisionFactKey()] = SceneFacts();
-  context.facts[CellFactKey()] = {{"admission_generation", Int(9)}};
+  SceneFacts(context);
+  CellFacts(context, 9);
   ASSERT_TRUE(action->Enter(context).running());
   EXPECT_EQ(Member(M(context.Last(), "transaction").as_object(), "expected_admission_generation"), Int(9));
 }
@@ -536,14 +604,15 @@ TEST(SceneCommitNode, ALostSceneReplyIsAnUnknownOutcomeNeverResubmitted) {
   Bench bench;
   auto action = bench.rig.Make("scene.attach_carried_object", AttachParameters(), "attach");
   auto context = bench.rig.Context("attach");
-  context.facts[SceneRevisionFactKey()] = SceneFacts();
+  SceneFacts(context);
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_EQ(context.LastRef().link, LinkId::kManager);
-  const LeafStep step = action->Resume(context, LinkLost{LinkId::kManager, nullptr});
+  const LeafStep step = JudgeAct(*action, context, LinkLost{LinkId::kManager, nullptr});
   ASSERT_TRUE(step.failed());
-  EXPECT_EQ(step.failure()->code, "scene_program_request_failed");
-  EXPECT_EQ(*FindMember(step.failure()->details, "outcome"), Text("unknown"));
-  EXPECT_EQ(*FindMember(step.failure()->details, "reason"), Text("manager_connection_lost"));
+  EXPECT_EQ(step.failure()->code(), "scene_program_request_failed");
+  const Object details = PresentedDetails(*step.failure());
+  EXPECT_EQ(*FindMember(details, "outcome"), Text("unknown"));
+  EXPECT_EQ(*FindMember(details, "reason"), Text("manager_connection_lost"));
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
@@ -556,14 +625,18 @@ TEST(SceneCommitNode, SceneCommitTransportFailureKeepsItsTypedCauseAsUnknown) {
   Bench bench;
   auto action = bench.rig.Make("scene.attach_carried_object", AttachParameters(), "attach");
   auto context = bench.rig.Context("attach");
-  context.facts[SceneRevisionFactKey()] = SceneFacts();
+  SceneFacts(context);
   ASSERT_TRUE(action->Enter(context).running());
   const LeafStep step =
-      action->Resume(context, RefusedWith(context.LastRef(), "manager_command_unavailable", "connect_refused"));
+      // The details' reason is the schema's closed enum (error_details.fbs
+      // HistErrorDetailsManagerCommandUnavailable: `limit_expired` only;
+      // 0.4.1's `connect_refused` text cannot be carried, R8).
+      JudgeAct(*action, context, RefusedWith(context.LastRef(), "manager_command_unavailable", "limit_expired"));
   ASSERT_TRUE(step.failed());
-  EXPECT_EQ(step.failure()->code, "scene_program_request_failed");
-  EXPECT_EQ(*FindMember(step.failure()->details, "outcome"), Text("unknown"));
-  EXPECT_EQ(*FindMember(step.failure()->details, "reason"), Text("manager_command_unavailable"));
+  EXPECT_EQ(step.failure()->code(), "scene_program_request_failed");
+  const Object details = PresentedDetails(*step.failure());
+  EXPECT_EQ(*FindMember(details, "outcome"), Text("unknown"));
+  EXPECT_EQ(*FindMember(details, "reason"), Text("manager_command_unavailable"));
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
@@ -574,14 +647,15 @@ TEST(SceneCommitNode, AnUncertainProjectionRefusalIsAnUnknownOutcome) {
   Bench bench;
   auto action = bench.rig.Make("scene.attach_carried_object", AttachParameters(), "attach");
   auto context = bench.rig.Context("attach");
-  context.facts[SceneRevisionFactKey()] = SceneFacts();
+  SceneFacts(context);
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep step = action->Resume(
+  const LeafStep step = JudgeAct(*action,
       context, SceneRefusedWith(context.LastRef(), "scene_projection_failed", "provider_lost", "failed_projection_uncertain"));
   ASSERT_TRUE(step.failed());
-  EXPECT_EQ(step.failure()->code, "scene_program_request_failed");
-  EXPECT_EQ(*FindMember(step.failure()->details, "outcome"), Text("unknown"));
-  EXPECT_EQ(*FindMember(step.failure()->details, "reason"), Text("scene_projection_failed"));
+  EXPECT_EQ(step.failure()->code(), "scene_program_request_failed");
+  const Object details = PresentedDetails(*step.failure());
+  EXPECT_EQ(*FindMember(details, "outcome"), Text("unknown"));
+  EXPECT_EQ(*FindMember(details, "reason"), Text("scene_projection_failed"));
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
@@ -613,9 +687,9 @@ TEST(MotionResult, CompletedOperationSucceedsWithNothingSentAfter) {
                                 {"preempted_result", Text("failure")}});
   auto context = bench.rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep done = action->Resume(
-      context, ResultOf(context.LastRef(), {{"outcome", Text("succeeded")},
-                                            {"operation", Obj({{"operation_id", Int(4)}, {"operation_revision", Int(7)}})}}));
+  const LeafStep done = JudgeAct(*action,
+      context, ResultOf(context, context.LastRef(), SubmitResultOf({{"outcome", Text("succeeded")},
+                                                                   {"operation", FullOperation(4, 7, "completed")}})));
   EXPECT_TRUE(done.succeeded());
   EXPECT_TRUE(bench.rig.after.requests.empty());
   EXPECT_EQ(context.sent.size(), 1U);
@@ -650,21 +724,20 @@ TEST(MotionResult, ANewcomerRefusedByPriorityNamesTheWinner) {
                                 {"preempted_result", Text("failure")}});
   auto context = bench.rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  el::Result refused;
-  refused.request_id = context.LastRef().request_id;
-  refused.outcome = el::LinkError{"refused_by_priority", "a higher-priority motion holds the robot",
-                                  {{"winner_operation_id", Text("1")},
-                                   {"winner_node_instance_id", Text("winner")},
-                                   {"winner_node_attempt_id", Text("1")}},
-                                  "kernel"};
-  const LeafStep step = action->Resume(context, LinkFrame{context.LastRef().link, refused});
+  const LeafStep step = JudgeAct(*action, context,
+                                 RefusalFrame(context.LastRef().link, context.LastRef().request_id, "refused_by_priority",
+                                              {{"winner_operation_id", Text("1")},
+                                               {"winner_node_instance_id", Text("winner")},
+                                               {"winner_node_attempt_id", Text("1")}},
+                                              "a higher-priority motion holds the robot", "kernel"));
   ASSERT_TRUE(step.failed());
-  EXPECT_EQ(step.failure()->code, "refused_by_priority");
-  const CanonicalValue *winner = FindMember(step.failure()->details, "winner_operation_id");
+  EXPECT_EQ(step.failure()->code(), "refused_by_priority");
+  const Object details = PresentedDetails(*step.failure());
+  const CanonicalValue *winner = FindMember(details, "winner_operation_id");
   ASSERT_NE(winner, nullptr);
   EXPECT_EQ(*winner, Text("1"));
-  EXPECT_EQ(*FindMember(step.failure()->details, "winner_node_instance_id"), Text("winner"));
-  EXPECT_EQ(*FindMember(step.failure()->details, "winner_node_attempt_id"), Text("1"));
+  EXPECT_EQ(*FindMember(details, "winner_node_instance_id"), Text("winner"));
+  EXPECT_EQ(*FindMember(details, "winner_node_attempt_id"), Text("1"));
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_rules_set_active_is_one_immediate_kernel_call
@@ -677,16 +750,16 @@ TEST(ControlResult, RulesSetActiveIsOneImmediateKernelCall) {
     ASSERT_TRUE(action->Enter(context).running());
     ASSERT_EQ(context.sent.size(), 1U);
     EXPECT_EQ(context.Last().command, "set_rule_active");
-    EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {})).succeeded());
+    EXPECT_TRUE(JudgeAct(*action, context, ResultOf(context, context.LastRef(), {})).succeeded());
   }
   {
     Bench bench;
     auto action = bench.rig.Make("rules.set_active", {{"rule_id", Text("missing")}, {"active", Flag(false)}}, "rule.2");
     auto context = bench.rig.Context("rule.2");
     ASSERT_TRUE(action->Enter(context).running());
-    const LeafStep step = action->Resume(context, RefusedWith(context.LastRef(), "rule_unknown", "Rule missing is not in the Deployment"));
+    const LeafStep step = JudgeAct(*action, context, RefusedWith(context.LastRef(), "rule_unknown", "Rule missing is not in the Deployment"));
     ASSERT_TRUE(step.failed());
-    EXPECT_EQ(step.failure()->code, "rule_unknown");
+    EXPECT_EQ(step.failure()->code(), "rule_unknown");
   }
 }
 
@@ -714,7 +787,7 @@ TEST(ControlResult, ClearOutsideChangeNamesTheBoundOutputAndWritesNothing) {
     auto context = bench.rig.Context("clear.2");
     const LeafStep step = action->Enter(context);
     ASSERT_TRUE(step.failed());
-    EXPECT_EQ(step.failure()->code, "io_signal_direction_mismatch");
+    EXPECT_EQ(step.failure()->code(), "io_signal_direction_mismatch");
     EXPECT_TRUE(context.sent.empty());
   }
 }
@@ -748,7 +821,7 @@ TEST(ControlResult, ClearOutsideChangeNamesTheBoundOutputAndWritesNothing) {
           {"completion_timeout_s", Num(30.0)}};
 }
 
-[[nodiscard]] const Object &LogicalPayload(const OutgoingRequest &request) {
+[[nodiscard]] const Object &LogicalPayload(const SentRequest &request) {
   const Object &logical = M(request, "logical_operation").as_object();
   const Object &operation = Member(logical, "operation").as_object();
   return Member(Member(operation, "participants").as_array().at(0).as_object(), "payload").as_object();
@@ -784,14 +857,19 @@ TEST(PneumaticGripper, FinalPneumaticFailureKeepsItsResult) {
   auto action = bench.rig.Make("gripper.command_position", PneumaticInputs(Named("open")));
   auto context = bench.rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep step = action->Resume(
-      context, ResultOf(context.LastRef(),
+  const LeafStep step = JudgeAct(*action,
+      context, ResultOf(context, context.LastRef(),
+                        // The pneumatic command's own result (l1_values.fbs
+                        // GripperCommandResult: `position`, `valves_written`,
+                        // its `error`).
                         {{"outcome", Text("failed")},
-                         {"terminal_error", Obj({{"code", Text("command_failed")},
-                                                 {"message", Text("pneumatic output was not confirmed as sent")},
-                                                 {"details", Obj({{"reason", Text("delivery_reply_lost")}})}})}}));
+                         {"position", Text("open")},
+                         {"valves_written", Int(1)},
+                         {"error", Obj({{"code", Text("command_failed")},
+                                        {"message", Text("pneumatic output was not confirmed as sent")},
+                                        {"details", Obj({{"reason", Text("delivery_reply_lost")}})}})}}));
   ASSERT_TRUE(step.failed());
-  EXPECT_EQ(step.failure()->code, "command_failed");
+  EXPECT_EQ(step.failure()->code(), "command_failed");
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_pneumatic_plan_uses_endpoint_and_false_before_true
@@ -828,7 +906,7 @@ TEST(PneumaticGripper, UnadmittedPneumaticCommandRemainsHeldWithoutAFailure) {
   auto action = bench.rig.Make("gripper.command_position", PneumaticInputs(Named("open")));
   auto context = bench.rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep step = action->Resume(context, RefusedWith(context.LastRef(), "program_node_stop_fence_active", "held"));
+  const LeafStep step = JudgeAct(*action, context, RefusedWith(context.LastRef(), "program_node_stop_fence_active", "held"));
   EXPECT_FALSE(step.failed());
 }
 
@@ -848,7 +926,9 @@ TEST(PneumaticGripper, PneumaticValveRowsWriteTheirSignalIdsWithoutKernelOperati
   EXPECT_EQ(context.Last().command, "set_io_output");
   EXPECT_EQ(Member(Member(context.Last().members, "request").as_object(), "signal_id"), Text("io.2/valve.a"));
   EXPECT_EQ(Member(Member(context.Last().members, "request").as_object(), "value"), Flag(false));
-  EXPECT_EQ(context.Last().element.at(0).first, "kind");
+  // The io element (no Kernel operation): its JSON view names the element
+  // kind beside the component (l1.fbs Element).
+  EXPECT_EQ(Member(context.Last().element, "kind"), Text("io"));
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_pneumatic_grasp_confirmation_reads_the_mapped_workpiece_input
@@ -881,10 +961,23 @@ TEST(GripperStatus, GripperStatusReadCarriesTypedGraspEvidence) {
     ASSERT_TRUE(action->Enter(context).running());
     ASSERT_EQ(context.sent.size(), 1U);
     EXPECT_EQ(context.Last().command, "query_target");
-    Object value{{"state", Text("completed")}, {"command_id", Int(1)}, {"generation", Int(2)}};
-    if (confirmed.has_value())
-      value.emplace_back("grasp_confirmed", Flag(*confirmed));
-    EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"target_observation", Obj({{"value", CanonicalValue(value)}})}}))
+    // The status observation in its full form (shared.fbs
+    // GripperStatusTargetObservation, GripperStatusReport).
+    const Object value{{"state", Text("completed")}, {"command_id", Int(1)}, {"generation", Int(2)},
+                       {"grasp_confirmed", confirmed.has_value() ? Flag(*confirmed) : CanonicalValue()},
+                       {"active_control_configuration_generation", Int(1)},
+                       {"active_control_configuration_id", Text("config.1")},
+                       {"observed_position", CanonicalValue()}, {"revision", Int(1)},
+                       {"source_epoch", Text("epoch-1")}, {"source_id", Text("tool.1")},
+                       {"source_revision", Text("1")}};
+    const Object observation{{"kind", Text("gripper_status")},
+                             {"program_binding_id", Text(kBindingId)},
+                             {"schema_version", Text("manyforge.target_observation.v3")},
+                             {"source_epoch", Text("epoch-1")},
+                             {"source_sequence", Int(1)},
+                             {"target", Target("tool.1", "gripper.command")},
+                             {"value", CanonicalValue(value)}};
+    EXPECT_TRUE(JudgeAct(*action, context, ResultOf(context, context.LastRef(), {{"target_observation", Obj(observation)}}))
                     .succeeded());
   }
 }
@@ -912,28 +1005,11 @@ TEST(GripperStatus, GripperStatusReadCarriesTypedGraspEvidence) {
           {"output_key", Text("plan")}};
 }
 
-[[nodiscard]] CanonicalValue WireStep(const double x) {
-  return Obj({{"position_m", Obj({{"x_m", Num(x)}, {"y_m", Num(0.0)}, {"z_m", Num(0.0)}})},
-              {"orientation", Obj({{"x", Num(0.0)}, {"y", Num(0.0)}, {"z", Num(0.0)}, {"w", Num(1.0)}})}});
-}
-
-/// A planning job done with `status` (planned, or no_feasible_candidate).
+/// A planning job done with `status` (planned, or no_feasible_candidate), in
+/// its full form (operation_oracle_support.hpp FullPlanningJob).
 [[nodiscard]] CanonicalValue::Object PlanningJob(const std::string &kind, const std::string &sequence_id,
                                                  const std::string &status, CanonicalValue::Array reports = {}) {
-  Object planning{{"schema_version", Text("manyforge.pick_place_planning_result.v1")},
-                  {"sequence_id", Text(sequence_id)},
-                  {"kind", Text(kind)},
-                  {"selected_object_id", Text("box")},
-                  {"status", Text(status)},
-                  {"attempted_candidate_count", Int(static_cast<std::int64_t>(reports.size()))},
-                  {"reports", CanonicalValue(std::move(reports))}};
-  if (status == "planned")
-    planning.emplace_back("plan",
-                          Obj({{"approach_motion", Obj({{"kind", Text("pose_goal")}, {"goal", WireStep(0.1)}})},
-                               {"descend_motion", Obj({{"kind", Text("cartesian_path")}, {"waypoints", Arr({WireStep(0.1), WireStep(0.2)})}})},
-                               {"retreat_motion", Obj({{"kind", Text("cartesian_path")}, {"waypoints", Arr({WireStep(0.2), WireStep(0.1)})}})}}));
-  return {{"planning_job", Obj({{"job_id", Text(sequence_id)}, {"kind", Text(kind)}, {"state", Text("done")},
-                                {"planning_result", Obj(std::move(planning))}})}};
+  return FullPlanningJob(kind, sequence_id, "done", status, std::move(reports));
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_pick_no_feasible_candidate_preserves_authored_policy_and_diagnostics
@@ -954,13 +1030,14 @@ TEST(PlanningNode, PickNoFeasibleCandidatePreservesAuthoredPolicyAndDiagnostics)
                                                                          {"message", Text("start state is in collision")}})},
                                                           {"trajectory_duration_s", Num(0.0)},
                                                           {"trajectory_waypoint_count", Int(0)}})})}})};
-  const LeafStep step = action->Resume(context, ResultOf(context.LastRef(), PlanningJob("pick", sequence_id, "no_feasible_candidate", std::move(reports))));
+  const LeafStep step = JudgeAct(*action, context, ResultOf(context, context.LastRef(), PlanningJob("pick", sequence_id, "no_feasible_candidate", std::move(reports))));
   ASSERT_TRUE(step.failed());
-  EXPECT_EQ(step.failure()->code, "no_feasible_candidate");
-  EXPECT_EQ(step.failure()->message,
+  EXPECT_EQ(step.failure()->code(), "no_feasible_candidate");
+  EXPECT_EQ(step.failure()->message(),
             "No feasible pick/place candidate was found; last rejection at approach: start state is in collision");
-  EXPECT_EQ(FindMember(step.failure()->details, "authored_failure_policy") != nullptr
-                ? *FindMember(step.failure()->details, "authored_failure_policy")
+  const Object details = PresentedDetails(*step.failure());
+  EXPECT_EQ(FindMember(details, "authored_failure_policy") != nullptr
+                ? *FindMember(details, "authored_failure_policy")
                 : CanonicalValue(),
             Text("condition_failure"));
 }
@@ -979,7 +1056,7 @@ TEST(PlanningNode, PlaceIntentPreservesAuthoredPoseAndHasNoGraspException) {
   parameters.emplace_back("place_pose", Obj({{"position_m", Arr({Num(0.4), Num(0.1), Num(0.2)})},
                                              {"orientation", Obj({{"rpy_deg", Arr({Num(180.0), Num(0.0), Num(0.0)})}})}}));
   parameters.emplace_back("approach_offset_m", Arr({Num(0.0), Num(0.0), Num(0.08)}));
-  parameters.emplace_back("output_key", Text("place_plan"));
+  Set(parameters, "output_key", Text("place_plan"));  // one member (PickParams names `plan`)
   auto action = bench.rig.Make("planning.plan_place_sequence", parameters);
   auto context = bench.rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
@@ -1010,6 +1087,8 @@ TEST(PlanningNode, NamedPlanningOutputReusesResolvedNumericToolPosition) {
       Bench bench({Key("plan", "pick_planning_result"), Key("place_plan", "pick_planning_result")},
                   Targets(Descriptor(angular ? "angular_rad" : "linear_m"), Identity()));
       Object parameters = PickParams(Named(alias));
+      if (phase == "place")  // a place has no synthesis (PlanningPlanPlaceSequenceParameters)
+        std::erase_if(parameters, [](const auto &member) { return member.first == "synthesis"; });
       if (phase == "place")
         parameters.emplace_back("place_pose", Obj({{"position_m", Arr({Num(0.4), Num(0.1), Num(0.2)})},
                                                    {"orientation", Obj({{"rpy_deg", Arr({Num(180.0), Num(0.0), Num(0.0)})}})}}));
@@ -1050,11 +1129,16 @@ TEST(PlanningNode, NamedPlanningOutputReusesResolvedNumericToolPosition) {
 /// The failure assessment that makes the close of a final failure eligible
 /// (the node's recovery_assessment fact, test_node_actions.cpp's pattern).
 [[nodiscard]] CanonicalValue::Object CloseAssessment(const std::int64_t revision, const bool eligible_close) {
-  return {{"recovery_assessment",
-           Obj({{"assessment_revision", Int(revision)},
-                {"execution_state", Text("Failed")},
-                {"eligible_close", Flag(eligible_close)},
-                {"retry_eligibility", Obj({{"eligible", Flag(false)}, {"cause", Text("planning_no_effect")}})}})}};
+  // F4 in its full form (operation_oracle_support.hpp).
+  return FullAssessmentValue(
+      FullOperation(4, 1, "failed"),
+      FullRecoveryAssessment({{"assessment_revision", Int(revision)},
+                              {"execution_state", Text("Failed")},
+                              {"eligible_close", Flag(eligible_close)},
+                              {"retry_eligibility", Obj({{"cause", Text("planning_no_effect")},
+                                                         {"effect", Text("known_no_effect")},
+                                                         {"eligible", Flag(false)},
+                                                         {"reason", Text("not_retryable_state")}})}}));
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_close_operation_is_fenced_without_a_fresh_attempt_and_retires_the_task
@@ -1066,12 +1150,12 @@ TEST(MotionControlResult, CloseOperationIsFencedWithoutAFreshAttemptAndRetiresTh
   auto context = bench.rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef first = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, FactOf(first, std::string(el::kFactOperationAssessment), CloseAssessment(3, true))).running());
-  const LeafStep failed = action->Resume(context, ResultOf(first, {{"outcome", Text("failed")},
-                                                                  {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no plan")}})}}));
+  ASSERT_TRUE(JudgeAct(*action, context, FactOf(first, "operation_assessment", CloseAssessment(3, true))).running());
+  const LeafStep failed = JudgeAct(*action, context, ResultOf(context, first, SubmitResultOf({{"outcome", Text("failed")},
+                                                                  {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no plan")}, {"details", Obj({})}})}})));
   ASSERT_TRUE(failed.failed());
   ASSERT_FALSE(bench.rig.after.requests.empty());
-  const OutgoingRequest &close = bench.rig.after.requests.back();
+  const SentRequest &close = bench.rig.after.requests.back();
   EXPECT_EQ(close.command, "apply_operation_recovery");
   const Object &request = M(close, "request").as_object();
   EXPECT_EQ(Member(request, "action"), Text("close_operation"));
@@ -1090,11 +1174,11 @@ TEST(MotionControlResult, ARefusedCloseKeepsTheOperationRetainedForReset) {
   auto context = bench.rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef first = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, FactOf(first, std::string(el::kFactOperationAssessment), CloseAssessment(3, true))).running());
-  const LeafStep failed = action->Resume(context, ResultOf(first, {{"outcome", Text("failed")},
-                                                                  {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no plan")}})}}));
+  ASSERT_TRUE(JudgeAct(*action, context, FactOf(first, "operation_assessment", CloseAssessment(3, true))).running());
+  const LeafStep failed = JudgeAct(*action, context, ResultOf(context, first, SubmitResultOf({{"outcome", Text("failed")},
+                                                                  {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no plan")}, {"details", Obj({})}})}})));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "planning_failed");
+  EXPECT_EQ(failed.failure()->code(), "planning_failed");
   EXPECT_EQ(bench.rig.after.requests.size(), 1U);
 }
 
@@ -1106,9 +1190,9 @@ TEST(MotionControlResult, ALogicalPreemptionEndsTheNodeWithThePreemptedCode) {
   auto action = bench.rig.Make("motion.move_to_pose", MovePoseParams());
   auto context = bench.rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep step = action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("preempted")}}));
+  const LeafStep step = JudgeAct(*action, context, ResultOf(context, context.LastRef(), SubmitResultOf({{"outcome", Text("preempted")}})));
   ASSERT_TRUE(step.failed());
-  EXPECT_EQ(step.failure()->code, "motion_preempted");
+  EXPECT_EQ(step.failure()->code(), "motion_preempted");
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_a_rule_holds_refusal_is_the_kernels_own_admission_refusal
@@ -1117,9 +1201,9 @@ TEST(MotionControlResult, ARuleHoldsRefusalIsTheKernelsOwnAdmissionRefusal) {
   auto action = bench.rig.Make("motion.move_to_pose", MovePoseParams());
   auto context = bench.rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep step = action->Resume(context, RefusedWith(context.LastRef(), "rule_holds", "a rule holds the motion"));
+  const LeafStep step = JudgeAct(*action, context, RefusedWith(context.LastRef(), "rule_holds", "a rule holds the motion"));
   ASSERT_TRUE(step.failed());
-  EXPECT_EQ(step.failure()->code, "rule_holds");
+  EXPECT_EQ(step.failure()->code(), "rule_holds");
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_changed_outside_is_read_like_any_fresh_input_signal
@@ -1149,9 +1233,53 @@ TEST(MotionControlResult, ChangedOutsideIsReadLikeAnyFreshInputSignal) {
     auto context = bench.rig.Context("outside.2");
     const LeafStep step = action->Enter(context);
     ASSERT_TRUE(step.failed());
-    EXPECT_EQ(step.failure()->code, "io_signal_direction_mismatch");
+    EXPECT_EQ(step.failure()->code(), "io_signal_direction_mismatch");
     EXPECT_TRUE(context.sent.empty());
   }
+}
+
+// --- OD-470 (bl) 137: the typed OperationIntent leaves as today's bytes. ---
+
+const OperationIdentities kIdentities{kRevisionId, kBindingId, kGraphId, kBundleId};
+
+TEST(OperationIntentBytes, ASetTcpSubmitIsTodaysJsonAndTheSchemasCanonicalForm) {
+  Bench bench;
+  auto action = bench.rig.Make("motion.set_tcp", SetTcpInputs(FlangeEntry()));
+  auto context = bench.rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const CanonicalValue &sent = M(context.Last(), "operation");
+  EXPECT_EQ(content_identity::canonical_json(sent),
+            content_identity::canonical_json(TodaysNodeOperation(
+                kIdentities, RequestKeyOf(sent), Target("robot.1", "arm.command"), "execution.trajectory.execute",
+                Obj({{"kind", Text("set_tcp")}, {"tcp", FlangeEntry()}}))));
+  ExpectCanonicalOperation(sent);
+}
+
+TEST(OperationIntentBytes, APneumaticCommandsLogicalOperationIsTodaysJsonAndTheSchemasCanonicalForm) {
+  Bench bench({}, Targets(PneumaticDescriptor(), Identity()), /*pneumatic=*/true);
+  auto action = bench.rig.Make("gripper.command_position", PneumaticInputs(Named("open"), 0.35));
+  auto context = bench.rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  ASSERT_EQ(context.Last().command, "gripper_command");
+  const Object &logical = M(context.Last(), "logical_operation").as_object();
+  EXPECT_EQ(Member(logical, "attribution"),
+            Obj({{"assurance", Text("unverified")}, {"principal_id", CanonicalValue()}, {"transport", Text("internal")}}));
+  // The open alias (`released`, 0.5 m) is the logical position.
+  const CanonicalValue payload =
+      Obj({{"kind", Text("capability_command")},
+           {"command_schema_id", Text("gripper.command_position")},
+           {"command_schema_revision", Text(kSchemaId)},
+           {"command_value", Obj({{"kind", Text("gripper_position")},
+                                  {"position", Obj({{"kind", Text("linear_m")}, {"value_m", Num(0.5)}})},
+                                  {"max_effort", Obj({{"kind", Text("linear_newton")}, {"value_n", Num(10.0)}})}})},
+           {"completion_timeout_s", Num(30.0)},
+           {"caller_options", Arr({Obj({{"option_id", Text("command_duration_s")}, {"value_s", Num(0.35)}})})}});
+  const CanonicalValue &sent = Member(logical, "operation");
+  EXPECT_EQ(content_identity::canonical_json(sent),
+            content_identity::canonical_json(TodaysNodeOperation(kIdentities, RequestKeyOf(sent),
+                                                                 Target("tool.1", "gripper.command"),
+                                                                 "tool.gripper.command", payload)));
+  ExpectCanonicalOperation(sent);
 }
 
 }  // namespace

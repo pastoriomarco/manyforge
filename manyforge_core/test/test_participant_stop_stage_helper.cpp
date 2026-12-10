@@ -101,9 +101,7 @@ ResolvedStopEscalationStageDTO StageRow(std::uint64_t index, const char* id,
 }
 
 /// Contract parameters of the controlled stage (the ROS fixture's shape).
-JsonObjectDTO Parameters(std::string mode, bool natural = true,
-                         std::optional<std::string> substitution = std::nullopt,
-                         double deceleration = 4.0) {
+JsonObjectDTO Parameters(std::string mode, bool natural = true, double deceleration = 4.0) {
   JsonObjectDTO row{
       {"resource_id", JsonValueDTO{std::string("robot.joint.1")}},
       {"settle_velocity_threshold",
@@ -119,7 +117,6 @@ JsonObjectDTO Parameters(std::string mode, bool natural = true,
     parameters.emplace("jerk_limits_enabled", JsonValueDTO{false});
     parameters.emplace("deceleration_time_s", JsonValueDTO{1.0});
     parameters.emplace("allow_natural_completion_on_short_path", JsonValueDTO{natural});
-    if (substitution) parameters.emplace("recoverable_substitution_mode", JsonValueDTO{*substitution});
   }
   std::get<JsonValueDTO::Array>(parameters.at("per_resource_limits").value)
       .push_back(JsonValueDTO{std::move(row)});
@@ -128,7 +125,7 @@ JsonObjectDTO Parameters(std::string mode, bool natural = true,
 
 JsonObjectDTO FallbackParameters(std::string primary, std::vector<std::string> fallbacks,
                                  double deceleration = 4.0) {
-  auto parameters = Parameters(std::move(primary), false, std::nullopt, deceleration);
+  auto parameters = Parameters(std::move(primary), false, deceleration);
   JsonValueDTO::Array modes;
   for (auto& mode : fallbacks) modes.push_back(JsonValueDTO{std::move(mode)});
   parameters.emplace("fallback_stop_modes", JsonValueDTO{std::move(modes)});
@@ -190,7 +187,7 @@ ResolvedParticipantStopStageDTO Stage(std::size_t index, Nominal nominal = Nomin
       ContainmentGranularity::kResource,
       StopEvidencePolicyId("stop.jtc"),
       StopEvidencePolicyRevision("stop-revision"),
-      PreparedParticipantStopPlanDTO{
+      std::make_shared<const PreparedParticipantStopPlanDTO>(PreparedParticipantStopPlanDTO{
           ContentDigest("plan.digest"),
           ResolvedStopBasePlanId("base.plan"),
           operation,
@@ -202,9 +199,8 @@ ResolvedParticipantStopStageDTO Stage(std::size_t index, Nominal nominal = Nomin
           std::nullopt,
           ParticipantStopProfilePurposeDTO::kOrdinary,
           std::nullopt,
-          std::move(commands)},
-      index,
-      ContentDigest("scope.digest")};
+          std::move(commands)}),
+      index};
 }
 
 /// The Kernel's per-robot Stop-time values `elapsed_ns` after the Stop
@@ -213,7 +209,7 @@ ResolvedParticipantStopStageDTO Stage(std::size_t index, Nominal nominal = Nomin
 RemainingStopBudgetDTO Budget(const ResolvedParticipantStopStageDTO& stage,
                               std::int64_t elapsed_ns = 0) {
   RemainingStopBudgetDTO budget{stage.stop_event_id, elapsed_ns, std::nullopt};
-  const auto& command = stage.participant_stop_plan.stage_commands.at(stage.stage_index);
+  const auto& command = stage.participant_stop_plan->stage_commands.at(stage.stage_index);
   if (command.resolved_stage.containment_command.command_kind ==
           StopContainmentCommandKind::kMotionControlledStop &&
       command.validated_contract_parameters.has_value()) {
@@ -372,11 +368,12 @@ class World {
   void Build(IExecutionPort* execution_port = nullptr) {
     helper = std::make_unique<ParticipantStopStageHelper>(
         execution_port == nullptr ? port : *execution_port, clock,
-        [this](TimePoint deadline, const std::stop_token&) {
+        StopStageWaiter{[] { return WakeGeneration{}; },
+        [this](WakeGeneration, TimePoint deadline, const std::stop_token &) {
           clock.advance(std::max<Duration>(1, std::min(kTick, deadline - clock.now())));
           ++ticks;
           if (on_tick) on_tick();
-        },
+        }, {}},
         [this](auto) -> std::optional<double> {
           ++freezes;
           if (freeze_expired) return std::nullopt;
@@ -1003,10 +1000,11 @@ TEST(ParticipantStopStageHelperTest, JoinElapsedIsMeasuredAtTheReplacementSend) 
   SendTimeRecordingPort recording(world.port, world.clock);
   world.helper = std::make_unique<ParticipantStopStageHelper>(
       recording, ticking,
-      [&world](TimePoint deadline, const std::stop_token&) {
+      StopStageWaiter{[] { return WakeGeneration{}; },
+        [&world](WakeGeneration, TimePoint deadline, const std::stop_token &) {
         world.clock.advance(std::max<Duration>(1, std::min(kTick, deadline - world.clock.now())));
         if (world.on_tick) world.on_tick();
-      },
+      }, {}},
       [&world](auto) -> std::optional<double> { return world.frozen; }, world.config);
   const auto stage = Stage(0U);
   world.Dispatch(stage);
@@ -1148,7 +1146,7 @@ TEST(ParticipantStopStageHelperTest, ReleaseHoldIsCancellableAndNeverCrossesTheS
     auto budget = Budget(stage);
     if (!cancel) {
       // 10 ms of Stop time left; the release lies 16.5 ms after the dispatch.
-      const auto& command = stage.participant_stop_plan.stage_commands.at(stage.stage_index);
+      const auto& command = stage.participant_stop_plan->stage_commands.at(stage.stage_index);
       const auto deadline =
           controlled_stop_deadline_from_contract_parameters(*command.validated_contract_parameters);
       ASSERT_TRUE(deadline);
@@ -1180,10 +1178,11 @@ TEST(ParticipantStopStageHelperTest, ReleaseHoldOversleepPastHalfAPeriodSendsNot
   world.port.SetLaneFacts(lane);
   world.helper = std::make_unique<ParticipantStopStageHelper>(
       world.port, world.clock,
-      [&world](TimePoint, const std::stop_token&) {
+      StopStageWaiter{[] { return WakeGeneration{}; },
+        [&world](WakeGeneration, TimePoint, const std::stop_token &) {
         world.clock.advance(19'000'000);  // release16.5ms + halfperiod2ms is already past
         ++world.ticks;
-      },
+      }, {}},
       [&world](auto) -> std::optional<double> { return world.frozen; }, world.config);
   const auto stage = Stage(0U, Nominal::kControlled, Parameters("soft_on_path", false));
   world.Dispatch(stage);
@@ -1474,7 +1473,7 @@ TEST(ParticipantStopStageHelperTest, GoalCompletedBeforeTheStageIsNaturalComplet
 TEST(ParticipantStopStageHelperTest, SpringBackSubstitutionUsesTheSameReplaceTimeline) {
   World world;
   const auto stage = Stage(0U, Nominal::kControlled,
-                           Parameters("soft_on_path", false, std::string("spring_back_hold")));
+                           FallbackParameters("soft_on_path", {"spring_back_hold"}));
   world.Dispatch(stage);
   world.Sample(1.8, 1.8, 1.0);
   ScriptReplacement(world, kSecond, 5U, ExecutionGoalResult::kSucceeded);
@@ -1605,7 +1604,7 @@ TEST(ParticipantStopStageHelperTest,
     World world;
     const auto stage =
         Stage(0U, Nominal::kControlled,
-              substituted ? Parameters("soft_on_path", false, std::string("spring_back_hold"))
+              substituted ? FallbackParameters("soft_on_path", {"spring_back_hold"})
                           : Parameters("spring_back_hold", false));
     world.Dispatch(stage);
     world.Sample(0.5, 0.5, 1.0);
@@ -1695,7 +1694,7 @@ TEST(ParticipantStopStageHelperTest, SpringNotificationFailureNeverChangesContai
 TEST(ParticipantStopStageHelperTest, RefusedSpringDoesNotPublishAnUncommittedReturnPoint) {
   World world;
   const auto stage =
-      Stage(0U, Nominal::kControlled, Parameters("spring_back_hold", false, std::nullopt, 0.01));
+      Stage(0U, Nominal::kControlled, Parameters("spring_back_hold", false, 0.01));
   world.Dispatch(stage);
   world.Sample(0.5, 0.5, 1.0);
   SpringPointObserver observer(world);
@@ -1887,7 +1886,7 @@ TEST(ParticipantStopStageHelperTest, PlannerChosenHardStopIsTaggedForTheKernel) 
   {
     World world;
     const auto stage =
-        Stage(0U, Nominal::kControlled, Parameters("soft_on_path", false, std::nullopt, 0.01));
+        Stage(0U, Nominal::kControlled, Parameters("soft_on_path", false, 0.01));
     world.Dispatch(stage);
     world.Sample(0.5, 0.5, 1.0);
     const auto result = world.helper->TranslateStopStage(stage, Budget(stage), {});
@@ -2081,7 +2080,7 @@ TEST(ParticipantStopStageHelperTest, ExhaustedControlledFallbacksLeaveTheExistin
   EXPECT_TRUE(result.error->details.at("fallback_attempt_3").starts_with("spring_back_fast:"));
   EXPECT_EQ(Replaces(world.port).size(), 1U);
   EXPECT_EQ(world.freezes, 1U);
-  EXPECT_EQ(stage.participant_stop_plan.stage_commands[1].resolved_stage.stage_kind,
+  EXPECT_EQ(stage.participant_stop_plan->stage_commands[1].resolved_stage.stage_kind,
             StopEscalationStageKind::kSoftwareHard);
   auto hard = stage;
   hard.stage_index = 1U;
@@ -2644,6 +2643,35 @@ TEST(ParticipantStopStageHelperTest, StaleControllerStateDuringAStopIsAFault) {
   EXPECT_EQ(result.error->details.at("reason"), "stale_controller_state");
   EXPECT_LE(world.clock.now() - t0, 250'000'000 + 2 * kTick);
   EXPECT_LT(world.clock.now() - t0, world.config.hard_stop_completion_timeout_ns);
+}
+
+// OD-507 P5: the arm's waits have no period. With no report at all, the
+// wait still ends when the newest sample becomes stale, not at the stage's
+// bound: this waiter sleeps to the deadline it is given, as a wait that no
+// report ends does.
+TEST(ParticipantStopStageHelperTest, WithoutReportsTheWaitEndsWhenTheSampleGoesStale) {
+  World world(false);
+  world.config.controller_state_max_age_ns = 250'000'000;
+  world.helper = std::make_unique<ParticipantStopStageHelper>(
+      world.port, world.clock,
+      StopStageWaiter{[] { return WakeGeneration{}; },
+                      [&world](WakeGeneration, TimePoint deadline, const std::stop_token&) {
+                        world.clock.set(std::max(world.clock.now() + 1, deadline));
+                        if (world.on_tick) world.on_tick();
+                      }, {}},
+      [&world](auto) -> std::optional<double> { return world.frozen; }, world.config);
+  const auto stage = Stage(1U);
+  world.Dispatch(stage);
+  world.Sample(0.5, 0.5, 1.0);
+  const auto receipt = world.clock.now();
+  world.on_tick = [&] {
+    if (!Replaces(world.port).empty()) world.Executing(kSecond);
+  };
+  const auto result = world.helper->TranslateStopStage(stage, Budget(stage, 1'800'000'000), {});
+  EXPECT_EQ(result.outcome, ParticipantStopStageOutcomeDTO::kFailed);
+  ASSERT_TRUE(result.error.has_value());
+  EXPECT_EQ(result.error->details.at("reason"), "stale_controller_state");
+  EXPECT_LE(world.clock.now() - receipt, 250'000'000 + 1);
 }
 
 TEST(ParticipantStopStageHelperTest, SampleReceivedBetweenTheClockAndSampleReadsIsNotStale) {
@@ -3650,7 +3678,7 @@ TEST(ParticipantStopStageHelperTest, ProductionTimingMatrixExportsActualCorePayl
       world.Build();
       auto stage = Stage(std::string(mode) == "hard" ? 1U : 0U, Nominal::kControlled,
                          Parameters(std::string(mode) == "hard" ? "soft_on_path" : mode,
-                                    false, std::nullopt, 10.0));
+                                    false, 10.0));
       world.Dispatch(stage);
       world.Sample(0.5, 0.5, 1.0, factor);
       const auto source = *world.port.ReadSample();
@@ -3709,7 +3737,7 @@ TEST(ParticipantStopStageHelperTest, SoftAndHoldCLeadBoundAddsOneUnscaledPeriod)
       world.port.SetLaneFacts(lane);
       world.frozen = factor;
       world.Build();
-      auto stage = Stage(0U, Nominal::kControlled, Parameters(mode, false, std::nullopt, 10.0));
+      auto stage = Stage(0U, Nominal::kControlled, Parameters(mode, false, 10.0));
       world.Dispatch(stage);
       world.Sample(0.5, 0.5, 1.0, factor);
       const auto source = *world.port.ReadSample();
@@ -3794,7 +3822,7 @@ ActualCRun RunActualC(double rate, double factor, double lead,
 
 JsonObjectDTO ActualCParameters(const char* mode, double deceleration, double duration,
                                 std::optional<double> jerk = std::nullopt) {
-  auto parameters = Parameters(mode, false, std::nullopt, deceleration);
+  auto parameters = Parameters(mode, false, deceleration);
   parameters.insert_or_assign("deceleration_time_s", JsonValueDTO{duration});
   if (jerk) {
     parameters.insert_or_assign("jerk_limits_enabled", JsonValueDTO{true});

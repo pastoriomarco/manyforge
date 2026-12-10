@@ -30,7 +30,8 @@ fi
 # Make cmeel-installed CMake packages discoverable for standalone native builds.
 # Pinocchio/coal/eigenpy install under a Python-managed prefix rather than a
 # standard system prefix, so plain `cmake -S manyforge_roboplan` needs help.
-PINOCCHIO_CMAKE_DIR=$(find /usr -name "pinocchioConfig.cmake" -printf '%h\n' 2>/dev/null | head -1 || true)
+# The first match ends the search (-quit).
+PINOCCHIO_CMAKE_DIR=$(find /usr -name "pinocchioConfig.cmake" -printf '%h\n' -quit 2>/dev/null || true)
 if [ -n "${PINOCCHIO_CMAKE_DIR:-}" ]; then
     PINOCCHIO_PREFIX=$(dirname "$(dirname "$(dirname "$PINOCCHIO_CMAKE_DIR")")")
     export CMAKE_PREFIX_PATH="/usr/local:${PINOCCHIO_PREFIX}:${CMAKE_PREFIX_PATH:-}"

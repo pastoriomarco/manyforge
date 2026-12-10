@@ -287,9 +287,11 @@ TEST(IoConditionEvaluatorTest, EnforcesExplicitNodeDepthEdgeIdentityAndStringBou
 TEST(IoConditionEvaluatorTest, BorrowedTypedInputsReuseSnapshotAndRejectUnknownBeforeEvaluation) {
   IoConditionDefinitionDTO definition;
   definition.inputs.push_back({IoConditionBlackboardKeyDTO{"text"}, IoConditionValueKind::kString});
-  definition.nodes.push_back(IoConditionCompareDTO{IoConditionComparison::kEqual,
-                                                   IoConditionInputReferenceDTO{0U},
-                                                   IoConditionValueDTO{std::string("done")}});
+  // Built in place: GCC 13 reports a false maybe-uninitialized on moving a
+  // temporary IoConditionNodeDTO into the vector (-O2, inactive alternatives).
+  definition.nodes.emplace_back(std::in_place_type<IoConditionCompareDTO>,
+                                IoConditionComparison::kEqual, IoConditionInputReferenceDTO{0U},
+                                IoConditionOperandDTO{IoConditionValueDTO{std::string("done")}});
   auto checked = CheckIoCondition(std::move(definition), {1U, 1U, 1U, 1U, 128U, 4096U});
   ASSERT_TRUE(checked.ok());
   IoConditionValueDTO value{std::string("done")};

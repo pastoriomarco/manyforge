@@ -1,5 +1,6 @@
 #include "ros_assistant_host_link.hpp"
 
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_ros2_control_execution/ros2_transport_resources.hpp>
 
 #include <stdexcept>
@@ -55,16 +56,24 @@ std::shared_ptr<RosAssistantHostLink::State> RosAssistantHostLink::CreateState(
         ros_namespace_ + "/endpoint", latched, [weak](const std_msgs::msg::String &message) {
           if (auto state = weak.lock()) {
             if (!state->active->load(std::memory_order_acquire)) return;
-            const std::lock_guard lock(state->mutex);
-            state->observed.endpoint = message.data;
+            {
+              const std::lock_guard lock(state->mutex);
+              state->observed.endpoint = message.data;
+            }
+            // OD-499 (57) F11: the component state reads it (lock-free).
+            core::NotifyComponentChange();
           }
         });
     state->busy = state->node->create_subscription<std_msgs::msg::Bool>(
         ros_namespace_ + "/busy", latched, [weak](const std_msgs::msg::Bool &message) {
           if (auto state = weak.lock()) {
             if (!state->active->load(std::memory_order_acquire)) return;
-            const std::lock_guard lock(state->mutex);
-            state->observed.busy = message.data;
+            {
+              const std::lock_guard lock(state->mutex);
+              state->observed.busy = message.data;
+            }
+            // OD-499 (57) F11: the component state reads it (lock-free).
+            core::NotifyComponentChange();
           }
         });
     state->health = state->node->create_subscription<std_msgs::msg::Header>(
@@ -73,8 +82,12 @@ std::shared_ptr<RosAssistantHostLink::State> RosAssistantHostLink::CreateState(
           if (auto state = weak.lock()) {
             if (!state->active->load(std::memory_order_acquire)) return;
             const auto now = state->clock->now();
-            const std::lock_guard lock(state->mutex);
-            state->observed.last_health_ns = now;
+            {
+              const std::lock_guard lock(state->mutex);
+              state->observed.last_health_ns = now;
+            }
+            // OD-499 (57) F11: the component state reads it (lock-free).
+            core::NotifyComponentChange();
           }
         });
     result = owner ? owner->retain_entity(std::move(state)) : std::move(state);

@@ -26,6 +26,7 @@
 
 #include "manyforge_program_engine/catalog_rules.hpp"
 #include "manyforge_program_engine/node_actions.hpp"
+#include "manyforge_program_engine/operator_command.hpp"
 #include "manyforge_program_engine/value_store.hpp"
 
 #include <cstdint>
@@ -37,33 +38,13 @@
 
 namespace manyforge::program_engine {
 
-inline constexpr std::string_view kNodePreviewRequestSchema =
-    "manyforge.program_node_correction_preview_request.v2";
 inline constexpr std::string_view kNodePreviewIntentSchema =
     "manyforge.program_node_correction_preview_intent.v3";
-
-struct ProposedInput {
-  std::string path;
-  CanonicalValue value;
-};
-
-/// P1's request body (`ProgramNodeCorrectionPreviewRequest`).
-struct NodePreviewRequest {
-  std::string request_key;
-  RunId program_run_id{};
-  std::string program_revision;
-  std::string program_binding_id;
-  std::string node_instance_id;
-  std::uint64_t node_attempt_id{};
-  std::vector<ProposedInput> proposed;
-};
 
 /// What the preview reads of the run (the starter's capture).
 struct NodePreviewCapture {
   const ValueStore &store;
   const CatalogParameterRules &rules;
-  /// The node environment's catalog (its capability and key parameters).
-  const CanonicalValue &catalog;
   const CapturedBinding &binding;
   const LeafCapture &leaf;
 };
@@ -73,11 +54,20 @@ struct NodePreviewOutcome {
   /// Empty while the inputs did not resolve.
   std::string node_id;
   std::optional<std::string> parameters_digest;
-  /// The participant target and the operation intent (null when unavailable).
+  /// The participant target and the operation intent (null and none when
+  /// unavailable).
   CanonicalValue target;
-  CanonicalValue operation;
+  std::optional<intent::OperationIntent> operation;
   /// {code, message}: the preview cannot be made now.
   std::optional<std::pair<std::string, std::string>> unavailable;
+};
+
+/// The P1 answer of `preview_node_correction`
+/// (`manyforge.program_node_correction_preview_intent.v3`): its members, and
+/// its `operation` typed (OD-470 (bl) 137; none: the member is null).
+struct NodePreviewReply {
+  CanonicalValue::Object members;
+  std::optional<intent::OperationIntent> operation;
 };
 
 /// The preview of `capture.leaf` with `request`'s proposals, or the refusal
@@ -85,8 +75,9 @@ struct NodePreviewOutcome {
 [[nodiscard]] std::variant<NodePreviewOutcome, TypedError> PreviewNode(const NodePreviewCapture &capture,
                                                                       const NodePreviewRequest &request);
 
-/// The decoded P1 body, or nullopt when it is malformed (the former 422).
-[[nodiscard]] std::optional<NodePreviewRequest> DecodeNodePreviewRequest(RunId path_run,
-                                                                         const CanonicalValue::Object &body);
+/// Whether P1's body has the request model's shape (else the former 422):
+/// sha256 revision and binding, a node, run and attempt >= 1 (JSON safe
+/// integers), unique proposal paths.
+[[nodiscard]] bool ValidNodePreviewRequest(const NodePreviewRequest &request);
 
 }  // namespace manyforge::program_engine

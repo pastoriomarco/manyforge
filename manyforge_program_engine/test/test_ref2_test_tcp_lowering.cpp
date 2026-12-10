@@ -24,7 +24,7 @@ using Object = CanonicalValue::Object;
 
 [[nodiscard]] CanonicalValue::Object MoveParameters(const CanonicalValue &tcp_endpoint) {
   return {{"target", Target("robot-1", "arm-target")},
-          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+          {"base_frame", Obj({{"component_id", Text("robot-1")}, {"frame_id", Text("base")}})},
           {"tcp_endpoint", tcp_endpoint},
           {"goal", Pose()},
           {"velocity_scale", Num(1.0)},
@@ -76,49 +76,46 @@ TEST(TcpLowering, SelectorFormsResolveToNativeWire) {
   bool declared = false;
   const CanonicalValue active =
       Obj({{"target", Target("gripper-1", "gripper-target")}, {"frame", FrameOf("gripper-1", "tip")}});
-  ASSERT_TRUE(std::holds_alternative<InputWrite>(
-      current_rig.store->WriteActiveTcp("robot-1", "arm-target", active, declared)));
+  // The confirmed entry as F7 carries it (the typed TcpEntryReference).
+  flatbuffers::FlatBufferBuilder entry_bytes;
+  entry_bytes.Finish(flatbuffers::Offset<link::TcpEntryReference>(
+      link::json_view::FromJson(entry_bytes, link::json_view::TableIndex("TcpEntryReference"), active).o));
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(current_rig.store->WriteActiveTcp(
+      "robot-1", "arm-target", flatbuffers::GetRoot<link::TcpEntryReference>(entry_bytes.GetBufferPointer()),
+      declared)));
   const CanonicalValue current = Obj({{"kind", Text("current")}});
   EXPECT_EQ(TcpEndpointOf(current_rig, current, key), entry);
 
-  // An unknown selector kind is refused at the Enter.
-  Rig unknown_rig({OutcomeKey()});
-  auto action = unknown_rig.Make(
-      "motion.move_to_pose",
-      MoveParameters(Obj({{"kind", Text("default_of_role")}, {"role", Text("tool")}})));
-  auto context = unknown_rig.Context();
-  EXPECT_TRUE(action->Enter(context).failed());
-  EXPECT_TRUE(context.sent.empty());
+  // An unknown selector kind is refused. OD-493: the parameters are typed
+  // by the catalog's generated schema (TcpSelector: current,
+  // default_of_target, entry), so the reader of the Program refuses the kind
+  // before any node exists and nothing is sent (the refusal moved from the
+  // node's Enter to the reader: S9 R4, pending the maintainer's acceptance).
+  params::Parameters typed;
+  const auto problem = params::FromCanonicalValue(
+      *params::KindOf("motion.move_to_pose"),
+      Obj(MoveParameters(Obj({{"kind", Text("default_of_role")}, {"role", Text("tool")}}))), typed);
+  ASSERT_TRUE(problem.has_value());
+  EXPECT_EQ(problem->code, params::ValueProblem::kUnknownChoice);
+  EXPECT_EQ(problem->member, "kind");
 }
 
 // KEEP-AS-REFERENCE test_tcp_lowering.py::test_current_without_active_tcp_names_direct_target_key
 // (the attempt's snapshot refuses the derived key before the lowering: the
 // missing input names the key).
 TEST(TcpLowering, CurrentWithoutActiveTcpNamesTheDirectTargetKey) {
-  class Catalog final : public NodeParameterRules {
-   public:
-    const std::vector<CatalogParameter> *Parameters(const std::string_view node_id) const override {
-      return node_id == "motion.move_to_pose" ? &parameters_ : nullptr;
-    }
-    std::optional<Problem> Check(std::string_view, const Object &, const ValueStore &) const override {
-      return std::nullopt;
-    }
-
-   private:
-    std::vector<CatalogParameter> parameters_{CatalogParameter{"goal", true, std::nullopt}};
-  } catalog;
-
   const std::string key = ActiveTcpKey("robot-1", "arm-target");
   auto store = OpenStore(Program({Key(key, "tcp_entry", KeyAccess::kRead)}));
   AttemptInputRequest request;
-  request.node_id = "motion.move_to_pose";
+  request.kind = link::NodeParameters::motion_move_to_pose;
   request.node_instance_id = "move";
-  request.parameters = {{"goal", Pose()}};
+  // OD-493: the parameters are typed, the rules the build's catalog.
+  request.parameters = TypedParameters("motion.move_to_pose", MoveParameters(Obj({{"kind", Text("current")}})));
   request.derived_active_tcp_key = key;
-  auto resolved = ResolveAttemptInputs(*store, catalog, request);
+  auto resolved = ResolveAttemptInputs(*store, CatalogParameterRules::Build(), request);
   ASSERT_TRUE(std::holds_alternative<NodeFailure>(resolved));
   const auto &failure = std::get<NodeFailure>(resolved);
-  EXPECT_NE(failure.message.find(key), std::string::npos) << failure.message;
+  EXPECT_NE(failure.message().find(key), std::string::npos) << failure.message();
 }
 
 }  // namespace

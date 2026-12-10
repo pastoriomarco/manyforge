@@ -94,8 +94,22 @@ void ValidateComponentSimulatorDependencies(const CanonicalValue &rows) {
 
 void ValidateManagerPayload(const CanonicalValue &payload,
                             const std::string &cell_id) {
-  Require(payload.is_object() && payload.as_object().size() == 6U,
+  // OD-529: `fault`, omittable, is the Manager's own fault, raised once.
+  const auto *fault = payload.is_object() ? payload.find_object_member("fault") : nullptr;
+  Require(payload.is_object() && payload.as_object().size() == (fault == nullptr ? 6U : 7U),
           "Manager source payload is not the closed v1 shape");
+  if (fault != nullptr) {
+    Require(fault->is_object() && fault->as_object().size() == 2U &&
+                RequiredString(*fault, "code") == "manager_descriptors_exhausted",
+            "Manager fault is not the closed shape");
+    const auto &details = RequiredMember(*fault, "details");
+    Require(details.is_object() && details.as_object().size() == 2U,
+            "Manager fault details are not the closed shape");
+    const auto cause = RequiredString(details, "cause");
+    Require((cause == "process_limit" || cause == "system_limit") &&
+                RequiredString(details, "listener") == "manager_command",
+            "Manager fault details are unsupported");
+  }
   Require(RequiredString(payload, "api_version") ==
               kManagerSourcePayloadApiVersion,
           "Manager source payload version is unsupported");

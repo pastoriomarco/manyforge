@@ -19,7 +19,7 @@ from manyforge_behavior.catalog import (
     NodeCatalog,
     profile_satisfied,
 )
-from manyforge_behavior.catalog_schema import validate_value
+from manyforge_behavior.catalog_schema import CatalogSchema, validate_value
 from manyforge_behavior.node_registry import build_node_registry
 
 
@@ -572,6 +572,29 @@ def test_key_typed_value_parameters_declare_their_key_and_closed_types() -> None
     for value in ({"x": 1.0}, [1, 2], None, float("inf")):
         assert validate_value(setter["value"].schema, value, registry=registry)
     assert validate_value(checker["value"].schema, pose, registry=registry)
+
+
+def test_tcp_entry_key_values_project_to_the_catalog_tcp_entry_schema() -> None:
+    catalog = NodeCatalog(CATALOG_PATH)
+    registry = catalog.schema_registry
+    waiter = {
+        parameter.id: parameter for parameter in catalog.get("logic.wait_for_value").parameters
+    }
+    schema = waiter["value"].schema
+    assert "tcp_entry" in schema.value_types
+
+    projected = registry.to_json_schema(schema)
+    tcp_entry = registry.to_json_schema(CatalogSchema(ref="#/schema_types/tcp_entry"))
+    assert tcp_entry["type"] == "object"
+    assert sorted(tcp_entry["required"]) == ["frame", "target"]
+    assert tcp_entry in projected["anyOf"]
+
+    entry = {
+        "target": {"component_id": "arm", "command_target_id": "tool"},
+        "frame": {"component_id": "gripper", "frame_id": "tcp"},
+    }
+    assert validate_value(schema, entry, registry=registry) == []
+    assert validate_value(schema, {"target": entry["target"]}, registry=registry)
 
 
 @pytest.mark.parametrize(

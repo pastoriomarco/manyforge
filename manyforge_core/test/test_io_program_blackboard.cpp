@@ -28,7 +28,6 @@ IoProgramBlackboardPublicationDTO bb_baseline(const IoProgramBlackboardSourceBin
   return {binding.scope,
           IoBlackboardPublicationKind::kBaseline,
           1U,
-          0U,
           {{"a", Kind::kBoolean, IoConditionValueDTO{a}},
            {"b", Kind::kBoolean, IoConditionValueDTO{b}},
            {"text", Kind::kString, IoConditionValueDTO{std::string("waiting")}}},
@@ -37,9 +36,11 @@ IoProgramBlackboardPublicationDTO bb_baseline(const IoProgramBlackboardSourceBin
 IoProgramBlackboardPublicationDTO bb_update(const IoProgramBlackboardSourceBindingDTO& binding,
                                             std::uint64_t sequence,
                                             std::vector<IoBlackboardValueDTO> values) {
-  return {binding.scope,     IoBlackboardPublicationKind::kUpdate,
-          sequence,          sequence - 1U,
-          std::move(values), 0};
+  return {binding.scope, IoBlackboardPublicationKind::kUpdate, sequence, std::move(values), 0};
+}
+IoProgramBlackboardPublicationDTO bb_lost(const IoProgramBlackboardSourceBindingDTO& binding,
+                                          std::uint64_t sequence) {
+  return {binding.scope, IoBlackboardPublicationKind::kLost, sequence, {}, 0};
 }
 std::shared_ptr<const CheckedIoCondition> bb_condition(bool two_keys = false, bool text = false) {
   IoConditionDefinitionDTO definition;
@@ -49,9 +50,11 @@ std::shared_ptr<const CheckedIoCondition> bb_condition(bool two_keys = false, bo
   IoConditionOperandDTO right = IoConditionValueDTO{true};
   if (text) right = IoConditionValueDTO{std::string("done")};
   if (two_keys) right = IoConditionInputReferenceDTO{1U};
-  definition.nodes.push_back(IoConditionCompareDTO{
+  // Built in place: GCC 13 reports a false maybe-uninitialized on moving a
+  // temporary IoConditionNodeDTO into the vector (-O2, inactive alternatives).
+  definition.nodes.emplace_back(std::in_place_type<IoConditionCompareDTO>,
       two_keys ? IoConditionComparison::kNotEqual : IoConditionComparison::kEqual,
-      IoConditionInputReferenceDTO{0U}, std::move(right)});
+      IoConditionInputReferenceDTO{0U}, std::move(right));
   auto checked = CheckIoCondition(std::move(definition), {2U, 1U, 1U, 1U, 128U, 8192U});
   if (!checked.ok()) return {};
   return std::make_shared<const CheckedIoCondition>(std::move(checked.value()));
@@ -193,7 +196,7 @@ TEST(IoProgramBlackboardTest, InvalidTypedFrameRefusesAtomicallyAndSameSequenceC
   EXPECT_TRUE(service->ReadRuleEvidence(rule.value()).value().trip);
 }
 
-TEST(IoProgramBlackboardTest, ExactSenderGapRetainsLossAndDoesNotResumeFromPartialUpdates) {
+TEST(IoProgramBlackboardTest, SenderLossDeclarationRetainsLossAndDoesNotResumeFromPartialUpdates) {
   FakeClock clock;
   auto service = bb_service(clock);
   ASSERT_TRUE(service);
@@ -202,14 +205,13 @@ TEST(IoProgramBlackboardTest, ExactSenderGapRetainsLossAndDoesNotResumeFromParti
   ASSERT_TRUE(service->PublishProgramBlackboard(bb_baseline(binding)).ok());
   const auto rule = service->ArmRule(bb_rule());
   ASSERT_TRUE(rule.ok());
-  const auto gap = service->PublishProgramBlackboard(
-      bb_update(binding, 3U, {{"a", Kind::kBoolean, IoConditionValueDTO{true}}}));
-  ASSERT_FALSE(gap.ok());
-  EXPECT_EQ(gap.error().details.at("reason"), "program_bb_sequence_gap");
+  const auto lost = service->PublishProgramBlackboard(bb_lost(binding, 2U));
+  ASSERT_FALSE(lost.ok());
+  EXPECT_EQ(lost.error().details.at("reason"), "program_bb_source_lost");
   const auto evidence = service->ReadRuleEvidence(rule.value()).value();
   ASSERT_EQ(evidence.source_losses.size(), 1U);
   ASSERT_TRUE(evidence.source_losses[0].source_loss);
-  EXPECT_EQ(evidence.source_losses[0].source_loss->reason, IoSourceLossReason::kSequenceGap);
+  EXPECT_EQ(evidence.source_losses[0].source_loss->reason, IoSourceLossReason::kSenderDeclaredLost);
   ASSERT_TRUE(evidence.source_losses[0].blackboard);
   EXPECT_EQ(evidence.source_losses[0].blackboard->last_accepted_message_sequence, 1U);
   EXPECT_FALSE(service
@@ -347,11 +349,12 @@ TEST(IoProgramBlackboardTest, AllReferencedKeysQualifyIndependentlyOfBooleanShor
   IoConditionDefinitionDTO definition;
   definition.inputs = {{IoConditionBlackboardKeyDTO{"a"}, Kind::kBoolean},
                        {IoConditionBlackboardKeyDTO{"b"}, Kind::kBoolean}};
-  definition.nodes.push_back(IoConditionCompareDTO{
-      IoConditionComparison::kEqual, IoConditionInputReferenceDTO{0U}, IoConditionValueDTO{true}});
-  definition.nodes.push_back(IoConditionCompareDTO{
-      IoConditionComparison::kEqual, IoConditionInputReferenceDTO{1U}, IoConditionValueDTO{true}});
-  definition.nodes.push_back(IoConditionAnyDTO{{0U, 1U}});
+  definition.nodes.emplace_back(std::in_place_type<IoConditionCompareDTO>,
+      IoConditionComparison::kEqual, IoConditionInputReferenceDTO{0U}, IoConditionValueDTO{true});
+  definition.nodes.emplace_back(std::in_place_type<IoConditionCompareDTO>,
+      IoConditionComparison::kEqual, IoConditionInputReferenceDTO{1U}, IoConditionValueDTO{true});
+  definition.nodes.emplace_back(std::in_place_type<IoConditionAnyDTO>,
+                                std::vector<std::size_t>{0U, 1U});
   auto checked = CheckIoCondition(std::move(definition), {2U, 3U, 2U, 2U, 128U, 128U});
   ASSERT_TRUE(checked.ok());
   auto request = bb_rule();
@@ -388,13 +391,14 @@ TEST(IoProgramBlackboardTest, MixedTypedKeysUseExactComparisonAndProjectOnlyChec
   definition.inputs = {{IoConditionBlackboardKeyDTO{"count"}, Kind::kInt64},
                        {IoConditionBlackboardKeyDTO{"ratio"}, Kind::kFloat64},
                        {IoConditionBlackboardKeyDTO{"text"}, Kind::kString}};
-  definition.nodes.push_back(IoConditionCompareDTO{IoConditionComparison::kGreater,
-                                                   IoConditionInputReferenceDTO{0U},
-                                                   IoConditionInputReferenceDTO{1U}});
-  definition.nodes.push_back(IoConditionCompareDTO{IoConditionComparison::kEqual,
-                                                   IoConditionInputReferenceDTO{2U},
-                                                   IoConditionValueDTO{std::string("done")}});
-  definition.nodes.push_back(IoConditionAllDTO{{0U, 1U}});
+  definition.nodes.emplace_back(std::in_place_type<IoConditionCompareDTO>,
+                                IoConditionComparison::kGreater, IoConditionInputReferenceDTO{0U},
+                                IoConditionInputReferenceDTO{1U});
+  definition.nodes.emplace_back(std::in_place_type<IoConditionCompareDTO>,
+                                IoConditionComparison::kEqual, IoConditionInputReferenceDTO{2U},
+                                IoConditionValueDTO{std::string("done")});
+  definition.nodes.emplace_back(std::in_place_type<IoConditionAllDTO>,
+                                std::vector<std::size_t>{0U, 1U});
   auto checked = CheckIoCondition(std::move(definition), {3U, 3U, 2U, 2U, 128U, 8192U});
   ASSERT_TRUE(checked.ok());
   auto request = bb_rule();
@@ -556,7 +560,7 @@ TEST(IoProgramBlackboardTest, QualifiedResetAndRunBaselinesKeepGlobalTokenAndEva
   EXPECT_EQ(*records.value().records.back().retired_blackboard_scope, reset.scope);
 }
 
-TEST(IoProgramBlackboardTest, FreshBaselineRestoresSourceWithoutErasingEarlierGapOrOverflow) {
+TEST(IoProgramBlackboardTest, FreshBaselineRestoresSourceWithoutErasingEarlierLossOrOverflow) {
   for (const bool overflow : {false, true}) {
     SCOPED_TRACE(overflow);
     FakeClock clock;
@@ -570,8 +574,7 @@ TEST(IoProgramBlackboardTest, FreshBaselineRestoresSourceWithoutErasingEarlierGa
       ASSERT_TRUE(service->ReportIngressOverflow(initial.source_id, initial.incarnation,
           {"ingress_overflow", "actual source overflow", {}}).ok());
     } else {
-      EXPECT_FALSE(service->PublishProgramBlackboard(bb_update(initial, 3U,
-          {{"a", Kind::kBoolean, IoConditionValueDTO{true}}})).ok());
+      EXPECT_FALSE(service->PublishProgramBlackboard(bb_lost(initial, 2U)).ok());
     }
     const auto before = service->ReadRuleEvidence(guard.value()).value();
     ASSERT_FALSE(before.source_losses.empty());

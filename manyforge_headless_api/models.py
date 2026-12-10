@@ -1955,6 +1955,15 @@ class MotionPlannerRequest(StrictRequest):
     ] = None
     max_nodes: Annotated[int | None, Field(ge=100, le=1_000_000)] = None
 
+    # Unset members are omitted, never null (OD-499 (55), C20; shared.fbs PlannerOverride).
+    @model_serializer(mode="wrap")
+    def serialize_planner(self, handler) -> dict[str, Any]:
+        result = handler(self)
+        for key in ("search", "optimize", "n", "collision_check_step_rad", "max_nodes"):
+            if result.get(key) is None:
+                result.pop(key, None)
+        return result
+
 
 class JointDynamicsLimitRequest(StrictRequest):
     max_velocity_rad_s: Annotated[float | None, Field(gt=0, allow_inf_nan=False)] = None
@@ -2818,8 +2827,11 @@ class MotionParticipantRequest(StrictRequest):
     @model_serializer(mode="wrap")
     def serialize_motion(self, handler) -> dict[str, Any]:
         result = handler(self)
+        # Omittable members are omitted when absent, never null (OD-499 (55), C20).
         if self.goal_frame_reference is None:
             result.pop("goal_frame_reference", None)
+        if self.planner is None:
+            result.pop("planner", None)
         return result
 
     @field_validator("move_id")

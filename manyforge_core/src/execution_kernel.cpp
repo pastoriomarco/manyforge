@@ -22,6 +22,7 @@
 #include <manyforge_core/detail/motion_resume_intent.hpp>
 #include <manyforge_core/execution_admission_support.hpp>
 #include <manyforge_core/execution_collision_support.hpp>
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/execution_interrupt_support.hpp>
 #include <manyforge_core/execution_kernel.hpp>
 #include <manyforge_core/execution_stop_support.hpp>
@@ -34,7 +35,6 @@
 #include <manyforge_core/trajectory/trajectory_sampler.hpp>
 #include <manyforge_core/trajectory/trajectory_splice.hpp>
 #include <manyforge_core/types/error_code_mapping.hpp>
-#include <manyforge_core/types/kernel_event_factories.hpp>
 #include <manyforge_core/types/reason_codes.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
 #include <manyforge_core/time/stuck_drain_wait.hpp>
@@ -945,7 +945,8 @@ struct ExecutionKernel::PreparedMotionSession final {
 
   ResolvedPreparedMotionExecutionRequestDTO authority;
   mutable std::mutex mutex;
-  std::condition_variable changed;
+  // _any: the session worker's wait also wakes on its stop_token.
+  std::condition_variable_any changed;
   std::uint64_t execution_id{};
   std::uint64_t backend_execution_generation{};
   std::shared_ptr<const PreparedOperationParticipantDTO> last_dispatched_participant;
@@ -1227,6 +1228,8 @@ Result<void> ExecutionKernel::detach(std::chrono::steady_clock::time_point deadl
     std::unique_lock lifecycle_lock(lifecycle_mutex_);
     if (!scheduler_detach_started_.load(std::memory_order_seq_cst)) {
       scheduler_detach_started_.store(true, std::memory_order_seq_cst);
+      // A Reset waiting for the backend's quiescence ends (OD-524 (1)).
+      reset_wait_teardown_.request_stop();
       std::lock_guard protection_lock(runtime_collision_protection_mutex_);
       detach_pending_lookahead_ = runtime_collision_lookahead_session_.exchange(
           nullptr, std::memory_order_acq_rel);
@@ -1938,7 +1941,7 @@ void ExecutionKernel::stop_collision_monitoring(RuntimeCollisionMonitorRelease /
   std::uint64_t coverage_execution_id = 0;
   std::optional<KernelEvent> coverage_summary;
   {
-    std::lock_guard<std::mutex> lock(runtime_collision_protection_mutex_);
+    std::unique_lock<std::mutex> lock(runtime_collision_protection_mutex_);
     release_current = runtime_collision_protection_.active &&
                       (!expected_generation.has_value() ||
                        runtime_collision_protection_.generation == *expected_generation);
@@ -1955,9 +1958,14 @@ void ExecutionKernel::stop_collision_monitoring(RuntimeCollisionMonitorRelease /
     if (!release_current && expected_generation.has_value()) {
       return;
     }
+    // A drain (Reset, teardown) waits for the monitor's callbacks, which
+    // take this lock: it runs with the lock released (no lock across a
+    // cross-thread wait). Its callers hold off a new session meanwhile.
+    if (drain_callbacks) lock.unlock();
     (void)stop_collision_monitor_if_attached(
         drain_callbacks ? RuntimeCollisionMonitor::StopWait::kLaneAndOwnCallbacks
                         : RuntimeCollisionMonitor::StopWait::kOwnCallbacksBounded);
+    if (drain_callbacks) lock.lock();
     runtime_collision_query_session_.store(nullptr, std::memory_order_release);
     // OD-371: a spring left pressed stays drawn pressed until this robot's
     // next move starts (which clears it when it arms its monitor).
@@ -2440,6 +2448,8 @@ void ExecutionKernel::end_send_refused_by_addressed_stop(const ExecuteRequestDTO
     session->state = ResolvedPreparedMotionExecutionStateDTO::kCancelledPreDispatch;
   }
   session->changed.notify_all();
+  // The worker services a replacement's progress at once (OD-524 (1)).
+  execution_backend_.WakeWaiters();
   (void)finalize_prepared_motion_cancellation_if_requested(
       session, request, exec_id, motion_state, "prepared_motion_cancelled_before_dispatch");
 }
@@ -3240,10 +3250,6 @@ ExecutionKernel::assemble_prepared_motion_participant(
     return Result<std::shared_ptr<const PreparedOperationParticipantDTO>>::Err(
         ErrorDTO{kErrorExecutionRejected, std::move(message), {{"reason", std::move(reason)}}});
   };
-  if (!authority.ordinary_stop_plan) {
-    return reject("ordinary_stop_plan_missing",
-                  "Prepared motion requires the retained ordinary Stop plan");
-  }
   const auto& binding = authority.binding.value();
   if (!binding.control_path) {
     return reject("prepared_motion_control_path_missing",
@@ -3278,15 +3284,8 @@ ExecutionKernel::assemble_prepared_motion_participant(
         (fault && action->success_through_stage_id))
       return reject("prepared_motion_interrupt_stop_profile_invalid",
                     "Interrupt profile does not match its admitted action");
-    auto stop_plan = [&]() -> Result<PreparedParticipantStopPlanDTO> {
-      if (fault) {
-        if (!authority.ordinary_stop_plan)
-          return Result<PreparedParticipantStopPlanDTO>::Err(
-              ErrorDTO{"invalid_request",
-                       "Fault scope has no ordinary Stop plan",
-                       {{"reason", "prepared_motion_interrupt_stop_plan_missing"}}});
-        return Result<PreparedParticipantStopPlanDTO>::Ok(*authority.ordinary_stop_plan);
-      }
+    auto stop_plan = [&]() -> Result<VerifiedParticipantStopPlan> {
+      if (fault) return Result<VerifiedParticipantStopPlan>::Ok(authority.ordinary_stop_plan);
       PreparedParticipantStopPlanContextDTO stop_context{
           request.binding.operation_id,
           authority.operation_revision,
@@ -3305,11 +3304,11 @@ ExecutionKernel::assemble_prepared_motion_participant(
     if (!stop_plan.ok())
       return Result<std::shared_ptr<const PreparedOperationParticipantDTO>>::Err(stop_plan.error());
     const auto entry =
-        ResolvePreparedIoRuleStopEntry(stop_plan.value(), action->stop_entry_stage_id);
+        ResolvePreparedIoRuleStopEntry(*stop_plan.value(), action->stop_entry_stage_id);
     if (!entry.ok())
       return Result<std::shared_ptr<const PreparedOperationParticipantDTO>>::Err(entry.error());
     const auto success_through = ResolvePreparedIoRuleSuccessThrough(
-        stop_plan.value(), entry.value(), action->success_through_stage_id);
+        *stop_plan.value(), entry.value(), action->success_through_stage_id);
     if (!success_through.ok())
       return Result<std::shared_ptr<const PreparedOperationParticipantDTO>>::Err(
           success_through.error());
@@ -3402,28 +3401,15 @@ ExecutionKernel::assemble_prepared_motion_participant(
       binding.runtime_unit_epochs,
       path.stop_evidence_policy_id,
       path.stop_evidence_policy_revision,
-      *authority.ordinary_stop_plan,
+      authority.ordinary_stop_plan,
       std::move(payload),
-      authority.fault_stop_plan
-          ? std::optional<PreparedParticipantStopPlanDTO>{*authority.fault_stop_plan}
-          : std::nullopt};
+      authority.fault_stop_plan};
 
-  auto made = MakePreparedOperationParticipant(
-      std::move(candidate), authority.binding, authority.stop_readiness,
-      authority.retained_default_stop_limits, authority.stop_node_category);
+  // The product carries the owner-issued sealed plans themselves (OD-497 (31)).
+  auto made = MakePreparedOperationParticipant(std::move(candidate), authority.binding,
+                                               authority.stop_readiness);
   if (!made.ok()) {
     return Result<std::shared_ptr<const PreparedOperationParticipantDTO>>::Err(made.error());
-  }
-  if (made.value().controller().ordinary_stop_plan != *authority.ordinary_stop_plan) {
-    return reject("prepared_motion_ordinary_stop_plan_mismatch",
-                  "Prepared participant changed the owner-issued ordinary Stop plan");
-  }
-  if (made.value().controller().fault_stop_plan !=
-      (authority.fault_stop_plan
-           ? std::optional<PreparedParticipantStopPlanDTO>{*authority.fault_stop_plan}
-           : std::nullopt)) {
-    return reject("prepared_motion_fault_stop_plan_mismatch",
-                  "Prepared participant changed the owner-issued fault Stop plan");
   }
 
   std::shared_ptr<const PreparedOperationParticipantDTO> participant;
@@ -3586,6 +3572,10 @@ void ExecutionKernel::async_execute_worker(
         }
         if (notify) {
           prepared_session->changed.notify_all();
+          // The worker services a replacement's progress at once (OD-524 (1)).
+          self->execution_backend_.WakeWaiters();
+          // OD-506 (84) F2: the preparation ended here; the owner's lane reads it.
+          NotifyComponentChange();
         }
       }
       // Backend natural completion leaves an explicit terminal cursor valid
@@ -3669,6 +3659,12 @@ void ExecutionKernel::async_execute_worker(
       }
     }
     prepared_session->changed.notify_all();
+    // The worker services a replacement's progress at once (OD-524 (1)).
+    execution_backend_.WakeWaiters();
+    // OD-506 (84) F2: the preparation ended (prepared, failed or cancelled);
+    // the owner's reconcile lane reads it at once instead of on a later pass.
+    // Lock-free, after the session lock.
+    NotifyComponentChange();
 
     if (!prepared.ok() || cancelled) {
       if (cancelled) {
@@ -3696,10 +3692,11 @@ void ExecutionKernel::async_execute_worker(
 
     {
       std::unique_lock lock(prepared_session->mutex);
-      while (!prepared_session->dispatch_requested && !prepared_session->cancel_requested &&
-             !st.stop_requested()) {
-        prepared_session->changed.wait_for(lock, std::chrono::milliseconds(10));
-      }
+      // Wakes on dispatch or cancel (both notify `changed`) or on the
+      // worker's stop request; no periodic poll (E6).
+      prepared_session->changed.wait(lock, st, [&] {
+        return prepared_session->dispatch_requested || prepared_session->cancel_requested;
+      });
       cancelled = prepared_session->cancel_requested || st.stop_requested();
       if (!cancelled) {
         auto expected = PreparedMotionDispatchGate::kOpen;
@@ -3766,7 +3763,19 @@ void ExecutionKernel::async_execute_worker(
     auto& zero_speed_holding = motion_state.zero_speed_holding;
     auto& zero_speed_hold_started_ns = motion_state.zero_speed_hold_started_ns;
     auto& zero_speed_hold_stop_requested = motion_state.zero_speed_hold_stop_requested;
+    // OD-524 (1): the loop runs on events, no period. The handle's wait ends
+    // at the controller's next report, the execution's end, the backend's
+    // wake (a retirement's stop below, a replacement's progress) or the next
+    // moment one of this loop's own limits falls due.
+    std::stop_callback wake_on_stop(st, [this]() noexcept { execution_backend_.WakeWaiters(); });
+    double last_scale = 1.0;
+    // Set while the addressed owner's Stop owns the execution: no local limit
+    // applies, only its end is awaited.
+    bool observing_only = false;
     while (true) {
+      // Read before the checks below and carried into the handle's wait: a
+      // stop or wake after this read ends that wait (OD-524 (1)).
+      const auto seen = execution_backend_.ReadWakeGeneration();
       if (st.stop_requested()) {
         // Retirement after certified containment (or Kernel teardown).
         stop_collision_monitoring(RuntimeCollisionMonitorRelease::kWorkerRetirement,
@@ -3786,7 +3795,29 @@ void ExecutionKernel::async_execute_worker(
       if (service_motion_replacement(st, motion_state)) continue;
       bool completed = true;
       if (execution_handle.wait_for_completion) {
-        completed = execution_handle.wait_for_completion(kExecutionPollNs);
+        // The earliest due limit: the scaled execution budget at the last
+        // applied factor, the zero-speed hold and the OD-217 deadman.
+        auto due = std::numeric_limits<std::int64_t>::max();
+        if (!observing_only) {
+          if (exec_timeout_ns > 0 && last_scale > 0.0) {
+            const double remaining =
+                std::max(0.0, static_cast<double>(exec_timeout_ns) - runtime_scaled_execution_ns);
+            const double offset = std::ceil(remaining / last_scale);
+            if (offset < static_cast<double>(due - last_runtime_scale_sample_ns))
+              due = last_runtime_scale_sample_ns + static_cast<std::int64_t>(offset);
+          }
+          if (zero_speed_hold_timeout_ns > 0 && zero_speed_holding &&
+              !zero_speed_hold_stop_requested)
+            due = std::min(due, zero_speed_hold_started_ns + zero_speed_hold_timeout_ns);
+          if (!motion_state.runtime_checks_stopped_stop_requested)
+            due = std::min(due, runtime_collision_monitor_.verified_sample_time_ns() +
+                                    2 * config_.collision_monitor_period_ns + 1);
+        }
+        completed = execution_handle.wait_for_completion(
+            ExecutionWait{due == std::numeric_limits<std::int64_t>::max()
+                              ? kWaitWithoutLimit
+                              : std::max<std::int64_t>(0, due - clock_.now()),
+                          seen, st});
       }
 
       if (execution_handle.get_snapshot) {
@@ -3823,6 +3854,7 @@ void ExecutionKernel::async_execute_worker(
           // Keep the accepted slider value.
         }
         scale = std::isfinite(scale) ? std::clamp(scale, 0.0, 1.0) : 1.0;
+        last_scale = scale;
         runtime_scaled_execution_ns += static_cast<double>(dt_ns) * scale;
         if (scale > 0.0) {
           zero_speed_holding = false;
@@ -3846,6 +3878,7 @@ void ExecutionKernel::async_execute_worker(
         // The addressed owner's Stop owns this execution: neither a timing
         // fault nor the local timeout may issue a competing command. Keep
         // observing until the contained handle ends.
+        observing_only = true;
         if (completed) {
           break;
         }
@@ -3917,20 +3950,42 @@ void ExecutionKernel::async_execute_worker(
              {"scaled_elapsed_s", std::to_string(runtime_scaled_execution_ns / 1e9)}}};
         stop_collision_monitoring(RuntimeCollisionMonitorRelease::kFailClosedTerminal,
                                   motion_state.runtime_collision_protection_generation);
-        (void)execution_backend_.stop();
-        const bool stop_completed = drain_execution_handle_bounded(execution_handle);
-        ErrorDTO terminal_error =
-            stop_completed ? execution_error
-                           : operator_intervention_error(ErrorCode::kStopFailed,
-                                                         execution_error.message +
-                                                             " and software stop "
-                                                             "completion was not observed",
-                                                         "execution_timeout_stop_drain",
-                                                         loop_status.state, exec_id,
-                                                         request.move_id);
-        settle_local_failure(request, exec_id, motion_state, std::move(terminal_error),
-                             stop_completed ? ParticipantEffectKnowledge::kEffectSettled
-                                            : ParticipantEffectKnowledge::kEffectUncertain,
+        // OD-470 (az), E12 (trust the controller): the execution ends when
+        // the controller reports the end of the stopped goal, as every other
+        // completion; no timer decides it (E1; OD-240: a slow or loaded
+        // machine must not turn a stopped motion into an intervention, as the
+        // 1 s drain did). The wait ends on that report or on the binding's
+        // loss, which ends the execution (OD-214). Only an accepted stop
+        // has an end to wait for: a cancel not dispatched or not confirmed
+        // has none (the goal may keep reporting healthy), and an execution
+        // already ended needs none.
+        const auto stopped = execution_backend_.stop();
+        if (stopped.accepted) execution_backend_.WaitUntilQuiescent(st);
+        // One observation decides: a known controller result settles the
+        // effect; an unknown end (InterventionRequired, as on a lost binding)
+        // keeps it uncertain; no end observed (a refused stop, the worker's
+        // stop) is the software stop's failure.
+        if (execution_handle.get_snapshot) {
+          latest_backend_snapshot = execution_handle.get_snapshot();
+          latest_backend_snapshot.execution_id = exec_id;
+          latest_backend_snapshot.move_id = request.move_id;
+        }
+        const auto ended = latest_backend_snapshot.state;
+        const bool known_result = ended == ExecutionState::kStopped ||
+                                  ended == ExecutionState::kCompleted ||
+                                  ended == ExecutionState::kFailed;
+        const bool stop_observed = known_result || ended == ExecutionState::kInterventionRequired;
+        settle_local_failure(request, exec_id, motion_state,
+                             stop_observed
+                                 ? execution_error
+                                 : operator_intervention_error(
+                                       ErrorCode::kStopFailed,
+                                       execution_error.message +
+                                           " and software stop completion was not observed",
+                                       "execution_timeout_stop_drain", loop_status.state, exec_id,
+                                       request.move_id),
+                             known_result ? ParticipantEffectKnowledge::kEffectSettled
+                                          : ParticipantEffectKnowledge::kEffectUncertain,
                              "execution_timeout", latest_backend_snapshot, std::nullopt,
                              /*raise_error=*/true);
         return;
@@ -4569,6 +4624,12 @@ Result<MotionPreviewResultDTO> ExecutionKernel::preview_motion(
       return Result<MotionPreviewResultDTO>::Err(final_tcp_pose.error());
     }
     if (path_preview != nullptr) *path_preview = std::move(candidate_path);
+    // W12 (OD-470 (az)): the robot's one previewed-trajectory slot; a newer
+    // preview replaces it. Under lifecycle_mutex_, as the submit that reads it.
+    previewed_trajectory_ = PreviewedTrajectory{
+        trajectory_cache_intent_identity(request),
+        projection_inventory.projection_binding.projection_revision, trajectory,
+        planning_attempt_index};
     return Result<MotionPreviewResultDTO>::Ok(MotionPreviewResultDTO{
         std::move(trajectory), std::move(start_state), std::move(final_state),
         std::move(final_controlled_state.value()), std::move(final_tcp_pose.value()),
@@ -4595,12 +4656,6 @@ Result<std::uint64_t> ExecutionKernel::PrepareMotion(
   if (scheduler_detach_started_.load(std::memory_order_seq_cst))
     return Result<std::uint64_t>::Err(ErrorDTO{kErrorExecutionRejected, "Participant scheduler is detached",
                                       {{"reason", "scheduler_not_ready"}}});
-  if (!request.ordinary_stop_plan) {
-    return Result<std::uint64_t>::Err(
-        ErrorDTO{kErrorInvalidRequest,
-                 "Prepared motion requires the retained ordinary Stop plan",
-                 {{"reason", "ordinary_stop_plan_missing"}}});
-  }
   const auto& binding = request.binding.value();
   const auto& resolved = request.execution_request.binding;
   if (request.operation_revision.value() == 0U || !resolved.operation_id.nonzero() ||
@@ -4630,13 +4685,13 @@ Result<std::uint64_t> ExecutionKernel::PrepareMotion(
                  {{"reason", "ordinary_stop_plan_identity_mismatch"}}});
   }
   if (request.fault_stop_plan &&
-      (request.fault_stop_plan->operation_id != resolved.operation_id ||
-       request.fault_stop_plan->operation_revision != request.operation_revision ||
-       request.fault_stop_plan->participant_id != resolved.participant_id ||
-       request.fault_stop_plan->program_run_id != resolved.program_run_id ||
-       request.fault_stop_plan->participant_stop_profile_purpose !=
+      ((*request.fault_stop_plan)->operation_id != resolved.operation_id ||
+       (*request.fault_stop_plan)->operation_revision != request.operation_revision ||
+       (*request.fault_stop_plan)->participant_id != resolved.participant_id ||
+       (*request.fault_stop_plan)->program_run_id != resolved.program_run_id ||
+       (*request.fault_stop_plan)->participant_stop_profile_purpose !=
            ParticipantStopProfilePurposeDTO::kFault ||
-       request.fault_stop_plan->motion_interrupt_scope_id.has_value())) {
+       (*request.fault_stop_plan)->motion_interrupt_scope_id.has_value())) {
     return Result<std::uint64_t>::Err(
         ErrorDTO{kErrorInvalidRequest,
                  "Prepared fault Stop plan crosses execution identity",
@@ -4703,15 +4758,14 @@ Result<void> ExecutionKernel::qualify_spring_motion_replacement(
   const auto* motion =
       std::get_if<PreparedMotionExecutionDTO>(&source.last_dispatched_participant->payload);
   const auto status = sm_.status();
-  const auto scope_digest = ComputeResolvedParticipantStopScopePolicyDigest(stage);
-  if (!motion || !scope_digest.ok() ||
-      scope_digest.value() != stage.resolved_stop_scope_policy_digest || stage.stage_index != 0U ||
+  if (!motion || stage.stage_index != 0U ||
       stage.operation_id != binding.operation_id ||
       stage.participant_id != binding.participant_id ||
       stage.controller_goal_id != binding.controller_goal_id ||
       stage.control_binding_id != binding.control_binding_id ||
       stage.control_binding_revision != binding.control_binding_revision ||
-      stage.participant_stop_plan != source.last_dispatched_participant->controller().ordinary_stop_plan ||
+      !source.last_dispatched_participant->controller().ordinary_stop_plan.matches(
+          stage.participant_stop_plan) ||
       point.source_goal !=
           binding.controller_goal_id ||
       point.binding_epoch != point.trip.binding_epoch ||
@@ -5501,6 +5555,9 @@ void ExecutionKernel::compute_motion_replacement(const std::stop_token stop_toke
         static_cast<unsigned long long>(session->execution_id),
         static_cast<long long>(*backend_prepared_at), static_cast<long long>(clock_.now()));
   session->changed.notify_all();
+  // The worker services a replacement's progress at once (OD-524 (1)).
+  execution_backend_.WakeWaiters();
+  NotifyComponentChange();  // OD-506 (84) F2: the replacement preparation ended
   KernelEvent event;
   event.type = KernelEventType::kParticipantPrepared;
   event.execution_id = session->execution_id;
@@ -6068,6 +6125,8 @@ Result<void> ExecutionKernel::DispatchPreparedMotion(
     session->state = ResolvedPreparedMotionExecutionStateDTO::kDispatchRequested;
   }
   session->changed.notify_all();
+  // The worker services a replacement's progress at once (OD-524 (1)).
+  execution_backend_.WakeWaiters();
   return Result<void>::Ok();
 }
 
@@ -6112,6 +6171,8 @@ Result<void> ExecutionKernel::CancelPreparedMotion(const std::uint64_t execution
     }
     session->replacement_cancellation.request_stop();
     session->changed.notify_all();
+    // The worker services a replacement's progress at once (OD-524 (1)).
+    execution_backend_.WakeWaiters();
     if (sent_refusal)
       return Result<void>::Err(
           ErrorDTO{kErrorExecutionRejected,
@@ -6142,6 +6203,8 @@ Result<void> ExecutionKernel::CancelPreparedMotion(const std::uint64_t execution
     session->state = ResolvedPreparedMotionExecutionStateDTO::kCancelledPreDispatch;
   }
   session->changed.notify_all();
+  // The worker services a replacement's progress at once (OD-524 (1)).
+  execution_backend_.WakeWaiters();
   request_active_planning_cancel();
   request_active_validation_cancel("prepared_motion_cancelled_pre_dispatch");
   return Result<void>::Ok();
@@ -6700,8 +6763,24 @@ Result<uint64_t> ExecutionKernel::execute_impl(
           {{"reason", "spring_return_start_or_target_changed"}}});
     prepared.trajectory = motion.trajectory;
   }
+  // W12 (OD-470 (az)): a submit of the robot's previewed intent from an
+  // unchanged robot state (the preview's start, within the joint tolerance the
+  // trajectory cache uses) in an unchanged scene executes the previewed
+  // trajectory instead of planning again; like any stored trajectory it is
+  // validated again before dispatch. The slot serves one submit.
+  if (auto previewed = std::exchange(previewed_trajectory_, std::nullopt);
+      previewed && !cold_reuse &&
+      previewed->scene_revision == retained_scene.binding().projection_revision &&
+      previewed->intent_identity == trajectory_cache_intent_identity(resolved_request) &&
+      cached_trajectory_matches_current_start(previewed->trajectory, *synced_state,
+                                              request.tolerances.joint_position_tol_rad)
+          .compatible) {
+    prepared.cache_hit = true;
+    prepared.trajectory = std::move(previewed->trajectory);
+    prepared.cache_planning_attempt_index = previewed->planning_attempt_index;
+  }
   const auto cache_key = trajectory_cache_key(resolved_request);
-  if (!cold_reuse && resolved_request.cache_mode != CacheMode::kDisable) {
+  if (!prepared.cache_hit && !cold_reuse && resolved_request.cache_mode != CacheMode::kDisable) {
     // A stored trajectory for this slot and intent is only a candidate: the
     // ordinary validation gate checks it against the latest scene, and a
     // failure re-plans.
@@ -6940,6 +7019,8 @@ void ExecutionKernel::complete_addressed_participant_stop_fence(
     }
     pending->replacement_cancellation.request_stop();
     pending->changed.notify_all();
+    // The worker services a replacement's progress at once (OD-524 (1)).
+    execution_backend_.WakeWaiters();
   }
   if ((closed_gates &
        static_cast<std::uint8_t>(AddressedParticipantStopFenceGate::kActiveSession)) == 0U ||
@@ -6952,6 +7033,8 @@ void ExecutionKernel::complete_addressed_participant_stop_fence(
     session->state = ResolvedPreparedMotionExecutionStateDTO::kCancelledPreDispatch;
   }
   session->changed.notify_all();
+  // The worker services a replacement's progress at once (OD-524 (1)).
+  execution_backend_.WakeWaiters();
   try {
     request_active_planning_cancel();
     request_active_validation_cancel("addressed_stop_fenced_before_dispatch");
@@ -7057,9 +7140,8 @@ Result<AddressedParticipantStopSettlementDTO> ExecutionKernel::settle_addressed_
     }
     if (!request.effect_prevented_before_dispatch) {
       const auto valid_containment = ValidateParticipantStopStageResult(
-          containment, session->authority.stop_readiness.value().resolved_stop_base_plan,
-          session->authority.binding, session->authority.retained_default_stop_limits,
-          session->authority.stop_node_category, binding.resources);
+          containment, session->authority.stop_readiness, session->authority.binding,
+          binding.resources);
       if (!valid_containment.ok()) {
         return Result<AddressedParticipantStopSettlementDTO>::Err(valid_containment.error());
       }
@@ -7120,7 +7202,6 @@ Result<AddressedParticipantStopSettlementDTO> ExecutionKernel::settle_addressed_
 
   control_command_epoch_.fetch_add(1, std::memory_order_acq_rel);
   revoke_runtime_collision_lookahead_clear_permits();
-  (void)begin_operator_stop_owner_generation(request.execution_id);
   // For a pre-dispatch cancellation, true means the participant backend
   // confirmed effect containment by preserving the dispatch fence; the
   // request's kNotDispatched disposition retains the distinction from a
@@ -7208,8 +7289,19 @@ ResetResultDTO ExecutionKernel::reset_after_certified_containment(
   planning_reset_requested_.store(true, std::memory_order_release);
   request_active_planning_cancel();
   request_active_validation_cancel("certified_containment_reset");
+  // The drain waits for monitor callbacks: Reset is visibly retiring and
+  // holds no lifecycle lock meanwhile (other calls answer
+  // `worker_retirement_in_progress`).
+  execution_worker_retiring_ = true;
+  lifecycle_lock.unlock();
   stop_collision_monitoring(RuntimeCollisionMonitorRelease::kResetOrTeardown, std::nullopt,
                             /*drain_callbacks=*/true);
+  lifecycle_lock.lock();
+  execution_worker_retiring_ = false;
+  lifecycle_worker_retirement_cv_.notify_all();
+  if (!control_command_epoch_matches(expected_epoch)) {
+    return ResetResultDTO{false, stale_control_command_error()};
+  }
   if (!retire_execute_worker(lifecycle_lock, /*containment_already_certified=*/true)) {
     return ResetResultDTO{false, ErrorDTO{kErrorInvalidRequest,
                                           "Execution worker cannot retire from its own callback",
@@ -7221,19 +7313,31 @@ ResetResultDTO ExecutionKernel::reset_after_certified_containment(
   auto retired = retire_prepared_motion_membership();
   if (!retired.ok() && retired.error().details.contains("reason") &&
       retired.error().details.at("reason") == "prepared_execution_not_quiescent") {
-    // Reset issues the lane's hard stop and then completes, as
-    // `main`'s Reset did; it never leaves an unresolved retirement behind
-    // while the backend is still winding down. The wait is `main`'s bounded
-    // software-stop drain.
+    // Reset issues the lane's hard stop and completes once the backend is
+    // quiescent (OD-524 (1)): the wait wakes on the controller's reports, a
+    // Stop stage's end or the binding's loss, never on a period, and holds
+    // no lock; meanwhile other lifecycle calls answer
+    // `worker_retirement_in_progress`.
+    execution_worker_retiring_ = true;
+    lifecycle_lock.unlock();
     try {
-      (void)execution_backend_.stop();
+      // An accepted cancel, or an execution already ended (its Stop stages
+      // may still be in flight), ends the wait. A cancel not dispatched or
+      // not confirmed has no end to wait for: retirement below reports the
+      // still running execution. Teardown ends the wait.
+      const auto stopped = execution_backend_.stop();
+      if (stopped.accepted || stopped.nothing_in_flight)
+        execution_backend_.WaitUntilQuiescent(reset_wait_teardown_.get_token());
     } catch (...) {
       // Retirement below reports whether the backend became quiescent.
     }
-    for (int poll = 0; poll < kExecutionDrainMaxPolls && !retired.ok(); ++poll) {
-      std::this_thread::sleep_for(std::chrono::nanoseconds(kExecutionPollNs));
-      retired = retire_prepared_motion_membership();
+    lifecycle_lock.lock();
+    execution_worker_retiring_ = false;
+    lifecycle_worker_retirement_cv_.notify_all();
+    if (!control_command_epoch_matches(expected_epoch)) {
+      return ResetResultDTO{false, stale_control_command_error()};
     }
+    retired = retire_prepared_motion_membership();
   }
   if (!retired.ok()) {
     return ResetResultDTO{false, retired.error()};
@@ -7524,17 +7628,6 @@ KernelRecoveryAssessmentDTO ExecutionKernel::get_recovery_assessment() const {
 void ExecutionKernel::NotifyOwnerRebuilt() noexcept {
   if (scheduler_detach_started_.load(std::memory_order_seq_cst)) return;
   schedule_recovery_assessment_refresh("owner_rebuilt");
-}
-
-std::uint64_t ExecutionKernel::begin_operator_stop_owner_generation(std::uint64_t execution_id) {
-  std::lock_guard<std::mutex> lock(operator_stop_identity_mutex_);
-  return operator_stop_identity_.begin(execution_id);
-}
-
-std::uint64_t ExecutionKernel::operator_stop_owner_generation_for_execution(
-    std::uint64_t execution_id) const {
-  std::lock_guard<std::mutex> lock(operator_stop_identity_mutex_);
-  return operator_stop_identity_.generation_for_execution(execution_id);
 }
 
 RecoveryReadinessPolicy ExecutionKernel::recovery_readiness_policy() const {

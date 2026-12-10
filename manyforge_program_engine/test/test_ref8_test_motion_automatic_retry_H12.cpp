@@ -8,6 +8,7 @@
 // classified in the report (S2.8-HANDOFF round H12) and not repeated here.
 
 #include "node_action_test_support.hpp"
+#include "typed_values_support.hpp"
 
 #include <algorithm>
 #include <cstddef>
@@ -30,7 +31,7 @@ using Object = CanonicalValue::Object;
 
 [[nodiscard]] Object MoveParameters() {
   return {{"target", Target()},
-          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+          {"base_frame", Obj({{"component_id", Text("arm")}, {"frame_id", Text("base")}})},
           {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
           {"goal", Pose()},
           {"velocity_scale", Num(1.0)},
@@ -57,52 +58,83 @@ using Object = CanonicalValue::Object;
   return parameters;
 }
 
-[[nodiscard]] Object InterruptParameters() {
-  return With(MoveParameters(), "stop_mode", Text("soft_on_path"));
+/// The Kernel's recovery assessment (shared.fbs RecoveryAssessment) of a
+/// local failure, every member spelled out (the strict typed view). The
+/// closed RecoveryClass has no `planning_failed`: `failed_validation`, a
+/// class other than a Stop's, stands for it.
+[[nodiscard]] CanonicalValue RecoveryAssessmentOf(const bool eligible, const std::string &status,
+                                                  const bool eligible_close, const std::string &execution_state,
+                                                  const std::string &effect) {
+  return Obj({{"allowed_actions", Arr({Text("close_operation")})}, {"assessed_at_ns", Int(0)},
+              {"assessment_revision", Int(1)}, {"backend_stop_confirmed", Flag(false)},
+              {"containing_stage_id", Text("")}, {"control_command_epoch", Int(1)},
+              {"eligible_close", Flag(eligible_close)}, {"evidence_refs", Arr({})}, {"execution_id", Int(9)},
+              {"execution_state", Text(execution_state)}, {"observed_state_at_rest", Flag(true)},
+              {"observed_state_authority_profile", Text("")}, {"observed_state_available", Flag(true)},
+              {"observed_state_fresh", Flag(true)}, {"observed_state_measured", Flag(true)},
+              {"observed_state_sequence", Int(1)}, {"observed_state_source_id", Text("")},
+              {"observed_state_valid_until_ns", Int(0)}, {"policy_id", Text("")},
+              {"preemption_result", Text("none_required")}, {"reason_code", Text("")},
+              {"recovery_class", Text("failed_validation")}, {"retry_admissible", Flag(eligible)},
+              {"retry_eligibility", Obj({{"cause", Text(eligible ? "planning_no_effect" : "not_eligible")},
+                                         {"effect", Text(effect)},
+                                         {"eligible", Flag(eligible)},
+                                         {"reason", Text(eligible ? "none" : "not_retryable_state")}})},
+              {"schema_version", Text("manyforge.kernel_recovery_assessment.v2")}, {"source_id", Text("")},
+              {"status", Text(status)}, {"stop_event_id", Int(0)}, {"stop_owner_active", Flag(false)},
+              {"stop_phase", Text("")}, {"stronger_authority_active", Flag(false)}});
+}
+
+/// F4's value: the failed operation and its assessment.
+[[nodiscard]] Object AssessmentValue(CanonicalValue recovery_assessment) {
+  return {{"operation", Obj({{"operation_id", Int(41)}, {"operation_revision", Int(1)}, {"participants", Arr({})},
+                             {"program_binding_id", Text("binding-1")}, {"program_run_id", CanonicalValue(nullptr)},
+                             {"runtime_scale_generation", CanonicalValue(nullptr)}, {"state", Text("failed")},
+                             {"stop_event_id", CanonicalValue(nullptr)}})},
+          {"operation_id", Int(41)},
+          {"recovery_assessment", std::move(recovery_assessment)},
+          {"recovery_participants", Arr({})},
+          {"resident", Flag(true)}};
+}
+
+/// The close's answer (ApplyOperationRecoveryReply): accepted or not.
+[[nodiscard]] Object CloseAnswer(const bool accepted) {
+  return {{"result", Obj({{"accepted", Flag(accepted)}, {"action", Text("close_operation")},
+                          {"error", CanonicalValue(nullptr)}, {"request_key", Text("c0" + std::string(30U, '0'))},
+                          {"resulting_assessment",
+                           RecoveryAssessmentOf(true, "retry_ready", true, "Failed", "known_no_effect")}})}};
 }
 
 /// The pushed operation assessment (F4): eligible for a retry or not, with
 /// its close permission and the execution state the Kernel reports.
 [[nodiscard]] Object Assessment(const bool eligible, const bool eligible_close,
                                 const std::string &execution_state) {
-  return {{"recovery_assessment",
-           Obj({{"recovery_class", Text("planning_failed")},
-                {"status", Text("retry_ready")},
-                {"execution_state", Text(execution_state)},
-                {"eligible_close", Flag(eligible_close)},
-                {"retry_eligibility",
-                 Obj({{"eligible", Flag(eligible)},
-                      {"cause", Text(eligible ? "planning_no_effect" : "not_eligible")},
-                      {"effect", Text("known_no_effect")}})}})}};
+  return AssessmentValue(RecoveryAssessmentOf(eligible, "retry_ready", eligible_close, execution_state,
+                                              "known_no_effect"));
 }
 
 /// An eligible failure's assessment, closable, in the Failed state.
 [[nodiscard]] Object EligibleAssessment() { return Assessment(true, true, "Failed"); }
 
-[[nodiscard]] RunEvent AssessmentFor(const RequestRef ref, Object assessment) {
-  return FactOf(ref, std::string(el::kFactOperationAssessment), std::move(assessment));
+[[nodiscard]] HeldEvent AssessmentFor(const RequestRef ref, Object assessment) {
+  return FactOf(ref, "operation_assessment", std::move(assessment));
 }
 
 /// A failed result carrying the operation's own typed error.
 [[nodiscard]] Object Failed() {
-  return {{"outcome", Text("failed")},
-          {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no feasible path")}})}};
+  return {{"ended_by", CanonicalValue(nullptr)},
+          {"outcome", Text("failed")},
+          {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no feasible path")}, {"details", Obj({})}})}};
 }
 
-/// A tripped interrupt motion: its rule's condition ended the motion.
-[[nodiscard]] Object Trip() { return {{"outcome", Text("succeeded")}, {"ended_by", Text("condition")}}; }
-
 /// A link error answer with its code and message.
-[[nodiscard]] RunEvent ErrorOf(const RequestRef ref, std::string code, std::string message) {
-  el::Result result;
-  result.request_id = ref.request_id;
-  result.outcome = el::LinkError{std::move(code), std::move(message), {}, "kernel"};
-  return LinkFrame{ref.link, result};
+[[nodiscard]] HeldEvent ErrorOf(const RequestRef ref, std::string code, std::string message) {
+  return RefusalFrame(ref.link, ref.request_id, std::move(code), {}, std::move(message), "kernel");
 }
 
 /// The close's accepted answer (v2_owner.py `_after_close`: the retry waits).
-[[nodiscard]] RunEvent CloseAccepted(const RequestRef ref) {
-  return ResultOf(ref, {{"result", Obj({{"accepted", Flag(true)}})}});
+[[nodiscard]] HeldEvent CloseAccepted(const FakeContext &context, const RequestRef ref) {
+  return CompleteResultOf(context, ref, CloseAnswer(true));
 }
 
 [[nodiscard]] std::size_t SentCount(const FakeContext &context, const std::string_view command) {
@@ -112,7 +144,7 @@ using Object = CanonicalValue::Object;
 
 [[nodiscard]] std::size_t AfterCount(const Rig &rig, const std::string_view command) {
   return static_cast<std::size_t>(std::count_if(rig.after.requests.begin(), rig.after.requests.end(),
-                                                [&](const OutgoingRequest &request) {
+                                                [&](const SentRequest &request) {
                                                   return request.command == command;
                                                 }));
 }
@@ -129,21 +161,21 @@ TEST(Ref8H12MotionAutomaticRetry, ExhaustedBudgetClosesEveryFailedAttemptAndRetu
   // Attempts one and two: an eligible failure is closed, then its retry submits afresh.
   for (int attempt = 1; attempt <= 2; ++attempt) {
     const RequestRef submitted = context.LastRef();
-    ASSERT_TRUE(action->Resume(context, AssessmentFor(submitted, EligibleAssessment())).running());
-    ASSERT_TRUE(action->Resume(context, ResultOf(submitted, Failed())).running());
+    ASSERT_TRUE(JudgeAct(*action, context, AssessmentFor(submitted, EligibleAssessment())).running());
+    ASSERT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, submitted, Failed())).running());
     ASSERT_EQ(context.Last().command, "apply_operation_recovery");
-    ASSERT_TRUE(action->Resume(context, CloseAccepted(context.LastRef())).running());
-    ASSERT_TRUE(action->Resume(context, DeadlineReached{context.now}).running());
+    ASSERT_TRUE(JudgeAct(*action, context, CloseAccepted(context, context.LastRef())).running());
+    ASSERT_TRUE(JudgeAct(*action, context, DeadlineReached{context.now}).running());
     ASSERT_EQ(context.Last().command, "check_program_node_motion_attention");
-    ASSERT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {})).running());
+    ASSERT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {})).running());
     ASSERT_EQ(context.Last().command, "submit");
   }
   // Attempt three: the budget is spent, so the failure is closed and returned.
   const RequestRef last = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AssessmentFor(last, EligibleAssessment())).running());
-  const LeafStep failed = action->Resume(context, ResultOf(last, Failed()));
+  ASSERT_TRUE(JudgeAct(*action, context, AssessmentFor(last, EligibleAssessment())).running());
+  const LeafStep failed = JudgeAct(*action, context, CompleteResultOf(context, last, Failed()));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "planning_failed");
+  EXPECT_EQ(failed.failure()->code(), "planning_failed");
   EXPECT_EQ(SentCount(context, "submit"), 3U);  // one first attempt and two retries
   EXPECT_EQ(SentCount(context, "apply_operation_recovery"), 2U);  // the retries' closes, awaited
   EXPECT_EQ(AfterCount(rig, "apply_operation_recovery"), 1U);  // the last failure's close, after its result
@@ -159,17 +191,17 @@ TEST(Ref8H12MotionAutomaticRetry, AnAttentionBlockAfterTheCloseFailsWithoutAFres
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef first = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AssessmentFor(first, EligibleAssessment())).running());
-  ASSERT_TRUE(action->Resume(context, ResultOf(first, Failed())).running());
+  ASSERT_TRUE(JudgeAct(*action, context, AssessmentFor(first, EligibleAssessment())).running());
+  ASSERT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, first, Failed())).running());
   ASSERT_EQ(context.Last().command, "apply_operation_recovery");
-  ASSERT_TRUE(action->Resume(context, CloseAccepted(context.LastRef())).running());
+  ASSERT_TRUE(JudgeAct(*action, context, CloseAccepted(context, context.LastRef())).running());
   context.now = kSecond;
-  ASSERT_TRUE(action->Resume(context, DeadlineReached{kSecond}).running());
+  ASSERT_TRUE(JudgeAct(*action, context, DeadlineReached{kSecond}).running());
   ASSERT_EQ(context.Last().command, "check_program_node_motion_attention");
   // A refusal naming no code is the node's motion_attention_blocked.
-  const LeafStep failed = action->Resume(context, RefusalOf(context.LastRef(), ""));
+  const LeafStep failed = JudgeAct(*action, context, RefusalOf(context.LastRef(), ""));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "motion_attention_blocked");
+  EXPECT_EQ(failed.failure()->code(), "motion_attention_blocked");
   EXPECT_EQ(SentCount(context, "submit"), 1U);  // the first attempt only
   EXPECT_EQ(OutcomeOf(*rig.store), "failed");
 }
@@ -182,10 +214,10 @@ TEST(Ref8H12MotionAutomaticRetry, AnUnknownAdmissionIsNeverClosedOrWaitedFor) {
   auto action = rig.Make("motion.move_to_pose", MoveParameters());  // the default budget: still no retry
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep failed = action->Resume(
+  const LeafStep failed = JudgeAct(*action,
       context, ErrorOf(context.LastRef(), "execution_command_transport_failure", "the reply was lost"));
   ASSERT_TRUE(failed.failed());  // retained for Reset's reconciliation
-  EXPECT_EQ(failed.failure()->code, "operation_admission_outcome_unknown");
+  EXPECT_EQ(failed.failure()->code(), "operation_admission_outcome_unknown");
   EXPECT_EQ(context.sent.size(), 1U);  // nothing closed, nothing resubmitted
   EXPECT_TRUE(rig.after.requests.empty());
   EXPECT_EQ(OutcomeOf(*rig.store), "failed");
@@ -200,31 +232,10 @@ TEST(Ref8H12MotionAutomaticRetry, APreemptedResultSetToSuccessSucceedsWithItsKin
     auto action = rig.Make("motion.move_to_pose", With(MoveParameters(), "preempted_result", Text("success")));
     auto context = rig.Context();
     ASSERT_TRUE(action->Enter(context).running());
-    EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text(outcome)}})).succeeded())
+    EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"ended_by", CanonicalValue(nullptr)}, {"outcome", Text(outcome)}})).succeeded())
         << outcome;
     EXPECT_EQ(OutcomeOf(*rig.store), outcome);
     EXPECT_EQ(context.sent.size(), 1U) << outcome;  // never retried, never closed
-  }
-}
-
-// KEEP-AS-REFERENCE test_motion_automatic_retry.py::test_interrupt_adapter_does_not_decide_on_an_unknown_execution_state_spelling
-// Only Core's exact TitleCase execution states qualify. For any other
-// spelling the trip's assessment is not current: the interrupt motion neither
-// closes the stopped operation nor decides; it keeps waiting.
-// DX 2026-11-27: disabled, likely no equivalent (ledger H12 b).
-TEST(Ref8H12MotionAutomaticRetry, DISABLED_AnUnknownExecutionStateSpellingDoesNotDecideTheStoppedOperation) {
-  for (const std::string spelling : {"stopped", "intervention_required", "STOPPED", "Unknown"}) {
-    Rig rig({OutcomeKey()});
-    auto action = rig.Make("motion.move_until_signal", InterruptParameters());
-    auto context = rig.Context();
-    ASSERT_TRUE(action->Enter(context).running()) << spelling;
-    const RequestRef submitted = context.LastRef();
-    // The stopped operation's assessment: not eligible to retry, close permitted.
-    ASSERT_TRUE(action->Resume(context, AssessmentFor(submitted, Assessment(false, true, spelling))).running())
-        << spelling;
-    EXPECT_TRUE(action->Resume(context, ResultOf(submitted, Trip())).running()) << spelling;
-    EXPECT_EQ(SentCount(context, "apply_operation_recovery"), 0U) << spelling;  // no close
-    EXPECT_TRUE(rig.after.requests.empty()) << spelling;
   }
 }
 

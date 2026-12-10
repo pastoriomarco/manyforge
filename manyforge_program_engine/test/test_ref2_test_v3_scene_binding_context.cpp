@@ -9,6 +9,7 @@
 // (describe_owner_failure) produces.
 
 #include "node_action_test_support.hpp"
+#include "typed_values_support.hpp"
 
 #include "manyforge_program_engine/run_starter.hpp"
 
@@ -29,31 +30,44 @@ namespace {
 
 [[nodiscard]] CanonicalValue FrameRow(const std::string &component, const std::string &frame) {
   return Obj({{"reference", FrameOf(component, frame)},
+              {"compiled_frame_name", Text(component + "/" + frame)},
               {"model_instance_id", Text("model")},
               {"model_revision", Text("revision")}});
 }
 
 [[nodiscard]] CanonicalValue BodyRow(const std::string &component, const std::string &body) {
   return Obj({{"reference", BodyOf(component, body)},
+              {"compiled_collision_body_names", Arr({})},
               {"model_instance_id", Text("model")},
               {"model_revision", Text("revision")}});
 }
 
 [[nodiscard]] CanonicalValue TargetRow(const std::string &component, const std::string &command,
-                                       CanonicalValue::Array frames, CanonicalValue::Array bodies) {
+                                       CanonicalValue::Array frames, CanonicalValue::Array bodies,
+                                       CanonicalValue::Array capabilities = {}) {
   return Obj({{"target", Target(component, command)},
-              {"capability_bindings", Arr({})},
+              {"capability_bindings", Arr(std::move(capabilities))},
               {"frame_references", Arr(std::move(frames))},
               {"collision_body_references", Arr(std::move(bodies))},
-              {"pneumatic_io", CanonicalValue()}});
+              {"frame_associations", Arr({})},
+              {"resource_role_bindings", Arr({})},
+              {"signal_references", Arr({})}});
 }
 
 [[nodiscard]] CanonicalValue Binding(CanonicalValue::Array frames, CanonicalValue::Array bodies,
                                      CanonicalValue::Array targets, CanonicalValue::Array signals = {}) {
-  return Obj({{"program_revision", Text(Digest())},
+  return Obj({{"api_version", Text("manyforge.program_binding.v1")},
+              {"program_revision", Text(Digest())},
               {"program_binding_id", Text(Digest())},
               {"retained_bundle_id", Text(Digest())},
               {"graph_revision", Text(Digest())},
+              {"node_environment", Obj({{"catalog_digest", Text(Digest())}, {"catalog_id", Text("catalog")},
+                                        {"content_version", Text("1")}, {"environment_digest", Text(Digest())}})},
+              {"node_policies", Arr({})},
+              {"provenance", Obj({{"binding_compiler_contract_digest", Text(Digest())},
+                                  {"resolved_output_records", Arr({})},
+                                  {"source_records", Arr({})}})},
+              {"collision_rule_bodies", Arr({})},
               {"component_bindings", Arr({})},
               {"frame_bindings", Arr(std::move(frames))},
               {"collision_body_bindings", Arr(std::move(bodies))},
@@ -61,11 +75,32 @@ namespace {
               {"signal_bindings", Arr(std::move(signals))}});
 }
 
+/// The view the run start reads from the Applied binding (the L2
+/// ProgramBindingDocument, built from its canonical JSON), no `targets` read.
 [[nodiscard]] std::unique_ptr<ProgramBindingView> ViewOf(const CanonicalValue &binding) {
-  auto read = ProgramBindingView::Read(binding, CanonicalValue::Object{}, 0U);
+  namespace jv = link::json_view;
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(jv::FromJson(builder, jv::TableIndex("ProgramBindingDocument"), binding));
+  auto read = ProgramBindingView::Read(
+      *flatbuffers::GetRoot<link::ProgramBindingDocument>(builder.GetBufferPointer()), nullptr, 0U);
   EXPECT_TRUE(std::holds_alternative<std::unique_ptr<ProgramBindingView>>(read));
   return std::move(std::get<std::unique_ptr<ProgramBindingView>>(read));
 }
+
+// The typed references the binding is asked with (link::params, OD-493).
+[[nodiscard]] params::TargetReference TargetRef(const std::string &component, const std::string &command) {
+  return {component, command};
+}
+[[nodiscard]] params::FrameReference FrameRef(const std::string &component, const std::string &frame) {
+  return {component, frame};
+}
+[[nodiscard]] params::ComponentBodyRef BodyRef(const std::string &component, const std::string &body) {
+  return {component, body};
+}
+[[nodiscard]] params::PoseFrameRef TargetFrame(const std::string &component, const std::string &frame) {
+  return {params::ComponentFrameReference{FrameRef(component, frame)}};
+}
+using Bodies = std::optional<std::vector<params::ComponentBodyRef>>;
 
 [[nodiscard]] KeyDeclaration OutcomeKey(const std::string &id = "n1") {
   return Key(NodeOutcomeKey(id), "string", KeyAccess::kRead, Text(std::string(kNodeOutcomeNone)));
@@ -74,7 +109,7 @@ namespace {
 [[nodiscard]] CanonicalValue::Object MoveParameters(const CanonicalValue &tcp_endpoint,
                                                     const CanonicalValue &target) {
   return {{"target", target},
-          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+          {"base_frame", Obj({{"component_id", *target.find_object_member("component_id")}, {"frame_id", Text("base")}})},
           {"tcp_endpoint", tcp_endpoint},
           {"goal", Pose()},
           {"velocity_scale", Num(1.0)},
@@ -108,21 +143,20 @@ TEST(V3SceneBindingContext, SceneBindingKeepsComponentObservationsAndTargetAutho
   auto view = ViewOf(Binding({FrameRow("tool", "tcp"), FrameRow("tool", "other")},
                              {BodyRow("tool", "jaw"), BodyRow("tool", "cover")},
                              {TargetRow("tool", "grip", {FrameOf("tool", "tcp")}, {BodyOf("tool", "jaw")})}));
-  const TargetBinding grip = std::get<TargetBinding>(view->Target(Target("tool", "grip")));
+  const TargetBinding grip = std::get<TargetBinding>(view->Target(TargetRef("tool", "grip")));
   // The target's frames are {tcp} only: its own frame is exact, `other` is not its.
   EXPECT_TRUE(std::holds_alternative<CarrierResolution>(
-      view->Carrier(grip, FrameOf("tool", "tcp"), true, Arr({}))));
+      view->Carrier(grip, FrameRef("tool", "tcp"), true, Bodies(std::in_place))));
   EXPECT_TRUE(std::holds_alternative<NodeFailure>(
-      view->Carrier(grip, FrameOf("tool", "other"), true, Arr({}))));
+      view->Carrier(grip, FrameRef("tool", "other"), true, Bodies(std::in_place))));
   // The component observation keeps `other` as a component frame.
-  EXPECT_TRUE(std::holds_alternative<CanonicalValue>(
-      view->Frame(Obj({{"kind", Text("target_frame")}, {"frame", FrameOf("tool", "other")}}), "frame")));
+  EXPECT_TRUE(std::holds_alternative<intent::MotionReference>(view->Frame(TargetFrame("tool", "other"), "frame")));
   // The target's collision-body roles are {jaw} only.
-  const auto jaw = view->Carrier(grip, FrameOf("tool", "tcp"), true, Arr({BodyOf("tool", "jaw")}));
+  const auto jaw = view->Carrier(grip, FrameRef("tool", "tcp"), true, Bodies({BodyRef("tool", "jaw")}));
   ASSERT_TRUE(std::holds_alternative<CarrierResolution>(jaw));
   EXPECT_EQ(std::get<CarrierResolution>(jaw).touch_body_roles, (std::vector<std::string>{"jaw"}));
   EXPECT_TRUE(std::holds_alternative<NodeFailure>(
-      view->Carrier(grip, FrameOf("tool", "tcp"), true, Arr({BodyOf("tool", "cover")}))));
+      view->Carrier(grip, FrameRef("tool", "tcp"), true, Bodies({BodyRef("tool", "cover")}))));
 }
 
 // KEEP-AS-REFERENCE test_v3_scene_binding_context.py::test_tcp_selector_preserves_independent_target_and_frame_owners
@@ -132,7 +166,10 @@ TEST(V3SceneBindingContext, TcpSelectorPreservesIndependentTargetAndFrameOwners)
   const CanonicalValue entry =
       Obj({{"target", Target("robot", "arm")}, {"frame", FrameOf("tool", "TCP")}});
   bool declared = false;
-  ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.store->WriteActiveTcp("robot", "arm", entry, declared)));
+  flatbuffers::FlatBufferBuilder typed_entry;
+  typed_entry.Finish(link::json_view::FromJson(typed_entry, link::json_view::TableIndex("TcpEntryReference"), entry));
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.store->WriteActiveTcp(
+      "robot", "arm", flatbuffers::GetRoot<link::TcpEntryReference>(typed_entry.GetBufferPointer()), declared)));
   const CanonicalValue expected = Obj({{"kind", Text("entry")}, {"target", Target("robot", "arm")},
                                        {"frame", FrameOf("tool", "TCP")}});
   EXPECT_EQ(TcpEndpointOf(rig, Obj({{"kind", Text("current")}}), key), expected);
@@ -145,24 +182,24 @@ TEST(V3SceneBindingContext, TcpSelectorPreservesIndependentTargetAndFrameOwners)
 // KEEP-AS-REFERENCE test_v3_scene_binding_context.py::test_motion_component_frame_preserves_exact_owner
 TEST(V3SceneBindingContext, MotionComponentFramePreservesExactOwner) {
   auto view = ViewOf(Binding({FrameRow("tool", "TCP")}, {}, {}));
-  const auto frame = Obj({{"kind", Text("target_frame")}, {"frame", FrameOf("tool", "TCP")}});
-  const auto resolved = view->Frame(frame, "goal");
-  ASSERT_TRUE(std::holds_alternative<CanonicalValue>(resolved));
-  EXPECT_EQ(std::get<CanonicalValue>(resolved),
-            Obj({{"type", Text("component_frame")}, {"frame", FrameOf("tool", "TCP")}}));
+  const auto resolved = view->Frame(TargetFrame("tool", "TCP"), "goal");
+  ASSERT_TRUE(std::holds_alternative<intent::MotionReference>(resolved));
+  EXPECT_EQ(std::get<intent::MotionReference>(resolved),
+            intent::MotionReference(intent::ComponentFrameReference{{"tool", "TCP"}}));
 }
 
 // KEEP-AS-REFERENCE test_v3_scene_binding_context.py::test_motion_component_body_and_base_frame_are_direct
 TEST(V3SceneBindingContext, MotionComponentBodyAndBaseFrameAreDirect) {
   auto view = ViewOf(Binding({}, {BodyRow("tool", "Jaw")}, {}));
-  const CanonicalValue base = FrameOf("robot", "base");
-  const CanonicalValue body = Obj({{"type", Text("component_body")}, {"body", BodyOf("tool", "Jaw")}});
-  const auto reference = view->MotionReference(body, base, "reference");
-  ASSERT_TRUE(std::holds_alternative<CanonicalValue>(reference));
-  EXPECT_EQ(std::get<CanonicalValue>(reference), body);
-  EXPECT_TRUE(view->IsBaseFrame(Obj({{"kind", Text("target_frame")}, {"frame", base}}), base));
-  EXPECT_FALSE(view->IsBaseFrame(
-      Obj({{"kind", Text("target_frame")}, {"frame", FrameOf("other", "base")}}), base));
+  const params::FrameReference base = FrameRef("robot", "base");
+  const auto reference = view->MotionReference(
+      params::MotionReferenceParameter{params::ComponentBodyReference{BodyRef("tool", "Jaw")}}, base, "reference");
+  ASSERT_TRUE(std::holds_alternative<std::optional<intent::MotionReference>>(reference));
+  const auto &resolved = std::get<std::optional<intent::MotionReference>>(reference);
+  ASSERT_TRUE(resolved.has_value());
+  EXPECT_EQ(*resolved, intent::MotionReference(intent::ComponentBodyReference{{"tool", "Jaw"}}));
+  EXPECT_TRUE(view->IsBaseFrame(TargetFrame("robot", "base"), base));
+  EXPECT_FALSE(view->IsBaseFrame(TargetFrame("other", "base"), base));
 }
 
 // KEEP-AS-REFERENCE test_v3_scene_binding_context.py::test_motion_uses_reserved_key_for_exact_target
@@ -191,18 +228,18 @@ TEST(V3SceneBindingContext, RuntimeContextUsesExactDirectTargetAndDerivedSignalR
   };
   auto view = ViewOf(Binding({}, {}, {TargetRow("io", "bank", {}, {})},
                              {signal_row("DO0", "output"), signal_row("DO0.changed_outside", "input")}));
-  const auto bank = view->Target(Target("io", "bank"));
+  const auto bank = view->Target(TargetRef("io", "bank"));
   ASSERT_TRUE(std::holds_alternative<TargetBinding>(bank));
-  EXPECT_EQ(std::get<TargetBinding>(bank).reference, Target("io", "bank"));
-  const auto output = Obj({{"component_id", Text("io")}, {"signal_name", Text("DO0")}});
-  const auto derived = Obj({{"component_id", Text("io")}, {"signal_name", Text("DO0.changed_outside")}});
+  EXPECT_EQ(std::get<TargetBinding>(bank).component_id, "io");
+  EXPECT_EQ(std::get<TargetBinding>(bank).command_target_id, "bank");
+  const params::SignalReference output{"io", "DO0"};
+  const params::SignalReference derived{"io", "DO0.changed_outside"};
   EXPECT_FALSE(view->RequireSignal(output, true).has_value());
   EXPECT_FALSE(view->RequireSignal(derived, false).has_value());
   // An unbound derived input names the exact (unbound) output it derives from.
-  const auto refused = view->RequireSignal(
-      Obj({{"component_id", Text("io")}, {"signal_name", Text("DO1.changed_outside")}}), false);
+  const auto refused = view->RequireSignal(params::SignalReference{"io", "DO1.changed_outside"}, false);
   ASSERT_TRUE(refused.has_value());
-  EXPECT_EQ(Member(refused->details, "reference").as_object(),
+  EXPECT_EQ(Member(PresentedDetails(*refused), "reference").as_object(),
             (CanonicalValue::Object{{"component_id", Text("io")}, {"signal_name", Text("DO1")}}));
 }
 
@@ -213,11 +250,12 @@ TEST(V3SceneBindingContext, MotionParticipantUsesDirectTargetBaseFrameAndTcp) {
   const CanonicalValue tcp =
       Obj({{"kind", Text("entry")}, {"target", target}, {"frame", FrameOf("tool", "TCP")}});
   const CanonicalValue target_row =
-      Obj({{"target", target},
-           {"capability_bindings", Arr({Obj({{"capability_id", Text("execution.trajectory.execute")}})})},
-           {"frame_references", Arr({})},
-           {"collision_body_references", Arr({})},
-           {"pneumatic_io", CanonicalValue()}});
+      TargetRow("robot", "arm", {}, {},
+                {Obj({{"capability_definition_revision", Text("1")},
+                      {"capability_id", Text("execution.trajectory.execute")},
+                      {"capability_provider_binding", CanonicalValue()},
+                      {"command_schema", CanonicalValue()},
+                      {"control_binding", CanonicalValue()}})});
   auto view = ViewOf(Binding({FrameRow("robot", "base")}, {}, {target_row}));
   Rig rig({OutcomeKey()});
   rig.services.binding = view.get();
@@ -233,8 +271,9 @@ TEST(V3SceneBindingContext, MotionParticipantUsesDirectTargetBaseFrameAndTcp) {
       Member(Member(operation, "participants").as_array()[0].as_object(), "payload").as_object();
   EXPECT_EQ(Member(payload, "base_frame"), base);
   EXPECT_EQ(Member(payload, "tcp_endpoint"), tcp);
-  const TargetBinding bound = std::get<TargetBinding>(view->Target(target));
-  EXPECT_EQ(bound.reference, target);
+  const TargetBinding bound = std::get<TargetBinding>(view->Target(TargetRef("robot", "arm")));
+  EXPECT_EQ(bound.component_id, "robot");
+  EXPECT_EQ(bound.command_target_id, "arm");
 }
 
 [[nodiscard]] CanonicalValue SignalRow(const std::string &name, const std::string &direction) {
@@ -270,8 +309,8 @@ TEST(V3SceneBindingContext, IoReadSendsSignalPairAndChecksReturnedScope) {
     EXPECT_NE(name, "target_role_id");
     EXPECT_NE(name, "resource_role_id");
   }
-  const LeafStep done = action->Resume(
-      context, ResultOf(context.LastRef(),
+  const LeafStep done = JudgeAct(*action,
+      context, CompleteResultOf(context, context.LastRef(),
                         {{"target_observation", Obj({{"schema_version", Text("manyforge.target_observation.v3")},
                                                      {"program_binding_id", Member(query, "program_binding_id")},
                                                      {"kind", Text("io_signal")},
@@ -286,9 +325,9 @@ TEST(V3SceneBindingContext, IoReadSendsSignalPairAndChecksReturnedScope) {
   auto second = crossed.Make("io.get_input", {{"signal", reference}, {"output_key", Text("ci0")}});
   auto second_context = crossed.Context();
   ASSERT_TRUE(second->Enter(second_context).running());
-  const LeafStep refused = second->Resume(
+  const LeafStep refused = JudgeAct(*second,
       second_context,
-      ResultOf(second_context.LastRef(),
+      CompleteResultOf(second_context, second_context.LastRef(),
                {{"target_observation", Obj({{"schema_version", Text("manyforge.target_observation.v3")},
                                             {"program_binding_id", Member(query, "program_binding_id")},
                                             {"kind", Text("io_signal")},

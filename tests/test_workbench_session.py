@@ -100,8 +100,8 @@ def test_fresh_selection_contains_only_marker_and_history_is_stable(tmp_path):
     assert report["archive_relative_path"] == "previous-runs/" + FIRST
     assert report["history_coverage"] == "not_imported"
     assert "Up to five previous runs (2 GiB in total) are normally kept" in report["message"]
-    assert report["journal_families"] == ["program_cycle", "manager", "kernel_operation"]
-    assert report["schema_version"] == "manyforge.workbench_previous_session.v4"
+    assert report["journal_families"] == ["manager", "kernel_operation"]
+    assert report["schema_version"] == "manyforge.workbench_previous_session.v5"
     # No Kernel journal in that run: the unfinished operations are unknown.
     assert report["unfinished_operations"] is None
     assert report["unfinished_operation_count"] is None
@@ -331,6 +331,9 @@ def test_stopped_marker_carries_the_application_end_and_the_manager_exit(tmp_pat
     dict(APPLICATION_END, ended_at_wall="2026-11-24T10:15:30"),
     dict(APPLICATION_END, process=dict(APPLICATION_END["process"], exit_status=1)),
     dict(APPLICATION_END, process=dict(APPLICATION_END["process"], core_dumped=1)),
+    # OD-518: a lost host event stream names only the execution host's exit.
+    dict(APPLICATION_END, ended_by="execution_host_stream_lost",
+         process=dict(APPLICATION_END["process"], role="program_engine")),
     dict(APPLICATION_END, extra=True),
     [APPLICATION_END],
 ])
@@ -343,13 +346,23 @@ def test_an_invalid_application_end_is_reported_as_unknown(tmp_path, value):
 
 
 def test_a_signal_shutdown_or_manager_failure_end_has_no_process(tmp_path):
-    for ended_by in ("stop_signal", "shutdown_runtime", "manager_failure"):
+    # OD-470 (bk) 134: a lost host event stream without a reaped host exit
+    # names no process either.
+    for ended_by in ("stop_signal", "shutdown_runtime", "manager_failure", "execution_host_stream_lost"):
         value = dict(APPLICATION_END, ended_by=ended_by, process=None)
         write_application_end(tmp_path, value)
         assert sessions.run_session.application_end(tmp_path) == value
     # A Manager failure names no process.
     write_application_end(tmp_path, dict(APPLICATION_END, ended_by="manager_failure"))
     assert sessions.run_session.application_end(tmp_path) is None
+
+
+def test_a_lost_host_event_stream_end_may_name_the_reaped_host_exit(tmp_path):
+    # OD-518: the execution host's exit that the stop reaped.
+    value = dict(APPLICATION_END, ended_by="execution_host_stream_lost",
+                 process=dict(APPLICATION_END["process"], signal=9))
+    write_application_end(tmp_path, value)
+    assert sessions.run_session.application_end(tmp_path) == value
 
 
 def test_a_manager_failure_end_reaches_the_next_report(tmp_path):
@@ -493,119 +506,29 @@ def test_mounted_current_is_not_archived(tmp_path, monkeypatch):
     assert not (root / "previous-runs" / FIRST).exists()
 
 
-# The schema version is read from the journal's own metadata row. A journal
-# older than schema 13 (the removed Python runner's, here its schema-7 owner
-# columns and request tables, 85893f0c^) is an unknown format, as is an
-# unformatted one, even with an unfinished cycle in it.
-@pytest.mark.parametrize("schema", [7, 12, 0])
-def test_classifier_reports_a_pre_engine_program_journal_as_unknown(tmp_path, schema):
+# OD-498 (b): the Program engine keeps no journal; the Kernel journal records
+# its effects (a run and a cycle awaiting Reset hold the cell claim). A Program
+# cycle file an older build left in the folder is not read: a session that
+# ended after a Start refused before its claim reads `closed`.
+def test_classifier_reads_no_program_cycle_journal(tmp_path):
     path = tmp_path / "program-cycle.sqlite3"
     with closing(sqlite3.connect(path)) as database, database:
-        database.executescript("""
-            CREATE TABLE program_cycle_metadata(singleton INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL);
-            CREATE TABLE program_cycle(singleton INTEGER PRIMARY KEY, cycle_generation INTEGER NOT NULL,
-              state TEXT NOT NULL, owner_epoch TEXT NOT NULL, program_run_id TEXT, claim_json TEXT,
-              capture_identities_json TEXT, terminal_reference TEXT, start_settlement_json TEXT,
-              release_intent_json TEXT, reset_result_json TEXT, reconciliation_required INTEGER NOT NULL,
-              acquisition_pending_json TEXT, reconciliation_evidence_digest TEXT,
-              execution_control_revision INTEGER NOT NULL, causal_correlation_id TEXT, causal_session_id TEXT,
-              causal_client_sequence TEXT, current_command_kind TEXT, failure_json TEXT, reset_phase TEXT,
-              runtime_controls_json TEXT);
-            CREATE TABLE program_cycle_inflight_commands(request_owner_epoch TEXT NOT NULL, request_id TEXT NOT NULL,
-              request_kind TEXT NOT NULL, intent_json TEXT NOT NULL, cycle_generation INTEGER NOT NULL,
-              PRIMARY KEY(request_owner_epoch, request_id));
-            CREATE TABLE program_persistent_value_requests(request_owner_epoch TEXT NOT NULL, request_id TEXT NOT NULL,
-              action TEXT NOT NULL, outcome TEXT NOT NULL, position INTEGER NOT NULL,
-              PRIMARY KEY(request_owner_epoch, request_id));
-        """)
-        database.execute("INSERT INTO program_cycle_metadata VALUES(1, ?)", (schema,))
-        database.execute("""INSERT INTO program_cycle
-            (singleton,cycle_generation,state,owner_epoch,program_run_id,reconciliation_required,
-             acquisition_pending_json,execution_control_revision)
-            VALUES(1,1,'starting','fixture.old','run.1',0,'{}',1)""")
-    original = path.read_bytes()
+        database.execute("CREATE TABLE program_cycle(singleton INTEGER PRIMARY KEY, state TEXT NOT NULL)")
+        database.execute("INSERT INTO program_cycle VALUES(1, 'terminal_awaiting_reset')")
+    kernel_archive(tmp_path, "terminal")
     effects, unknown, unresolved, _ = sessions.run_session._effect_observations(tmp_path)
-    assert "program_cycle" in unknown
-    assert "program_cycle" not in unresolved
-    assert effects == "unknown"
-    assert path.read_bytes() == original
-
-
-# Schema 13, the C++ Program engine's journal (manyforge_program_engine
-# cycle_journal.cpp `kSchemaSql`): R2 dropped the acquire checkpoint, the
-# Reset's release intent and effect claim and the reconciliation latch. A
-# cycle is unresolved by its state, its run, its claim or an in-flight
-# command; an idle cycle with none of them is closed.
-_PROGRAM_CYCLE_V13 = """
-CREATE TABLE program_cycle_metadata (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-  schema_version INTEGER NOT NULL CHECK(schema_version=13),
-  records_lost INTEGER NOT NULL DEFAULT 0 CHECK(records_lost IN (0,1)));
-CREATE TABLE program_cycle (singleton INTEGER PRIMARY KEY CHECK(singleton=1),
-  cycle_generation INTEGER NOT NULL CHECK(cycle_generation>0), state TEXT NOT NULL,
-  program_run_id INTEGER CHECK(program_run_id IS NULL OR program_run_id>0), claim_json TEXT,
-  capture_identities_json TEXT, terminal_reference TEXT, start_settlement_json TEXT,
-  execution_control_revision INTEGER NOT NULL CHECK(execution_control_revision>0),
-  causal_request_key TEXT, current_command_kind TEXT, failure_json TEXT, reset_phase TEXT);
-CREATE TABLE program_cycle_inflight_commands (request_key TEXT NOT NULL PRIMARY KEY,
-  request_kind TEXT NOT NULL, intent_json TEXT NOT NULL, cycle_generation INTEGER NOT NULL);
-CREATE TABLE program_run_history (program_run_id INTEGER PRIMARY KEY CHECK(program_run_id>0),
-  run_revision INTEGER NOT NULL CHECK(run_revision>0), snapshot_json TEXT NOT NULL,
-  terminal INTEGER NOT NULL CHECK(terminal IN (0,1)));
-CREATE TABLE program_persistent_value_requests (request_key TEXT NOT NULL PRIMARY KEY,
-  action TEXT NOT NULL CHECK(action IN ('set','reset','clear')),
-  outcome TEXT NOT NULL CHECK(outcome IN ('applied')), position INTEGER NOT NULL UNIQUE CHECK(position>0));
-"""
-
-
-@pytest.mark.parametrize("condition,expected", [
-    ("idle", "closed"), ("running", "unresolved"), ("inflight", "unresolved"), ("lost", "unknown"),
-])
-def test_classifier_reads_the_engines_schema_13_program_journal(tmp_path, condition, expected):
-    path = tmp_path / "program-cycle.sqlite3"
-    with closing(sqlite3.connect(path)) as database, database:
-        database.executescript(_PROGRAM_CYCLE_V13)
-        database.execute("INSERT INTO program_cycle_metadata VALUES(1, 13, ?)", (1 if condition == "lost" else 0,))
-        database.execute(
-            "INSERT INTO program_cycle(singleton,cycle_generation,state,program_run_id,execution_control_revision) "
-            "VALUES(1,1,?,?,1)",
-            ("running", 7) if condition == "running" else ("idle_after_reset", None))
-        if condition in ("inflight", "lost"):
-            database.execute("INSERT INTO program_cycle_inflight_commands VALUES('k-1','start_run','{}',1)")
-    _, unknown, unresolved, incomplete = sessions.run_session._effect_observations(tmp_path)
-    assert ("program_cycle" in unresolved) is (expected == "unresolved")
-    assert ("program_cycle" in unknown) is (expected == "unknown")
-    assert ("program_cycle" in incomplete) is (condition == "lost")
-
-
-def _engine_program_journal(path: Path, *, program_run_id: int | None = None,
-                            inflight: bool = False) -> None:
-    """A schema 13 Program journal (the C++ engine's) with an idle cycle."""
-    with closing(sqlite3.connect(path)) as database, database:
-        database.executescript(_PROGRAM_CYCLE_V13)
-        database.execute("INSERT INTO program_cycle_metadata VALUES(1, 13, 0)")
-        database.execute(
-            "INSERT INTO program_cycle(singleton,cycle_generation,state,program_run_id,execution_control_revision) "
-            "VALUES(1,1,'idle_after_reset',?,1)", (program_run_id,))
-        if inflight:
-            database.execute("INSERT INTO program_cycle_inflight_commands VALUES('k-1','start_run','{}',1)")
-
-
-def test_idle_cycle_with_a_named_run_is_never_diagnosed_as_empty(tmp_path):
-    _engine_program_journal(tmp_path / "program-cycle.sqlite3", program_run_id=1)
-    effects, _unknown, unresolved, _ = sessions.run_session._effect_observations(tmp_path)
-    assert effects == "unresolved"
-    assert "program_cycle" in unresolved
+    assert "program_cycle" not in unknown + unresolved
+    assert "kernel_operation" not in unresolved
 
 
 def test_classifier_never_mistakes_uncheckpointed_wal_for_closed_owner_facts(tmp_path):
-    path = tmp_path / "program-cycle.sqlite3"
-    # An in-flight command: an unfinished item in the file.
-    _engine_program_journal(path, inflight=True)
+    # An unfinished Stop: an unfinished item in the Kernel journal.
+    path = kernel_archive(tmp_path, "accepted")
     wal = path.with_name(path.name + "-wal")
     wal.write_bytes(b"uncheckpointed evidence cannot be ignored")
-    before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    before = {p.name: p.read_bytes() for p in path.parent.iterdir() if p.is_file()}
     assert sessions.run_session.classify_effects(tmp_path) == "unknown"
-    assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+    assert {p.name: p.read_bytes() for p in path.parent.iterdir() if p.is_file()} == before
 
 
 # Columns of journal schema 22 read by the kernel_operation classifier: the
@@ -737,27 +660,6 @@ def _mark_records_lost(path: Path, table: str) -> None:
         database.execute(f"UPDATE {table} SET records_lost=1 WHERE singleton=1")
 
 
-@pytest.mark.parametrize("lost", [False, True])
-def test_report_marks_the_program_family_incomplete_from_its_writer_mark(tmp_path, lost):
-    root = tmp_path / "runtime"
-    select(root, FIRST)
-    path = root / "current/program-cycle.sqlite3"
-    # An in-flight command: an unfinished item in the file.
-    _engine_program_journal(path, inflight=True)
-    if lost:
-        _mark_records_lost(path, "program_cycle_metadata")
-    report = select(root, SECOND)["previous_session"]
-    if lost:
-        assert report["effects"] == "unknown"
-        assert ("Unknown journal families: kernel_operation, manager, program_cycle "
-                "(some records of that start could not be written).") in report["message"]
-        assert "Unresolved journal families" not in report["message"]
-    else:
-        assert report["effects"] == "unresolved"
-        assert "Unresolved journal families: program_cycle." in report["message"]
-        assert "could not be written" not in report["message"]
-
-
 @pytest.mark.parametrize("store,table", [
     ("manager-bootstrap-journal", "bootstrap_journal_metadata"),
     ("active-bundle-publication", "publication_store_metadata"),
@@ -787,7 +689,7 @@ def test_the_scene_has_no_journal_family(tmp_path):
     # archived with the run but is not a journal family.
     (tmp_path / "logical-scene.sqlite3").write_bytes(b"earlier scene file")
     _, unknown, unresolved, incomplete = sessions.run_session._effect_observations(tmp_path)
-    assert sorted(unknown) == ["kernel_operation", "manager", "program_cycle"]
+    assert sorted(unknown) == ["kernel_operation", "manager"]
     assert unresolved == [] and incomplete == []
 
 
@@ -806,7 +708,7 @@ def test_a_pending_report_of_the_earlier_version_is_kept_as_recorded(tmp_path):
     recorded = pending.read_bytes()
     marker = select(root, THIRD)
     assert pending.read_bytes() == recorded
-    assert marker["previous_session"]["schema_version"] == "manyforge.workbench_previous_session.v4"
+    assert marker["previous_session"]["schema_version"] == "manyforge.workbench_previous_session.v5"
     assert json.loads((root / "session-reports/pending" / (SECOND + ".json")).read_text()) == marker["previous_session"]
 
 

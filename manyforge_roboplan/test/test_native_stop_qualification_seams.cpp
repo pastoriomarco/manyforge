@@ -1,9 +1,15 @@
 #include "native_stop_qualification_fixture.hpp"
+#include "resolved_stop_base_plan_fixture.hpp"
 
 #include <gtest/gtest.h>
 
+#include <sys/types.h>
+#include <unistd.h>
+
 #include <manyforge_core/execution_port_participant.hpp>
 #include <manyforge_core/motion_interrupt/stop_profile_mapper.hpp>
+#include <manyforge_core/prepared_participant_stop_plan_codec.hpp>
+#include <manyforge_core/resolved_stop_base_plan_codec.hpp>
 #include <manyforge_core/testing/addressed_request_fixtures.hpp>
 #include <manyforge_core/testing/fake_execution_port.hpp>
 #include <manyforge_core/time/fake_clock.hpp>
@@ -12,11 +18,17 @@
 #include <manyforge_core/types/prepared_execution.hpp>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <fstream>
 #include <functional>
+#include <future>
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -25,11 +37,68 @@ namespace {
 
 namespace fixture = qualification_fixture;
 
+[[nodiscard]] std::string Digest(const char digit) {
+  return "sha256:" + std::string(64U, digit);
+}
+
+// The qualification binding with the content-addressed revisions a made Stop
+// plan carries (its runtime target, Program revision and binding).
+[[nodiscard]] core::RuntimeParticipantBinding
+seam_binding(bool distinct_compiled_joint_names = false) {
+  auto value = fixture::make_binding(distinct_compiled_joint_names).value();
+  value.program_revision = core::ProgramRevision(Digest('0'));
+  value.program_binding_id = core::ProgramBindingId(Digest('1'));
+  value.control_path->provider_manifest_revision =
+      core::ProviderManifestRevision(Digest('2'));
+  auto sealed = core::verify_runtime_participant_binding(std::move(value));
+  if (!sealed.ok())
+    throw std::logic_error(sealed.error().message);
+  return std::move(sealed.value());
+}
+
+// A Stop stage refers to its plan; a test that varies the plan gives the
+// stage a changed copy.
+template <typename Mutation>
+void MutatePlan(core::ResolvedParticipantStopStageDTO &stage,
+                Mutation &&mutate) {
+  auto plan = *stage.participant_stop_plan;
+  mutate(plan);
+  stage.participant_stop_plan =
+      std::make_shared<const core::PreparedParticipantStopPlanDTO>(
+          std::move(plan));
+}
+
+// Motion-rest evidence from the binding's predicted state authority.
+[[nodiscard]] core::ResolvedStopEvidenceRequirementDTO
+motion_rest_evidence(std::string evidence_id,
+                     const core::ProviderContractRefDTO &contract,
+                     core::ResolvedStopRuntimeTargetDTO target,
+                     const core::RuntimeControlPathDTO &path) {
+  target.endpoint_role_id = core::EndpointRoleId("state");
+  target.logical_endpoint_symbol = "state";
+  return {core::StopEvidenceRequirementDTO{
+              core::StopEvidenceItemId(std::move(evidence_id)),
+              core::StopEvidenceRequirementKind::kMotionRest, contract,
+              std::nullopt,
+              core::StopEvidenceSourceRequirementDTO{
+                  core::StopEvidenceSourceKind::kBindingStateAuthority,
+                  100'000'000,
+                  core::EndpointRoleId("state"),
+                  {core::StateAuthorityClass::kPredicted}},
+              core::StopEvidenceObservationDTO{
+                  core::StopEvidenceObservationKind::kPostCommandDwell,
+                  10'000'000}},
+          core::ResolvedStopEvidenceSourceDTO{
+              core::StopEvidenceSourceKind::kBindingStateAuthority,
+              std::move(target), path.state_authority_id,
+              path.state_authority_class, std::nullopt}};
+}
+
 [[nodiscard]] core::ResolvedParticipantStopStageDTO direct_stage_fixture() {
   const core::OperationNumber operation_id(905U);
   const core::OperationRevision operation_revision(1U);
   const core::OperationParticipantId participant_id{core::OperationNumber(905U), 1U};
-  const auto binding = fixture::make_binding();
+  const auto binding = seam_binding();
   const auto &value = binding.value();
   const auto &path = *value.control_path;
   std::vector<core::ResourceId> resources;
@@ -45,8 +114,8 @@ namespace fixture = qualification_fixture;
       path.provider_runtime_unit_id,
       core::ProductId("product.native"),
       core::ProductContractId("product.contract.native"),
-      core::ProductContractRevision("product-contract-revision"),
-      core::ContentDigest("runtime-target-digest"),
+      core::ProductContractRevision(Digest('3')),
+      core::ContentDigest(Digest('4')),
       path.provider_runtime_epoch,
       path.provider_runtime_epoch,
       std::nullopt,
@@ -87,6 +156,20 @@ namespace fixture = qualification_fixture;
           core::ResolvedStopEvidenceSourceDTO{
               core::StopEvidenceSourceKind::kControllerGoalStatus, target,
               std::nullopt, std::nullopt, std::nullopt}}}};
+  core::PreparedParticipantStopPlanDTO plan{
+      core::ContentDigest("plan.digest"),
+      core::ResolvedStopBasePlanId("base.plan"),
+      operation_id,
+      operation_revision,
+      participant_id,
+      value.program_revision,
+      value.program_binding_id,
+      core::ProgramRunNumber(106U),
+      std::nullopt,
+      core::ParticipantStopProfilePurposeDTO::kOrdinary,
+      std::nullopt,
+      {core::PreparedStopStageCommandDTO{std::move(resolved_command),
+                                         std::nullopt, std::nullopt}}};
   return core::ResolvedParticipantStopStageDTO{
       core::StopEventId(1000U),
       operation_id,
@@ -112,31 +195,15 @@ namespace fixture = qualification_fixture;
       core::ContainmentGranularity::kResource,
       path.stop_evidence_policy_id,
       path.stop_evidence_policy_revision,
-      core::PreparedParticipantStopPlanDTO{
-          core::ContentDigest("plan.digest"),
-          core::ResolvedStopBasePlanId("base.plan"),
-          operation_id,
-          operation_revision,
-          participant_id,
-          value.program_revision,
-          value.program_binding_id,
-          core::ProgramRunNumber(106U),
-          std::nullopt,
-          core::ParticipantStopProfilePurposeDTO::kOrdinary,
-          std::nullopt,
-          {core::PreparedStopStageCommandDTO{std::move(resolved_command),
-                                             std::nullopt, std::nullopt}}},
-      0U,
-      core::ContentDigest("scope.digest")};
+      std::make_shared<const core::PreparedParticipantStopPlanDTO>(
+          std::move(plan)),
+      0U};
 }
 
 [[nodiscard]] core::ResolvedParticipantStopStageDTO
 controlled_stage_fixture(double jerk_limit = 1'000'000.0) {
   auto stage = direct_stage_fixture();
-  auto &plan = stage.participant_stop_plan;
-  auto &prepared = plan.stage_commands.front();
-  auto &command = prepared.resolved_stage;
-  const auto binding = fixture::make_binding();
+  const auto binding = seam_binding();
   const auto &value = binding.value();
   const auto &path = *value.control_path;
   const core::ProviderContractRefDTO contract{
@@ -172,32 +239,21 @@ controlled_stage_fixture(double jerk_limit = 1'000'000.0) {
       {"per_resource_limits", core::JsonValueDTO{std::move(limits)}},
       {"allow_natural_completion_on_short_path", core::JsonValueDTO{true}},
   };
-  command.stop_escalation_stage_id =
-      core::StopEscalationStageId("motion_controlled_stop");
-  command.containment_command = core::StopContainmentCommandDTO{
-      core::StopContainmentCommandKind::kMotionControlledStop, contract,
-      std::nullopt};
-  command.default_contract_parameters = parameters;
-  command.evidence_requirements = {core::ResolvedStopEvidenceRequirementDTO{
-      core::StopEvidenceRequirementDTO{
-          core::StopEvidenceItemId("controlled.rest"),
-          core::StopEvidenceRequirementKind::kMotionRest, contract,
-          std::nullopt,
-          core::StopEvidenceSourceRequirementDTO{
-              core::StopEvidenceSourceKind::kBindingStateAuthority,
-              100'000'000,
-              core::EndpointRoleId("state"),
-              {core::StateAuthorityClass::kPredicted}},
-          core::StopEvidenceObservationDTO{
-              core::StopEvidenceObservationKind::kPostCommandDwell,
-              10'000'000}},
-      core::ResolvedStopEvidenceSourceDTO{
-          core::StopEvidenceSourceKind::kBindingStateAuthority,
-          command.command_target, path.state_authority_id,
-          path.state_authority_class, contract}}};
-  prepared.validated_contract_parameters = std::move(parameters);
-  prepared.parameter_source =
-      core::StopStageParameterSourceDTO::kDeploymentDefault;
+  MutatePlan(stage, [&](core::PreparedParticipantStopPlanDTO &plan) {
+    auto &prepared = plan.stage_commands.front();
+    auto &command = prepared.resolved_stage;
+    command.stop_escalation_stage_id =
+        core::StopEscalationStageId("motion_controlled_stop");
+    command.containment_command = core::StopContainmentCommandDTO{
+        core::StopContainmentCommandKind::kMotionControlledStop, contract,
+        std::nullopt};
+    command.default_contract_parameters = parameters;
+    command.evidence_requirements = {motion_rest_evidence(
+        "controlled.rest", contract, command.command_target, path)};
+    prepared.validated_contract_parameters = std::move(parameters);
+    prepared.parameter_source =
+        core::StopStageParameterSourceDTO::kDeploymentDefault;
+  });
   return stage;
 }
 
@@ -207,7 +263,7 @@ controlled_stage_fixture(double jerk_limit = 1'000'000.0) {
 remaining_budget(const core::ResolvedParticipantStopStageDTO &stage) {
   core::RemainingStopBudgetDTO budget{stage.stop_event_id, 0, std::nullopt};
   const auto &command =
-      stage.participant_stop_plan.stage_commands.at(stage.stage_index);
+      stage.participant_stop_plan->stage_commands.at(stage.stage_index);
   if (command.resolved_stage.containment_command.command_kind ==
           core::StopContainmentCommandKind::kMotionControlledStop &&
       command.validated_contract_parameters.has_value()) {
@@ -218,18 +274,18 @@ remaining_budget(const core::ResolvedParticipantStopStageDTO &stage) {
   return budget;
 }
 
-[[nodiscard]] core::ResolvedParticipantStopStageDTO
-software_hard_stage_fixture() {
-  auto stage = controlled_stage_fixture();
-  auto hard = stage.participant_stop_plan.stage_commands.front();
-  auto &command = hard.resolved_stage;
+// The software-hard floor every made Stop plan ends with.
+void append_software_hard_floor(core::PreparedParticipantStopPlanDTO &plan) {
+  const auto binding = seam_binding();
+  const auto &path = *binding.value().control_path;
   const core::ProviderContractRefDTO contract{
       core::ProviderContractRoleId("software_hard_stop"),
       core::SchemaId("manyforge.value_schema.provider_contract.empty.v1"),
       core::SchemaRevision(
           "sha256:"
           "fb466dd341076cbdb6fc97558ad28bc46032d25daaf4d4bb9d548bf642b83270")};
-  command.stage_index = 1U;
+  auto command = plan.stage_commands.front().resolved_stage;
+  command.stage_index = plan.stage_commands.size();
   command.stop_escalation_stage_id =
       core::StopEscalationStageId("software_hard");
   command.stage_kind = core::StopEscalationStageKind::kSoftwareHard;
@@ -237,12 +293,20 @@ software_hard_stage_fixture() {
       core::StopContainmentCommandKind::kRegistered, contract,
       core::RegisteredStopCommandKindId("manyforge.stop.software_hard")};
   command.default_contract_parameters = core::JsonObjectDTO{};
-  hard.validated_contract_parameters = core::JsonObjectDTO{};
-  auto &evidence = command.evidence_requirements.front();
-  evidence.requirement.evidence_item_id = core::StopEvidenceItemId("hard.rest");
-  evidence.requirement.provider_contract_ref = contract;
-  evidence.resolved_source.provider_contract_ref = contract;
-  stage.participant_stop_plan.stage_commands.push_back(std::move(hard));
+  command.command_qualification = {};
+  command.command_qualification.stop_action_class =
+      core::StopActionClass::kSoftwareHard;
+  command.evidence_requirements = {
+      motion_rest_evidence("hard.rest", contract, command.command_target, path)};
+  plan.stage_commands.push_back(core::PreparedStopStageCommandDTO{
+      std::move(command), core::JsonObjectDTO{},
+      core::StopStageParameterSourceDTO::kDeploymentDefault});
+}
+
+[[nodiscard]] core::ResolvedParticipantStopStageDTO
+software_hard_stage_fixture() {
+  auto stage = controlled_stage_fixture();
+  MutatePlan(stage, append_software_hard_floor);
   stage.stage_index = 1U;
   return stage;
 }
@@ -252,15 +316,69 @@ software_hard_stage_fixture() {
 [[nodiscard]] core::ResolvedParticipantStopStageDTO
 controlled_stage_with_goal_terminal(bool allow_natural_completion) {
   auto stage = controlled_stage_fixture();
-  auto &prepared = stage.participant_stop_plan.stage_commands.front();
-  auto &parameters = *prepared.validated_contract_parameters;
-  parameters["allow_natural_completion_on_short_path"] =
-      core::JsonValueDTO{allow_natural_completion};
-  prepared.resolved_stage.default_contract_parameters = parameters;
-  prepared.resolved_stage.evidence_requirements.push_back(
-      direct_stage_fixture()
-          .participant_stop_plan.stage_commands.front()
-          .resolved_stage.evidence_requirements.front());
+  MutatePlan(stage, [&](core::PreparedParticipantStopPlanDTO &plan) {
+    auto &prepared = plan.stage_commands.front();
+    auto &parameters = *prepared.validated_contract_parameters;
+    parameters["allow_natural_completion_on_short_path"] =
+        core::JsonValueDTO{allow_natural_completion};
+    prepared.resolved_stage.default_contract_parameters = parameters;
+    prepared.resolved_stage.evidence_requirements.push_back(
+        direct_stage_fixture()
+            .participant_stop_plan->stage_commands.front()
+            .resolved_stage.evidence_requirements.front());
+  });
+  return stage;
+}
+
+// The participant's prepared plan, made the only way a plan is verified
+// (OD-497 (31) K3): the stage's rows as a made base plan, then a made
+// participant Stop plan. The base plan's own identities are the Core reference
+// fixture's; only its rows reach the participant.
+[[nodiscard]] core::VerifiedParticipantStopPlan
+made_plan(const core::ResolvedParticipantStopStageDTO &stage) {
+  const auto binding = seam_binding();
+  const auto &path = *binding.value().control_path;
+  auto base = core::stop_base_plan_fixture::Candidate();
+  base.activation_set_id = path.activation_set_id;
+  base.containment_granularity = core::ContainmentGranularity::kResource;
+  base.escalation_stages.clear();
+  for (const auto &command : stage.participant_stop_plan->stage_commands)
+    base.escalation_stages.push_back(command.resolved_stage);
+  const auto made_base = core::MakeResolvedStopBasePlan(std::move(base));
+  if (!made_base.ok())
+    throw std::logic_error(made_base.error().message + ": " +
+                           made_base.error().details.at("reason"));
+  // The retained settle thresholds equal the fixture's controlled defaults.
+  std::vector<core::HardStopResourceLimitDTO> retained_limits;
+  for (const auto &resource : binding.value().resources)
+    retained_limits.push_back(
+        {resource.resource_id,
+         core::CoordinateVelocityDTO{core::AngularVelocityDTO{0.01}}});
+  const auto &plan = *stage.participant_stop_plan;
+  auto made = core::MakePreparedParticipantStopPlan(
+      made_base.value(),
+      {plan.operation_id, plan.operation_revision, plan.participant_id,
+       plan.program_revision, plan.program_binding_id, plan.program_run_id,
+       plan.participant_stop_profile, plan.participant_stop_profile_purpose,
+       plan.motion_interrupt_scope_id,
+       core::MotionInterruptNodeCategory::kGeneric},
+      binding.value().resources, retained_limits);
+  if (!made.ok())
+    throw std::logic_error(made.error().message + ": " +
+                           made.error().details.at("reason"));
+  return std::move(made.value());
+}
+
+// A stage a Core participant prepared: its plan completed with the
+// software-hard floor and made, so the stage refers to the participant's plan
+// as the Kernel's stages do (K2).
+[[nodiscard]] core::ResolvedParticipantStopStageDTO
+prepared_stage(core::ResolvedParticipantStopStageDTO stage) {
+  if (stage.participant_stop_plan->stage_commands.back()
+          .resolved_stage.stage_kind !=
+      core::StopEscalationStageKind::kSoftwareHard)
+    MutatePlan(stage, append_software_hard_floor);
+  stage.participant_stop_plan = made_plan(stage).shared();
   return stage;
 }
 
@@ -270,7 +388,7 @@ class CoreStopSeam final {
 public:
   using Port = core::testing::FakeExecutionPort;
   CoreStopSeam()
-      : binding(fixture::make_binding(true)),
+      : binding(seam_binding(true)),
         trajectory(fixture::trajectory(binding, 5.0)),
         port(std::make_shared<Port>()) {
     clock.set(1'000'000'000);
@@ -292,9 +410,10 @@ public:
       config.max_deceleration_on_cancel_rad_s2.emplace(name, 4.0);
     helper = std::make_unique<core::ParticipantStopStageHelper>(
         *port, clock,
-        [this](core::TimePoint deadline, const std::stop_token &) {
+        core::StopStageWaiter{[] { return core::WakeGeneration{}; },
+        [this](core::WakeGeneration, core::TimePoint deadline, const std::stop_token &) {
           Tick(deadline);
-        },
+        }, {}},
         [this](auto) -> std::optional<double> { return frozen; }, config);
   }
 
@@ -326,7 +445,7 @@ public:
   }
 
   void Bind(const core::ResolvedParticipantStopStageDTO &stage) {
-    const auto &target = stage.participant_stop_plan.stage_commands.front()
+    const auto &target = stage.participant_stop_plan->stage_commands.front()
                              .resolved_stage.command_target;
     Executing(Key(stage));
     helper->BindDispatchedGoal(
@@ -461,7 +580,7 @@ CorePreparedParticipant(const CoreStopSeam &world,
   request.participant_id = stage.participant_id;
   request.program_revision = binding.program_revision;
   request.program_binding_id = binding.program_binding_id;
-  request.program_run_id = stage.participant_stop_plan.program_run_id;
+  request.program_run_id = stage.participant_stop_plan->program_run_id;
   request.controllable_component_id = binding.controllable_component_id;
   request.component_type_id = binding.component_type_id;
   request.component_type_revision = binding.component_type_revision;
@@ -527,6 +646,9 @@ CorePreparedParticipant(const CoreStopSeam &world,
   std::vector<core::ControllerInterfaceInstanceDTO> interfaces;
   for (const auto &resource : stage.resources)
     interfaces.push_back({resource, "position"});
+  auto stop_plan = made_plan(stage);
+  if (!stop_plan.matches(stage.participant_stop_plan))
+    throw std::logic_error("Core seam stage does not refer to a made plan");
   return core::PreparedOperationParticipantDTO{
       digest,
       stage.operation_id,
@@ -534,7 +656,7 @@ CorePreparedParticipant(const CoreStopSeam &world,
       stage.participant_id,
       binding.program_revision,
       binding.program_binding_id,
-      stage.participant_stop_plan.program_run_id,
+      stage.participant_stop_plan->program_run_id,
       binding.retained_bundle_id,
       binding.graph_revision,
       binding.controllable_component_id,
@@ -569,14 +691,16 @@ CorePreparedParticipant(const CoreStopSeam &world,
       binding.runtime_unit_epochs,
       path.stop_evidence_policy_id,
       path.stop_evidence_policy_revision,
-      stage.participant_stop_plan,
+      std::move(stop_plan),
       std::move(motion),
       std::nullopt};
 }
 
 class CoreParticipantSeam final {
 public:
-  CoreParticipantSeam()
+  // `generation_wake`: the participant waits on a real `GenerationWake`
+  // (production's report wake) instead of advancing the fake clock.
+  explicit CoreParticipantSeam(bool generation_wake = false)
       : publication(
             world.trajectory.joint_names,
             {{core::ObservedRobotStateSourceKind::kCommandedState, "core-seam",
@@ -587,9 +711,25 @@ public:
     config.late_cycle_margin_s = 0.5;
     participant = std::make_unique<core::ExecutionPortParticipant>(
         world.binding, world.port, world.clock, world.scheduler,
-        [this](core::TimePoint deadline, const std::stop_token &) {
-          world.Tick(deadline);
-        },
+        generation_wake
+            ? core::StopStageWaiter{[this] { return wake.Generation(); },
+                                    [this](core::WakeGeneration seen, core::TimePoint deadline,
+                                           const std::stop_token &stop) {
+                                      // Only waits without a limit block here.
+                                      if (deadline == core::kNoWaitDeadline)
+                                        waiter_thread.store(::gettid());
+                                      (void)wake.WaitAfter(
+                                          seen,
+                                          deadline == core::kNoWaitDeadline
+                                              ? std::nullopt
+                                              : std::optional{std::chrono::steady_clock::now()},
+                                          stop);
+                                    },
+                                    [this] { wake.Notify(); }}
+            : core::StopStageWaiter{[] { return core::WakeGeneration{}; },
+                                    [this](core::WakeGeneration, core::TimePoint deadline,
+                                           const std::stop_token &) { world.Tick(deadline); },
+                                    {}},
         core::ExecutionPortParticipantStateAuthority{
             &publication, [] { return core::Result<void>::Ok(); }},
         config);
@@ -612,7 +752,28 @@ public:
 
   CoreStopSeam world;
   core::ObservedRobotStatePublication publication;
+  core::GenerationWake wake;
+  // The thread of the latest wait without a limit, recorded as it parks.
+  std::atomic<pid_t> waiter_thread{0};
   std::unique_ptr<core::ExecutionPortParticipant> participant;
+
+  // True once the waiter that entered the wake sleeps in the kernel (its
+  // task state `S`): nothing it runs after the record blocks but the futex.
+  bool WaiterParked() {
+    const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (std::chrono::steady_clock::now() < until) {
+      if (const auto tid = waiter_thread.load(); tid != 0) {
+        std::ifstream stat("/proc/self/task/" + std::to_string(tid) + "/stat");
+        std::string line;
+        std::getline(stat, line);
+        const auto close = line.rfind(')');
+        if (close != std::string::npos && close + 2U < line.size() && line[close + 2U] == 'S')
+          return true;
+      }
+      std::this_thread::yield();
+    }
+    return false;
+  }
 };
 
 void ExpectSameSnapshot(const core::ExecutionSnapshot &before,
@@ -643,7 +804,7 @@ TEST(CoreStopQualificationSeamTest,
     SCOPED_TRACE(measured_velocity);
     CoreParticipantSeam seam;
     auto &world = seam.world;
-    const auto stage = software_hard_stage_fixture();
+    const auto stage = prepared_stage(software_hard_stage_fixture());
     auto handle = seam.Start(stage);
     world.port->FinishGoal(CoreStopSeam::Key(stage),
                            core::ExecutionGoalResult::kSucceeded, std::nullopt,
@@ -731,11 +892,13 @@ TEST(CoreStopQualificationSeamTest,
   CoreParticipantSeam seam;
   auto &world = seam.world;
   auto stage = software_hard_stage_fixture();
-  stage.participant_stop_plan.stage_commands.back()
-      .resolved_stage.evidence_requirements.push_back(
-          direct_stage_fixture()
-              .participant_stop_plan.stage_commands.front()
-              .resolved_stage.evidence_requirements.front());
+  MutatePlan(stage, [](core::PreparedParticipantStopPlanDTO &plan) {
+    plan.stage_commands.back().resolved_stage.evidence_requirements.push_back(
+        direct_stage_fixture()
+            .participant_stop_plan->stage_commands.front()
+            .resolved_stage.evidence_requirements.front());
+  });
+  stage = prepared_stage(std::move(stage));
   auto handle = seam.Start(stage);
   world.port->FinishGoal(CoreStopSeam::Key(stage),
                          core::ExecutionGoalResult::kSucceeded, std::nullopt,
@@ -909,7 +1072,7 @@ TEST(CoreStopQualificationSeamTest,
      ExactPreparedGoalCancelStopsOnlyItsActiveNativeExecution) {
   CoreParticipantSeam seam;
   auto &world = seam.world;
-  const auto stage = direct_stage_fixture();
+  const auto stage = prepared_stage(direct_stage_fixture());
   auto handle = seam.Start(stage);
   world.PathSample(1.0);
   world.on_tick = [&] {
@@ -962,7 +1125,7 @@ TEST(CoreStopQualificationSeamTest,
      ExactPreparedArmStageExecutesOneSecondControlledStopExactlyOnce) {
   CoreParticipantSeam seam;
   auto &world = seam.world;
-  const auto stage = controlled_stage_fixture();
+  const auto stage = prepared_stage(controlled_stage_fixture());
   auto handle = seam.Start(stage);
   world.PathSample(1.0);
   EXPECT_FALSE(
@@ -1007,7 +1170,7 @@ TEST(CoreStopQualificationSeamTest,
             "operator_soft_on_path");
   // Authored enabled jerk/deceleration and 4.0/16.0 motion bounds stay
   // positive.
-  const auto &parameters = *stage.participant_stop_plan.stage_commands.front()
+  const auto &parameters = *stage.participant_stop_plan->stage_commands.front()
                                 .validated_contract_parameters;
   EXPECT_TRUE(std::get<bool>(parameters.at("jerk_limits_enabled").value));
   for (const auto &row : std::get<core::JsonValueDTO::Array>(
@@ -1081,11 +1244,13 @@ TEST(CoreStopQualificationSeamTest,
     SCOPED_TRACE(enabled);
     CoreStopSeam world;
     auto stage = controlled_stage_fixture(0.000001);
-    auto &prepared = stage.participant_stop_plan.stage_commands.front();
-    (*prepared.validated_contract_parameters)["jerk_limits_enabled"] =
-        core::JsonValueDTO{enabled};
-    prepared.resolved_stage.default_contract_parameters =
-        prepared.validated_contract_parameters;
+    MutatePlan(stage, [&](core::PreparedParticipantStopPlanDTO &plan) {
+      auto &prepared = plan.stage_commands.front();
+      (*prepared.validated_contract_parameters)["jerk_limits_enabled"] =
+          core::JsonValueDTO{enabled};
+      prepared.resolved_stage.default_contract_parameters =
+          prepared.validated_contract_parameters;
+    });
     world.Bind(stage);
     world.PathSample(1.0);
     world.CompleteReplacement();
@@ -1143,7 +1308,7 @@ TEST(CoreStopQualificationSeamTest,
      RuntimeScaleChangeIsDeferredUntilTheControlledStopFinishes) {
   CoreParticipantSeam seam;
   auto &world = seam.world;
-  const auto stage = controlled_stage_fixture();
+  const auto stage = prepared_stage(controlled_stage_fixture());
   auto handle = seam.Start(stage);
   world.PathSample(1.0);
   world.CompleteReplacement();
@@ -1188,11 +1353,53 @@ TEST(CoreStopQualificationSeamTest,
   EXPECT_EQ(next_handle.get_snapshot().state, core::ExecutionState::kCompleted);
 }
 
+// OD-524 (1), BX-63: the handle's wait keeps the caller's generation and
+// stop token. A wake or a stop after the caller read the generation (before
+// its own checks) ends the wait, whether it came before the handle's entry
+// or while the wait is parked; the execution stays running.
+TEST(CoreStopQualificationSeamTest, HandleWaitEndsOnAWakeOrStopBeforeEntryAndWhileParked) {
+  CoreParticipantSeam seam(true);
+  auto handle = seam.Start(prepared_stage(controlled_stage_fixture()));
+  seam.world.PathSample(1.0);
+  ASSERT_FALSE(handle.wait_for_completion(0));
+  enum class Signal { kWake, kStop };
+  for (const auto signal : {Signal::kWake, Signal::kStop}) {
+    for (const bool before_entry : {true, false}) {
+      SCOPED_TRACE(std::string(signal == Signal::kWake ? "wake" : "stop") +
+                   (before_entry ? " before entry" : " while parked"));
+      std::stop_source stop;
+      seam.waiter_thread.store(0);
+      const auto seen = seam.participant->ReadWakeGeneration();
+      const auto raise = [&] {
+        if (signal == Signal::kWake)
+          seam.participant->WakeWaiters();
+        else
+          stop.request_stop();
+      };
+      if (before_entry) raise();
+      auto waited = std::async(std::launch::async, [&handle, wait = core::ExecutionWait{
+                                                              core::kWaitWithoutLimit, seen,
+                                                              stop.get_token()}] {
+        return handle.wait_for_completion(wait);
+      });
+      if (!before_entry) {
+        EXPECT_TRUE(seam.WaiterParked());
+        raise();
+      }
+      const bool ended = waited.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+      EXPECT_TRUE(ended);
+      // A lost wake parks the waiter: free it before the next case.
+      if (!ended) seam.participant->WakeWaiters();
+      EXPECT_FALSE(waited.get());
+    }
+  }
+}
+
 TEST(CoreStopQualificationSeamTest,
      DelayedPublicationCannotRefreshOldStateOrBackdateNewScale) {
   CoreParticipantSeam seam;
   auto &world = seam.world;
-  const auto stage = controlled_stage_fixture();
+  const auto stage = prepared_stage(controlled_stage_fixture());
   auto handle = seam.Start(stage);
   world.PathSample(1.0);
   EXPECT_FALSE(handle.wait_for_completion(0));
@@ -1212,20 +1419,28 @@ TEST(CoreStopQualificationSeamTest,
                    1.0);
   EXPECT_DOUBLE_EQ(
       seam.participant->runtime_velocity_scale_status().applied_scale, 1.0);
-  EXPECT_TRUE(world.Calls<CoreStopSeam::Port::SetScaleCall>().empty());
+  // OD-499 (45) W7: the new target's first ramp step is sent at acceptance
+  // (the previous step is more than one period back), stepping one
+  // controller period's rate (100 Hz, 4/s).
+  const auto first_scales = world.Calls<CoreStopSeam::Port::SetScaleCall>();
+  ASSERT_EQ(first_scales.size(), 1U);
+  constexpr double kFirstStep = 1.0 - 4.0 * 10'000'000.0 / 1e9;
+  EXPECT_NEAR(first_scales.front().value, kFirstStep, 1e-12);
   world.clock.advance(10'000'000);
   const auto scale_published_at = world.clock.now();
   ASSERT_EQ(scale_published_at - scale_accepted_at, 10'000'001);
   world.scheduler.advance_to(scale_published_at);
   const auto scales = world.Calls<CoreStopSeam::Port::SetScaleCall>();
-  ASSERT_EQ(scales.size(), 1U);
+  // OD-499 (45) W7: the next step one period after the first, never sooner.
+  ASSERT_EQ(scales.size(), 2U);
   // The intervening nonterminal wait advances the fixture clock by 1 ns.
-  // Slew starts at acceptance, using the actual publication interval.
+  // The next step slews from the first step's time (acceptance), using the
+  // actual publication interval.
   const double expected_scale =
-      std::max(0.2, 1.0 - 4.0 * static_cast<double>(scale_published_at -
-                                                  scale_accepted_at) /
-                             1e9);
-  EXPECT_NEAR(scales.front().value, expected_scale, 1e-12);
+      std::max(0.2, kFirstStep - 4.0 * static_cast<double>(scale_published_at -
+                                                         scale_accepted_at) /
+                                     1e9);
+  EXPECT_NEAR(scales.back().value, expected_scale, 1e-12);
   EXPECT_EQ(world.port->ReadSample()->local_receipt_stamp_ns,
             sample->local_receipt_stamp_ns);
   world.port->FinishGoal(CoreStopSeam::Key(stage),
@@ -1239,22 +1454,35 @@ TEST(CoreStopQualificationSeamTest,
      StopFreezeDoesNotConsumeAnAlreadyPendingScaleTarget) {
   CoreParticipantSeam seam;
   auto &world = seam.world;
-  const auto stage = controlled_stage_fixture();
+  const auto stage = prepared_stage(controlled_stage_fixture());
   auto handle = seam.Start(stage);
   world.PathSample(1.0);
   seam.participant->set_runtime_velocity_scale(0.2);
   ASSERT_EQ(
       world.scheduler.pending_count(core::SchedulerPriority::ControllerCommand),
       1U);
-  EXPECT_TRUE(world.Calls<CoreStopSeam::Port::SetScaleCall>().empty());
+  // OD-499 (45) W7: the first ramp step is sent at acceptance; the rest of
+  // the target is the one pending ramp tick.
+  const auto accepted_scales = world.Calls<CoreStopSeam::Port::SetScaleCall>();
+  ASSERT_EQ(accepted_scales.size(), 1U);
+  EXPECT_NEAR(accepted_scales.front().value, 1.0 - 4.0 * 10'000'000.0 / 1e9, 1e-12);
+  // OD-499 (45): the controller applies the step it was sent and reports it
+  // in its next sample; the Stop freezes at that factor and the sample
+  // confirms it.
+  const double accepted_step = accepted_scales.front().value;
+  world.frozen = accepted_step;
+  world.PathSample(1.0);
   world.CompleteReplacement();
   const auto script = world.on_tick;
   world.on_tick = [&] {
     world.scheduler.advance_to(world.clock.now());
-    EXPECT_TRUE(world.Calls<CoreStopSeam::Port::SetScaleCall>().empty());
+    // OD-499 (45): nothing beyond the acceptance step while stopping.
+    EXPECT_EQ(world.Calls<CoreStopSeam::Port::SetScaleCall>().size(), 1U);
     const auto status = seam.participant->runtime_velocity_scale_status();
     EXPECT_DOUBLE_EQ(status.commanded_scale, 0.2);
-    EXPECT_DOUBLE_EQ(status.applied_scale, 1.0);
+    // OD-499 (45): the applied factor is the acceptance step the controller
+    // reports, never a value toward the pending target.
+    EXPECT_DOUBLE_EQ(status.applied_scale, accepted_step);
     script();
   };
   const auto result =
@@ -1265,7 +1493,8 @@ TEST(CoreStopQualificationSeamTest,
   EXPECT_EQ(
       world.scheduler.pending_count(core::SchedulerPriority::ControllerCommand),
       0U);
-  EXPECT_TRUE(world.Calls<CoreStopSeam::Port::SetScaleCall>().empty());
+  // OD-499 (45): the freeze consumed nothing beyond the acceptance step.
+  EXPECT_EQ(world.Calls<CoreStopSeam::Port::SetScaleCall>().size(), 1U);
   EXPECT_DOUBLE_EQ(
       seam.participant->runtime_velocity_scale_status().commanded_scale, 0.2);
   // Native virtual-clock advancement retires with its worker. The actual
@@ -1322,7 +1551,7 @@ TEST(CoreStopQualificationSeamTest,
      HardStopInControlledHandoffIsAcceptedAndPreventsReplacementRearm) {
   CoreParticipantSeam seam;
   auto &world = seam.world;
-  const auto stage = controlled_stage_fixture();
+  const auto stage = prepared_stage(controlled_stage_fixture());
   auto handle = seam.Start(stage);
   world.PathSample(1.0);
   std::stop_source cancellation;
@@ -1365,20 +1594,22 @@ TEST(CoreStopQualificationSeamTest,
     world.trajectory = fixture::trajectory(world.binding, 1.0);
     world.frozen = 0.75;
     auto stage = controlled_stage_fixture();
-    auto &prepared = stage.participant_stop_plan.stage_commands.front();
-    auto &parameters = *prepared.validated_contract_parameters;
-    parameters["deceleration_time_s"] = core::JsonValueDTO{0.15};
-    parameters["allow_natural_completion_on_short_path"] =
-        core::JsonValueDTO{false};
-    if (explicit_spring) {
-      parameters["stop_mode"] =
-          core::JsonValueDTO{std::string("spring_back_hold")};
-    } else {
-      parameters["recoverable_substitution_mode"] =
-          core::JsonValueDTO{std::string("spring_back_hold")};
-    }
-    prepared.resolved_stage.default_contract_parameters = parameters;
-    const auto scope = stage.resolved_stop_scope_policy_digest;
+    MutatePlan(stage, [&](core::PreparedParticipantStopPlanDTO &plan) {
+      auto &prepared = plan.stage_commands.front();
+      auto &parameters = *prepared.validated_contract_parameters;
+      parameters["deceleration_time_s"] = core::JsonValueDTO{0.15};
+      parameters["allow_natural_completion_on_short_path"] =
+          core::JsonValueDTO{false};
+      if (explicit_spring) {
+        parameters["stop_mode"] =
+            core::JsonValueDTO{std::string("spring_back_hold")};
+      } else {
+        parameters["fallback_stop_modes"] = core::JsonValueDTO{
+            core::JsonValueDTO::Array{
+                core::JsonValueDTO{std::string("spring_back_hold")}}};
+      }
+      prepared.resolved_stage.default_contract_parameters = parameters;
+    });
     const auto resources = stage.resources;
     world.Bind(stage);
     world.PathSample(0.95);
@@ -1409,7 +1640,6 @@ TEST(CoreStopQualificationSeamTest,
         result.evidence_items.front().evidence->value);
     EXPECT_FALSE(
         std::get<bool>(evidence.at("completed_by_natural_completion").value));
-    EXPECT_EQ(stage.resolved_stop_scope_policy_digest, scope);
     EXPECT_EQ(stage.resources, resources);
     EXPECT_EQ(replaces.front().trajectory.resources, resources);
   }

@@ -82,5 +82,134 @@ TEST(ManagerGraphProjection, PassesSimulatorDependenciesThrough) {
                  .find_object_member("source"));
 }
 
+// --- L2RunStartValue: the run-start reads as L2 carries them (OD-470 (y),
+//     S0e B3, OD-493) -------------------------------------------------------
+
+CanonicalValue Text(const char *value) { return CanonicalValue(value); }
+
+TEST(L2RunStartValue, AppliedProgramDropsNodeAndSceneMetadata) {
+  const CanonicalValue child(Object{{"children", CanonicalValue(CanonicalValue::Array{})},
+                                    {"metadata", Text("{\"note\":1}")},
+                                    {"node_id", Text("leaf")}});
+  const CanonicalValue tree(Object{{"children", CanonicalValue(CanonicalValue::Array{child})},
+                                   {"metadata", Text("{}")},
+                                   {"node_id", Text("root")}});
+  const CanonicalValue scene_row(Object{{"metadata", Text("{}")},
+                                        {"scene_resource_id", Text("box")}});
+  const CanonicalValue value(Object{
+      {"program", CanonicalValue(Object{{"api_version", Text("manyforge.program.v5")},
+                                        {"scene", CanonicalValue(CanonicalValue::Array{scene_row})},
+                                        {"tree", tree}})},
+      {"program_revision", Text("rev")}});
+  const auto l2 = L2RunStartValue("applied_program", value, "");
+  const auto &program = *l2.find_object_member("program");
+  const auto &root = *program.find_object_member("tree");
+  EXPECT_EQ(root.find_object_member("metadata"), nullptr);
+  const auto &leaf = root.find_object_member("children")->as_array().front();
+  EXPECT_EQ(leaf.find_object_member("metadata"), nullptr);
+  EXPECT_EQ(leaf.find_object_member("node_id")->as_string(), "leaf");
+  const auto &row = program.find_object_member("scene")->as_array().front();
+  EXPECT_EQ(row.find_object_member("metadata"), nullptr);
+  EXPECT_EQ(row.find_object_member("scene_resource_id")->as_string(), "box");
+  EXPECT_EQ(*l2.find_object_member("program_revision"), Text("rev"));
+  // The one-shot socket's answer is the value as it is.
+  EXPECT_EQ(L2RunStartValue("applied_selection", value, ""), value);
+}
+
+TEST(L2RunStartValue, ManagerGraphReducesTheRosUnitConfiguration) {
+  const CanonicalValue gripper(Object{
+      {"actuation_kind", Text("pneumatic")},
+      {"command_target_id", Text("tool")},
+      {"controllable_component_id", Text("gripper")},
+      {"output_mode", Text("commanded")},
+      {"pneumatic_io", CanonicalValue(Object{{"outputs", CanonicalValue(CanonicalValue::Array{})}})}});
+  const CanonicalValue unwired(Object{
+      {"actuation_kind", Text("position_commanded")},
+      {"controllable_component_id", Text("hand")},
+      {"output_mode", Text("commanded")},
+      {"pneumatic_io", CanonicalValue(nullptr)}});
+  const CanonicalValue ros(Object{
+      {"configuration",
+       CanonicalValue(Object{
+           {"controller_profiles",
+            CanonicalValue(CanonicalValue::Array{CanonicalValue(Object{
+                {"controllable_component_id", Text("arm")}, {"lane", Text("mock")}})})},
+           {"execution_tick_hz", CanonicalValue(100.0)},
+           {"gripper_target_configurations", CanonicalValue(CanonicalValue::Array{gripper, unwired})}})},
+      {"runtime_profile_id", Text("manyforge.ros2_control_execution_runtime")},
+      {"runtime_unit_id", Text("robot_cell.ros2_control_execution")}});
+  const CanonicalValue other(Object{{"configuration", CanonicalValue(Object{{"x", Text("y")}})},
+                                    {"runtime_profile_id", Text("manyforge.other_runtime")},
+                                    {"runtime_unit_id", Text("other")}});
+  const CanonicalValue value(Object{
+      {"cell_graph", CanonicalValue(Object{{"cell_id", Text("cell-a")},
+                                           {"runtime_units", CanonicalValue(CanonicalValue::Array{ros, other})}})},
+      {"graph_revision", Text("graph.1")}});
+  const auto l2 = L2RunStartValue("manager_graph", value, "");
+  const auto &graph = *l2.find_object_member("cell_graph");
+  EXPECT_EQ(*graph.find_object_member("cell_id"), Text("cell-a"));
+  const auto &units = graph.find_object_member("runtime_units")->as_array();
+  ASSERT_EQ(units.size(), 2U);
+  const CanonicalValue expected(Object{
+      {"controller_profiles",
+       CanonicalValue(CanonicalValue::Array{
+           CanonicalValue(Object{{"controllable_component_id", Text("arm")}})})},
+      {"gripper_target_configurations",
+       CanonicalValue(CanonicalValue::Array{
+           CanonicalValue(Object{{"actuation_kind", Text("pneumatic")},
+                                 {"controllable_component_id", Text("gripper")},
+                                 {"output_mode", Text("commanded")},
+                                 {"pneumatic_io_present", CanonicalValue(true)}}),
+           CanonicalValue(Object{{"actuation_kind", Text("position_commanded")},
+                                 {"controllable_component_id", Text("hand")},
+                                 {"output_mode", Text("commanded")},
+                                 {"pneumatic_io_present", CanonicalValue(false)}})})}});
+  EXPECT_EQ(*units[0].find_object_member("configuration"), expected);
+  // Another profile's unit carries no configuration on L2.
+  EXPECT_EQ(units[1].find_object_member("configuration"), nullptr);
+  EXPECT_EQ(*units[1].find_object_member("runtime_unit_id"), Text("other"));
+}
+
+TEST(L2RunStartValue, ManagerStatusKeepsTheFourActiveMembers) {
+  const auto status = ManagerStatusProjection(Root(Payload(CanonicalValue(false))));
+  const auto l2 = L2RunStartValue("manager_status", status, "");
+  EXPECT_EQ(*l2.find_object_member("source"), *status.find_object_member("source"));
+  EXPECT_EQ(*l2.find_object_member("schema_version"), *status.find_object_member("schema_version"));
+  const CanonicalValue expected(Object{
+      {"active", CanonicalValue(Object{{"canonical_empty", CanonicalValue(false)},
+                                       {"graph_revision", Text("graph.1")},
+                                       {"retained_bundle_id", Text("bundle.1")}})}});
+  EXPECT_EQ(*l2.find_object_member("status"), expected);
+}
+
+TEST(L2RunStartValue, NodeEnvironmentCarriesNoCatalogOrManifest) {
+  const CanonicalValue value(Object{{"catalog", CanonicalValue(Object{})},
+                                    {"catalog_digest", Text("d")},
+                                    {"catalog_id", Text("c")},
+                                    {"manifest", CanonicalValue(Object{})},
+                                    {"retained_bundle_id", Text("b")}});
+  const auto l2 = L2RunStartValue("node_environment", value, "sha256:installed");
+  EXPECT_EQ(l2.find_object_member("catalog"), nullptr);
+  EXPECT_EQ(l2.find_object_member("manifest"), nullptr);
+  EXPECT_EQ(*l2.find_object_member("catalog_digest"), Text("d"));
+  EXPECT_EQ(*l2.find_object_member("catalog_id"), Text("c"));
+  EXPECT_EQ(*l2.find_object_member("retained_bundle_id"), Text("b"));
+}
+
+// The engine's palette check reads the installed environment on L2
+// (cycle_owner.cpp NodeAvailabilityStale): without it every start failed
+// `program_node_availability_stale`. Members stay in canonical order.
+TEST(L2RunStartValue, NodeEnvironmentCarriesTheInstalledEnvironmentDigest) {
+  const CanonicalValue value(Object{{"catalog_digest", Text("d")},
+                                    {"environment_digest", Text("sha256:active")},
+                                    {"retained_bundle_id", Text("b")}});
+  const auto l2 = L2RunStartValue("node_environment", value, "sha256:installed");
+  const CanonicalValue expected(Object{{"catalog_digest", Text("d")},
+                                       {"environment_digest", Text("sha256:active")},
+                                       {"installed_environment_digest", Text("sha256:installed")},
+                                       {"retained_bundle_id", Text("b")}});
+  EXPECT_EQ(l2, expected);
+}
+
 }  // namespace
 }  // namespace manyforge::headless

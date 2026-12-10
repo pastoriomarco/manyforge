@@ -38,6 +38,7 @@ packages, most Python wheels, the xArm source tree, npm) keep them where they ar
 | `ros-source/src/<repository>/...` | `LICENSE*`, `LICENCE*`, `COPYING*` and `NOTICE*` files of every ROS source repository with a built package: the repository root, and each built package directory up to three levels deep (test and doc directories excluded; this includes bundled code such as Fast DDS `thirdparty/`) | the ROS source tree at build time (`/opt/ros_src`, same paths) |
 | `ros-source/build/<package>/...` | the same files from the upstream sources that built `*_vendor` packages fetched into their build trees (for example gz-math, sdformat, mcap, foonathan/memory) | the build tree at build time |
 | `topic_based_ros2_control/LICENSE` | | the pinned checkout |
+| `flatbuffers/LICENSE` | FlatBuffers' `LICENSE` | the pinned `.docker/` source |
 | `roboplan-closure/{roboplan,proxsuite,toppra,nanoflann,jrl-cmakemodules}/...` | `roboplan/LICENSE`, `proxsuite/LICENSE`, `toppra/LICENSE`, `nanoflann/COPYING`, `jrl-cmakemodules/LICENSE` and `jrl-cmakemodules/v2/LICENSE` | the pinned `.docker/` sources |
 | `cmeel/{assimp,boost,console_bridge,octomap,tinyxml2,urdfdom,zlib}/` | the upstream licence file of each cmeel wheel that ships none | the sha256-pinned sdist of the same version (console_bridge, OctoMap, TinyXML-2, urdfdom); for Assimp, which has no sdist, `LICENSE` at the assimp v6.0.5 commit that cmeel-assimp 6.0.5 builds; for Boost and zlib, whose sdists hold only build scripts, `LICENSE_1_0.txt` at boost-1.90.0 and `LICENSE` at zlib v1.3.1 (each sha256-pinned) |
 | `nodejs/LICENSE` | Node.js's `LICENSE`, with the notices of its bundled components | `/usr/local/LICENSE` of the pinned `node:22-slim` |
@@ -68,7 +69,7 @@ the GPL, LGPL and EPL components in the image is available from:
 
 | Component | Licence | How it is used | Status |
 | --- | --- | --- | --- |
-| Ubuntu packages: toolchain and utilities (bash, coreutils, gcc/g++, binutils, make, git, gnupg, cppcheck, uncrustify, flake8 plugins and others) | GPL-2.0 / GPL-3.0 (GCC runtime: GPL-3.0 WITH GCC-exception-3.1), per each package's copyright file | Unmodified Ubuntu binaries | Licence texts present (`/usr/share/doc/*/copyright`, `/usr/share/common-licenses`). Source: Ubuntu archive (above) |
+| Ubuntu packages: toolchain and utilities (bash, coreutils, gcc/g++, binutils, make, git, gnupg, cppcheck, uncrustify, flake8 plugins, stress-ng and others) | GPL-2.0 / GPL-3.0 (GCC runtime: GPL-3.0 WITH GCC-exception-3.1), per each package's copyright file | Unmodified Ubuntu binaries | Licence texts present (`/usr/share/doc/*/copyright`, `/usr/share/common-licenses`). Source: Ubuntu archive (above) |
 | Ubuntu libraries: glibc, liborocos-kdl, liblttng-ust, libfribidi and others | LGPL-2.1+ / LGPL-3.0+ | Dynamically linked, unmodified | As above |
 | Eigen (`libeigen3-dev`) | MPL-2.0 (a few files LGPL-2.1+ / BSD-3-Clause) | Headers in the image; compiled into ROS, ProxSuite, TOPPRA and RoboPlan binaries | Source form (the headers) is in the image, unmodified; licence in its copyright file |
 | graphviz (Ubuntu, pulled in through rosdep) | EPL-1.0 | Unmodified binary | Licence text present; source: Ubuntu archive |
@@ -139,6 +140,7 @@ come from the Ubuntu 24.04 archive at build time; their versions are not pinned.
 | yaml-cpp | 0.8.0 | MIT | https://github.com/jbeder/yaml-cpp | deb |
 | urdfdom (system) | 4.0.0 | BSD-3-Clause | https://github.com/ros/urdfdom | deb |
 | OctoMap (system) | 1.9.7 | BSD-3-Clause | https://github.com/OctoMap/octomap | deb |
+| stress-ng (load generator for the stress and slow-machine tests; not used by ManyForge at run time) | the Ubuntu 24.04 archive's (not pinned; see `/var/lib/dpkg/status`) | GPL-2.0-or-later | https://github.com/ColinIanKing/stress-ng | deb |
 | colcon (`python3-colcon-common-extensions`, from `packages.ros.org`) | 0.3.0 | Apache-2.0 | https://github.com/colcon | public |
 | rosdep-resolved system dependencies of the ROS source set | listed in `/opt/ros/lyrical/manyforge-source/rosdep-apt.txt` | per package | Ubuntu archive | deb |
 
@@ -285,6 +287,7 @@ Dockerfile belong to the `ROS_BASE=apt` variant only. In the default image these
 | jrl-cmakemodules | 2.3.0, `984234828e97557b82d30262ffa3a851b6be2383` | top-level `LICENSE`: GNU Lesser General Public License "unless otherwise specified"; `v2/LICENSE`: BSD 3-Clause License, Inria | build time only (ProxSuite uses the `v2` API); both licence files in `roboplan-closure/jrl-cmakemodules/` | https://github.com/jrl-umi3218/jrl-cmakemodules | ledger (`09ba2945…`), source (`v2/LICENSE`) |
 | TOPPRA | 0.6.10, `8121e9af72f5aa589b515aa15e0dc408344c3220` | MIT, Copyright (c) 2017 Hung Pham | `/usr/local`; licence file in `roboplan-closure/toppra/` | https://github.com/hungpham2511/toppra | ledger (`80d94151…`) |
 | nanoflann | 2.0.1, `18f4edf753e813644a7a12711a86139777a8ef00` | BSD-2-Clause (`package.xml`); `COPYING`: Software License Agreement (BSD License) | compiled into RoboPlan RRT; `COPYING` in `roboplan-closure/nanoflann/` | https://github.com/jlblancoc/nanoflann | ledger (`12e2e0ba…`) |
+| FlatBuffers (flatc and the runtime headers) | 25.12.19, `7e163021e59cca4f8e1e35a7c828b5c6b7915953` | Apache-2.0 (headers: Copyright 2014 Google Inc.), no NOTICE file | `/opt/manyforge/flatbuffers-25.12.19`: flatc generates the link schemas' readers at build time (`manyforge_link_schema`); the header-only runtime is compiled only into `manyforge_link_schema`'s tests so far, not yet into the engine, the execution host or the Manager; licence file in `flatbuffers/` | https://github.com/google/flatbuffers | ledger (`cfc7749b…`) |
 | TinyXML-2 (private static copy) | 11.0.0, from the sha256-pinned `cmeel_tinyxml2-11.0.0` sdist | Zlib | `/opt/manyforge/private-tinyxml2-11`, linked into urdfdom 6 and RoboPlan; licence file in `cmeel/tinyxml2/` | https://github.com/leethomason/tinyxml2 | wheel |
 | urdfdom (rebuilt against the private TinyXML-2) | 6.0.0 (+ urdfdom_headers 3.0.0), from sha256-pinned cmeel sdists | BSD-3-Clause (wheel); "BSD" (upstream `package.xml`) | venv `cmeel.prefix/lib`; licence file in `cmeel/urdfdom/` | https://github.com/ros/urdfdom | wheel, source |
 

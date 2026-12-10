@@ -194,7 +194,7 @@ template <typename Available, typename Selected, typename Matches>
 
 [[nodiscard]] bool stop_plan_matches_participant(
     const PreparedOperationParticipantDTO& participant) noexcept {
-  const auto& stop_plan = participant.controller().ordinary_stop_plan;
+  const auto& stop_plan = *participant.controller().ordinary_stop_plan;
   const bool ordinary_plan =
       stop_plan.participant_stop_profile_purpose ==
           ParticipantStopProfilePurposeDTO::kOrdinary &&

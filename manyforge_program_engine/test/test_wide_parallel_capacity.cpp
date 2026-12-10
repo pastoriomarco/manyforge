@@ -47,7 +47,7 @@ constexpr std::size_t kChecks = 6U;    // io.check_input on the same device
 
 [[nodiscard]] CanonicalValue::Object MoveParameters() {
   return {{"target", Target("arm", "tcp")},
-          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+          {"base_frame", Obj({{"component_id", Text("arm")}, {"frame_id", Text("base")}})},
           {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target("arm", "tcp")}})},
           {"goal", Pose()},
           {"velocity_scale", Num(1.0)},
@@ -91,7 +91,9 @@ class Host {
     }
     for (auto &reply : replies) static_cast<void>(reply.Result({}));
   }
-  void Route(el::Request request) { router_.Route(std::move(request)); }
+  void Route(std::string frame) {
+    router_.Route(engine_link::ReceivedRequest(engine_link::Link::kL1, std::move(frame)));
+  }
   std::vector<std::pair<std::uint64_t, std::string>> Refusals() {
     const std::lock_guard lock(mutex_);
     return refusals_;
@@ -104,11 +106,10 @@ class Host {
  private:
   er::EngineRequestRouter::Sink Sink() {
     return er::EngineRequestRouter::Sink{
-        [](std::uint64_t, CanonicalValue::Object) { return true; },
-        [](std::uint64_t, CanonicalValue::Object) { return true; },
-        [this](std::uint64_t id, el::LinkError error) {
+        [](std::string) { return true; },
+        [this](std::uint64_t id, const link::LinkErrorIn &error) {
           const std::lock_guard lock(mutex_);
-          refusals_.emplace_back(id, error.code);
+          refusals_.emplace_back(id, std::string(error.code));
           return true;
         },
         [this](const std::string &device) {
@@ -133,6 +134,31 @@ class Host {
   std::vector<std::pair<std::uint64_t, std::string>> refusals_;
   std::vector<std::string> stalled_;
   er::EngineRequestRouter router_;
+};
+
+/// The execution host link as the engine's port sends on it: each request
+/// recorded (its JSON view, as FakeSender) and its encoded L1 frame kept for
+/// the host's router (as EngineLinkPort::Encode).
+class EncodingSender final : public RequestSender {
+ public:
+  std::variant<std::uint64_t, TypedError> Send(const OutgoingRequest &request, const std::optional<RunId> run,
+                                               const link::NodeAddressIn *node) override {
+    const std::uint64_t id = next++;
+    sent.push_back(Recorded(request, id, run, node));
+    const auto &l1 = std::get<OutgoingRequest::L1>(request.frame);
+    link::Encoder encoder(16U * 1024U * 1024U, 1U << 16U, false);
+    encoder.Begin();
+    const link::L1RequestFrameIn frame{id, run, node, &l1.element, l1.body};
+    link::L1FrameIn root;
+    root.message = {link::L1Message::request, &frame};
+    const auto bytes = encoder.Finish(link::Encode(encoder, root), link::L1FrameIdentifier());
+    frames.emplace_back(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+    return id;
+  }
+  void SendRunCapacity(RunId, std::uint32_t, bool) override {}
+  std::uint64_t next{1U};
+  std::vector<SentRequest> sent;
+  std::vector<std::string> frames;
 };
 
 core::ProgramExecutionNodeDTO TableNode(const std::string &id, const std::string &node_id) {
@@ -181,6 +207,8 @@ TEST(WideParallel, EveryNodeOutstandingAtOnceMeetsNoCapacityRefusal) {
   const std::size_t requesting = kMotions + kWrites + kWatches + kChecks;
 
   Engine engine;
+  EncodingSender sender;
+  engine.loop.AttachLink(LinkId::kExecutionHost, sender);
   RecordingObserver observer;
   RunSetup setup;
   setup.program_run_id = kRun;
@@ -193,7 +221,7 @@ TEST(WideParallel, EveryNodeOutstandingAtOnceMeetsNoCapacityRefusal) {
 
   // Every requesting node sent its request in the same pass: all are
   // outstanding at once (nothing answered yet), each from its own node.
-  const auto &sent = engine.host.sent;
+  const auto &sent = sender.sent;
   std::set<std::string> nodes;
   std::size_t starts = 0U;
   for (const auto &request : sent) {
@@ -216,7 +244,7 @@ TEST(WideParallel, EveryNodeOutstandingAtOnceMeetsNoCapacityRefusal) {
 
   // Every frame reaches the host's router, sized from the same Program.
   Host host(table);
-  for (const auto &request : sent) host.Route(request);
+  for (const auto &frame : sender.frames) host.Route(frame);
   std::string refused;
   for (const auto &[id, code] : host.Refusals()) refused += std::to_string(id) + ":" + code + " ";
   EXPECT_TRUE(host.Refusals().empty()) << refused;

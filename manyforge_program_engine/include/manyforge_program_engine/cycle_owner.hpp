@@ -4,13 +4,12 @@
 // R17; RP-05, RP-06, RP-07, RP-08, RP-14, RP-16; OD-144, OD-214, OD-415
 // NM-3 and NM-7; rows G.1, G.11, JR-40, MR-86). Runner map:
 // manyforge_program_runner/runtime.py (`_runner_command`, `run_command`,
-// `_cycle_status_projection`, `start_run`, `reset_cycle`) and
-// cycle_journal.py.
+// `_cycle_status_projection`, `start_run`, `reset_cycle`).
 //
 // One per engine, on the event loop (LoopClient): it takes every operator
 // command from P1 on arrival, in the Manager's order (NM-3: no intake
 // bound), keeps the cycle state and the command rows, owns the runs' run
-// owners, publishes the control state, and keeps the cycle journal.
+// owners, and publishes the control state.
 //
 // - Cycle states (control state v5 drops `recovery_required`, R2):
 //   idle_after_reset, starting, running, resetting, terminal_awaiting_reset.
@@ -19,8 +18,7 @@
 //   key in progress: `execution_control_command_in_progress`); neither is a
 //   row. A command is a row from its acceptance to its end; its reply is
 //   sent at acceptance (OD-214), which for a run command is the run owner's
-//   first step or its refusal at the next tick start (as the runner's tick
-//   intent answered). Each step is published. The last 8 ended rows are
+//   first step or its refusal, applied at arrival (OD-470 (aw) B6). Each step is published. The last 8 ended rows are
 //   kept. A resent key gets its kept row or its refusal back (R3).
 // - Run start: `open_run` on L1, then the run is opened on the loop. A Stop
 //   during `starting` is kept as an in-memory "stop requested" flag and
@@ -36,15 +34,16 @@
 // - Status (R17, contract §6; OD-467 (f)): the control state v6 frame with
 //   the run status v8, built when something changed and the loop has
 //   nothing left to run (at the end of the turn after which it goes idle,
-//   after the turns' requests were sent), into the read model P1's reads
-//   answer from (StatusSink::Update); a command's reply builds it first
-//   when its row changed (OD-467 (1)). On P2 a state
+//   after the turns' requests were sent), as P2's delta (StatusPublisher:
+//   the state itself is what P1's reads answer from); a command's reply
+//   publishes it first when its row changed (OD-467 (1)). On P2 a state
 //   transition is sent at once; a change of progress alone (a running
 //   wait's read value) is sent at once, then at most every 50 ms (NM-7 as
 //   refined by OD-467 (f), StatusRate).
-// - The cycle journal (OD-419, R16): its own writer, memory first.
+// - No cycle journal (OD-498 (b), OD-487 item 4): the Kernel journal records
+//   the effects; the stored-value dedup and `execution_control_revision` are
+//   this owner's memory.
 
-#include "manyforge_program_engine/cycle_journal.hpp"
 #include "manyforge_program_engine/applied_reads.hpp"
 #include "manyforge_program_engine/cell_value_source.hpp"
 #include "manyforge_program_engine/event_loop.hpp"
@@ -56,7 +55,10 @@
 #include "manyforge_program_engine/run_owner.hpp"
 #include "manyforge_program_engine/scene_preparation.hpp"
 #include "manyforge_program_engine/status_rate.hpp"
+#include "manyforge_program_engine/status_stream.hpp"
 #include "manyforge_program_engine/stored_value_commands.hpp"
+
+#include <manyforge_link_schema/p1_generated.h>
 
 #include <cstdint>
 #include <deque>
@@ -66,6 +68,7 @@
 #include <set>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <variant>
 #include <vector>
 
@@ -80,27 +83,8 @@ enum class CycleState : std::uint8_t {
 };
 [[nodiscard]] std::string_view CycleStateName(CycleState state) noexcept;
 
-/// The P1 server's reply side (S2.5): a memory hand-off, never a wait.
-class CommandReplies {
- public:
-  virtual ~CommandReplies() = default;
-  /// The reply of an accepted command (its row as it is then).
-  virtual void Accepted(std::uint64_t reply_id, CanonicalValue::Object row) = 0;
-  /// A refusal at acceptance (no row is kept unless it was accepted).
-  virtual void Refused(std::uint64_t reply_id, TypedError refusal) = 0;
-  /// The value of a read the loop answers (`node_availability`).
-  virtual void Answered(std::uint64_t reply_id, CanonicalValue value) = 0;
-};
-
-/// The values P1's reads answer from, published by the loop (a pointer swap
-/// under a leaf lock: SurfaceState): `runtime_blackboard` (the run's
-/// `manyforge.program_runtime_blackboard_values.v1`) and `persistent_values`
-/// (`manyforge.persistent_key_values.v3`), each null while unknown.
-class ValuesSink {
- public:
-  virtual ~ValuesSink() = default;
-  virtual void PublishValues(CanonicalValue::Object values) = 0;
-};
+/// The P1 server's reply side (below CycleOwner: it names its rows).
+class CommandReplies;
 
 /// One status publication: the `program_cycle` frame (control state v6,
 /// exactly `ProgramCycleFrameDTO`'s members) and the Kernel cycle facts of
@@ -114,32 +98,6 @@ struct CycleFrame {
   CanonicalValue::Object kernel_cycle_status;
 };
 
-/// The status's two hand-offs (S2.5; OD-467 (f)), both on the loop, both
-/// memory only.
-class StatusSink {
- public:
-  using Frame = std::shared_ptr<const CycleFrame>;
-  virtual ~StatusSink() = default;
-  /// The read model: the frame after the turns' changes, before anything (a
-  /// command's reply, P1's reads) observes them.
-  virtual void Update(Frame frame) = 0;
-  /// P2: `frame` (the newest Update) to send; it replaces one not yet
-  /// written (newest wins).
-  virtual void Send(Frame frame) = 0;
-};
-
-/// What a change of the frame is on P2 (OD-467 (f)).
-enum class StatusChange : std::uint8_t {
-  kNone,
-  /// Only progress moved: `run.node_wait_values` (each running wait's last
-  /// read value and the time it was read).
-  kProgress,
-  /// Anything else: the cycle's state, phase, rows, revisions, the named
-  /// run and its state, node statuses, holds, offers, the Kernel facts.
-  kTransition,
-};
-[[nodiscard]] StatusChange ClassifyStatusChange(const CycleFrame &previous, const CycleFrame &next);
-
 /// What S2.5 and S2.7 give a run start: the captured Program read into the
 /// owner's and the tree's setup. The starter keeps what it built (the store,
 /// the leaf factory) until Release.
@@ -148,36 +106,38 @@ class RunStarter {
   virtual ~RunStarter() = default;
   struct Described {
     RunOwnerSetup owner;
-    /// `open_run`'s members (`register_program_run_capture`'s identities).
-    CanonicalValue::Object open_run;
+    /// `open_run`'s `route_capacity` (the run's routes; the other members
+    /// are the start's identities, set by the cycle owner).
+    std::uint32_t route_capacity{0U};
   };
   /// The captured Program from the Applied Program (`applied_selection`'s
   /// value, identities only, with the artifacts it names: `program` and
   /// `program_binding` replaced by the artifacts' roots (`applied_program
   /// {program_revision}`, `applied_binding {program_binding_id}`) and
-  /// `retained_model_map` set to the `retained_model_map {retained_bundle_id}`
-  /// read (decode it with DecodeRetainedModelMap and derive the frame facts
-  /// with EngineProgramFrameFacts, retained_model_map.hpp)) and the node
-  /// environment
+  /// `program_frame_facts` set to the Manager's `program_frame_facts` read
+  /// (OD-470 (x)) and the node environment
   /// (`node_environment`'s value), all read on L2 (S2.7: build_applied_program_run_admission; a `rules.set_active`
   /// naming a rule the Deployment lacks is refused `rule_unknown` here).
+  /// `request`: the start_run command's members.
   [[nodiscard]] virtual std::variant<Described, TypedError> Describe(
-      RunId run, const CanonicalValue::Object &members, const CanonicalValue::Object &applied,
-      const CanonicalValue::Object &node_environment) = 0;
+      RunId run, const StartRunRequest &request, const AppliedProgram &applied,
+      const std::map<std::string, std::vector<std::string>, std::less<>> &rule_catalog) = 0;
   /// S2.2: the stored-values register reconciled with the Applied Program
   /// (`register.Reconcile`), before the claim and again after it; a refusal
   /// refuses the Run (runtime.py `_reconcile_persistent_keys`). Build then
   /// opens the store with the values `register.Restore` gives.
-  [[nodiscard]] virtual std::optional<TypedError> ReconcileStoredValues(
-      const CanonicalValue::Object &applied) = 0;
+  [[nodiscard]] virtual std::optional<TypedError> ReconcileStoredValues(const AppliedProgram &applied) = 0;
   /// S2.7: the run start's admission facts, right before Build: the host's
   /// `targets` read (its `identity` and target inventory: the gripper
-  /// descriptors, the publication generation) and the cell claim's receipt.
-  virtual void Admitted(RunId run, const CanonicalValue::Object &targets,
-                        const CanonicalValue::Object &claim) {
+  /// descriptors, the publication generation), the cell claim's receipt and
+  /// the host's capacities from the `cell` fact of that publication (OD-510
+  /// (6)).
+  virtual void Admitted(RunId run, const link::TargetsReply &targets, const link::CellAdmissionClaim &claim,
+                        const link::HostRuntimeCapacities &capacities) {
     static_cast<void>(run);
     static_cast<void>(targets);
     static_cast<void>(claim);
+    static_cast<void>(capacities);
   }
   /// The tree's setup; `owner` is the run's owner (the leaves' sinks, the
   /// hold gate, the observer are set by the cycle owner). The starter opens
@@ -195,7 +155,7 @@ class RunStarter {
   /// projection; a refusal is `program_cycle_reset_persistent_keys_failed`
   /// with `cause_code`.
   [[nodiscard]] virtual std::optional<TypedError> ResetStoredValues(
-      RunId run, const CanonicalValue::Object &applied) = 0;
+      RunId run, const AppliedProgram &applied) = 0;
   virtual void Release(RunId run) = 0;
   /// P1's `node_availability` (runtime.py `node_availability`): the join of
   /// the Applied Program (`applied` as Describe gets it) with the node
@@ -205,15 +165,11 @@ class RunStarter {
   /// `targets`: the host's L1 `targets` reply, nullopt when it did not answer
   /// (the host ports' owner fact).
   [[nodiscard]] virtual std::variant<CanonicalValue, TypedError> NodeAvailability(
-      const CanonicalValue::Object &applied, const CanonicalValue::Object &node_environment,
-      const std::optional<CanonicalValue::Object> &targets) {
+      const AppliedProgram &applied, const KeptFact *targets) {
     static_cast<void>(applied);
-    static_cast<void>(node_environment);
     static_cast<void>(targets);
-    TypedError error;
-    error.code = "program_node_availability_incompatible";
-    error.message = "the Program engine cannot read a captured Program yet (S2.7)";
-    return error;
+    return TypedError::Plain("program_node_availability_incompatible",
+                             "the Program engine cannot read a captured Program yet (S2.7)");
   }
   /// RP-11 P1 `preview_node_correction` (runtime.py): the reply
   /// (`manyforge.program_node_correction_preview_intent.v3`) for one node
@@ -222,16 +178,14 @@ class RunStarter {
   /// holds that exact attempt; else `program_node_preview_attempt_stale`),
   /// then the preview (node_preview.hpp). The cycle owner checks the host's
   /// identity after (`_require_captured_deployment`).
-  [[nodiscard]] virtual std::variant<CanonicalValue::Object, TypedError> PreviewNodeCorrection(
+  [[nodiscard]] virtual std::variant<NodePreviewReply, TypedError> PreviewNodeCorrection(
       RunId run, std::uint64_t run_revision, bool held, const NodePreviewRequest &request) {
     static_cast<void>(run);
     static_cast<void>(run_revision);
     static_cast<void>(held);
     static_cast<void>(request);
-    TypedError error;
-    error.code = "program_runner_unavailable";
-    error.message = "the Program engine cannot preview a node correction here";
-    return error;
+    return TypedError::Plain("program_runner_unavailable",
+                             "the Program engine cannot preview a node correction here");
   }
 };
 
@@ -242,7 +196,7 @@ class CycleOwner final : public LoopClient,
                          public ScenePreparationSink {
  public:
   CycleOwner(const MonotonicClock &clock, EventLoop &loop, OwnerRequests &requests,
-             RunStarter &starter, CommandReplies &replies, StatusSink &status, CycleJournal &journal,
+             RunStarter &starter, CommandReplies &replies, StatusPublisher &status,
              SceneTargetSource &scene_targets);
   /// S2.5: the History producer (run started and finished, every attempt,
   /// every Reset's outcome, on P4) and the stored-value commands (the
@@ -259,11 +213,6 @@ class CycleOwner final : public LoopClient,
   /// L3 (S2.6): connected at the first run start whose Program has an
   /// `assistant.*` node (ModelLinkPort::ConnectFor).
   void SetModelLink(ModelLinkPort &link) noexcept { model_link_ = &link; }
-  /// Where the values P1's reads answer from are published (SurfaceState).
-  void SetValuesSink(ValuesSink *sink) {
-    values_sink_ = sink;
-    PublishValues();
-  }
   /// With both, the between-runs value source (cell_value_source.hpp) is
   /// built; `log` names its failures.
   void SetStoredValues(PersistentRegister *stored, AppliedValueSource *applied, LogSink *log = nullptr);
@@ -284,14 +233,18 @@ class CycleOwner final : public LoopClient,
   /// `runtime_controls`, `recovery_offer` and `run_end`), flat, as P2's
   /// `program_cycle` value; with KernelCycleStatus of the same instant.
   [[nodiscard]] CycleFrame Frame() const;
-  /// The current frame as the read model's first and P2's first frame (at
-  /// startup, before any socket answers).
-  void PublishInitial();
+  /// The values P1's `read_runtime_blackboard` and `read_persistent_values`
+  /// answer from, read now on the loop (OD-470 (w): answered fresh):
+  /// {persistent_register_configured, runtime_blackboard (or null),
+  /// persistent_values (or null)}, the members today's reads answer.
+  [[nodiscard]] CanonicalValue::Object CurrentValues() const;
 
   // --- LoopClient. ---
   void OnOperatorCommand(OperatorCommand command) override;
-  void OnUnroutedRunFact(RunId run, const engine_link::Fact &fact) override;
-  void OnGlobalFact(const engine_link::Fact &fact) override;
+  void OnUnroutedRunFact(RunId run, const LinkFrame &fact) override;
+  void OnGlobalFact(const LinkFrame &fact) override;
+  /// OD-470 (bd): a lost link latches the engine's component fault.
+  void OnLinkClosed(LinkId link) override;
   void OnTurnEnd() override;
   [[nodiscard]] std::optional<Nanoseconds> Deadline() const override;
 
@@ -310,12 +263,16 @@ class CycleOwner final : public LoopClient,
   void OnScenePrepared(std::variant<CanonicalValue::Object, TypedError> outcome) override;
 
   // --- OwnerAnswerSink (open_run and the Reset's requests). ---
-  void OnAnswer(RequestRef request, const ReceiverAnswer &frame) override;
+  void OnAnswer(RequestRef request, const LinkFrame &frame) override;
   void OnLinkLost(RequestRef request, const LinkLost &lost) override;
 
  private:
+  /// P2's encoder (status_stream.cpp, OD-470 (w)) reads the cycle's own state.
+  friend class StatusView;
   /// OD-455: F8's cell latch; its rise saves the active run's flight recorder.
-  void OnCellLatch(const CanonicalValue::Object &cell);
+  void OnCellLatch(const link::CellValue &cell);
+  /// F8 as the loop keeps it; null before the first.
+  [[nodiscard]] const link::CellValue *LatestCell() const;
   /// What a Reset's reload left (runtime.py `_reset_of_thread.scene`, the
   /// Reset History row's members, OD-305).
   struct ResetScene {
@@ -324,6 +281,9 @@ class CycleOwner final : public LoopClient,
     std::optional<std::uint64_t> scene_revision_id;
     std::optional<std::string> scene_content_hash;
   };
+
+ public:
+  /// One command row (CommandReplies::Accepted hands it to P1's encoder).
   struct Row {
     std::uint64_t id{};
     std::uint64_t reply_id{};
@@ -340,14 +300,14 @@ class CycleOwner final : public LoopClient,
     /// A command whose reply carries a result (the scene preparation).
     std::optional<CanonicalValue::Object> result;
     /// A Reset's request members, for its History outcome.
-    std::optional<CanonicalValue::Object> reset_members;
+    std::optional<ResetCycleRequest> reset_request;
     /// The run whose `program_run_id` a Reset row's outcome names.
     std::optional<RunId> reset_run;
     /// An offer's `reset_cycle` (an `apply_recovery_action` row): the key of
     /// the Reset it nests.
     std::string nested_reset_key;
-    /// A stored-value edit routed to the live run: completed in the
-    /// journal when the run ends the row.
+    /// A stored-value edit routed to the live run: completed when the
+    /// run ends the row.
     bool persistent_request{false};
     /// Refused after its acceptance with no effect (runtime.py
     /// `_CommandRow.rejected`): its end is `refused`, not `failed`.
@@ -359,6 +319,11 @@ class CycleOwner final : public LoopClient,
     /// raised from), for its History row.
     std::optional<std::string> reset_cause_code;
   };
+  /// A row as today's JSON reply showed it (ProgramCommandReplyDTO; the
+  /// scene preparation's own form): the JSON intake's and the tests' view.
+  [[nodiscard]] static CanonicalValue::Object View(const Row &row);
+
+ private:
   enum class SceneFor : std::uint8_t { kCommand, kReset };
   /// R13: the steps of a run start (runtime.py `start_run`).
   enum class StartStep : std::uint8_t {
@@ -368,14 +333,19 @@ class CycleOwner final : public LoopClient,
     /// with an Apply).
     kAppliedProgram,
     kAppliedBinding,
-    /// `retained_model_map {retained_bundle_id}`: the frame facts' source.
-    kModelMap,
+    /// OD-470 (x): `program_frame_facts {graph_revision, program_binding_id,
+    /// program_revision, retained_bundle_id, record_digest}`.
+    kFrameFacts,
     /// `manager_graph` (L2): the component simulator dependencies the
     /// Describe's simulator check reads (`applied.manager_graph`).
     kManagerGraph,
     kEnvironment,
     kReadiness,
     kTargets,
+    /// OD-510 (6): waiting for the `cell` fact of the publication the
+    /// `targets` reply names (the fact carries the run's capacities and may
+    /// follow the reply); no request outstanding.
+    kTargetsCell,
     kClaim,
     kReapplied,
     kCapture,
@@ -390,26 +360,53 @@ class CycleOwner final : public LoopClient,
     kReleasing,
   };
 
-  void StartRun(Row &row, const OperatorCommand &command);
-  void StartReset(Row &row, const OperatorCommand &command);
-  void StartScenePreparation(Row &row, const OperatorCommand &command);
-  void StartStoredValueCommand(Row &row, StoredValueCommand::Action action,
-                               const OperatorCommand &command);
+  /// A claim's intent as sent (cell_admission.py `acquire`): "only a claim
+  /// of this exact intent is this acquisition's". Scope and the
+  /// intervention and node evidence are always empty here.
+  struct ClaimIntent {
+    link::CellAdmissionClaimKind kind{link::CellAdmissionClaimKind::program_cycle};
+    std::optional<std::uint64_t> owner_transaction_id;
+    std::string request_key;
+    std::uint64_t expected_admission_generation{0U};
+    /// {draft_program_revision, applied_program_revision}.
+    std::optional<std::pair<std::string, std::string>> program_cycle_evidence;
+    [[nodiscard]] bool Matches(const link::CellAdmissionClaimIntent &receipt) const;
+    /// The input view (`scope` and `evidence`: the caller's storage).
+    [[nodiscard]] link::CellAdmissionClaimIntentIn In(link::CellAdmissionScopeIn &scope,
+                                                      link::CellAdmissionProgramCycleEvidenceIn &evidence) const;
+  };
+
+  void StartRun(Row &row, const StartRunRequest &request);
+  /// `payload`: the Reset's request members as sent (their digest names the
+  /// accepted Reset).
+  void StartReset(Row &row, const ResetCycleRequest &request, const CanonicalValue::Object &payload);
+  void StartScenePreparation(Row &row, const ScenePreparationRequest &request);
+  void StartStoredValueCommand(Row &row, StoredValueCommand::Action action, PersistentEditRequest request);
   /// P1's `node_availability`: a read, not a row (no busy refusal).
-  void StartNodeAvailability(OperatorCommand command);
+  void StartNodeAvailability(std::uint64_t reply_id, const NodeAvailabilityRequest &request);
   /// P1's `preview_node_correction` (RP-11): a read, not a row; answered
   /// from the run's memory, then the host's `targets` identity (an owner
   /// request; the loop never waits).
-  void StartNodePreview(OperatorCommand command);
+  void StartNodePreview(std::uint64_t reply_id, const NodePreviewRequest &request);
   void NodeAvailabilityDone(std::uint64_t read, std::uint64_t reply_id,
-                            const CanonicalValue::Object &identities,
+                            const SelectionIdentities &identities,
                             std::variant<AppliedReads::Result, TypedError> outcome);
-  /// The values P1's `read_runtime_blackboard` and `read_persistent_values`
-  /// answer from (published with each status frame).
-  void PublishValues();
   void StoredValueDone(std::uint64_t row, StoredValueCommand::Outcome outcome);
+  /// P1's `candidate_value_capacity` (OD-470 (ap)): a read, answered at once.
+  void AnswerCandidateCapacity(std::uint64_t reply_id, const CandidateCapacityRequest &request);
+  /// OD-470 (bg) 111: the Applied Program read for DeclareSubjects (at
+  /// startup and at each Apply notice).
+  void FollowSubjects();
+  /// OD-470 (bg) 111: the engine-wide subjects declared from a follow's
+  /// Applied Program and binding (and the Deployment's rules), then read.
+  void DeclareSubjects(const AppliedProgram &applied);
+  /// The declared subjects' `current_facts` read (one in flight, 29b).
+  void ReadCurrentFacts(const std::vector<SubjectDeclaration> &subjects);
   /// What the between-runs source decides with (CellValueSource::Context).
   [[nodiscard]] CellContext BetweenRunsContext() const;
+  /// `interrupt_state.<rule>` from the rule's latest F6 (none: unknown or
+  /// not pushed yet).
+  [[nodiscard]] std::optional<link::RuleState> LatestRuleState(std::string_view rule) const;
   void RecordReset(const Row &row, const std::optional<TypedError> &refusal);
   void StartScene(ScenePreparation::Options options, SceneFor purpose);
   void ResetNext();
@@ -417,8 +414,10 @@ class CycleOwner final : public LoopClient,
   /// The scene preparation failure the cycle carries: `failure_` itself, or
   /// the one nested beneath it.
   [[nodiscard]] std::optional<TypedError> SceneFailure() const;
-  /// `failure_` as the status and the journal show it.
+  /// `failure_` as the status shows it.
   [[nodiscard]] CanonicalValue FailureValue() const;
+  /// The phase's wire name (`reset_phase`); empty for none.
+  [[nodiscard]] static std::string_view PhaseName(Phase phase) noexcept;
   /// runtime.py `_command_end`: succeeded, refused, failed or unknown.
   [[nodiscard]] static std::string_view RowOutcome(const Row &row, const std::optional<TypedError> &refusal);
   /// An idle Reset refused before any effect: the cycle stays Idle (runtime.py
@@ -426,69 +425,109 @@ class CycleOwner final : public LoopClient,
   void IdleResetRefused(TypedError cause);
   void FinishReset();
   void Opened();
-  void StartAnswer(const CanonicalValue::Object &value);
+  /// Each run-start step's answer, read typed (ruling (b): the parts of the
+  /// Applied Program kept in `applied_`).
+  void StartAnswer(const LinkFrame &frame);
   void StartRefused(TypedError refusal);
+  /// A start failed while its claim is held (OD-470 (bd) C-264, C-086,
+  /// C-081): terminal with `refusal` (StartedThenFailed's, or a mismatched
+  /// claim receipt's own), the start's `proven_no_effect` settlement as the
+  /// terminal reference.
+  void FailAfterClaim(TypedError refusal);
+  /// OD-470 (ay): the node-availability join of a run start (the Manager's
+  /// before 0.4.2): `program_node_availability_stale`, or none.
+  [[nodiscard]] std::optional<TypedError> NodeAvailabilityStale() const;
   /// A failure after the claim: `program_run_started_then_failed` (runtime.py).
-  [[nodiscard]] TypedError StartedThenFailed(TypedError cause) const;
-  void Claim();
+  [[nodiscard]] TypedError StartedThenFailed(const TypedError &cause) const;
+  /// The digest of a failed start's `proven_no_effect` settlement.
+  [[nodiscard]] std::string StartSettlementDigest(const link::CellAdmissionClaim *claim) const;
+  /// The held claims' receipts (none: not held) and the run claim's generation.
+  [[nodiscard]] const link::CellAdmissionClaim *HeldClaim() const;
+  [[nodiscard]] const link::CellAdmissionClaim *ResetClaim() const;
+  [[nodiscard]] std::optional<std::uint64_t> ClaimGeneration() const;
+  /// OD-510 (6): the claim once `cell` (the latest `cell` fact, or the one
+  /// arriving) is of the `targets` reply's publication (waits for an older
+  /// one; a newer one means an Apply since the targets read).
+  void ClaimAtTargetsPublication(const link::CellValue *cell);
+  void Claim(const link::CellValue *cell);
   void AcquireResetClaim();
   [[nodiscard]] CanonicalValue::Object ResetPositionStatus() const;
+  /// `_kernel_cycle_status`, typed (the Kernel validates Reset proofs
+  /// against it, OD-139): a copy with its own reset row; In() links them.
+  struct WireCycleStatus {
+    link::ProgramCycleStatusIn status;
+    link::AcceptedProgramResetIn reset;
+    bool has_reset{false};
+    [[nodiscard]] const link::ProgramCycleStatusIn &In() {
+      status.accepted_reset = has_reset ? &reset : nullptr;
+      return status;
+    }
+  };
+  [[nodiscard]] WireCycleStatus KernelStatus() const;
+  /// The same as P3 presents it (JSON, presentation only).
   [[nodiscard]] CanonicalValue::Object KernelCycleStatus() const;
-  /// The request sent, or none (its refusal handled).
-  std::optional<RequestRef> SendCycleRequest(LinkId link, CanonicalValue::Object element, std::string command,
-                                             CanonicalValue::Object members);
+  /// The request sent, or none (its refusal handled): `command` is the
+  /// body's input view (`body`'s table), encoded inside Send.
+  std::optional<RequestRef> SendManagerRead(link::L2Request body, const void *command);
+  std::optional<RequestRef> SendHostRequest(link::L1Request body, const void *command);
+  std::optional<RequestRef> Sent(std::variant<RequestRef, TypedError> sent);
   /// The Reset's own Program Reset claim released (runtime.py
   /// `_release_reset_effect_claim`).
-  void ReleaseResetClaim();
+  /// `proven_no_effect`: a failed idle Reset's claim, released by the next
+  /// Reset before its own acquire (OD-470 (bj) 131).
+  std::optional<RequestRef> ReleaseResetClaim(bool proven_no_effect);
+  /// OD-470 (bj) 131: that release in flight (its answer is not the Reset's).
+  std::optional<RequestRef> held_release_;
   /// The run's cell claim released, settlement `explicit_reset` (after the
   /// host closed the run).
   void ReleaseRunClaim();
   /// Every global rule back to its start state, its answer awaited by
   /// nothing (runtime.py `_reset_rule_activation`: a failure is only logged).
   void ResetRuleActivation();
+  /// A rule reset's or a current_facts read's answer or loss: true when it
+  /// was one (OD-497 (29b)); the newer one due is sent.
+  bool UnawaitedEnded(RequestRef request);
   [[nodiscard]] Row *Current();
   [[nodiscard]] Row *Find(std::uint64_t row);
   void Accept(Row &row, std::string_view step);
   void End(Row &row, std::optional<TypedError> refusal);
-  [[nodiscard]] static CanonicalValue::Object View(const Row &row);
   /// UTC ns for the rows' times.
   [[nodiscard]] Nanoseconds WallNow() const;
   /// A row as the frame's `runner_commands` show it (program_cycle.py
   /// `RunnerCommandRowDTO`).
   [[nodiscard]] static CanonicalValue::Object StatusRow(const Row &row);
-  [[nodiscard]] bool Allowed(std::string_view kind) const;
+  [[nodiscard]] bool Allowed(link::P1Command kind) const;
   void SetState(CycleState state);
-  /// Something changed: the journal row, and the change marked
+  /// Something changed: the revision advanced, and the change marked
   /// (`dirty_`); the status follows at BuildStatus.
   void Changed();
-  /// When something changed since the last build (OD-467 (f)): the frame
-  /// built once, into the read model, and to P2: a transition at once,
-  /// progress alone within NM-7's window. At the end of a turn after which
-  /// no run is ready (the loop goes idle), and before an accepted command's
-  /// reply (OD-467 (1)).
+  /// When something changed since the last publication (OD-467 (f)): P2's
+  /// delta, a transition (critical) at once, progress alone within NM-7's
+  /// window. At the end of a turn after which no run is ready (the loop
+  /// goes idle), and before an accepted command's reply (OD-467 (1)).
   void BuildStatus();
-  /// `frame_` and the values to P2.
-  void Send();
   /// An accepted command's reply (to `reply_id`: a resent key's reply is
-  /// another), after the read model shows its row (BuildStatus).
+  /// another), after P2 carries its row (BuildStatus).
   void ReplyAccepted(std::uint64_t reply_id, const Row &row);
-  void Journal();
+  /// `execution_control_revision`: + 1 with each change of the cycle row
+  /// (RowKey), + 1 for each accepted failure-hold release (S2.8).
+  void Revise();
+  /// The row's claim and failure again (after claim_, failure_ or
+  /// prior_scene_failure_ changed), where they change (M7).
+  void ReviseClaimAndFailure();
 
   const MonotonicClock &clock_;
   EventLoop &loop_;
   OwnerRequests &requests_;
   RunStarter &starter_;
   CommandReplies &replies_;
-  StatusSink &status_;
-  CycleJournal &journal_;
+  StatusPublisher &status_;
   SceneTargetSource &scene_targets_;
   /// The engine's one class 1 key counter (request_keys.hpp).
   RunnerKeyMinter keys_;
   std::unique_ptr<ScenePreparation> scene_;
   SceneFor scene_for_{SceneFor::kCommand};
   StatusRate rate_;
-  /// The read model's frame (the newest Update).
-  StatusSink::Frame frame_;
   CycleState state_{CycleState::kIdleAfterReset};
   std::uint64_t generation_{1U};
   /// Accepted failure-hold releases not yet journaled: each advances the
@@ -507,9 +546,13 @@ class CycleOwner final : public LoopClient,
   std::optional<RunId> run_;
   /// OD-429: the run's starting scope, from its `open_run` answer, until the
   /// run's owner takes it.
-  std::optional<CanonicalValue::Object> start_scope_;
+  /// The run's F3 scope the host pushed during the start (RunScopeValue).
+  KeptFact start_scope_;
   std::unique_ptr<RunOwner> owner_;
   std::optional<TypedError> failure_;
+  /// The phase a failed Reset failed in (cycle_journal.py `fail_reset`
+  /// `failed_phase`), shown beside `failure_` until a Reset finishes.
+  Phase failed_phase_{Phase::kNone};
   /// The scene preparation's failure a later failure keeps beneath it
   /// (cycle_journal.py `prior_scene_preparation_failure`): kept across a
   /// Reset that does not reload, cleared by a completed reload.
@@ -538,10 +581,10 @@ class CycleOwner final : public LoopClient,
   // (`_accepted_reset_context`, 6718-6736).
   std::string reset_request_key_;
   std::string reset_payload_digest_;
-  std::optional<CanonicalValue::Object> reset_claim_;
-  std::optional<CanonicalValue::Object> reset_claim_intent_;
+  KeptFact reset_claim_;
+  std::optional<ClaimIntent> reset_claim_intent_;
   /// The run start's claim intent: only a claim of it is the start's.
-  std::optional<CanonicalValue::Object> start_claim_intent_;
+  std::optional<ClaimIntent> start_claim_intent_;
   bool reset_claim_pending_{false};
   /// S2.8: an idle Reload reads the Applied selection before its claim
   /// (runtime.py 7088-7101): the read is in flight / was made.
@@ -550,35 +593,81 @@ class CycleOwner final : public LoopClient,
   /// artifacts, read once before the register's reset (runtime.py
   /// `_committed_projection`).
   std::unique_ptr<AppliedReads> reset_reads_;
-  std::optional<CanonicalValue::Object> reset_applied_;
+  AppliedProgram reset_applied_;
   bool applied_checked_{false};
-  /// F19's `expected_deployment_identity` at the Reset's acceptance.
-  std::optional<CanonicalValue::Object> expected_deployment_identity_;
+  /// F19's `expected_deployment_identity` at the Reset's acceptance (kept:
+  /// the fact's view lives for its arrival turn only).
+  struct DeploymentIdentity {
+    std::uint64_t active_publication_generation{};
+    std::string application_start_id;
+    std::string graph_revision;
+    std::string retained_bundle_id;
+  };
+  std::optional<DeploymentIdentity> expected_deployment_identity_;
   // R13: the run start's state.
   StartStep start_step_{StartStep::kApplied};
-  CanonicalValue::Object start_members_;
-  /// `applied_selection`'s value (identities only), as read before the claim.
-  CanonicalValue::Object applied_selection_;
-  /// The selection with its artifacts (applied_reads.hpp's shape).
-  CanonicalValue::Object applied_;
-  CanonicalValue::Object node_environment_;
+  StartRunRequest start_request_;
+  /// The run start's verified reads (selection, artifacts, frame facts,
+  /// graph, environment), kept for the run (ruling (b)).
+  AppliedProgram applied_;
   /// The Deployment's installed rules and the keys each reads, from F6
   /// (`rule_state`, "the rule catalog at install"): `applied.rule_catalog`
   /// at Describe (rule_unknown, the value-write default, interrupt_state.*).
-  std::map<std::string, CanonicalValue, std::less<>> rule_catalog_;
-  /// The host's `targets` read of the run start (RunStarter::Admitted).
-  CanonicalValue::Object targets_;
+  std::map<std::string, std::vector<std::string>, std::less<>> rule_catalog_;
+  /// The host's `targets` reply of the run start (TargetsReply;
+  /// RunStarter::Admitted).
+  KeptFact targets_;
   std::optional<RunStarter::Described> described_;
-  /// The cell claim of the run (`cell_admission_acquire`'s `claim`).
-  std::optional<CanonicalValue::Object> claim_;
+  /// The cell claim of the run (`cell_admission_acquire`'s `claim`:
+  /// CellAdmissionClaim).
+  KeptFact claim_;
+  /// The cycle row whose changes move `execution_control_revision`
+  /// (0.4.x cycle_journal.py; OD-498 (b): kept in memory). Claim and failure
+  /// are taken where they change (ReviseClaimAndFailure).
+  struct RowKey {
+    std::uint64_t generation{1U};
+    CycleState state{CycleState::kIdleAfterReset};
+    std::optional<RunId> run;
+    std::optional<std::string> terminal_reference;
+    std::optional<std::string> lifecycle_kind;
+    std::optional<std::string> causal_key;
+    /// The phase's wire name (PhaseName; empty for none).
+    std::string_view phase;
+    /// Moves when the claim or the failure changed (ReviseClaimAndFailure).
+    std::uint64_t claim_and_failure{0U};
+    friend bool operator==(const RowKey &, const RowKey &) = default;
+  };
+  /// The row's claim and failure as last taken.
+  struct ClaimAndFailure {
+    std::optional<std::uint64_t> claim_generation;
+    std::optional<TypedError> failure;
+    Phase failed_phase{Phase::kNone};
+    std::optional<TypedError> prior_scene_failure;
+    friend bool operator==(const ClaimAndFailure &, const ClaimAndFailure &) = default;
+  };
+  RowKey row_;
+  ClaimAndFailure claim_and_failure_;
+  std::uint64_t claim_and_failure_changes_{0U};
+  std::uint64_t execution_control_revision_{1U};
+  /// Completed stored-value requests of this start, never applied again
+  /// (runtime.py `complete_persistent_value_request`), the oldest trimmed
+  /// beyond kMaximumCompletedStoredValueRequests (C3).
+  std::unordered_set<std::string> completed_stored_requests_;
+  std::deque<std::string> completed_stored_order_;
   /// The run's terminal reference (OD-139: the digest of its terminal run
   /// snapshot), the Reset's settlement evidence.
   std::optional<std::string> terminal_reference_;
   bool active_tcp_reset_pending_{false};
   std::size_t releases_left_{0U};
-  /// Requests whose answers nothing waits for (the rule resets): their late
-  /// answers never reach another phase.
-  std::set<RequestRef> unawaited_;
+  /// Requests whose answers nothing waits for: their late answers never
+  /// reach another phase. OD-497 (29b): one in flight per kind, a newer one
+  /// due at its answer (the rule reset; the latest declaration's read).
+  std::optional<RequestRef> rule_reset_;
+  bool rule_reset_due_{false};
+  std::optional<RequestRef> current_facts_;
+  std::optional<std::vector<SubjectDeclaration>> current_facts_due_;
+  /// A newer FollowSubjects waits for the read in flight (OD-497 (29b)).
+  bool follow_due_{false};
   HistoryRecorder *history_{nullptr};
   /// F8's `cell_latch.latched` as last pushed (OD-455: its rise saves the
   /// active run's flight recorder).
@@ -595,7 +684,8 @@ class CycleOwner final : public LoopClient,
   /// The Applied Program's stored-value facts last read (for the values
   /// view between commands).
   std::optional<AppliedValues> last_applied_values_;
-  ValuesSink *values_sink_{nullptr};
+  /// The subjects' Applied Program read in flight (FollowSubjects).
+  std::unique_ptr<AppliedReads> subject_reads_;
   /// In-flight `node_availability` reads, by their own number.
   std::map<std::uint64_t, std::unique_ptr<AppliedReads>> availability_reads_;
   /// In-flight preview deployment checks (the host's `targets`), by number.
@@ -620,12 +710,33 @@ class CycleOwner final : public LoopClient,
   std::deque<FailureRelease> failure_releases_;
   void RecordFailureRelease(FailureRelease release);
   std::uint64_t next_row_{1U};
-  /// A change not yet in the read model (Changed()).
+  /// A change not yet published (Changed()).
   bool dirty_{false};
+  /// The run's values revision the status last showed (W13, OD-470 (ao)).
+  std::uint64_t values_revision_shown_{0U};
+};
+
+/// The P1 server's reply side (S2.5): a memory hand-off, never a wait.
+class CommandReplies {
+ public:
+  virtual ~CommandReplies() = default;
+  /// The reply of an accepted command: its row as it is then, read during
+  /// the call (OD-470 (bj) 130: P1 encodes it as P2 does, typed).
+  virtual void Accepted(std::uint64_t reply_id, const CycleOwner::Row &row) = 0;
+  /// A refusal at acceptance (no row is kept unless it was accepted).
+  virtual void Refused(std::uint64_t reply_id, TypedError refusal) = 0;
+  /// The value of a read the loop answers (`node_availability`).
+  virtual void Answered(std::uint64_t reply_id, CanonicalValue value) = 0;
+  /// The answer of `preview_node_correction`, its operation typed (OD-470
+  /// (bl) 137).
+  virtual void Previewed(std::uint64_t reply_id, NodePreviewReply reply) = 0;
 };
 
 /// The kept ended command rows (RP-05, `MAXIMUM_ENDED_COMMAND_ROWS`).
 inline constexpr std::size_t kMaximumEndedCommandRows = 8U;
+/// Completed stored-value request keys one start keeps (NM-4's journal bound,
+/// 0.4.x cycle_journal.py; OD-498 (b)).
+inline constexpr std::size_t kMaximumCompletedStoredValueRequests = 16'384U;
 /// The kept operator failure-hold releases (OD-457), bounded as the rows.
 inline constexpr std::size_t kMaximumFailureReleases = 8U;
 

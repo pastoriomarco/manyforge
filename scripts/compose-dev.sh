@@ -32,6 +32,8 @@ product=false
 # What status and stop messages call this installation (./manyforge sets it).
 display_name=${MANYFORGE_DEV_DISPLAY_NAME:-Development workbench}
 container_ref=${MANYFORGE_DEV_EXPECTED_CONTAINER_ID:-$container_name}
+# The image ID, read once (prepare_native_build, or `run` when present).
+image_id=
 
 # Read the host project folders from the same site file used by the Manager.
 read_project_folders() {
@@ -97,15 +99,22 @@ if [[ -n "$operator_instance" ]]; then
   [[ "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "Operator requires an explicit full image ID" >&2; exit 64; }
 fi
 
-assert_owned_container() {
-  [[ "$operator_mode" == true ]] || return 0
-  docker inspect --format '{{json .}}' "$container_ref" | python3 -c '
+# One container inspection (on stdin): in operator mode, refuses a foreign or
+# changed container; then prints its State.Running (true or false).
+owned_running_state() {
+  python3 -c '
 import json,sys
 row=json.load(sys.stdin); labels=row["Config"].get("Labels") or {}
-expected_id, image, instance, digest=sys.argv[1:]
-if (expected_id and row["Id"] != expected_id) or row["Image"] != image or labels.get("manyforge.launch-instance") != instance or labels.get("manyforge.launch-input-digest") != digest:
+operator, expected_id, image, instance, digest=sys.argv[1:]
+if operator == "true" and ((expected_id and row["Id"] != expected_id) or row["Image"] != image or labels.get("manyforge.launch-instance") != instance or labels.get("manyforge.launch-input-digest") != digest):
     raise SystemExit("Refusing foreign or changed operator container")
-' "${MANYFORGE_DEV_EXPECTED_CONTAINER_ID:-}" "$image" "$operator_instance" "$operator_digest"
+print("true" if row["State"]["Running"] else "false")
+' "$operator_mode" "${MANYFORGE_DEV_EXPECTED_CONTAINER_ID:-}" "$image" "$operator_instance" "$operator_digest"
+}
+
+assert_owned_container() {
+  [[ "$operator_mode" == true ]] || return 0
+  docker inspect --format '{{json .}}' "$container_ref" | owned_running_state >/dev/null
 }
 
 assert_runtime_root_available() {
@@ -137,12 +146,13 @@ for row in rows:
 
 operator_status() {
   local require_ready=${1:-false}
-  assert_owned_container || return $?
-  local inspect current code
+  local inspect running current code
+  # One inspection: the ownership check, the running state and the output.
   inspect=$(docker inspect --format '{{json .}}' "$container_ref") || return $?
+  running=$(owned_running_state <<<"$inspect") || return $?
   current=null
   code=69
-  if [[ $(docker inspect -f '{{.State.Running}}' "$container_ref") == true ]]; then
+  if [[ "$running" == true ]]; then
     # `run --project`: ready also requires that Scenario to be current.
     if current=$(docker exec "$container_ref" python3 scripts/dev-workbench.py status --operator-runtime --composer-port 9000 ${project:+--project "$project"}); then
       code=0
@@ -168,6 +178,37 @@ frontend_ready() {
     >/dev/null 2>&1
 }
 
+# Follows the container's standard output until serve prints its ready
+# line (dev-workbench.py _report_ready: one JSON object, indent 2, whose
+# top-level `ready` is true), until $1 (in SECONDS) or until the output ends.
+# Returns 0 ready, 1 timed out, 2 output ended (the container stopped).
+wait_for_ready_line() {
+  local deadline=$1 log_fd log_pid line remaining result=1 in_object=false ready=false
+  exec {log_fd}< <(docker logs --follow "$container_ref" 2>/dev/null)
+  log_pid=$!
+  while remaining=$((deadline - SECONDS)); ((remaining > 0)); do
+    if IFS= read -r -t "$remaining" -u "$log_fd" line; then
+      :
+    else
+      # A status above 128 is the timeout; anything else is the end.
+      (($? > 128)) || result=2
+      break
+    fi
+    case "$line" in
+      # The prebuilt image prints each start-up phase as serve reaches it.
+      '{"startup_phase":'*)
+        [[ "$product" != true ]] || echo "  $(python3 "$repo_root/scripts/lib/startup_progress.py" <<<"$line")" ;;
+      '{') in_object=true ready=false ;;
+      '  "ready": true,') ready=$in_object ;;
+      '}') [[ "$ready" != true ]] || { result=0; break; }
+           in_object=false ;;
+    esac
+  done
+  kill "$log_pid" 2>/dev/null || true
+  exec {log_fd}<&-
+  return "$result"
+}
+
 cleanup_failed_start() {
   result=$?
   if [[ $result -ne 0 && "$started_container" == true && "$operator_mode" == true ]]; then
@@ -188,7 +229,7 @@ usage() {
 # The native build container's image, image-keyed cache, identity, build and
 # ROS settings, and source/cache mounts; the serve container uses the same.
 prepare_native_build() {
-  image_id=$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null) || {
+  [[ -n "$image_id" ]] || image_id=$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null) || {
     echo "Development image is unavailable: $image" >&2
     echo "Get it once with: ./scripts/compose-dev.sh pull (published image) or ./scripts/compose-dev.sh build (from source)" >&2
     return 69
@@ -286,13 +327,14 @@ stop_with_evidence() {
   fi
 }
 
+# The container's runtime state mount, resolved; empty without one.
 container_state_mount() {
   docker inspect --format '{{json .Mounts}}' "$container_ref" | python3 -c '
-import json,sys
+import json,pathlib,sys
 mounts=json.load(sys.stdin)
 roots=[row["Source"] for row in mounts if row.get("Type")=="bind" and row.get("Destination")=="/tmp/manyforge-state"]
 if len(roots)>1: raise SystemExit("Ambiguous runtime state mount")
-print(roots[0] if roots else "")
+print(pathlib.Path(roots[0]).resolve() if roots else "")
 '
 }
 
@@ -327,7 +369,6 @@ capture_stopped_container() {
     echo "Container is stopped and retained: $container_ref; manually export or explicitly remove after investigation." >&2
     return 69
   fi
-  mounted_root=$(python3 -c 'import pathlib,sys;print(pathlib.Path(sys.argv[1]).resolve())' "$mounted_root") || return 69
   timestamp=$(date -u +%Y%m%dT%H%M%SZ.%N)
   evidence_root="$mounted_root/evidence"
   prepare_options=(--state-root "$mounted_root")
@@ -445,7 +486,7 @@ if [[ "$command" == run ]]; then
   published=ghcr.io/pastoriomarco/manyforge
   image=${reference:-$published:$(<"$repo_root/VERSION")}
   [[ $image != sha256:* ]] || image=$published@$image
-  docker image inspect "$image" >/dev/null 2>&1 || docker pull "$image" >&2
+  image_id=$(docker image inspect -f '{{.Id}}' "$image" 2>/dev/null) || docker pull "$image" >&2
   product=true
   command=start
   set -- "${start_args[@]}"
@@ -707,6 +748,8 @@ case "$command" in
     done < <(compgen -e)
     start_seconds=$SECONDS
     [[ "$product" != true ]] || echo "ManyForge $(<"$repo_root/VERSION"): starting ($image)"
+    # PYTHONPYCACHEPREFIX for `docker exec` too, which skips the entrypoint
+    # that sets it: the status reads use the image's bytecode.
     container_ref=$(docker run -d \
       --name "$container_name" \
       --label "manyforge.dev.ros2-control=$ros2_control" \
@@ -719,6 +762,7 @@ case "$command" in
       --log-opt max-size=50m \
       --log-opt max-file=3 \
       -e MANYFORGE_STATE_DIR=/var/lib/manyforge \
+      -e PYTHONPYCACHEPREFIX=/tmp/manyforge-pycache \
       "${session_environment[@]}" \
       "${project_environment[@]}" \
       -v "$runtime_root:/tmp/manyforge-state" \
@@ -728,29 +772,21 @@ case "$command" in
       python3 scripts/dev-workbench.py "${serve_args[@]}")
     started_container=true
     [[ "$product" != true ]] || echo "  container started"
-    shown_phases=()
     python3 "$session_helper" "$runtime_root" --session-id "$session_id" --lock-fd "$session_lock_fd" --bind-container-id "$container_ref"
     # The running container is now the process-set boundary. Its launcher
     # takes the root flock before opening any store; contenders recheck all
     # live overlapping mounts while holding the lock before any rotation.
     exec {session_lock_fd}<&-
     deadline=$((SECONDS + ${MANYFORGE_DEV_START_TIMEOUT_SECONDS:-900}))
-    while ((SECONDS < deadline)); do
-      if [[ $(docker inspect -f '{{.State.Running}}' "$container_ref") != true ]]; then
-        docker logs --timestamps --tail 200 "$container_ref" >&2
-        exit 69
-      fi
+    # OD-470 (z) W4: wait for serve's ready line in the container's output
+    # (no polling), printing the start-up phases serve writes there as they
+    # come (OD-485 (a)); then one status read gives the output (the development
+    # workbench also needs frontend_ready first, as 0.4.1, decision 123a).
+    ready=0
+    wait_for_ready_line "$deadline" || ready=$?
+    if ((ready == 0)); then
       if [[ "$operator_mode" == true || "$product" == true ]]; then
-        # Not yet ready is expected while it starts: only a timeout reports.
-        current=$(operator_status true 2>/dev/null) && ready=true || ready=false
-        if [[ "$product" == true ]]; then
-          # One line per phase reached; the full row stays in `status`.
-          while IFS=$'\t' read -r phase text; do
-            echo "  $text"
-            shown_phases+=("$phase")
-          done < <(python3 "$repo_root/scripts/lib/startup_progress.py" "${shown_phases[@]}" <<<"$current")
-        fi
-        if [[ "$ready" == true ]]; then
+        if current=$(operator_status true 2>/dev/null); then
           if [[ "$product" == true ]]; then
             echo "ManyForge is ready in $((SECONDS - start_seconds)) s: http://localhost:9000"
             echo "  From another machine: http://<this machine's address>:9000"
@@ -761,23 +797,24 @@ case "$command" in
           started_container=false
           exit 0
         fi
-        sleep 1
-        continue
+      else
+        status_args=(status)
+        if [[ -n "$project" ]]; then
+          status_args+=(--project "$project")
+        fi
+        if frontend_ready && current=$(docker exec "$container_ref" python3 scripts/dev-workbench.py "${status_args[@]}" 2>/dev/null); then
+          echo "$current"
+          echo "Development workbench: http://localhost:3000"
+          started_container=false
+          exit 0
+        fi
       fi
-      status_args=(status)
-      if [[ -n "$project" ]]; then
-        status_args+=(--project "$project")
-      fi
-      if frontend_ready && current=$(docker exec "$container_ref" python3 scripts/dev-workbench.py "${status_args[@]}" 2>/dev/null); then
-        echo "$current"
-        echo "Development workbench: http://localhost:3000"
-        started_container=false
-        exit 0
-      fi
-      sleep 1
-    done
+    fi
     docker logs --timestamps --tail 200 "$container_ref" >&2
-    echo "Development workbench did not become ready before its bounded startup timeout." >&2
+    # Timed out (1); else the output ended: the container stopped (2).
+    if ((ready == 1)); then
+      echo "Development workbench did not become ready before its bounded startup timeout." >&2
+    fi
     exit 69
     ;;
   status)

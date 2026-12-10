@@ -9,6 +9,10 @@
 
 #include "manyforge_program_engine/value_store.hpp"
 
+#include <array>
+#include <map>
+#include <span>
+
 namespace manyforge::program_engine::test {
 namespace {
 
@@ -63,7 +67,7 @@ TEST(ComputedKeys, AFormulaThatReadsAFailingComputedKeyNamesThatKeysFailure) {
   EXPECT_EQ(failure.problem, ReadProblem::kExpression);
   EXPECT_NE(failure.message.find("key.b could not be computed"), std::string::npos)
       << failure.message;
-  EXPECT_EQ(ReadFailureOf(failure).code, codes::kExpressionEvaluationFailed);
+  EXPECT_EQ(ReadFailureOf(failure).code(), codes::kExpressionEvaluationFailed);
 }
 
 TEST(ComputedKeys, ACycleIsRefusedWhenTheProgramValuesAreBuilt) {
@@ -71,7 +75,7 @@ TEST(ComputedKeys, ACycleIsRefusedWhenTheProgramValuesAreBuilt) {
   input.keys = {Computed("a", "int64", "key.b + 1"), Computed("b", "int64", "key.a + 1")};
   auto compiled = ProgramValues::Compile(std::move(input));
   ASSERT_TRUE(std::holds_alternative<TypedError>(compiled));
-  EXPECT_EQ(std::get<TypedError>(compiled).code, codes::kProgramCaptureResolutionFailed);
+  EXPECT_EQ(std::get<TypedError>(compiled).code(), codes::kProgramCaptureResolutionFailed);
 }
 
 // --- Writes: refusals name the key. ---
@@ -84,8 +88,8 @@ TEST(Writes, UndeclaredComputedReadOnlyAndMistypedWritesAreRefusedByName) {
            {"missing", Int(1)}, {"ro", Int(2)}, {"c", Int(2)}, {"n", Text("x")}}) {
     auto written = store->WriteInput(key, value, OperatorOrigin());
     ASSERT_TRUE(std::holds_alternative<TypedError>(written)) << key;
-    EXPECT_EQ(std::get<TypedError>(written).code, codes::kBlackboardWriteFailed);
-    EXPECT_NE(std::get<TypedError>(written).message.find(key == "n" ? "int64" : key),
+    EXPECT_EQ(std::get<TypedError>(written).code(), codes::kBlackboardWriteFailed);
+    EXPECT_NE(std::get<TypedError>(written).message().find(key == "n" ? "int64" : key),
               std::string::npos);
     auto prepared = store->PrepareResultWrite({KeyWrite{key, value}}, NodeOrigin("w"));
     ASSERT_TRUE(std::holds_alternative<NodeFailure>(prepared)) << key;
@@ -126,6 +130,25 @@ TEST(ResultWrites, AnAbandonedPreparedWriteChangesNothing) {
   EXPECT_EQ(std::get<CanonicalValue>(store->Read("count")), Int(0));
 }
 
+// --- W13, OD-470 (ao): the values revision. ---
+
+TEST(ValuesRevision, EachCommittedWriteBumpsItAndAPreparedOrAbandonedWriteDoesNot) {
+  auto store = OpenStore(Program({Key("count", "int64", KeyAccess::kReadWrite, Int(0)), Key("speed", "float64")}));
+  EXPECT_EQ(store->revision(), 0U);  // The initial values are no change.
+  auto prepared = store->PrepareResultWrite({KeyWrite{"count", Int(7)}}, NodeOrigin("set"));
+  EXPECT_EQ(store->revision(), 0U);
+  ASSERT_FALSE(store->CommitAtResult(std::get<PreparedWrite>(std::move(prepared))).has_value());
+  EXPECT_EQ(store->revision(), 1U);
+  auto abandoned = store->PrepareResultWrite({KeyWrite{"count", Int(8)}}, NodeOrigin("set"));
+  store->Abandon(std::get<PreparedWrite>(abandoned));
+  EXPECT_EQ(store->revision(), 1U);
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInput("speed", CanonicalValue(0.5), OperatorOrigin())));
+  EXPECT_EQ(store->revision(), 2U);
+  // A refused write changes nothing.
+  EXPECT_TRUE(std::holds_alternative<TypedError>(store->WriteInput("speed", Text("fast"), OperatorOrigin())));
+  EXPECT_EQ(store->revision(), 2U);
+}
+
 // --- OD-406: operator edits and system writes are inputs. ---
 
 TEST(Inputs, AnOperatorEditCommitsAtOnceAndNamesItsRequest) {
@@ -160,8 +183,8 @@ TEST(NodeOutcome, AResetOfAnUndeclaredOutcomeKeyIsATypedInternalError) {
   auto store = OpenStore(Program({Key("count", "int64")}));
   auto reset = store->ResetNodeOutcome("not_a_motion");
   ASSERT_TRUE(std::holds_alternative<TypedError>(reset));
-  EXPECT_EQ(std::get<TypedError>(reset).code, codes::kBlackboardWriteFailed);
-  EXPECT_NE(std::get<TypedError>(reset).message.find("node_outcome.not_a_motion"),
+  EXPECT_EQ(std::get<TypedError>(reset).code(), codes::kBlackboardWriteFailed);
+  EXPECT_NE(std::get<TypedError>(reset).message().find("node_outcome.not_a_motion"),
             std::string::npos);
 }
 
@@ -210,26 +233,93 @@ TEST(SystemKeys, AMotionGroupStateIsWrittenOnlyWhenItChanges) {
         ++seen;
         return false;
       })));
-  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteMotionGroupState("left", "running")));
-  ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteMotionGroupState("left", "running")));
+  const auto write = [&store](const std::string_view group, const std::string_view state) {
+    const MotionGroupWrite row{group, state};
+    return store->WriteMotionGroupStates(std::span<const MotionGroupWrite>(&row, 1U));
+  };
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(write("left", "running")));
+  ASSERT_TRUE(std::holds_alternative<InputWrite>(write("left", "running")));
   EXPECT_EQ(seen, 2);  // At the watch, then once for the one change.
-  EXPECT_TRUE(std::holds_alternative<TypedError>(store->WriteMotionGroupState("left", "dancing")));
-  EXPECT_TRUE(std::holds_alternative<TypedError>(store->WriteMotionGroupState("right", "ready")));
+  EXPECT_TRUE(std::holds_alternative<TypedError>(write("left", "dancing")));
+  EXPECT_TRUE(std::holds_alternative<TypedError>(write("right", "ready")));
+  // A refused state in a step's write changes nothing (every state is
+  // checked first).
+  const std::array<MotionGroupWrite, 2U> step{MotionGroupWrite{"left", "ready"}, MotionGroupWrite{"right", "ready"}};
+  EXPECT_TRUE(std::holds_alternative<TypedError>(store->WriteMotionGroupStates(step)));
+  EXPECT_EQ(std::get<CanonicalValue>(store->Read(key)), Text("running"));
+}
+
+// OD-510 (9): `motion_group_state.<group>` is a level: one frame per step
+// carries every changed group key; at most one is in flight; at its answer
+// the latest values that differ from the last published ones go.
+TEST(SystemKeys, MotionGroupStatesArePublishedAsALevelWithOneFrameInFlight_OD510_9) {
+  RecordingFrames frames;
+  RecordingFaults faults;
+  const std::string left = MotionGroupStateKey("left");
+  const std::string right = MotionGroupStateKey("right");
+  auto store = OpenStore(Program({Key(left, "string", KeyAccess::kRead, Text("unavailable")),
+                                  Key(right, "string", KeyAccess::kRead, Text("unavailable"))}),
+                         nullptr, &frames);
+  ValuePublisher publisher(RunScope(), 1U, &faults);
+  ASSERT_FALSE(store->Subscribe({left, right}, publisher).has_value());
+  ASSERT_EQ(frames.frames.size(), 1U);  // the baseline
+  std::vector<PublicationFrame> next;
+  ASSERT_EQ(publisher.OnResult(frames.frames[0], Accepted(), next), FrameOutcome::kAccepted);
+  const auto step = [&store](const std::string_view l, const std::string_view r) {
+    const std::array<MotionGroupWrite, 2U> rows{MotionGroupWrite{"left", l}, MotionGroupWrite{"right", r}};
+    return std::holds_alternative<InputWrite>(store->WriteMotionGroupStates(rows));
+  };
+  // One frame for the step's two changed keys.
+  ASSERT_TRUE(step("running", "running"));
+  ASSERT_EQ(frames.frames.size(), 2U);
+  EXPECT_TRUE(frames.frames[1].level);
+  EXPECT_EQ(Rows(frames.frames[1]),
+            (std::map<std::string, CanonicalValue>{{left, Text("running")}, {right, Text("running")}}));
+  // In flight: later steps commit at once (the Program reads them) and send
+  // nothing.
+  ASSERT_TRUE(step("stopping", "running"));
+  ASSERT_TRUE(step("held", "running"));
+  EXPECT_EQ(frames.frames.size(), 2U);
+  EXPECT_EQ(std::get<CanonicalValue>(store->Read(left)), Text("held"));
+  // Its answer: one frame of the latest values that differ.
+  ASSERT_EQ(publisher.OnResult(frames.frames[1], Accepted(), next), FrameOutcome::kAccepted);
+  store->LevelAnswered();
+  ASSERT_EQ(frames.frames.size(), 3U);
+  EXPECT_TRUE(frames.frames[2].level);
+  EXPECT_EQ(frames.frames[2].sequence, frames.frames[1].sequence + 1U);
+  EXPECT_EQ(Rows(frames.frames[2]), (std::map<std::string, CanonicalValue>{{left, Text("held")}}));
+  // A change and its return while one is in flight: nothing differs at the
+  // answer, so nothing is sent (the level skips it).
+  ASSERT_TRUE(step("ready", "running"));
+  ASSERT_TRUE(step("held", "running"));
+  ASSERT_EQ(publisher.OnResult(frames.frames[2], Accepted(), next), FrameOutcome::kAccepted);
+  store->LevelAnswered();
+  EXPECT_EQ(frames.frames.size(), 3U);
+  // Nothing in flight: the next change goes at once.
+  ASSERT_TRUE(step("held", "ready"));
+  ASSERT_EQ(frames.frames.size(), 4U);
+  EXPECT_EQ(Rows(frames.frames[3]), (std::map<std::string, CanonicalValue>{{right, Text("ready")}}));
+  EXPECT_TRUE(faults.faults.empty());
 }
 
 TEST(SystemKeys, TheActiveTcpIgnoresAnUndeclaredTargetAndNullMakesItUnavailable) {
   const std::string key = ActiveTcpKey("arm", "tool0");
   auto store = OpenStore(Program({Key(key, "tcp_entry", KeyAccess::kRead)}));
   bool declared = true;
-  const CanonicalValue entry(CanonicalValue::Object{{"tcp_id", Text("gripper")}});
+  // A tcp_entry in its direct form {target, frame} (OD-470 (ae)).
+  const CanonicalValue entry(CanonicalValue::Object{
+      {"target", CanonicalValue(CanonicalValue::Object{{"component_id", Text("tool")},
+                                                       {"command_target_id", Text("gripper")}})},
+      {"frame", CanonicalValue(CanonicalValue::Object{{"component_id", Text("tool")}, {"frame_id", Text("tcp")}})}});
+  const OwnedTable typed("TcpEntryReference", entry);
   ASSERT_TRUE(std::holds_alternative<InputWrite>(
-      store->WriteActiveTcp("arm", "flange", entry, declared)));
+      store->WriteActiveTcp("arm", "flange", typed.as<link::TcpEntryReference>(), declared)));
   EXPECT_FALSE(declared);
   ASSERT_TRUE(std::holds_alternative<InputWrite>(
-      store->WriteActiveTcp("arm", "tool0", entry, declared)));
+      store->WriteActiveTcp("arm", "tool0", typed.as<link::TcpEntryReference>(), declared)));
   EXPECT_EQ(std::get<CanonicalValue>(store->Read(key)), entry);
   ASSERT_TRUE(std::holds_alternative<InputWrite>(
-      store->WriteActiveTcp("arm", "tool0", std::nullopt, declared)));
+      store->WriteActiveTcp("arm", "tool0", nullptr, declared)));
   EXPECT_EQ(std::get<ReadFailure>(store->Read(key)).problem, ReadProblem::kNoValue);
 }
 
@@ -303,7 +393,7 @@ TEST(ValueWait, AKeyThatIsNotReadableIsRefusedAndAFailingFormulaIsTheNodesFailur
       std::get<ValueWatchId>(store->Watch("c", Equals(Int(1))));
   ASSERT_EQ(events.Met().size(), 1U);
   ASSERT_TRUE(events.Met()[0].failure.has_value());
-  EXPECT_EQ(events.Met()[0].failure->code, codes::kExpressionEvaluationFailed);
+  EXPECT_EQ(events.Met()[0].failure->code(), codes::kExpressionEvaluationFailed);
 }
 
 // --- The store with the tree (S2.3's contract, exercised by test leaves). ---
@@ -320,11 +410,14 @@ class WaitForValueLeaf final : public LeafAction {
     watch_ = std::get<ValueWatchId>(watch);
     return LeafStep::Running(Wait::ForValue(watch_));
   }
-  LeafStep Resume(LeafContext &, const RunEvent &event) override {
-    const auto &met = std::get<ValueMet>(event);
+  bool Judge(LeafContext &, const RunEvent &event) override {
+    met_ = std::get<ValueMet>(event);
+    return true;
+  }
+  LeafStep Act(LeafContext &) override {
     store_.Unwatch(watch_);
-    if (met.failure.has_value())
-      return LeafStep::Failed(*met.failure);
+    if (met_->failure.has_value())
+      return LeafStep::Failed(*met_->failure);
     return LeafStep::Succeeded();
   }
   EndResult End(LeafContext &) override {
@@ -337,6 +430,7 @@ class WaitForValueLeaf final : public LeafAction {
   std::string key_;
   CanonicalValue expected_;
   ValueWatchId watch_{};
+  std::optional<ValueMet> met_;
 };
 
 /// Writes a key at its result (S2.3's Set value, reduced): published keys
@@ -355,7 +449,7 @@ class SetValueLeaf final : public LeafAction {
     prepared_ = std::get<PreparedWrite>(std::move(prepared));
     if (!prepared_->frame.has_value())
       return Commit();
-    auto sent = context.Send(LinkId::kExecutionHost, prepared_->frame->request);
+    auto sent = context.Send(publication_.Build(*prepared_->frame));
     if (auto *failure = std::get_if<NodeFailure>(&sent)) {
       store_.Abandon(*prepared_);
       return LeafStep::Failed(*failure);
@@ -364,14 +458,20 @@ class SetValueLeaf final : public LeafAction {
     request_ = std::get<RequestRef>(sent);
     return LeafStep::Running(Wait::ForRequest(request_));
   }
-  LeafStep Resume(LeafContext &, const RunEvent &event) override {
+  bool Judge(LeafContext &, const RunEvent &event) override {
     const auto &frame = std::get<LinkFrame>(event);
-    const auto *result = std::get_if<el::Result>(&frame.frame);
-    if (result == nullptr)
+    if (!frame.is_result())
+      return false;  // only its result decides
+    result_ = std::string(frame.message());  // the frame's views live for its turn only
+    return true;
+  }
+  LeafStep Act(LeafContext &) override {
+    if (!result_.has_value())
       return LeafStep::Running(Wait::ForRequest(request_));
     std::vector<PublicationFrame> next;
+    const auto result = LinkFrame::Of(LinkId::kExecutionHost, *result_);
     [[maybe_unused]] const auto outcome =
-        store_.publisher()->OnResult(*prepared_->frame, *result, next);
+        store_.publisher()->OnResult(*prepared_->frame, *result->l1_result(), next);
     return Commit();
   }
   EndResult End(LeafContext &) override { return EndResult::Ended(); }
@@ -389,6 +489,9 @@ class SetValueLeaf final : public LeafAction {
   std::vector<std::string> &journal_;
   std::optional<PreparedWrite> prepared_;
   RequestRef request_{};
+  PublicationRequest publication_;
+  /// The result frame's verified message, copied at Judge.
+  std::optional<std::string> result_;
 };
 
 class ValueLeaves final : public LeafFactory {

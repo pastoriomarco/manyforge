@@ -31,11 +31,12 @@ class SqliteRecordWriter;
 namespace manyforge::component_manager {
 
 inline constexpr std::string_view kManagerApplyJournalSchemaId =
-    "manyforge.internal.component-manager.apply-journal.v25";
+    "manyforge.internal.component-manager.apply-journal.v26";
+/// v26: record digests use the shared content-identity scheme (OD-470).
 /// v25: no Deployment artifact id (OD-369).
 /// v24: metadata `records_lost`, set by the record writer when records of this
 /// start were not written.
-inline constexpr std::int64_t kManagerApplyJournalSchemaVersion = 25;
+inline constexpr std::int64_t kManagerApplyJournalSchemaVersion = 26;
 inline constexpr std::int64_t kManagerApplyJournalSqliteApplicationId =
     1296450128;
 inline constexpr std::size_t kMaximumManagerApplyIntents = 256U;
@@ -426,6 +427,12 @@ struct ManagerApplyJournalIntegrityReport final {
   std::int64_t terminal_outcome_count;
 };
 
+/// The journal's Apply statuses and the revision they were read at.
+struct ManagerApplyStatusInventory final {
+  std::uint64_t revision{};
+  std::vector<PersistedManagerApplyStatus> statuses;
+};
+
 /// Durable owner of bounded named-Apply ordering evidence.
 ///
 /// Records are immutable once written. The inventory is bounded by eviction,
@@ -480,6 +487,10 @@ public:
   /// order.
   [[nodiscard]] std::vector<PersistedManagerApplyStatus>
   ReadStatusInventory() const;
+  /// The same with the journal's revision at the read: it rises with each
+  /// change, so a reader that reads outside its own lock can order two
+  /// reads (OD-497 (20) M6).
+  [[nodiscard]] ManagerApplyStatusInventory ReadRevisedStatusInventory() const;
   /// Number of records decoded and verified from the file at open.
   [[nodiscard]] std::uint64_t record_verification_count() const;
   /// The file bytes the held records can take, an over-count; deletion keeps

@@ -3,9 +3,6 @@
 #include <atomic>
 #include <cmath>
 #include <cstdint>
-#include <limits>
-#include <manyforge_content_identity/canonical_value.hpp>
-#include <manyforge_core/observed_robot_state_provider.hpp>
 #include <manyforge_core/observed_robot_state_publication.hpp>
 #include <string>
 #include <thread>
@@ -90,17 +87,6 @@ TEST(ObservedRobotStatePublicationTest, NegativeZeroObservationsArePublishedAsPo
       EXPECT_FALSE(std::signbit(velocity));
     }
   }
-
-  PublishedObservedRobotStateProvider provider(publication);
-  const auto state = provider.current_state(10);
-  ASSERT_TRUE(state.ok()) << state.error().message;
-  for (const auto& values : {state.value().positions_rad, state.value().velocities_rad_s}) {
-    for (const double value : values) {
-      EXPECT_FALSE(value == 0.0 && std::signbit(value));
-      EXPECT_NO_THROW(static_cast<void>(
-          content_identity::canonical_json(content_identity::CanonicalValue(value))));
-    }
-  }
 }
 
 TEST(ObservedRobotStatePublicationTest, IncompleteHigherPrioritySourceFallsBackToCompleteSource) {
@@ -183,77 +169,6 @@ TEST(ObservedRobotStatePublicationTest,
   ASSERT_TRUE(at_30);
   EXPECT_EQ(at_30.received_timestamp_ns(), 30);
   EXPECT_TRUE(publication.acquire_as_of(40));
-}
-
-TEST(ObservedRobotStatePublicationTest,
-     ProviderRejectsFallbackFromRequiredCommandAuthorityToMeasuredData) {
-  auto command_source = ObservedRobotStateSourceConfig{
-      ObservedRobotStateSourceKind::kCommandedState, "commanded_state",
-      ObservedRobotStateAuthorityProfile::kCommandedSimulation,
-      /*budget_ns=*/0, "commanded_sim_v1"};
-  ObservedRobotStatePublication publication(
-      {"j1"}, {std::move(command_source),
-               source(ObservedRobotStateSourceKind::kJointState, "joint", 1000)});
-  const std::vector<std::string> joints{"j1"};
-  const std::vector<double> measured{0.25};
-  ASSERT_TRUE(
-      publication.publish(ObservedRobotStateSourceKind::kJointState, joints, measured, {}, 10, 10)
-          .published);
-  PublishedObservedRobotStateProvider provider(
-      publication, ObservedRobotStateAuthorityProfile::kCommandedSimulation);
-
-  const auto result = provider.current_state(10);
-  ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "observed_state_authority_mismatch");
-  EXPECT_EQ(result.error().details.at("expected_authority_profile"), "commanded_simulation");
-  EXPECT_EQ(result.error().details.at("actual_authority_profile"), "measured");
-}
-
-TEST(ObservedRobotStatePublicationTest, ProviderAcceptsTheDeploymentRequiredAuthorityProfile) {
-  auto command_source = ObservedRobotStateSourceConfig{
-      ObservedRobotStateSourceKind::kCommandedState, "commanded_state",
-      ObservedRobotStateAuthorityProfile::kCommandedSimulation,
-      /*budget_ns=*/0, "commanded_sim_v1"};
-  ObservedRobotStatePublication publication({"j1"}, {std::move(command_source)});
-  const std::vector<std::string> joints{"j1"};
-  const std::vector<double> commanded{0.75};
-  const std::vector<double> velocities{0.0};
-  ASSERT_TRUE(publication
-                  .publish(ObservedRobotStateSourceKind::kCommandedState, joints, commanded,
-                           velocities, 10, 10)
-                  .published);
-  PublishedObservedRobotStateProvider provider(
-      publication, ObservedRobotStateAuthorityProfile::kCommandedSimulation);
-
-  const auto result = provider.current_state(10);
-  ASSERT_TRUE(result.ok());
-  EXPECT_EQ(result.value().positions_rad, commanded);
-  EXPECT_EQ(result.value().velocities_rad_s, velocities);
-}
-
-TEST(ObservedRobotStatePublicationTest, ProviderRejectsAnInvalidatedNonExpiringAuthority) {
-  auto command_source = ObservedRobotStateSourceConfig{
-      ObservedRobotStateSourceKind::kCommandedState, "commanded_state",
-      ObservedRobotStateAuthorityProfile::kCommandedSimulation,
-      /*budget_ns=*/0, "commanded_sim_v1"};
-  ObservedRobotStatePublication publication({"j1"}, {std::move(command_source)});
-  const std::vector<std::string> joints{"j1"};
-  const std::vector<double> commanded{0.75};
-  ASSERT_TRUE(
-      publication
-          .publish(ObservedRobotStateSourceKind::kCommandedState, joints, commanded, {}, 10, 10)
-          .published);
-  std::atomic<std::uint64_t> authority_epoch{2};
-  PublishedObservedRobotStateProvider provider(
-      publication, ObservedRobotStateAuthorityProfile::kCommandedSimulation, &authority_epoch);
-
-  ASSERT_TRUE(provider.current_state(10).ok());
-  authority_epoch.store(3, std::memory_order_release);
-  const auto rejected = provider.current_state(10);
-  ASSERT_FALSE(rejected.ok());
-  EXPECT_EQ(rejected.error().details.at("reason"), "observed_state_authority_invalidated");
-  authority_epoch.store(4, std::memory_order_release);
-  EXPECT_TRUE(provider.current_state(10).ok());
 }
 
 TEST(ObservedRobotStatePublicationTest, PinnedReadersCannotObserveReusedStorage) {
@@ -454,7 +369,7 @@ TEST(ObservedRobotStatePublicationTest, BoundedConcurrentAsOfReaderNeverObserves
 TEST(ObservedRobotStatePublicationTest, SampleReceivedAfterTheReadBoundaryIsCurrent) {
   // The reader takes its boundary first; the writer then stamps a newer
   // sample. That sample is current (received_sample_age.hpp), so precedence
-  // keeps the higher-priority source and the provider does not refuse it.
+  // keeps the higher-priority source.
   ObservedRobotStatePublication publication(
       {"j1"}, {source(ObservedRobotStateSourceKind::kActionFeedback, "action"),
                source(ObservedRobotStateSourceKind::kJointState, "joint")});
@@ -473,38 +388,6 @@ TEST(ObservedRobotStatePublicationTest, SampleReceivedAfterTheReadBoundaryIsCurr
   auto selected = publication.acquire(100);
   ASSERT_TRUE(selected);
   EXPECT_EQ(selected.source_id(), "action");
-
-  PublishedObservedRobotStateProvider provider(publication,
-                                               ObservedRobotStateAuthorityProfile::kMeasured);
-  const auto state = provider.current_state(100);
-  ASSERT_TRUE(state.ok()) << state.error().message;
-  EXPECT_EQ(state.value().positions_rad, action_positions);
-  // The budget still applies from the receipt: 105 + 100 is the last current
-  // boundary for the action sample.
-  EXPECT_TRUE(provider.current_state(205).ok());
-  const auto stale = provider.current_state(206);
-  ASSERT_FALSE(stale.ok());
-  EXPECT_EQ(stale.error().details.at("reason"), "stale_observed_robot_state");
-}
-
-TEST(ObservedRobotStatePublicationTest, NegativeBoundaryWithExtremeReceiptIsNotCurrent) {
-  ObservedRobotStatePublication publication(
-      {"j1"}, {source(ObservedRobotStateSourceKind::kJointState, "joint")});
-  const std::vector<std::string> joints{"j1"};
-  const std::vector<double> positions{1.0};
-  constexpr auto kMax = std::numeric_limits<std::int64_t>::max();
-  ASSERT_TRUE(publication
-                  .publish(ObservedRobotStateSourceKind::kJointState, joints, positions, {},
-                           kMax, kMax)
-                  .published);
-  PublishedObservedRobotStateProvider provider(publication,
-                                               ObservedRobotStateAuthorityProfile::kMeasured);
-  for (const std::int64_t now : {-1, -2}) {
-    SCOPED_TRACE(now);
-    const auto refused = provider.current_state(now);
-    ASSERT_FALSE(refused.ok());
-    EXPECT_EQ(refused.error().details.at("reason"), "stale_observed_robot_state");
-  }
 }
 
 }  // namespace

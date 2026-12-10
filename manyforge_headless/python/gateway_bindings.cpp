@@ -16,6 +16,7 @@
 #include <set>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 #include "gateway_py_convert.hpp"
 #include "manyforge_headless/gateway_core.hpp"
@@ -146,6 +147,39 @@ void RegisterGateway(py::module_ &module) {
   py::exec(kGatewayErrorSource, scope);
   GatewayErrorType() = scope["GatewayError"];
   module.attr("GatewayError") = GatewayErrorType();
+
+  // The execution host's frame codec (OD-470 (br)), for the Python callers
+  // that hold their own connection to a host socket (the observation
+  // session, the operator-alarm attention publication): they move the bytes,
+  // the core encodes and decodes them, within the core's frame bounds.
+  module.attr("MAXIMUM_EXECUTION_PACKET_BYTES") = kMaximumExecutionPacketBytes;
+  module.attr("MAXIMUM_EXECUTION_RESPONSE_BYTES") = kMaximumExecutionResponseBytes;
+  module.def(
+      "encode_execution_command",
+      [](const py::handle &command) {
+        auto object = Members(command, "execution_command_invalid");
+        std::string frame;
+        try {
+          frame = EncodeExecutionCommand(CanonicalValue(std::move(object)));
+        } catch (const GatewayError &error) {
+          RaiseGatewayError(error);
+        }
+        return py::bytes(frame);
+      },
+      py::arg("command"));
+  module.def(
+      "decode_execution_reply",
+      [](const py::bytes &frame) {
+        const std::string_view bytes(frame);
+        CanonicalValue reply;
+        try {
+          reply = DecodeExecutionReply(bytes);
+        } catch (const GatewayError &error) {
+          RaiseGatewayError(error);
+        }
+        return ToPython(reply);
+      },
+      py::arg("frame"));
 
   py::class_<Gateway> gateway(module, "Gateway");
   gateway.def(py::init(&MakeGateway), py::arg("execution_run_root"),

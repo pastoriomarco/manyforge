@@ -16,16 +16,29 @@ namespace {
 TEST(RecoveryNodesReference, RecoveryNodesFailBeforeChildOrOfferAccess) {
   for (const std::string &node_id : std::vector<std::string>{"recovery.fallback_override", "recovery.skill"}) {
     EXPECT_FALSE(NodeActionFactory::ClassOf(node_id).has_value()) << node_id;
+    // The kind is none of this build's node kinds (params::KindOf has none):
+    // captured with no kind and no parameters.
+    EXPECT_FALSE(params::KindOf(node_id).has_value()) << node_id;
     Rig rig;
-    NodeActionFactory &factory = rig.Register(node_id, {}, "n1");
+    LeafCapture capture;
+    capture.inputs.node_instance_id = "n1";
+    capture.hold_scope = "root";
+    rig.captures["n1"] = std::move(capture);
+    NodeSpec leaf;
+    leaf.node_instance_id = "n1";
+    leaf.node_id = node_id;
+    leaf.kind = NodeKind::kLeaf;
+    NodeActionFactory &factory = rig.Root(std::move(leaf));
     NodeSpec spec;
     spec.node_instance_id = "n1";
     spec.node_id = node_id;
     auto made = factory.NewAttempt(spec, NodeAttempt{7U, "n1", 1U});
     ASSERT_TRUE(std::holds_alternative<NodeFailure>(made)) << node_id;
     const NodeFailure &refused = std::get<NodeFailure>(made);
-    EXPECT_EQ(refused.code, "program_capture_resolution_failed");
-    EXPECT_EQ(Member(refused.details, "problem"), Text("node_kind_unsupported"));
+    EXPECT_EQ(refused.code(), "program_capture_resolution_failed");
+    ASSERT_EQ(refused.details_type(), link::HistErrorDetails::program_capture_resolution_failed) << node_id;
+    EXPECT_EQ(refused.error().details_as_program_capture_resolution_failed()->problem()->string_view(),
+              "node_kind_unsupported");
     EXPECT_TRUE(rig.after.requests.empty());
     EXPECT_TRUE(rig.questions.open.empty());
   }

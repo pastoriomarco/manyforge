@@ -58,7 +58,7 @@ protected:
             const std::size_t terminal_retention = 4096U,
             const std::size_t condition_capacity = 8192U,
             std::string application_start_id = "alarm.owner.epoch.1",
-            const std::size_t live_alarm_capacity = kDefaultLiveAlarmCapacity) {
+            const std::size_t live_alarm_capacity = kMaximumLiveAlarmCapacity) {
     auto owner = std::make_unique<AlarmLifecycleOwner>(
         OperatorAlarmCatalog::Load(MANYFORGE_HEADLESS_TEST_ALARM_CATALOG),
         std::string(kCellId), "alarm.owner", std::move(application_start_id),

@@ -11,7 +11,25 @@
 #include <utility>
 #include <vector>
 
+#include <manyforge_core/generation_wake.hpp>
+
 namespace manyforge::core {
+
+/// OD-499 (57) F11: the execution host's reconciliation-lane wake. Raised by
+/// every Kernel change signal (`ExecutionEventChangeSignal::Notify`) and by
+/// every component report (`NotifyComponentChange`: an adapter's observation
+/// changed, an owner stall began or ended). The lane reads its generation
+/// before its pass, then waits after it for a later raise, its earliest
+/// owned deadline or its stop; it has no period (E6, E7).
+inline GenerationWake &reconcile_wake() {
+  static GenerationWake wake;
+  return wake;
+}
+
+/// A component's observation changed (an adapter report, an owner stall
+/// begun or ended): the host's reconciliation lane reads its adapters again.
+/// Lock-free; any thread, under any lock (it never waits).
+inline void NotifyComponentChange() noexcept { reconcile_wake().Notify(); }
 
 /// Process-wide "something an events reader sees may have changed" signal:
 /// raised after every committed operation-journal write, after a global rule
@@ -21,46 +39,36 @@ namespace manyforge::core {
 /// Kernel section that changes an operation's state, residence or pending
 /// control (`KernelStateMutex`), and by the execution host's
 /// carried-object-lost store. The event stream writers wait on it instead of
-/// polling. A spurious raise only costs one re-read.
+/// polling, and every raise also wakes the host's reconciliation lane
+/// (`reconcile_wake()`, OD-499 (57) F11). A spurious raise only costs one
+/// re-read.
 class ExecutionEventChangeSignal final {
 public:
+  /// Lock-free (OD-507 P5: the one generation wake).
   void Notify() noexcept {
-    {
-      std::lock_guard lock(mutex_);
-      ++generation_;
-    }
-    changed_.notify_all();
+    wake_.Notify();
+    reconcile_wake().Notify();
   }
 
-  [[nodiscard]] std::uint64_t Generation() const {
-    std::lock_guard lock(mutex_);
-    return generation_;
-  }
+  [[nodiscard]] WakeGeneration Generation() const noexcept { return wake_.Generation(); }
 
   /// Waits until the generation differs from `seen`, `deadline`, or `stop`;
   /// returns the current generation.
-  std::uint64_t WaitAfter(const std::uint64_t seen,
-                          const std::chrono::steady_clock::time_point deadline,
-                          const std::stop_token stop) {
-    std::unique_lock lock(mutex_);
-    changed_.wait_until(lock, stop, deadline,
-                        [&] { return generation_ != seen; });
-    return generation_;
+  WakeGeneration WaitAfter(const WakeGeneration seen,
+                           const std::chrono::steady_clock::time_point deadline,
+                           const std::stop_token stop) noexcept {
+    return wake_.WaitAfter(seen, deadline, stop);
   }
 
   /// Waits, with no deadline, until the generation differs from `seen` or
   /// `stop`; returns the current generation. For a reader that has nothing
   /// to do on time (the engine link's facts, S1.6: no period drives them).
-  std::uint64_t WaitAfter(const std::uint64_t seen, const std::stop_token stop) {
-    std::unique_lock lock(mutex_);
-    changed_.wait(lock, stop, [&] { return generation_ != seen; });
-    return generation_;
+  WakeGeneration WaitAfter(const WakeGeneration seen, const std::stop_token stop) noexcept {
+    return wake_.WaitAfter(seen, stop);
   }
 
 private:
-  mutable std::mutex mutex_;
-  std::condition_variable_any changed_;
-  std::uint64_t generation_{};
+  GenerationWake wake_;
 };
 
 /// The one signal of this process.
@@ -173,7 +181,9 @@ inline ExecutionFactMarks &execution_fact_marks() {
 
 /// No mark and no change signal is posted while the posting thread holds a
 /// Kernel lock (OD-456; under a lock, no second lock). The Kernel's mutexes
-/// (`KernelMutex`, `kernel_mutex.hpp`) count themselves here per thread.
+/// (`KernelMutex`, `kernel_mutex.hpp`) count themselves here per thread, as do
+/// the execution host's Apply lock and the composition's exclusive hold
+/// (`ros_host_composition.hpp`, OD-470 (bg)).
 /// A post made while one is held is kept in this thread's record (memory
 /// only: a depth, a kinds mask, a flag) and made when the thread releases
 /// its outermost Kernel lock, also when the section ends by exception (the

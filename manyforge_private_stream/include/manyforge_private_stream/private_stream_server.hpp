@@ -15,12 +15,14 @@
 // with that stream; this header holds only the parts both share.
 
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_private_stream/packet_framing.hpp>
 
 #include <poll.h>
 #include <sys/eventfd.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
+#include <algorithm>
 #include <atomic>
 #include <cerrno>
 #include <chrono>
@@ -55,21 +57,17 @@ private:
   int value_;
 };
 
-/// Sends `bytes` (one already encoded frame) as one packet, or returns false:
-/// the frame is empty or above `max_bytes`, the peer is gone, `stop` was
-/// requested, or the socket had no room for `send_deadline`.
-[[nodiscard]] inline bool
-SendFrameBytes(const int fd, const std::string_view bytes,
-               const std::size_t max_bytes,
-               const std::chrono::milliseconds send_deadline,
-               const std::stop_token stop) noexcept {
-  if (bytes.empty() || bytes.size() > max_bytes)
-    return false;
+namespace detail {
+/// Calls `send()` (one non-blocking datagram of `size` bytes) until it sends
+/// whole, waiting for room as SendFrameBytes says.
+template <typename Send>
+[[nodiscard]] bool SendWaiting(const int fd, const std::size_t size, Send &&send,
+                               const std::chrono::milliseconds send_deadline,
+                               const std::stop_token &stop) noexcept {
   const auto deadline = std::chrono::steady_clock::now() + send_deadline;
   for (;;) {
-    const auto sent = ::send(fd, bytes.data(), bytes.size(),
-                             MSG_NOSIGNAL | MSG_DONTWAIT);
-    if (sent == static_cast<ssize_t>(bytes.size()))
+    const auto sent = send();
+    if (sent == static_cast<ssize_t>(size))
       return true;
     if (sent >= 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR))
       return false;
@@ -81,37 +79,34 @@ SendFrameBytes(const int fd, const std::string_view bytes,
     static_cast<void>(::poll(&outbound, 1, 100));
   }
 }
+}  // namespace detail
 
-/// Sends `message` as one packet, or returns false: the encoded frame is
-/// empty or above `max_bytes`, the peer is gone, `stop` was requested, or
-/// the socket had no room for `send_deadline`.
+/// Sends one marked packet of a framed message (packet_framing.hpp: `marker`
+/// then `part`, one datagram), waiting for room as SendFrameBytes does.
 [[nodiscard]] inline bool
-SendFrame(const int fd, const content_identity::CanonicalValue &message,
-          const std::size_t max_bytes,
-          const std::chrono::milliseconds send_deadline,
-          const std::stop_token stop) noexcept {
-  try {
-    return SendFrameBytes(fd, content_identity::canonical_json(message),
-                          max_bytes, send_deadline, stop);
-  } catch (...) {
-    return false;
-  }
+SendMarkedPacket(const int fd, const char marker, const std::string_view part,
+                 const std::chrono::milliseconds send_deadline,
+                 const std::stop_token stop) noexcept {
+  return detail::SendWaiting(
+      fd, part.size() + 1U,
+      [&] { return SendPacket(fd, marker, part, MSG_NOSIGNAL | MSG_DONTWAIT); },
+      send_deadline, stop);
 }
 
-/// The `error` frame of a stream: `{api_version, error: {code, details: {},
-/// message}, type: "error"}`, the message cut to 1024 characters. The
-/// subscription ends after it.
-[[nodiscard]] inline content_identity::CanonicalValue
-ErrorFrame(const std::string_view api_version, const std::string_view code,
-           const std::string_view message) {
-  using Value = content_identity::CanonicalValue;
-  return Value(Value::Object{
-      {"api_version", Value(std::string(api_version))},
-      {"error", Value(Value::Object{
-                    {"code", Value(std::string(code))},
-                    {"details", Value(Value::Object{})},
-                    {"message", Value(std::string(message.substr(0U, 1024U)))}})},
-      {"type", Value("error")}});
+/// Sends `bytes` (one already encoded frame) as one packet, or returns false:
+/// the frame is empty or above `max_bytes`, the peer is gone, `stop` was
+/// requested, or the socket had no room for `send_deadline`.
+[[nodiscard]] inline bool
+SendFrameBytes(const int fd, const std::string_view bytes,
+               const std::size_t max_bytes,
+               const std::chrono::milliseconds send_deadline,
+               const std::stop_token stop) noexcept {
+  if (bytes.empty() || bytes.size() > max_bytes)
+    return false;
+  return detail::SendWaiting(
+      fd, bytes.size(),
+      [&] { return ::send(fd, bytes.data(), bytes.size(), MSG_NOSIGNAL | MSG_DONTWAIT); },
+      send_deadline, stop);
 }
 
 /// True when the connected peer runs as this process's effective user.
@@ -126,33 +121,46 @@ ErrorFrame(const std::string_view api_version, const std::string_view code,
 struct SubscriberPoolOptions final {
   /// Concurrent subscribers; one more is refused with the "full" error.
   std::size_t max_subscribers{};
-  /// The stream's frame version, carried by the "full" error frame.
-  std::string api_version;
-  std::string full_code;
-  std::string full_message;
+  /// The "full" error frame, encoded once at configuration by the stream's
+  /// owner in its own schema's root (its error message, typed details:
+  /// OD-470 (p), decision 8); sent as is.
+  std::string full_frame;
   /// The bound and send deadline used for the "full" error frame.
   std::size_t max_frame_bytes{};
   std::chrono::milliseconds send_deadline{};
-  /// Zero: a refused client is sent the "full" error at once. Nonzero, for a
-  /// stream whose client sends a packet right after connecting: its one
-  /// queued packet is read and discarded first, waiting at most this long
-  /// for it, so the close does not reset the connection and lose the error.
+  /// For a stream whose client sends its opening packets right after
+  /// connecting: the time from the admission within which a refused client's
+  /// opening arrives (the stream's own opening limit).
   std::chrono::milliseconds refusal_read_deadline{};
+  /// The packets of that opening (zero: the client sends nothing first and is
+  /// sent the "full" error at once). A refused client's opening packets are
+  /// all read and discarded first, together within `refusal_read_deadline`:
+  /// a packet left unread makes the close reset the connection, and the
+  /// client loses the "full" error (OD-499 (54)).
+  std::size_t refusal_opening_packets{};
 };
 
-/// Reads and discards one packet of `fd`, waiting at most `deadline` for it.
-inline void DiscardOnePacket(const int fd,
-                             const std::chrono::milliseconds deadline) noexcept {
-  pollfd inbound{fd, POLLIN, 0};
-  int ready = -1;
-  do {
-    ready = ::poll(&inbound, 1, static_cast<int>(deadline.count()));
-  } while (ready < 0 && errno == EINTR);
-  if (ready <= 0 || (inbound.revents & POLLIN) == 0)
-    return;
-  // SEQPACKET: a one-byte read with MSG_TRUNC dequeues the whole packet.
-  char byte = 0;
-  static_cast<void>(::recv(fd, &byte, sizeof(byte), MSG_DONTWAIT | MSG_TRUNC));
+/// Reads and discards up to `packets` packets of `fd`, together within
+/// `deadline`; returns early when the peer sends nothing more in time or
+/// hangs up.
+inline void DiscardOpeningPackets(const int fd, const std::size_t packets,
+                                  const std::chrono::milliseconds deadline) noexcept {
+  using Clock = std::chrono::steady_clock;
+  const auto until = Clock::now() + deadline;
+  for (std::size_t packet = 0U; packet < packets; ++packet) {
+    pollfd inbound{fd, POLLIN, 0};
+    int ready = -1;
+    do {
+      const auto left = std::chrono::ceil<std::chrono::milliseconds>(until - Clock::now());
+      ready = ::poll(&inbound, 1, static_cast<int>(std::max<std::int64_t>(left.count(), 0)));
+    } while (ready < 0 && errno == EINTR);
+    if (ready <= 0 || (inbound.revents & POLLIN) == 0)
+      return;
+    // SEQPACKET: a one-byte read with MSG_TRUNC dequeues the whole packet.
+    char byte = 0;
+    if (::recv(fd, &byte, sizeof(byte), MSG_DONTWAIT | MSG_TRUNC) <= 0)
+      return;
+  }
 }
 
 /// The subscribers of one stream: at most `max_subscribers` writer threads,
@@ -176,19 +184,16 @@ public:
   ~SubscriberPool() { writers_.clear(); }
 
   /// Reaps finished writers, then either starts `serve` on its own thread
-  /// for `client` or, at the cap, discards `client`'s queued packet when
-  /// `refusal_read_deadline` is nonzero, sends the "full" error (`stop` ends
-  /// that send early) and closes `client`.
+  /// for `client` or, at the cap, discards `client`'s opening packets
+  /// (`refusal_opening_packets`, within `refusal_read_deadline`), sends the
+  /// "full" error (`stop` ends that send early) and closes `client`.
   void Admit(Fd client, Serve serve, const std::stop_token stop) {
     writers_.remove_if([](const Writer &writer) { return writer.done->load(); });
     if (writers_.size() >= options_.max_subscribers) {
-      if (options_.refusal_read_deadline.count() > 0)
-        DiscardOnePacket(client.get(), options_.refusal_read_deadline);
-      static_cast<void>(SendFrame(
-          client.get(),
-          ErrorFrame(options_.api_version, options_.full_code,
-                     options_.full_message),
-          options_.max_frame_bytes, options_.send_deadline, stop));
+      DiscardOpeningPackets(client.get(), options_.refusal_opening_packets,
+                            options_.refusal_read_deadline);
+      static_cast<void>(SendFrameBytes(client.get(), options_.full_frame,
+                                       options_.max_frame_bytes, options_.send_deadline, stop));
       return;
     }
     auto done = std::make_shared<std::atomic<bool>>(false);

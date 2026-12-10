@@ -63,11 +63,6 @@ struct TcpEntryReferenceDTO final {
 /// form 1.
 using TcpSelectorDTO = std::variant<CurrentTcpDTO, DefaultTcpOfTargetDTO, TcpEntryReferenceDTO>;
 
-[[nodiscard]] inline bool valid_tcp_entry(const TcpEntryDTO& entry) noexcept {
-  return !entry.component_id.empty() && !entry.target_id.empty() &&
-         !entry.frame_role_id.empty();
-}
-
 [[nodiscard]] inline bool valid_tcp_selector(const TcpSelectorDTO& selector) noexcept {
   if (const auto* target = std::get_if<DefaultTcpOfTargetDTO>(&selector))
     return !target->target.component_id.empty() && !target->target.command_target_id.empty();

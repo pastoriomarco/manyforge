@@ -190,6 +190,27 @@ RUN PINOCCHIO_CMAKE_DIR=$(find /usr -name "pinocchioConfig.cmake" -printf '%h\n'
          /tmp/build-roboplan-source-stack.sh /tmp/build-roboplan-source-closure.sh \
          /tmp/verify-external-source-closure.py /tmp/external-delta-ledger.v1.json
 
+# FlatBuffers 25.12.19 (OD-470): flatc, which generates the link schemas'
+# readers at build time, and the header-only runtime, under
+# /opt/manyforge/flatbuffers-25.12.19 (manyforge_link_schema's
+# MANYFORGE_FLATBUFFERS_ROOT). Prepared on the host by scripts/setup-docker.sh.
+COPY scripts/ci/verify-external-source-closure.py /tmp/verify-external-source-closure.py
+COPY third_party/external_delta_ledger.v1.json /tmp/external-delta-ledger.v1.json
+RUN --mount=type=bind,source=.docker/flatbuffers,target=/tmp/flatbuffers \
+    python3 /tmp/verify-external-source-closure.py \
+      --ledger /tmp/external-delta-ledger.v1.json \
+      --source-id flatbuffers_25_12_19_dependency --root /tmp/flatbuffers \
+      --content-kind source --allow-stripped-git \
+    && cmake -S /tmp/flatbuffers -B /tmp/flatbuffers-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+         -DFLATBUFFERS_BUILD_TESTS=OFF -DFLATBUFFERS_BUILD_FLATHASH=OFF \
+         -DCMAKE_INSTALL_PREFIX=/opt/manyforge/flatbuffers-25.12.19 \
+    && cmake --build /tmp/flatbuffers-build --target flatc flatbuffers \
+    && cmake --install /tmp/flatbuffers-build \
+    && install -d /usr/share/licenses/manyforge-image/flatbuffers \
+    && cp /tmp/flatbuffers/LICENSE /usr/share/licenses/manyforge-image/flatbuffers/LICENSE \
+    && rm -rf /tmp/flatbuffers-build /tmp/verify-external-source-closure.py \
+         /tmp/external-delta-ledger.v1.json
+
 # Keep the inexpensive installed-stack check separate so corrections to the
 # verifier do not invalidate the exact, source-built dependency layer.
 COPY scripts/ci/check-roboplan-dependency-stack.py /tmp/check-roboplan-dependency-stack.py

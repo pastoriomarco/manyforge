@@ -12,27 +12,33 @@ namespace {
 
 [[nodiscard]] CanonicalValue Signal() { return Obj({{"component_id", Text("plc")}, {"signal_name", Text("di1")}}); }
 
-[[nodiscard]] const CanonicalValue &M(const OutgoingRequest &request, const std::string_view name) {
+[[nodiscard]] const CanonicalValue &M(const SentRequest &request, const std::string_view name) {
   return Member(request.members, name);
 }
 
 /// The host's I/O observation for the query `request` sent: it echoes the
-/// query (production_ports.py checks the echo) and carries the value.
-[[nodiscard]] CanonicalValue::Object Observed(const OutgoingRequest &request, const CanonicalValue &value,
+/// query (production_ports.py checks the echo) and carries the value
+/// (IoSignalTargetObservation; the reading as the host reports it,
+/// fixtures/real_producers/l1/query_target_io_fresh.json).
+[[nodiscard]] CanonicalValue::Object Observed(const SentRequest &request, const CanonicalValue &value,
                                               const std::string &quality) {
   CanonicalValue::Object observation;
   for (const auto &[name, member] : Member(request.members, "query").as_object())
     observation.emplace_back(name, name == "schema_version" ? Text("manyforge.target_observation.v3") : member);
-  observation.emplace_back("value", Obj({{"value", value}, {"quality", Text(quality)}}));
+  observation.emplace_back("evaluated_at_ns", Int(110));
+  observation.emplace_back(
+      "value", Obj({{"continuity_loss_generation", Text("0")},
+                    {"error", CanonicalValue()},
+                    {"liveness", Obj({{"mode", Text("periodic")}, {"warning", CanonicalValue()}})},
+                    {"quality", Text(quality)},
+                    {"receipt_age_ns", Int(10)},
+                    {"signal_name", Text("di1")},
+                    {"source_epoch", Text("incarnation.fixture")},
+                    {"source_id", Text("source.fixture")},
+                    {"source_sequence", Text("8")},
+                    {"value", value},
+                    {"value_type", Text("bool")}}));
   return {{"target_observation", CanonicalValue(std::move(observation))}};
-}
-
-/// A receiver's typed refusal with its details.
-[[nodiscard]] RunEvent RefusalWith(const RequestRef ref, std::string code, CanonicalValue::Object details) {
-  el::Result result;
-  result.request_id = ref.request_id;
-  result.outcome = el::LinkError{std::move(code), "refused", std::move(details), "kernel"};
-  return LinkFrame{ref.link, result};
 }
 
 [[nodiscard]] CanonicalValue::Object WaitParameters(const std::optional<double> timeout_s = std::nullopt) {
@@ -42,7 +48,44 @@ namespace {
   return parameters;
 }
 
-[[nodiscard]] CanonicalValue::Object Token(const std::string &id) { return {{"registration", Text(id)}}; }
+/// The `accepted` of a watch `context`'s attempt registered: the
+/// registration `id` names (IoWatchRegistration).
+[[nodiscard]] HeldEvent Registered(const FakeContext &context, const RequestRef watch, const std::string &id) {
+  const NodeAttempt &attempt = context.attempt();
+  return AcceptedOf(
+      context, watch,
+      {{"registration",
+        Obj({{"catalog_generation", Text("1")},
+             {"registration_id", Text(id)},
+             {"scope", Obj({{"program_run_id", Int(static_cast<std::int64_t>(attempt.program_run_id))},
+                            {"node", Obj({{"node_attempt_id", Int(static_cast<std::int64_t>(attempt.node_attempt_id))},
+                                          {"node_instance_id", Text(attempt.node_instance_id)}})}})}})}});
+}
+
+/// The watch's result when it was released, not matched
+/// (RegisterIoWatchResult): by the engine's `release_io_watch`, or by the
+/// host (`cancel`).
+[[nodiscard]] CanonicalValue::Object Released(const std::string &by = "release_io_watch") {
+  return {{"released_by", Text(by)}, {"outcome", Text("interrupted")}};
+}
+
+/// The pushed match of a watch (IoWatchMatch; the sample is the host's).
+[[nodiscard]] HeldEvent Matched(const RequestRef watch) {
+  return FactOf(watch, "watch_matched", {{"matched_sample", CanonicalValue()}, {"observation", CanonicalValue()}});
+}
+
+/// The registration a `release_io_watch` names.
+[[nodiscard]] const CanonicalValue &ReleasedId(const SentRequest &release) {
+  return Member(Member(release.members, "registration").as_object(), "registration_id");
+}
+
+/// The member the typed parameters of `node_id` refuse (OD-493: node
+/// parameters are typed by the catalog), empty when they are accepted.
+[[nodiscard]] std::string RefusedMember(const std::string &node_id, CanonicalValue::Object parameters) {
+  params::Parameters typed;
+  const auto problem = params::FromCanonicalValue(*params::KindOf(node_id), Obj(std::move(parameters)), typed);
+  return problem.has_value() ? std::string(problem->member) : std::string();
+}
 
 [[nodiscard]] bool Written(const ValueStore &store, const std::string &key) {
   return std::holds_alternative<CanonicalValue>(store.Read(key));
@@ -83,12 +126,12 @@ TEST(IoSignalReference, NonFreshQualityFailsAndIsNeverFalse) {
       ASSERT_TRUE(action->Enter(context).running());
       // A stale reading keeps its last value for diagnosis; it is never a read.
       const CanonicalValue value = quality == "stale" ? Flag(false) : CanonicalValue();
-      const LeafStep failed = action->Resume(context, ResultOf(context.LastRef(), Observed(context.Last(), value, quality)));
+      const LeafStep failed = JudgeAct(*action, context, ResultOf(context, context.LastRef(), Observed(context.Last(), value, quality)));
       ASSERT_TRUE(failed.failed()) << node_id << " " << quality;
-      EXPECT_EQ(failed.failure()->code, "io_input_unavailable");
-      EXPECT_EQ(Member(failed.failure()->details, "reason"), Text("io_input_unavailable"));
-      EXPECT_EQ(Member(Member(failed.failure()->details, "reference").as_object(), "signal_name"), Text("di1"));
-      EXPECT_NE(failed.failure()->message.find(quality), std::string::npos);
+      EXPECT_EQ(failed.failure()->code(), "io_input_unavailable");
+      EXPECT_EQ(Member(PresentedDetails(*failed.failure()), "reason"), Text("io_input_unavailable"));
+      EXPECT_EQ(Member(Member(PresentedDetails(*failed.failure()), "reference").as_object(), "signal_name"), Text("di1"));
+      EXPECT_NE(failed.failure()->message().find(quality), std::string_view::npos);
       EXPECT_FALSE(Written(*rig.store, "part"));
     }
   }
@@ -101,9 +144,9 @@ TEST(IoSignalReference, UninstalledSignalServiceFailsWithItsReason) {
   auto action = rig.Make("io.get_input", {{"signal", Signal()}, {"output_key", Text("part")}});
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep failed = action->Resume(context, RefusalOf(context.LastRef(), "io_signal_service_unavailable"));
+  const LeafStep failed = JudgeAct(*action, context, RefusalOf(context.LastRef(), "io_signal_service_unavailable"));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "io_signal_service_unavailable");
+  EXPECT_EQ(failed.failure()->code(), "io_signal_service_unavailable");
 }
 
 // KEEP-AS-REFERENCE test_io_signal_nodes.py::test_a_transport_failure_is_not_turned_into_an_input_value:
@@ -113,9 +156,9 @@ TEST(IoSignalReference, ATransportFailureIsNotTurnedIntoAnInputValue) {
   auto action = rig.Make("io.get_input", {{"signal", Signal()}, {"output_key", Text("part")}});
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep failed = action->Resume(context, LinkLost{LinkId::kExecutionHost, nullptr});
+  const LeafStep failed = JudgeAct(*action, context, LinkLost{LinkId::kExecutionHost, nullptr});
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(Member(failed.failure()->details, "outcome"), Text("unknown"));
+  EXPECT_EQ(Member(PresentedDetails(*failed.failure()), "outcome"), Text("unknown"));
   EXPECT_FALSE(Written(*rig.store, "part"));
   EXPECT_EQ(context.sent.size(), 1U);
 }
@@ -132,10 +175,10 @@ TEST(IoSignalReference, HostReleasedWatchFailsTheAttempt) {
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef watch = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, Token("1"))).running());
-  const LeafStep failed = action->Resume(context, ResultOf(watch, {{"state", Text("released")}}));
+  ASSERT_TRUE(JudgeAct(*action, context, Registered(context, watch, "1")).running());
+  const LeafStep failed = JudgeAct(*action, context, ResultOf(context, watch, Released("cancel")));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "io_watch_released");
+  EXPECT_EQ(failed.failure()->code(), "io_watch_released");
 }
 
 // KEEP-AS-REFERENCE test_io_signal_nodes.py::test_a_host_refused_registration_sends_no_scope_release:
@@ -145,11 +188,11 @@ TEST(IoSignalReference, AHostRefusedRegistrationSendsNoScopeRelease) {
   auto action = rig.Make("io.wait_for_input", WaitParameters());
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep failed = action->Resume(
-      context, RefusalWith(context.LastRef(), "stale_generation", {{"reason", Text("io_watch_generation_stale")}}));
+  const LeafStep failed = JudgeAct(*action,
+      context, RefusalOf(context.LastRef(), "stale_generation", {{"reason", Text("io_watch_generation_stale")}}));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "stale_generation");
-  EXPECT_EQ(failed.failure()->details,
+  EXPECT_EQ(failed.failure()->code(), "stale_generation");
+  EXPECT_EQ(PresentedDetails(*failed.failure()),
             (CanonicalValue::Object{{"reason", Text("io_watch_generation_stale")}}));
   EXPECT_EQ(context.sent.size(), 1U);
   EXPECT_TRUE(rig.after.requests.empty());
@@ -163,16 +206,16 @@ TEST(IoSignalReference, WaitPendingThenMatchedSucceedsAndReleasesOnce) {
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef watch = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, Token("1"))).running());
+  ASSERT_TRUE(JudgeAct(*action, context, Registered(context, watch, "1")).running());
   for (int i = 0; i < 5; ++i) {
     context.now += kSecond;
-    ASSERT_TRUE(action->Resume(context, DeadlineReached{context.now}).running());
+    ASSERT_TRUE(JudgeAct(*action, context, DeadlineReached{context.now}).running());
   }
-  EXPECT_TRUE(action->Resume(context, FactOf(watch, std::string(el::kFactWatchMatched))).succeeded());
+  EXPECT_TRUE(JudgeAct(*action, context, Matched(watch)).succeeded());
   EXPECT_EQ(context.sent.size(), 1U);  // one registration
   ASSERT_EQ(rig.after.requests.size(), 1U);
   EXPECT_EQ(rig.after.requests[0].command, "release_io_watch");
-  EXPECT_EQ(Member(rig.after.requests[0].members, "registration"), Text("1"));
+  EXPECT_EQ(ReleasedId(rig.after.requests[0]), Text("1"));
 }
 
 // KEEP-AS-REFERENCE test_io_signal_nodes.py::test_wait_without_timeout_waits_indefinitely.
@@ -183,7 +226,7 @@ TEST(IoSignalReference, WaitWithoutTimeoutWaitsIndefinitely) {
   ASSERT_TRUE(action->Enter(context).running());
   for (int i = 0; i < 50; ++i) {
     context.now += 3600 * kSecond;
-    const LeafStep step = action->Resume(context, DeadlineReached{context.now});
+    const LeafStep step = JudgeAct(*action, context, DeadlineReached{context.now});
     ASSERT_TRUE(step.running());
     EXPECT_FALSE(step.wait()->deadline().has_value());
   }
@@ -200,20 +243,20 @@ TEST(IoSignalReference, AuthoredTimeoutFailsAndReleasesTheExactWatch) {
   auto action = rig.Make("io.wait_for_input", WaitParameters(2.0));
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(context.LastRef(), Token("1"))).running());
+  ASSERT_TRUE(JudgeAct(*action, context, Registered(context, context.LastRef(), "1")).running());
   // A Halt: 60 s pass while Program time stands still (context.now stays 0).
   ASSERT_TRUE(action->ResumeAfterHalt(context).running());
   ASSERT_EQ(context.sent.size(), 2U);
   EXPECT_EQ(context.Last().command, "register_io_watch");
   const RequestRef second = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(second, Token("2"))).running());
+  ASSERT_TRUE(JudgeAct(*action, context, Registered(context, second, "2")).running());
   context.now = 2 * kSecond;
-  ASSERT_TRUE(action->Resume(context, DeadlineReached{2 * kSecond}).running());
+  ASSERT_TRUE(JudgeAct(*action, context, DeadlineReached{2 * kSecond}).running());
   EXPECT_EQ(context.Last().command, "release_io_watch");
-  EXPECT_EQ(Member(context.Last().members, "registration"), Text("2"));
-  const LeafStep failed = action->Resume(context, ResultOf(second, {{"state", Text("released")}}));
+  EXPECT_EQ(ReleasedId(context.Last()), Text("2"));
+  const LeafStep failed = JudgeAct(*action, context, ResultOf(context, second, Released()));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "io_wait_timeout");
+  EXPECT_EQ(failed.failure()->code(), "io_wait_timeout");
 }
 
 // KEEP-AS-REFERENCE test_io_signal_nodes.py::test_owner_failures_fail_the_node_and_release
@@ -225,9 +268,9 @@ TEST(IoSignalReference, OwnerFailuresFailTheNodeAndRelease) {
     auto action = rig.Make("io.wait_for_input", WaitParameters());
     auto context = rig.Context();
     ASSERT_TRUE(action->Enter(context).running());
-    const LeafStep failed = action->Resume(context, RefusalOf(context.LastRef(), "io_signal_unbound"));
+    const LeafStep failed = JudgeAct(*action, context, RefusalOf(context.LastRef(), "io_signal_unbound"));
     ASSERT_TRUE(failed.failed());
-    EXPECT_EQ(failed.failure()->code, "io_signal_unbound");
+    EXPECT_EQ(failed.failure()->code(), "io_signal_unbound");
     EXPECT_EQ(context.sent.size(), 1U);
     EXPECT_TRUE(rig.after.requests.empty());
   }
@@ -237,10 +280,10 @@ TEST(IoSignalReference, OwnerFailuresFailTheNodeAndRelease) {
     auto context = rig.Context();
     ASSERT_TRUE(action->Enter(context).running());
     const RequestRef watch = context.LastRef();
-    ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, Token("1"))).running());
-    const LeafStep failed = action->Resume(context, ResultOf(watch, {{"state", Text("released")}}));
+    ASSERT_TRUE(JudgeAct(*action, context, Registered(context, watch, "1")).running());
+    const LeafStep failed = JudgeAct(*action, context, ResultOf(context, watch, Released("cancel")));
     ASSERT_TRUE(failed.failed());
-    EXPECT_EQ(failed.failure()->code, "io_watch_released");
+    EXPECT_EQ(failed.failure()->code(), "io_watch_released");
   }
 }
 
@@ -253,12 +296,12 @@ TEST(IoSignalReference, StopResetOrPreemptionReleasesAndReportsInterrupted) {
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef watch = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, Token("1"))).running());
+  ASSERT_TRUE(JudgeAct(*action, context, Registered(context, watch, "1")).running());
   ASSERT_FALSE(action->End(context).ended());
   ASSERT_EQ(context.sent.size(), 2U);
   EXPECT_EQ(context.Last().command, "release_io_watch");
-  EXPECT_EQ(Member(context.Last().members, "registration"), Text("1"));
-  EXPECT_TRUE(action->Resume(context, ResultOf(watch, {{"state", Text("released")}})).interrupted());
+  EXPECT_EQ(ReleasedId(context.Last()), Text("1"));
+  EXPECT_TRUE(JudgeAct(*action, context, ResultOf(context, watch, Released())).interrupted());
   auto again = rig.Again();
   auto next = rig.Context();
   ASSERT_TRUE(again->Enter(next).running());
@@ -276,14 +319,14 @@ TEST(IoSignalReference, AMatchReturnedAfterTheDeadlineTimesOutAndReleases) {
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef watch = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, Token("1"))).running());
+  ASSERT_TRUE(JudgeAct(*action, context, Registered(context, watch, "1")).running());
   context.now = kSecond + kSecond / 2;
-  ASSERT_TRUE(action->Resume(context, DeadlineReached{kSecond}).running());
+  ASSERT_TRUE(JudgeAct(*action, context, DeadlineReached{kSecond}).running());
   EXPECT_EQ(context.Last().command, "release_io_watch");
-  ASSERT_TRUE(action->Resume(context, FactOf(watch, std::string(el::kFactWatchMatched))).running());
-  const LeafStep failed = action->Resume(context, ResultOf(watch, {{"state", Text("released")}}));
+  ASSERT_TRUE(JudgeAct(*action, context, Matched(watch)).running());
+  const LeafStep failed = JudgeAct(*action, context, ResultOf(context, watch, Released()));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "io_wait_timeout");
+  EXPECT_EQ(failed.failure()->code(), "io_wait_timeout");
   EXPECT_EQ(context.sent.size(), 2U);  // one release
   EXPECT_TRUE(rig.after.requests.empty());
 }
@@ -298,12 +341,12 @@ TEST(IoSignalReference, AMatchSeenPastTheDeadlineBeforeItsDeadlineEventTimesOut)
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef watch = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, Token("1"))).running());
+  ASSERT_TRUE(JudgeAct(*action, context, Registered(context, watch, "1")).running());
   context.now = kSecond + kSecond / 2;
-  const LeafStep late = action->Resume(context, FactOf(watch, std::string(el::kFactWatchMatched)));
+  const LeafStep late = JudgeAct(*action, context, Matched(watch));
   EXPECT_FALSE(late.succeeded());
   ASSERT_TRUE(late.failed());  // the reference's FAILURE on that tick
-  EXPECT_EQ(late.failure()->code, "io_wait_timeout");
+  EXPECT_EQ(late.failure()->code(), "io_wait_timeout");
   // Released once, after the result (bookkeeping).
   std::size_t releases = 0U;
   for (const auto &[ref, request] : context.sent)
@@ -320,12 +363,12 @@ TEST(IoSignalReference, AHaltDuringTheCallDoesNotCountTowardTheDeadline) {
   auto action = rig.Make("io.wait_for_input", WaitParameters(1.0));
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(context.LastRef(), Token("1"))).running());
+  ASSERT_TRUE(JudgeAct(*action, context, Registered(context, context.LastRef(), "1")).running());
   // The Halt: 60 s pass while Program time stands still; the watch is
   // registered again at the resume (OD-423).
   ASSERT_TRUE(action->ResumeAfterHalt(context).running());
   const RequestRef second = context.LastRef();
-  EXPECT_TRUE(action->Resume(context, FactOf(second, std::string(el::kFactWatchMatched))).succeeded());
+  EXPECT_TRUE(JudgeAct(*action, context, Matched(second)).succeeded());
 }
 
 // OD-423 (E4): an operator Stop holds the wait without ending it; with
@@ -341,19 +384,19 @@ TEST(IoSignalReference, OperatorStopHoldDoesNotTurnIntoATimeoutFailure) {
     auto context = rig.Context();
     ASSERT_TRUE(action->Enter(context).running());
     const RequestRef watch = context.LastRef();
-    ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, Token("1"))).running());
+    ASSERT_TRUE(JudgeAct(*action, context, Registered(context, watch, "1")).running());
     rig.held.held = 5 * kSecond;  // held well past the 1 s timeout
     context.now = 5 * kSecond + kSecond / 2;
-    const LeafStep still = action->Resume(context, DeadlineReached{kSecond});
+    const LeafStep still = JudgeAct(*action, context, DeadlineReached{kSecond});
     ASSERT_TRUE(still.running()) << authored;
     EXPECT_EQ(*still.wait()->deadline(), 6 * kSecond) << authored;
     EXPECT_EQ(context.sent.size(), 1U) << authored;  // the watch is kept
     context.now = 6 * kSecond;  // 1 s of unheld waiting
-    ASSERT_TRUE(action->Resume(context, DeadlineReached{6 * kSecond}).running()) << authored;
+    ASSERT_TRUE(JudgeAct(*action, context, DeadlineReached{6 * kSecond}).running()) << authored;
     EXPECT_EQ(context.Last().command, "release_io_watch");
-    const LeafStep failed = action->Resume(context, ResultOf(watch, {{"state", Text("released")}}));
+    const LeafStep failed = JudgeAct(*action, context, ResultOf(context, watch, Released()));
     ASSERT_TRUE(failed.failed()) << authored;
-    EXPECT_EQ(failed.failure()->code, "io_wait_timeout");
+    EXPECT_EQ(failed.failure()->code(), "io_wait_timeout");
   }
 }
 
@@ -368,14 +411,14 @@ TEST(IoSignalReference, CountModeCountsOperatorStopHeldTime) {
     auto context = rig.Context();
     ASSERT_TRUE(action->Enter(context).running());
     const RequestRef watch = context.LastRef();
-    ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, Token("1"))).running());
+    ASSERT_TRUE(JudgeAct(*action, context, Registered(context, watch, "1")).running());
     rig.held.held = 5 * kSecond;
     context.now = 5 * kSecond;
-    ASSERT_TRUE(action->Resume(context, DeadlineReached{kSecond}).running());
+    ASSERT_TRUE(JudgeAct(*action, context, DeadlineReached{kSecond}).running());
     EXPECT_EQ(context.Last().command, "release_io_watch");
-    const LeafStep failed = action->Resume(context, ResultOf(watch, {{"state", Text("released")}}));
+    const LeafStep failed = JudgeAct(*action, context, ResultOf(context, watch, Released()));
     ASSERT_TRUE(failed.failed());
-    EXPECT_EQ(failed.failure()->code, "io_wait_timeout");
+    EXPECT_EQ(failed.failure()->code(), "io_wait_timeout");
   }
   {
     Rig rig;
@@ -385,12 +428,12 @@ TEST(IoSignalReference, CountModeCountsOperatorStopHeldTime) {
     auto context = rig.Context();
     ASSERT_TRUE(action->Enter(context).running());
     const RequestRef watch = context.LastRef();
-    ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, Token("1"))).running());
+    ASSERT_TRUE(JudgeAct(*action, context, Registered(context, watch, "1")).running());
     rig.held.held = kSecond;
     context.now = kSecond + kSecond / 2;
-    const LeafStep late = action->Resume(context, FactOf(watch, std::string(el::kFactWatchMatched)));
+    const LeafStep late = JudgeAct(*action, context, Matched(watch));
     ASSERT_TRUE(late.failed());
-    EXPECT_EQ(late.failure()->code, "io_wait_timeout");
+    EXPECT_EQ(late.failure()->code(), "io_wait_timeout");
   }
 }
 
@@ -404,37 +447,37 @@ TEST(IoSignalReference, ActualStaleGenerationRefusalFailsTheWaitWithItsReason) {
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef watch = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, Token("1"))).running());
-  const LeafStep failed = action->Resume(
-      context, RefusalWith(watch, "stale_generation", {{"reason", Text("io_watch_generation_stale")}}));
+  ASSERT_TRUE(JudgeAct(*action, context, Registered(context, watch, "1")).running());
+  const LeafStep failed = JudgeAct(*action,
+      context, RefusalOf(watch, "stale_generation", {{"reason", Text("io_watch_generation_stale")}}));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "io_watch_generation_stale");
+  EXPECT_EQ(failed.failure()->code(), "io_watch_generation_stale");
 }
 
 // CHANGED-BY D8 test_io_signal_nodes.py::test_watch_port_refuses_an_edge_condition:
-// an edge condition is accepted and registered; a trigger that is neither
-// level nor edge is refused before any request.
-TEST(IoSignalReference, WatchPortAcceptsAnEdgeCondition) {
+// the authored `level` is registered with `trigger: level`; any other
+// trigger, `edge` included, is refused before any request (OD-499 (62) B2:
+// the product never accepted `edge`).
+TEST(IoSignalReference, WatchPortAcceptsOnlyALevelCondition) {
   {
     Rig rig;
     CanonicalValue::Object parameters = WaitParameters();
-    parameters.emplace_back("edge", Text("edge"));
+    parameters.emplace_back("edge", Text("level"));
     auto action = rig.Make("io.wait_for_input", std::move(parameters));
     auto context = rig.Context();
     ASSERT_TRUE(action->Enter(context).running());
     ASSERT_EQ(context.sent.size(), 1U);
-    EXPECT_EQ(Member(M(context.Last(), "request").as_object(), "trigger"), Text("edge"));
+    EXPECT_EQ(Member(M(context.Last(), "request").as_object(), "trigger"), Text("level"));
   }
-  {
-    Rig rig;
+  // OD-493: `edge` is typed by the catalog (its enum offers only `level`),
+  // so any other trigger is refused where the Program's parameters are read,
+  // before any attempt and any request (0.4.1 refused it at the attempt's
+  // start, io_watch_condition_unsupported).
+  for (const char *trigger : {"edge", "falling"}) {
+    SCOPED_TRACE(trigger);
     CanonicalValue::Object parameters = WaitParameters();
-    parameters.emplace_back("edge", Text("falling"));
-    auto action = rig.Make("io.wait_for_input", std::move(parameters));
-    auto context = rig.Context();
-    const LeafStep refused = action->Enter(context);
-    ASSERT_TRUE(refused.failed());
-    EXPECT_EQ(refused.failure()->code, "io_watch_condition_unsupported");
-    EXPECT_TRUE(context.sent.empty());
+    parameters.emplace_back("edge", Text(trigger));
+    EXPECT_EQ(RefusedMember("io.wait_for_input", std::move(parameters)), "edge");
   }
 }
 
@@ -459,10 +502,10 @@ TEST(IoSignalReference, WatchRegistersTheExactAttemptAndReleasesTheExactToken) {
   EXPECT_EQ(Member(request, "condition"), Obj({{"kind", Text("level")}, {"expected_value", Flag(true)}}));
   EXPECT_EQ(Member(request, "trigger"), Text("level"));
   const RequestRef watch = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, Token("1"))).running());
-  EXPECT_TRUE(action->Resume(context, FactOf(watch, std::string(el::kFactWatchMatched))).succeeded());
+  ASSERT_TRUE(JudgeAct(*action, context, Registered(context, watch, "1")).running());
+  EXPECT_TRUE(JudgeAct(*action, context, Matched(watch)).succeeded());
   ASSERT_EQ(rig.after.requests.size(), 1U);
-  EXPECT_EQ(Member(rig.after.requests[0].members, "registration"), Text("1"));
+  EXPECT_EQ(ReleasedId(rig.after.requests[0]), Text("1"));
 }
 
 }  // namespace

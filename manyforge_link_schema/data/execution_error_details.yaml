@@ -1,0 +1,325 @@
+# ExecutionError's typed details (OD-491 (157)), by error code; generated into
+# schema/execution_error_details.fbs by tools/generate_history_schema.py.
+# Paths are relative to the rebuild-050 tree. Census (evidence): worktrees/patches/
+# 050-s0c-census-executionerror.md.
+#
+# ExecutionError is the owners' ErrorDTO (manyforge_core types/error_code.hpp, details
+# std::map<string,string>): every member is a JSON string today, so every typed member
+# below is a string (an `enum` only where the producer set is closed; the JSON stays the
+# same string). Canonical JSON is unchanged: members not typed are the `rest` entries.
+#
+# A key is typed where a reader decides on it or shows it by name (census readers):
+#   - in `_fallback` (merged into every arm, `common`) when it is read across codes;
+#   - in a code's own arm when the read is code-specific.
+# Keys the census lists that no ExecutionError producer writes are not typed here (they
+# belong to other error forms): source_kind, source_reference, input_problem, path
+# (engine value_store.cpp:103-106, run.cpp:70-73 -> P2/LinkError, typed in
+# error_details.yaml node_input_unavailable / expression_evaluation_failed);
+# elapsed_ns, valid_for_ns, expected_/current_execution_control_revision (Headless REST,
+# control_protocol.py:640, :729-744; app.py:845); cause, outcome, diagnostic_count,
+# member (Composer backend authoring_workspace.py:391-838, authoring_admission.py:137,
+# routes_scenario_documents.py:934-940; host engine-link refusals
+# execution_host_engine_elements.cpp:86, :725, :1067 -> LinkError); preparer_detail
+# (activation_preparer.py:211-633 HeadlessApiError, REST only); runtime_fault_id (no
+# producer); mock_simulation and reference (objects: LinkError / engine only).
+#
+# Bounds (common.fbs `capacity`): ids, codes and tokens "identity" (128 B), texts "text"
+# (256 B), free-text explanations "message" (1 KiB); a producer's own cited bound where a
+# reader decides on the whole value (a cut would change the decision). A producer that
+# cuts a text or leaves out entries sets ExecutionError.truncated.
+schema_version: manyforge.history_closed_shapes.v1
+
+# Every shape's `rest` (the details no typed field names). count 64: the largest error
+# the census found holds ~31-39 direct keys plus up to 17 engine diagnostic keys
+# (execution_kernel.cpp:509-519: 8 x key/value + engine_diagnostics_truncated) = 56
+# keys, every one of which may be untyped; 64 covers it with room for the whole-map
+# merges (execution_kernel.cpp:624, 1449, 2190, 4175, 7871) that add a few more. Keys
+# are identities (producers' literal names; built keys engine_diagnostic_<n>_key/_value,
+# unavailable_reason_<x> stay < 128 B); values texts (256 B; the longest producers'
+# values: engine diagnostic values cut at 512 B by execution_kernel.cpp:519, e.what()
+# texts, vendor_reason, failure_stage: cut at 256 and marked).
+rest_entry:
+  name: ExecutionErrorDetailEntry
+  key_capacity: identity
+  value_capacity: text
+  count: 64
+
+# The keys read across codes (merged into every arm).
+common: &common
+  reason:
+    type: string
+    presence: omittable
+    capacity: text
+    note: "open set (~700 sites, literals and e.what() text): e.g. cell_admission.cpp:17, io_signal_subsystem.cpp:36, resource_addressed_execution_kernel_internal.hpp:68-69; readers node_action_base.cpp:112-142, node_actions.cpp:984-989, :4358-4362, manager_named_apply_coordinator.cpp:596,653"
+  reference_type:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "pick_place_planning_owner.cpp:135, :292, retained_scene_frame_resolver.cpp:117 (variable), logical_scene_owner_transactions.cpp:107, :183, active_bundle_publication_store.cpp:1341; reader node_action_base.cpp:120"
+  reference_id:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "pick_place_planning_owner.cpp:136, :293, collision_rule_resolver.cpp:173, :377, active_bundle_publication_store.cpp:1343; reader node_action_base.cpp:112-142"
+  component_id:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "e.g. execution_host_surface.cpp:3024, :3036, ros_managed_runtime_host.cpp:7863, :8931; readers node_action_base.cpp:112-142, run_readiness.cpp:281, routes_deployment_draft.py:1647"
+  rule_id:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "resource_addressed_kernel_global_io_rules.cpp:131; readers run_readiness.cpp:329-342, commandRefusal.ts:64"
+  retryable:
+    type: string
+    presence: omittable
+    enum: ["true", "false"]
+    note: "execution_recovery_support.cpp:722, kernel_cell_admission_owner.cpp:39, execution_kernel.cpp:7324, :7333, manager_state_marker_internal.cpp:35, :44, manager_package_generation.cpp:164, manager_daemon.cpp:4828; reader structuredError.ts / failure_details.py:41"
+  required_action:
+    type: string
+    presence: omittable
+    enum: [clean_canonical_bootstrap, inspect_owner_status_and_restore_authoring_readiness, complete_stack_stop_start]
+    note: "manager_state_marker_internal.cpp:43, kernel_cell_admission_owner.cpp:40, manager_package_generation.cpp:163; reader structuredError.ts:123"
+  effect:
+    type: string
+    presence: omittable
+    enum: [none, not_started, possible, observed]
+    note: "none: retained_execution_host_unit_adapter.cpp:1365-1675, manager_named_apply_coordinator.cpp:930, :1870, manager_daemon.cpp:1815, :2428, :7986, :7994, ros_managed_runtime_host.hpp:83, :182, execution_host_surface.cpp:3024, :3036, ros_managed_runtime_host.cpp:7863-8931; not_started/possible: xarm_arm_adapter.cpp:60, xarm_adapter_family.cpp:309, xarm_tool_context.cpp:62, :106, :122; observed: xarm_tool_context.cpp:35; readers manager_named_apply_coordinator.cpp:162, :179, state.py:1039, useManagerApplyStatus.ts:186"
+  effect_disposition:
+    type: string
+    presence: omittable
+    enum: [known_no_effect, unknown]
+    note: "execution_host_surface.cpp:3116, :4970, ros_host_composition.cpp:66, ros_managed_runtime_host.cpp:3025, :3239, :3251, :11048; reader cycle_owner.cpp:1724"
+  projection_status:
+    type: string
+    presence: omittable
+    enum: [not_attempted, committed, rejected_rollback_proven, failed_projection_uncertain]
+    note: "core::to_string(SceneProjectionCommitStatusDTO) scene_transaction.hpp:331-342: scene_runtime_pose_projector.cpp:888, manager_daemon.cpp:2998-3000 (the Headless reply's, written by manager_daemon.cpp:2328); readers node_action_base.cpp:173-185, node_actions.cpp:1642-1651, scene_preparation.cpp:364-418"
+  hold_revision:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "decimal text: resource_addressed_kernel_operations.cpp:2755; reader node_action_base.cpp:178 (text -> integer), run_owner.cpp:2524"
+  execution_id:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "decimal text: execution_recovery_support.cpp:705, execution_kernel.cpp:7325; reader KernelErrorPanel.tsx:30-56"
+  action_span_id:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "execution_correlation_tracker.cpp:103; reader KernelErrorPanel.tsx:30-56"
+  node_attempt_id:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "execution_correlation_tracker.cpp:111; reader KernelErrorPanel.tsx:30-56"
+  cause_code:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "manager_named_apply_coordinator.cpp:65 (an error code); reader routes_deployment_draft.py:1647, client.ts:444-489"
+  capability:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "iplanner_backend.hpp:98 planning.ik.single_shot; reader ProgramNodePalette.tsx:74"
+  contact_a:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "collision body names: execution_kernel.cpp:2094, :2166, :8226, :8484; reader event_historian.cpp:381-390"
+  contact_b:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "execution_kernel.cpp:2095, :2167, :8229, :8485; reader event_historian.cpp:381-390"
+  immediate_step:
+    type: string
+    presence: omittable
+    enum: [admitted]
+    note: "resource_addressed_kernel_immediate_step.cpp:134; readers execution_host_surface.cpp:4145, useRobotControl.ts:965"
+  cartesian_collision_disabled_diagnostic:
+    type: string
+    presence: omittable
+    enum: [failed]
+    note: "execution_kernel.cpp:4366 (codes cartesian_incomplete / validation_limits_violation); reader useRobotControl.ts:182"
+  planner_error:
+    type: string
+    presence: omittable
+    capacity: message
+    note: "free planner text: roboplan_candidate_computer.cpp:1799, :2916, cartesian_planning_contract.cpp:1334, :1341; readers execution_kernel.cpp:4355, useRobotControl.ts:183"
+  exception:
+    type: string
+    presence: omittable
+    capacity: message
+    note: "e.what() text, typed so it is not cut at a rest value's 256 B: gripper_participant_engine.cpp:641, :648, execution_collision_support.cpp:439, :445, execution_kernel.cpp:343, :497; shown by structuredError.ts (every other key)"
+  original_error_message:
+    type: string
+    presence: omittable
+    capacity: message
+    note: "an error message, typed so it is not cut at 256 B: execution_kernel.cpp:4368, :4380, :4399; shown by structuredError.ts (every other key)"
+
+# The planner's collision result (roboplan_candidate_computer.cpp:100-155) and its
+# readers useRobotControl.ts:181-205, robotControl.ts (reason native_* is an open set:
+# roboplan_candidate_computer.cpp, roboplan_planner_backend.cpp, ~60 values; common).
+planning: &planning
+  <<: *common
+  classification:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "roboplan_candidate_computer.cpp:150 clearance; execution_collision_support.cpp:559, :651, :763 (variable): not closed"
+  collision_body_a:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "geometry object name: roboplan_candidate_computer.cpp:117, :143"
+  collision_body_b:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "roboplan_candidate_computer.cpp:119, :145"
+  collision_signed_distance_m:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "std::to_string(double): roboplan_candidate_computer.cpp:147"
+  collision_clearance_m:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "std::to_string(double): roboplan_candidate_computer.cpp:151"
+
+# The operator-alarm refusals (operator_alarm_attention.cpp:47-56, :145-157).
+alarm: &alarm
+  <<: *common
+  interlock_alarms:
+    type: string
+    presence: omittable
+    capacity: "4096"
+    note: "canonical JSON array text, bounded by whole entries at kMaximumOperatorAlarmRefusalMembershipBytes = 4096 (operator_alarm_attention.hpp:25, operator_alarm_attention.cpp:25-44; cut marked by alarm_membership_truncated); reader structuredError.ts:98"
+  generation:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "decimal text: operator_alarm_attention.cpp:55, :154"
+  availability:
+    type: string
+    presence: omittable
+    capacity: identity
+    note: "operator_alarm_attention.cpp:52 (unavailable(<availability>), e.g. stale :133)"
+  alarm_membership_truncated:
+    type: string
+    presence: omittable
+    enum: ["true"]
+    note: "operator_alarm_attention.cpp:157"
+
+shapes:
+  _fallback:
+    rest: string
+    note: "every other code: the common keys typed, the rest text"
+    members: *common
+
+  refused_by_priority:
+    producers: ["manyforge_core/src/resource_addressed_kernel_takeover.cpp:127-132 (the one producer)"]
+    rest: string
+    members:
+      <<: *common
+      winner_operation_id:
+        type: string
+        presence: required
+        capacity: identity
+        note: "decimal text: resource_addressed_kernel_takeover.cpp:129; reader node_actions.cpp:2020-2030"
+      winner_node_instance_id:
+        type: string
+        presence: required
+        capacity: identity
+        note: "resource_addressed_kernel_takeover.cpp:130; reader node_actions.cpp:2024"
+      winner_node_attempt_id:
+        type: string
+        presence: required
+        capacity: identity
+        note: "decimal text: resource_addressed_kernel_takeover.cpp:131-132"
+
+  rule_holds:
+    producers: ["manyforge_core/src/resource_addressed_kernel_global_io_rules.cpp:129-132 rule_holds_error, :685-710 ReadRuleHolds (scope)"]
+    rest: string
+    members:
+      <<: *common
+      scope:
+        type: string
+        presence: omittable
+        enum: [everything, all_motion, execution_groups]
+        note: "resource_addressed_kernel_global_io_rules.cpp:697, :699, :705 (ReadRuleHolds only; command refusals :655-666 write none); reader run_readiness.cpp:183-188, :329-342"
+      component_ids:
+        type: string
+        presence: omittable
+        capacity: "16511"
+        note: "comma-joined controllable component ids (resource_addressed_kernel_global_io_rules.cpp:701-706): at most kMaximumComponents = 128 (activation_deployment_intent_internal.cpp:25) x identity 128 B + 127 commas = 16511 B, never cut: run_readiness.cpp:188, :340 decides Execute/Resume blocking on every id"
+
+  execution_owner_not_ready:
+    producers: ["manyforge_roboplan/src/execution_host_surface.cpp:2603-2606, :4968-4974", "manyforge_headless_api/execution.py:1366-1372"]
+    rest: string
+    members:
+      <<: *common
+      application_start_id:
+        type: string
+        presence: omittable
+        capacity: identity
+        note: "16-hex start id: execution_host_surface.cpp:2606, execution.py:1371; reader execution.py:1666-1684"
+
+  invalid_request:
+    producers: ["manyforge_core/include/manyforge_core/types/typed_error.hpp:74-79 RequestInvalid {<path>: <field code>}", "manyforge_headless/src/manager_daemon.cpp:1813, :7648, :8867"]
+    rest: string
+    note: "the other refused paths stay rest entries"
+    members:
+      <<: *common
+      command:
+        type: string
+        presence: omittable
+        capacity: identity
+        note: "a field code (invalid, missing, ...): manager_daemon.cpp:1813, :7648, :8867; reader service.py:660-667"
+
+  execution_rejected:
+    producers: ["manyforge_core/src/resource_addressed_execution_kernel_internal.hpp:79-82 reject() (code execution_rejected, details {reason})", "manyforge_core/src/resource_addressed_kernel_admission.cpp:186-199 (cell admission: reason program_reset_effects_not_settled / component_lifecycle_*_not_settled)"]
+    rest: string
+    members:
+      <<: *common
+      blocking_conditions:
+        type: string
+        presence: omittable
+        capacity: text
+        note: "comma-joined closed tokens program_run_admission_pending, operations_active, operation_control_busy, resources_not_free (resource_addressed_kernel_admission.cpp:161-170, :196): at most 89 B; reader structuralResource.ts:39-62"
+      active_operation_ids:
+        type: string
+        presence: omittable
+        capacity: "335"
+        note: "comma-joined decimal operation ids, the producer keeps 16 (resource_addressed_kernel_admission.cpp:175, :197): 16 x 20 digits + 15 commas = 335 B, never cut here; reader structuralResource.ts:44"
+      busy_resource_ids:
+        type: string
+        presence: omittable
+        capacity: "2063"
+        note: "comma-joined resource ids, the producer keeps 16 (resource_addressed_kernel_admission.cpp:175, :198): 16 x identity 128 B + 15 commas = 2063 B, never cut here; reader structuralResource.ts:45"
+
+  ik_failed:
+    producers: ["manyforge_roboplan/src/roboplan_candidate_computer.cpp:1867-1872 (reason native_ik_no_solution) and the ErrorCode::kIkFailed sites"]
+    rest: string
+    members: *planning
+
+  planning_failed:
+    producers: ["manyforge_roboplan/src/roboplan_candidate_computer.cpp:1795-1799, :2645-2649, :2830-2834, :2912-2916"]
+    rest: string
+    members: *planning
+
+  operator_alarm_interlock_active:
+    producers: ["manyforge_core/src/operator_alarm_attention.cpp:145-157"]
+    rest: string
+    members: *alarm
+
+  operator_alarm_state_unavailable:
+    producers: ["manyforge_core/src/operator_alarm_attention.cpp:47-56"]
+    rest: string
+    members: *alarm

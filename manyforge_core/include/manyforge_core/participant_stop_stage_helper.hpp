@@ -1,6 +1,8 @@
 #pragma once
 
 #include <functional>
+#include <limits>
+#include <manyforge_core/generation_wake.hpp>
 #include <manyforge_core/ports/icontrol_domain_execution_port.hpp>
 #include <manyforge_core/execution_sample_association.hpp>
 #include <manyforge_core/motion_interrupt/soft_on_path_stop_planner.hpp>
@@ -70,8 +72,9 @@ struct StopStageDispatchedGoalDTO final {
   std::vector<ResourceId> resources;
   StopEvidencePolicyId stop_evidence_policy_id;
   StopEvidencePolicyRevision stop_evidence_policy_revision;
-  /// Ordinary, fault and interrupt-scope plans admitted with the goal.
-  std::vector<PreparedParticipantStopPlanDTO> stop_plans;
+  /// Ordinary, fault and interrupt-scope plans admitted with the goal: the
+  /// product's sealed plans, shared, never copied.
+  std::vector<std::shared_ptr<const PreparedParticipantStopPlanDTO>> stop_plans;
   double planned_controller_offset_s{0.0};
 };
 
@@ -113,10 +116,26 @@ struct StopStageHelperConfig final {
   Duration controller_state_max_age_ns{0};
 };
 
-/// Blocks until `deadline`, until `cancellation` is requested, or earlier when
-/// the port may have new facts (production: the next controller sample or goal
-/// event). Tests drive time and port facts through it.
-using StopStageWaiter = std::function<void(TimePoint deadline, const std::stop_token& cancellation)>;
+/// `StopStageWaiter::wait_after`'s deadline for a wait with no time limit.
+inline constexpr TimePoint kNoWaitDeadline = std::numeric_limits<TimePoint>::max();
+
+/// The participant's wait for new port facts (production: the arm's
+/// controller reports, W10, on its `GenerationWake`; OD-507 P5: no period).
+/// A caller reads `generation()` before it checks the port, then calls
+/// `wait_after(seen, deadline, cancellation)`, which blocks until a report
+/// followed that read, until `deadline` or until `cancellation` is
+/// requested. Tests drive time and port facts through it.
+struct StopStageWaiter final {
+  std::function<WakeGeneration()> generation;
+  /// `deadline` `kNoWaitDeadline`: no time limit.
+  std::function<void(WakeGeneration seen, TimePoint deadline, const std::stop_token& cancellation)>
+      wait_after;
+  /// Raises the same wake for a port fact that is not a controller report
+  /// (a Stop stage ended). Production: the controller report wake's Notify.
+  /// Empty for a waiter whose waits return at once (tests).
+  std::function<void()> notify;
+  explicit operator bool() const noexcept { return generation && wait_after; }
+};
 
 /// Stops the speed-factor publication and returns the frozen factor:
 /// the last value sent on this binding epoch (or the lane's initial factor when
@@ -244,8 +263,11 @@ class ParticipantStopStageHelper final : public IControlDomainExecutionPort {
                                                       std::string finish_basis);
   [[nodiscard]] ParticipantStopStageResultDTO Fail(const Run& run, ErrorDTO error) const;
   /// The stale-controller-state fault, when the lane declares a maximum
-  /// age and the newest sample is older (or none exists).
-  [[nodiscard]] std::optional<ErrorDTO> StaleControllerState() const;
+  /// age and the newest sample is older (or none exists). Otherwise, with a
+  /// maximum age, `stale_at` is when the newest sample becomes stale: a wait
+  /// ends there without a report (OD-507 P5: no period finds it).
+  [[nodiscard]] std::optional<ErrorDTO> StaleControllerState(
+      std::optional<TimePoint>& stale_at) const;
   /// Waits like the free `await`, but every poll first checks the controller
   /// state's age; a stale state ends the wait unsuccessfully and is
   /// retained on `run` as the stage's failure.

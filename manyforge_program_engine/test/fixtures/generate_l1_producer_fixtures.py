@@ -11,15 +11,17 @@ FIXTURES = Path(__file__).parent / "real_producers" / "l1"
 ROOT = Path(__file__).resolve().parents[3]
 PRODUCERS = (
     "manyforge_roboplan/test/generate_l1_producer_fixtures.cpp",
-    "manyforge_roboplan/src/execution_host_responses.cpp",
-    "manyforge_roboplan/src/execution_host_surface.cpp",
-    "manyforge_roboplan/src/execution_host_surface_engine.cpp",
     "manyforge_roboplan/src/execution_host_engine_elements.cpp",
     "manyforge_roboplan/src/execution_host_engine_facts.cpp",
+    "manyforge_roboplan/src/execution_host_engine_routing.cpp",
+    "manyforge_roboplan/src/execution_host_typed_values.cpp",
+    "manyforge_roboplan/src/execution_host_surface.cpp",
+    "manyforge_roboplan/src/execution_host_surface_engine.cpp",
     "manyforge_roboplan/src/execution_host_planning_jobs.cpp",
     "manyforge_roboplan/src/execution_host_simulation_requests.cpp",
     "manyforge_roboplan/src/cell_admission_command_codec.cpp",
     "manyforge_private_stream/src/engine_link.cpp",
+    "manyforge_private_stream/src/engine_link_connection.cpp",
 )
 
 

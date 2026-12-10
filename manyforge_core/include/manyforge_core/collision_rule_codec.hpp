@@ -32,9 +32,4 @@ namespace manyforge::core {
 [[nodiscard]] content_identity::CanonicalValue CollisionRulesValue(
     const std::vector<CollisionRule>& rules);
 
-/// Closed-shape decode followed by `collision_rules_shape_violation`. The
-/// error is `invalid_collision_rule` with `reason` and, for a row, `rule_index`.
-[[nodiscard]] Result<std::vector<CollisionRuleDTO>> DecodeCollisionRules(
-    const content_identity::CanonicalValue& value);
-
 }  // namespace manyforge::core

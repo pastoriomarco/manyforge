@@ -447,6 +447,7 @@ Result<void> ResourceAddressedExecutionKernel::commit_motion_takeover_owner_lock
   old_row->preparation_id = 0U;
   old_row->reconciliation_in_flight = false;
   old_row->prepared_advance_in_flight = false;
+  old_row->settle_reconcile_owed();
   old_row->slot_state = ResourceSlotState::kTerminal;
   candidate.state = std::move(next_state);
   next_row->slot_state = mode == ResourceSlotOwnerTransferMode::kMoving
@@ -490,8 +491,14 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
     if (!incumbent || incumbent->pending_motion_takeover.empty() ||
         incumbent->takeover_advance_in_flight ||
         (!incumbent->participants.empty() &&
-         incumbent->participants.front().handover_source_execution_id != 0U))
+         incumbent->participants.front().handover_source_execution_id != 0U)) {
+      // OD-499 (57) F11: another advance's claim owes the next reconcile
+      // pass at its clear (the hand-over close raises its own).
+      if (incumbent && !incumbent->pending_motion_takeover.empty() &&
+          incumbent->takeover_advance_in_flight)
+        incumbent->reconcile_owed_at_takeover_advance = true;
       return Result<void>::Ok();
+    }
     auto& candidate = *incumbent->pending_motion_takeover.mapped();
     if (candidate.participants.empty() || incumbent->participants.empty())
       return Result<void>::Ok();
@@ -545,8 +552,11 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
       auto* incumbent = find_active_operation_locked(incumbent_id);
       if (incumbent && incumbent->commit_mutex == identity) {
         incumbent->takeover_advance_in_flight = false;
-        if (auto* pending = find_pending_motion_operation_locked(candidate_id))
+        incumbent->settle_takeover_advance_owed();
+        if (auto* pending = find_pending_motion_operation_locked(candidate_id)) {
           pending->participants.front().prepare_in_flight = false;
+          NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
+        }
         settle_completed_control_locked(incumbent_id);
       }
       if (handover_source != 0U) {
@@ -554,6 +564,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
         if (candidate && !candidate->participants.empty() &&
             candidate->participants.front().handover_source_execution_id == handover_source) {
           candidate->participants.front().handover_source_execution_id = 0U;
+          NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
           wake_stop_after_preparation_borrow_locked(candidate_id);
           // Handed over (OD-223): the new motion's rule, registered since its
           // send, is acted on at once, with no engine or participant lock.
@@ -586,8 +597,10 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
     if (!captured.ok()) {
       {
         std::lock_guard lock(state_mutex_);
-        if (auto* pending = find_pending_motion_operation_locked(candidate_id))
+        if (auto* pending = find_pending_motion_operation_locked(candidate_id)) {
           pending->participants.front().prepare_in_flight = false;
+          NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
+        }
       }
       return begin_motion_takeover_fallback(incumbent_id, candidate_id, captured.error());
     }
@@ -604,7 +617,10 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
           incumbent->pending_motion_takeover.key() != candidate_id ||
           incumbent->state.stop_event_id || candidate->state.preemption ||
           !candidate->participants.front().takeover_preparation_budget_ns) {
-        if (candidate) candidate->participants.front().prepare_in_flight = false;
+        if (candidate) {
+          candidate->participants.front().prepare_in_flight = false;
+          NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
+        }
         return Result<void>::Ok();
       }
       candidate->takeover_source = captured.value();
@@ -614,9 +630,6 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
     }
     const auto prepared = [&]() -> Result<std::uint64_t> {
       try {
-        if (const auto verified = verify_retained_preparation_stop_plans(*request);
-            !verified.ok())
-          return Result<std::uint64_t>::Err(verified.error());
         return prepared_engine->PrepareMotion(std::move(*request));
       } catch (...) {
         return reject<std::uint64_t>("Takeover preparation raised before dispatch",
@@ -628,6 +641,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
       if (auto* candidate = find_pending_motion_operation_locked(candidate_id)) {
         auto& row = candidate->participants.front();
         row.prepare_in_flight = false;
+        NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
         if (prepared.ok()) row.subordinate_id = row.preparation_id = prepared.value();
       }
     }
@@ -679,7 +693,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_motion_takeover_impl(
       if (!snapshot.participant || !snapshot.backend_prepare_result)
         return reject<void>("takeover preparation has no exact product",
                             "prepared_motion_observation_invalid", ErrorCode::kInvariantViolation);
-      if (snapshot.participant->controller().ordinary_stop_plan != *row.ordinary_stop_plan ||
+      if (snapshot.participant->controller().ordinary_stop_plan != row.ordinary_stop_plan ||
           !prepared_fault_stop_plan_matches(snapshot.participant->controller().fault_stop_plan,
                                             row.fault_stop_plan) ||
           prepare_participant_result_field_error(*snapshot.backend_prepare_result,
@@ -928,6 +942,7 @@ Result<bool> ResourceAddressedExecutionKernel::retire_rebuilt_unknown_takeover_f
     auto* source = find_active_operation_locked(incumbent_id);
     if (source && source->commit_mutex == identity) {
       source->takeover_advance_in_flight = false;
+      source->settle_takeover_advance_owed();
       settle_completed_control_locked(incumbent_id);
     }
   });
@@ -1351,7 +1366,7 @@ Result<bool> ResourceAddressedExecutionKernel::commit_settled_motion_takeover(
                           "motion_takeover_source_not_settled");
     auto& row = candidate->participants.front();
     const auto& product = *observed.value().participant;
-    if (product.controller().ordinary_stop_plan != *row.ordinary_stop_plan ||
+    if (product.controller().ordinary_stop_plan != row.ordinary_stop_plan ||
         !prepared_fault_stop_plan_matches(product.controller().fault_stop_plan,
                                           row.fault_stop_plan) ||
         prepare_participant_result_field_error(*observed.value().backend_prepare_result, product))
@@ -1378,6 +1393,7 @@ Result<bool> ResourceAddressedExecutionKernel::commit_settled_motion_takeover(
     auto* row = candidate ? candidate->participant_for(ordinary_engine) : nullptr;
     if (row && row->preparation_id == preparation_id) {
       row->prepared_advance_in_flight = false;
+      row->settle_reconcile_owed();
       settle_completed_control_locked(candidate_id);
       wake_stop_after_preparation_borrow_locked(candidate_id);
     }
@@ -1400,17 +1416,23 @@ Result<void> ResourceAddressedExecutionKernel::advance_unsent_motion_takeover(
   RequestKey close_key{};
   {
     std::lock_guard lock(state_mutex_);
-    const auto* source = find_active_operation_locked(incumbent_id);
+    auto* source = find_active_operation_locked(incumbent_id);
     if (!source || source->pending_motion_takeover.empty()) return Result<void>::Ok();
-    const auto& old = source->participants.front();
+    auto& old = source->participants.front();
     const auto& candidate = *source->pending_motion_takeover.mapped();
     const auto* old_fact = selected_cause_terminal_fact(source->state.participants.front());
     const bool known_no_effect =
         old.prepared_engine_no_effect_confirmed ||
         (old_fact && old_fact->effect == ParticipantEffectKnowledge::kNoEffect);
     if (source->state.stop_event_id || (old.prepared_dispatch_released && !known_no_effect) ||
-        old.prepare_in_flight || old.prepared_advance_in_flight || old.reconciliation_in_flight)
+        old.prepare_in_flight || old.prepared_advance_in_flight || old.reconciliation_in_flight) {
+      // OD-499 (57) F11: a claim of the incumbent's row owes the next
+      // reconcile pass at its clear (`prepare_in_flight` raises at its own).
+      if (!source->state.stop_event_id && !(old.prepared_dispatch_released && !known_no_effect) &&
+          !old.prepare_in_flight)
+        old.owe_reconcile();
       return Result<void>::Ok();
+    }
     engine = old.engine;
     prepared_engine = old.prepared_motion_engine;
     source_id = old.preparation_id;
@@ -1544,6 +1566,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_unsent_motion_takeover(
       std::lock_guard lock(state_mutex_);
       if (auto* candidate = find_active_operation_locked(candidate_id)) {
         candidate->participants.front().prepare_in_flight = false;
+        NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
         wake_stop_after_preparation_borrow_locked(candidate_id);
       }
     }
@@ -1571,6 +1594,7 @@ Result<void> ResourceAddressedExecutionKernel::prepare_takeover_successor(
         candidate->state.stop_event_id.has_value() || candidate->ended()) {
       if (candidate != nullptr) {
         candidate->participants.front().prepare_in_flight = false;
+        NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
         wake_stop_after_preparation_borrow_locked(candidate_id);
         settle_completed_control_locked(candidate_id);
       }
@@ -1581,15 +1605,13 @@ Result<void> ResourceAddressedExecutionKernel::prepare_takeover_successor(
     std::lock_guard lock(state_mutex_);
     if (auto* candidate = find_active_operation_locked(candidate_id)) {
       candidate->participants.front().prepare_in_flight = false;
+      NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
       wake_stop_after_preparation_borrow_locked(candidate_id);
       settle_completed_control_locked(candidate_id);
     }
   });
   const auto prepared = [&]() -> Result<std::uint64_t> {
     try {
-      if (const auto verified = verify_retained_preparation_stop_plans(authority);
-          !verified.ok())
-        return Result<std::uint64_t>::Err(verified.error());
       return prepared_engine->PrepareMotion(std::move(authority));
     } catch (...) {
       return reject<std::uint64_t>("Ordinary successor preparation raised before dispatch",
@@ -1606,6 +1628,7 @@ Result<void> ResourceAddressedExecutionKernel::prepare_takeover_successor(
     auto& row = candidate->participants.front();
     cancel_late_preparation = candidate->terminal_stop_result().has_value();
     row.prepare_in_flight = cancel_late_preparation;
+    if (!cancel_late_preparation) NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
     if (prepared.ok()) {
       if (row.subordinate_id != 0U && row.subordinate_id != prepared.value())
         return reject<void>("ordinary candidate event changed preparation identity",
@@ -1622,6 +1645,7 @@ Result<void> ResourceAddressedExecutionKernel::prepare_takeover_successor(
     std::lock_guard lock(state_mutex_);
     if (auto* candidate = find_active_operation_locked(candidate_id)) {
       candidate->participants.front().prepare_in_flight = false;
+      NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
       wake_stop_after_preparation_borrow_locked(candidate_id);
     }
   }

@@ -1,0 +1,548 @@
+// M5 History event payloads (OD-470 (bb): "History records typed from their
+// schemas"; no Value on M3/History). Included by manager_history.fbs for
+// ManagerHistoryEvent.payload; no root.
+//
+// Producers (0.4.1 tree worktrees/e2e-fix-1203; HHR =
+// manyforge_headless/src/history_records.cpp, HAC =
+// manyforge_headless/src/headless_api_core.cpp, EH =
+// manyforge_headless/src/event_historian.cpp, OAR =
+// manyforge_headless/src/operator_alarm_reducer.cpp, AH =
+// manyforge_headless_api/activity_history.py). Consumers: the Manager's store
+// (SqliteEventHistoryStore: payload JSON stored, indexed by json_tree,
+// searched, digested into event_id) and the History reads relayed to REST
+// and Composer (Headless).
+//
+// The payload kind: 8 of the 11 shapes carry a `schema_version` member of
+// their own; the alarm lifecycle facts, History's own loss record and the
+// clock anchor carry none, and `historian_records_lost` is the event_type of
+// two shapes (EH:805 and the activity record HHR:842). So neither the
+// payload's schema_version nor the event's event_type alone tells the kind.
+// The union is written `json_bare` (common.fbs): each value is its table's
+// object, chosen on reading by the first table that accepts it. The member
+// sets below are disjoint (a schema_version enum per versioned shape, exact
+// member sets for the three others), so exactly one table accepts each
+// payload. The binary carries the union type natively.
+//
+// Every part has a closed schema (OD-470 (bh) 117): the shapes built from
+// today's producers are generated into manager_history_closed.fbs
+// (tools/generate_history_schema.py from data/*.yaml and p4.fbs), byte-identical
+// with the stored v10 rows ((be) 107). `json_text` (common.fbs) remains only for
+// the model endpoint's response_value and usage: an external party's open data
+// (C5).
+include "p4.fbs";
+include "l2.fbs";
+include "l3.fbs";
+include "manager_history_reports.fbs";
+include "manager_history_closed.fbs";
+
+namespace manyforge.link;
+
+/// The five severities (ValidateEvent EH:104-166; the query rule
+/// sqlite_event_history_store.cpp:615-617). Moved here from
+/// manager_history.fbs (the client incident's original_severity uses it).
+/// Lower-case names (DEBUG/ERROR are common C/C++ macros); the wire text is the `json` name.
+enum ManagerHistorySeverity : ubyte {
+  debug (json: "DEBUG"), info (json: "INFO"), warn (json: "WARN"), error (json: "ERROR"),
+  critical (json: "CRITICAL")
+}
+
+// =========================================================================
+// program_node_counts, program_flight_recorder (the P4 records)
+// =========================================================================
+
+enum ManagerHistoryNodeCountsSchema : ubyte { v1 (json: "manyforge.program_node_counts.v1") }
+
+/// `program_node_counts` (ProgramNodeCountsEvent HHR:256-285; Payload
+/// HHR:240-245): the P4 record (p4.fbs P4NodeCounts, its kind as its own
+/// `schema_version`) plus `clock_owner` and `message`.
+table ManagerHistoryNodeCountsPayload {
+  schema_version:ManagerHistoryNodeCountsSchema;
+  record:P4NodeCounts (required, json_inline);
+  /// "program_runner:" + the record's start (HHR:242).
+  clock_owner:string (required);
+  /// The History line (HHR:276-282).
+  message:string (required);
+}
+
+enum ManagerHistoryFlightRecorderSchema : ubyte { v1 (json: "manyforge.program_flight_recorder.v1") }
+
+/// `program_flight_recorder` (ProgramFlightRecorderEvent HHR:287-365): the P4
+/// record (p4.fbs P4FlightRecorder) plus `clock_owner` and `message`.
+table ManagerHistoryFlightRecorderPayload {
+  schema_version:ManagerHistoryFlightRecorderSchema;
+  record:P4FlightRecorder (required, json_inline);
+  clock_owner:string (required);
+  /// HHR:353-360.
+  message:string (required);
+}
+
+// =========================================================================
+// Activity records (`manyforge.activity_event.v5`; stored v4 rows read as recorded)
+// =========================================================================
+
+/// OD-510 (5): History writes v5 (0.5.0: the attempt's `assessment`, no
+/// `triggers`); v4 is the stored 0.4.x shape.
+enum ManagerHistoryActivitySchema : ubyte {
+  v4 (json: "manyforge.activity_event.v4"),
+  v5 (json: "manyforge.activity_event.v5")
+}
+
+/// The outcomes of every kind (ActivityRecordEvent HHR:495-515): component
+/// action, Apply, Reset, scene change, node attempt, command, output write,
+/// motion trace, lost records (`lost`), and the run events' P4 outcomes
+/// (p4.fbs P4RunEventOutcome; the record check accepts any [a-z_]{1,64}
+/// there, HHR:514, the engine sends only these).
+enum ManagerHistoryActivityOutcome : ubyte {
+  succeeded, accepted, refused, failed, unknown, interrupted, stopped, preempted,
+  stopped_by_earlier_failure, not_started, lost, started, recorded
+}
+
+/// A typed error (`_error`/`_typed_error` AH:107-128, Error/TypedError
+/// HHR:1086-1106; check HHR:427-448): code, and each other member only when
+/// it is non-empty; texts cut at 2 KiB by the producer.
+table ManagerHistoryActivityError {
+  code:string (required);
+  message:string (omittable);
+  vendor_code:string (omittable);
+  vendor_text:string (omittable);
+  /// The failing owner's TypedError details, kept when <= 2 KiB
+  /// (HHR:1094-1106), typed by `code` (generated HistErrorDetails from
+  /// data/error_details.yaml; the owners' string -> string ErrorDTO details
+  /// for every other code). OD-470 (bh) 117.
+  details:HistErrorDetails (omittable, json_tag: "", json_discriminator: "code");
+}
+
+/// One Apply component row (apply_record AH:168-204; check HHR:772-789;
+/// the request DTO models.py:3736-3742): component_id, the other members
+/// only when set. disposition and lifecycle_after are open text in the
+/// public request (1-256 chars).
+table ManagerHistoryActivityComponentRow {
+  component_id:string (required);
+  disposition:string (omittable);
+  lifecycle_after:string (omittable);
+  error:ManagerHistoryActivityError (omittable);
+}
+
+/// `caller` (caller/with_caller AH:285-304; RunEventActivityRecord
+/// HHR:1220-1283; check HHR:459-476): 1-5 members, each only when known.
+table ManagerHistoryActivityCaller {
+  request_id:string (omittable);
+  request_key:string (omittable);
+  transport:RequestContextTransport = null (omittable);
+  source_label:string (omittable);
+  principal_id:string (omittable);
+}
+
+/// A node attempt's `attempt` facts: exactly 12 members
+/// (NodeAttemptActivityRecord HHR:1175-1210, copied from the P4 attempt
+/// p4.fbs P4NodeAttempt without node_id, outcome and error, which become the
+/// record's subject, outcome and error; check HHR:576-621).
+table ManagerHistoryAttemptFacts {
+  program_run_id:ulong;
+  node_instance_id:string (required);
+  node_attempt_id:ulong;
+  started_at_wall:string (required);
+  /// Decimal text, as the P4 attempt carries it.
+  finished_at_ns:string (required);
+  finished_at_wall:string (required);
+  duration_ms:double;
+  scene_operation:string (nullable);
+  scene_resource_id:string (nullable);
+  caused_by:NodeAddress (nullable);
+  ended_by:P4AttemptEndedBy = null (nullable);
+  /// v5: the attempt's deciding F4 as the P4 attempt carries it (OD-505
+  /// (71)), within History's one record ceiling (OD-510 (4)); v4's
+  /// `triggers` is deleted (OD-508).
+  assessment:OperationAssessmentValue (nullable);
+}
+
+/// A scene change's facts: exactly 7 members (scene_change_record
+/// AH:215-243, SCENE_CHANGE_FIELDS AH:44-47; check HHR:637-650).
+table ManagerHistorySceneChangeFacts {
+  scene_resource_id:string (nullable);
+  source_label:string (nullable);
+  principal_id:string (nullable);
+  duration_ms:double;
+  scene_revision_id:ulong = null (nullable);
+  /// Both null for a change that never reached the Manager (HHR:646-649).
+  manager_start_id:string (nullable);
+  sequence:ulong = null (nullable);
+}
+
+/// component_action (component_action_record AH:146-166) and apply
+/// (apply_record AH:168-204): no facts member.
+table ManagerHistoryActivityNoFacts {}
+
+/// program_reset: `reset`, exactly p4.fbs P4ResetFacts (the 9 members copied
+/// by ProgramResetActivityRecord HHR:1303-1326; check HHR:712-763).
+table ManagerHistoryActivityReset { reset:P4ResetFacts (required); }
+
+/// program_node_attempt: `attempt`.
+table ManagerHistoryActivityAttempt { attempt:ManagerHistoryAttemptFacts (required); }
+
+/// scene_change: `scene_change`.
+table ManagerHistoryActivitySceneChange { scene_change:ManagerHistorySceneChangeFacts (required); }
+
+// The facts of these kinds have the declared fields of their producers
+// (OD-470 (bh) 117; data/history_shapes_alarm_activity.yaml, generated tables
+// Hist*): a stored row with another member no longer decodes, none exists
+// (every producer is listed in the data file).
+
+/// command_finished: `command` (command_finished_record AH:318-345; the four
+/// producers' 16 declared members).
+table ManagerHistoryActivityCommand { command:HistActivityCommand (required); }
+
+/// io_output_written: `io_output` (io_output_record AH:347-371; service.py:1386-1390).
+table ManagerHistoryActivityIoOutput { io_output:HistActivityIoOutput (required); }
+
+/// program_run_event: `run_event` (RunEventActivityRecord HHR:1212-1285): the
+/// P4 run event's facts flattened as History stores them (generated from
+/// p4.fbs: HistRunEvent<Event>Facts; the arm by members, json_bare).
+table ManagerHistoryActivityRunEvent { run_event:HistRunEventFacts (required, json_bare); }
+
+/// records_lost: `records_lost` (scene_change_history.py:36-52; HHR:1287-1301).
+table ManagerHistoryActivityRecordsLost { records_lost:HistActivityRecordsLost (required); }
+
+/// motion_trace_captured: `motion_trace` (motion_trace_history.py:43-85,
+/// 120-128, 233-243).
+table ManagerHistoryActivityMotionTrace { motion_trace:HistActivityMotionTrace (required); }
+
+/// The kind's facts member, by `kind` (HHR:375-408, 455-458).
+union ManagerHistoryActivityFacts {
+  component_action:ManagerHistoryActivityNoFacts,
+  apply:ManagerHistoryActivityNoFacts,
+  program_reset:ManagerHistoryActivityReset,
+  program_node_attempt:ManagerHistoryActivityAttempt,
+  scene_change:ManagerHistoryActivitySceneChange,
+  command_finished:ManagerHistoryActivityCommand,
+  io_output_written:ManagerHistoryActivityIoOutput,
+  program_run_event:ManagerHistoryActivityRunEvent,
+  records_lost:ManagerHistoryActivityRecordsLost,
+  motion_trace_captured:ManagerHistoryActivityMotionTrace
+}
+
+/// One activity record as its History payload (ActivityRecordEvent
+/// HHR:366-849: the record, exactly 8 members + the kind's facts + optional
+/// caller, plus `clock_owner` HHR:820-823). Producers: Headless
+/// (RecordActivity HAC:2132-2144, from AH and the C++ builders), the Manager
+/// (ProgramRecordEvents HHR:1339-1392 from P4). Event types HHR:826-844.
+table ManagerHistoryActivityPayload {
+  schema_version:ManagerHistoryActivitySchema;
+  facts:ManagerHistoryActivityFacts (required, json_tag: "kind", json_inline);
+  /// The component id, Apply kind, node type, scene operation, command,
+  /// output, run event name, producer name or robot (HHR:451-494).
+  subject:string (required);
+  /// The component action's name; null for every other kind (HHR:563-571).
+  action:string (nullable);
+  outcome:ManagerHistoryActivityOutcome;
+  /// Present exactly as HHR:791-801 requires.
+  error:ManagerHistoryActivityError (nullable);
+  /// Apply rows; empty for every other kind (HHR:518-519, 565-570).
+  components:[ManagerHistoryActivityComponentRow] (required);
+  /// <= 4096 bytes (HHR:454).
+  message:string (required);
+  caller:ManagerHistoryActivityCaller (omittable);
+  /// "program_runner:<start>" for node attempts and run events, else
+  /// "headless:<start>" (HHR:820-823).
+  clock_owner:string (required);
+}
+
+// =========================================================================
+// The model attempt (moved here from manager_history.fbs)
+// =========================================================================
+
+enum ManagerHistoryModelAttemptSchema : ubyte { v2 (json: "manyforge.program_model_attempt.v2") }
+
+/// The outcomes (HHR:949-956).
+enum ManagerHistoryModelAttemptOutcome : ubyte {
+  success, timeout, parse_error, schema_error, confidence_below_threshold,
+  cancelled, transport_error, invalid_response
+}
+
+/// `program_model_attempt.v2`, exactly 31 members (ProgramModelAttemptEvent
+/// HHR:851-1013, I-261..I-264), the payload of `manyforge.program` /
+/// `program_model_attempt` as recorded (HHR:1009-1012).
+/// Producers: the model receiver (manyforge_model_receiver/service.py:460-614,
+/// audit.py:25-68) and REST `/api/program/model-attempts`
+/// (manyforge_headless_api/app.py:1232); consumer: the Manager, which builds
+/// the event from it (INFO on success, WARN otherwise) and commits it before
+/// the receipt. The record's consistency rules (I-264) stay with
+/// ProgramModelAttemptEvent. Digests are computed by the receiver (I-268).
+table ManagerHistoryModelAttempt {
+  schema_version:ManagerHistoryModelAttemptSchema;
+  /// 16 hex (:892-894).
+  application_start_id:string (required);
+  model_attempt_id:string (required);
+  /// 1..2^53-1.
+  program_run_id:ulong;
+  node_instance_id:string (required);
+  /// 1..2^53-1.
+  node_attempt_id:ulong;
+  /// 1 or 2 (:899-901).
+  external_attempt_index:ubyte;
+  assistant_projection_digest:string (required);
+  prompt_template_digest:string (required);
+  prompt_digest:string (required);
+  model_endpoint_alias:string (required);
+  external_resource_alias:string (required);
+  model_id:string (required);
+  prompt_template_id:string (required);
+  prompt_template_version:string (required);
+  /// Argument name -> sha256 digest, at most 256 (the record's rule :913-922).
+  argument_digests:[TextEntry] (required, json_map, capacity: 256);
+  attachment_digest:string (nullable);
+  /// Exactly the three switches (:924-932); l3.fbs.
+  audit_policy:AssistantAuditPolicy (required);
+  /// The template variables' values as the model saw them, name -> value;
+  /// null when redacted (:933-938). The variable kinds are closed to bool,
+  /// int64, float64, string, string_list (assistant_settings_codec.cpp:418-424;
+  /// no runtime-only Program value kind can be one), each by JSON kind
+  /// (json_bare; an integral float64 is a JSON integer, so a number is one arm:
+  /// byte-identical). Generated HistArgumentValuesEntry. OD-470 (bh) 117.
+  argument_values:[HistArgumentValuesEntry] (nullable, json_map);
+  /// Text exactly when full prompts are kept (:939-947).
+  prompt_text:string (nullable);
+  outcome:ManagerHistoryModelAttemptOutcome;
+  /// Null exactly on success; an open set of codes otherwise (:959-965).
+  error_code:string (nullable);
+  error_message:string (required);
+  model_version:string (required);
+  /// A number or decimal text today (parse_nonnegative_int64, :970-971).
+  occurred_at_ns:long;
+  occurred_at_wall:string (required);
+  response_digest:string (nullable);
+  validated_output_digest:string (nullable);
+  /// json_text: the model's response kept in full, its text (a JSON string)
+  /// or its JSON object, as the model endpoint returned it (external party,
+  /// OD-470 (bb)); null unless full responses are kept and response_digest is
+  /// set (:985-995; the string-or-object rule stays there).
+  response_value:string (nullable, json_text);
+  latency_ms:double;
+  /// json_text: the model endpoint's usage report, provider-defined members
+  /// (external party, OD-470 (bb)); null when absent (:1001-1004).
+  usage:string (nullable, json_text);
+}
+
+// =========================================================================
+// Headless's and the historian's own records
+// =========================================================================
+
+enum ManagerHistoryClientIncidentSchema : ubyte { v2 (json: "manyforge.client_incident_event.v2") }
+enum ManagerHistoryIncidentContextSchema : ubyte { v2 (json: "manyforge.incident_context.v2") }
+enum ManagerHistoryIncidentCaptureSemantics : ubyte { last_received_source_facts }
+
+/// allowed_kinds (HAC:2018-2027).
+enum ManagerHistoryClientIncidentKind : ubyte {
+  browser_render_delayed, command_delivery_unconfirmed, control_delayed, control_disconnected,
+  control_stale, control_projection_invalid, history_detail_request_failed,
+  history_request_failed, control_source_unavailable, viewer_model_unavailable,
+  viewer_scene_unverified, viewer_observation_stale, viewer_geometry_unavailable
+}
+enum ManagerHistoryClientIncidentPhase : ubyte { activated, resolved }
+
+/// `causal_context` (HAC:2053-2079): the two fixed members, then each of the
+/// 19 context_fields only when the client named it (text, 1-1024 bytes).
+table ManagerHistoryIncidentContext {
+  schema_version:ManagerHistoryIncidentContextSchema;
+  capture_semantics:ManagerHistoryIncidentCaptureSemantics;
+  program_run_id:string (omittable);
+  cycle_generation:string (omittable);
+  /// The client's last received cycle state and reset phase, as the browser
+  /// reported them: 1-1024-byte text (HAC:2053-2079). Kept as text, not the
+  /// P2 enums: History stores whatever text a client reported (any Composer
+  /// version since 0.3), and OD-470 (be) 107 keeps every stored v10 row valid
+  /// with no conversion; an enum would refuse rows with older or unknown
+  /// state names.
+  cycle_state:string (omittable);
+  reset_phase:string (omittable);
+  execution_control_revision:string (omittable);
+  run_revision:string (omittable);
+  program_revision:string (omittable);
+  graph_revision:string (omittable);
+  retained_bundle_id:string (omittable);
+  program_binding_id:string (omittable);
+  node_environment_digest:string (omittable);
+  scene_id:string (omittable);
+  scene_revision_id:string (omittable);
+  scene_content_hash:string (omittable);
+  scene_source_owner_id:string (omittable);
+  scene_source_generation:string (omittable);
+  scene_source_freshness:string (omittable);
+  program_source_current:string (omittable);
+  cold_source_current:string (omittable);
+}
+
+/// `manyforge.composer` / `client_incident_<phase>` (RecordClientIncident
+/// HAC:2004-2119, payload :2080-2101), exactly 15 members.
+table ManagerHistoryClientIncidentPayload {
+  schema_version:ManagerHistoryClientIncidentSchema;
+  causal_context:ManagerHistoryIncidentContext (required);
+  client_incarnation:string (required);
+  clock_owner:string (required);
+  control_session_number:ulong = null (nullable);
+  /// Decimal text always (std::to_string, :2089).
+  first_observed_ns:string (required);
+  incident_id:string (required);
+  incident_kind:ManagerHistoryClientIncidentKind;
+  last_observed_ns:string (required);
+  maximum_delay_ns:ulong = null (nullable);
+  occurrence_count:ulong;
+  /// WARN for control_delayed, else ERROR (:2045-2046).
+  original_severity:ManagerHistorySeverity;
+  phase:ManagerHistoryClientIncidentPhase;
+  reason_code:string (required);
+  source_label:string (required);
+}
+
+/// `manyforge.headless` / `clock_anchor` (HAC:936-956), exactly 5 members.
+table ManagerHistoryClockAnchorPayload {
+  clock_owner:string (required);
+  message:string (required);
+  owner_monotonic_ns:long;
+  raw_monotonic_ns:long;
+  utc_wall:string (required);
+}
+
+/// `manyforge.headless.historian` / `historian_records_lost` (LossRecord
+/// EH:801-822), exactly 7 members.
+table ManagerHistoryLossPayload {
+  first_lost_raw_monotonic_ns:long;
+  first_lost_wall:string (required);
+  last_lost_raw_monotonic_ns:long;
+  last_lost_wall:string (required);
+  lost_count:ulong;
+  message:string (required);
+  /// The loss cause code (EH:1058).
+  reason_code:string (required);
+}
+
+// The previous-session report tables: manager_history_reports.fbs.
+
+// --- runtime (operation journal) events ------------------------------------
+
+enum ManagerHistoryOperationEventSchema : ubyte { v2 (json: "manyforge.operation_history_event.v2") }
+
+/// `manyforge.runtime` / OperationHistoryEventType (HAC:640-667): the
+/// payload (HAC:2568-2594), 9 members plus three optional ones.
+table ManagerHistoryOperationEventPayload {
+  schema_version:ManagerHistoryOperationEventSchema;
+  application_start_id:string (required);
+  /// The Kernel journal row's payload, whole (HAC:2349-2419): an operation
+  /// journal record v11, a Stop event v1, an interrupt rule state v1 or an
+  /// Active TCP change v3, by `record_kind` (generated HistJournalPayload from
+  /// data/history_shapes_runtime.yaml). OD-470 (bh) 117. execution_reply.fbs
+  /// OperationEvent.payload (Value) should reuse it (one owner; S4/S5).
+  journal_payload:HistJournalPayload (required, json_tag: "", json_discriminator: "record_kind");
+  native_sequence:ulong;
+  operation_id:ulong = null (nullable);
+  operation_revision:ulong = null (nullable);
+  payload_digest:string (required);
+  /// As execution_reply.fbs OperationEvent.record_kind.
+  record_kind:string (required);
+  request_key:string (nullable);
+  /// A Stop row only (:2585-2588).
+  stop_event_id:ulong = null (omittable);
+  /// A Stop completion only (:2589-2592).
+  duration_ns:ulong = null (omittable);
+  /// An ERROR row's failure line, when not empty (:2593-2598).
+  message:string (omittable);
+}
+
+// --- alarms ----------------------------------------------------------------
+
+enum ManagerHistoryAlarmEventType : ubyte {
+  operator_alarm_activated, operator_alarm_returned, operator_alarm_acknowledged,
+  operator_alarms_acknowledged
+}
+/// ToString(AlarmLifecycleState) (operator_alarm_owner.hpp:62-67).
+enum ManagerHistoryAlarmState : ubyte {
+  active_unacknowledged, active_acknowledged, returned_unacknowledged, returned_acknowledged
+}
+
+/// CallerValue (OAR:138-147; AlarmCallerAttribution
+/// operator_alarm_owner.hpp:115-126), exactly 6 members, open texts.
+table ManagerHistoryAlarmCaller {
+  adapter_id:string (required);
+  assurance:string (required);
+  request_key:string (required);
+  source_label:string (required);
+  transport_kind:string (required);
+  trusted_principal_id:string (nullable);
+}
+
+/// `manyforge.alarm` / operator_alarm_* (MakeAlarmLifecycleHistorianEvent
+/// EH:451-459; AlarmLifecycleFactValue OAR:708-732; facts OAR:276-300,
+/// 492, 556, 635, operator_alarm_owner.cpp:881-904): exactly 20 members.
+table ManagerHistoryAlarmLifecyclePayload {
+  activation_id:string (nullable);
+  caller:ManagerHistoryAlarmCaller (nullable);
+  clock_owner:string (required);
+  condition_id:string (nullable);
+  /// The condition's correlations (<= 32 members, OAR:189-190), typed per
+  /// definition (generated HistAlarmCorrelations from
+  /// data/history_shapes_alarm_activity.yaml; {} for operator_alarms_acknowledged,
+  /// whose definition_id is null: the fallback arm). OD-470 (bh) 117.
+  correlations:HistAlarmCorrelations (required, json_tag: "", json_discriminator: "definition_id");
+  current_state:ManagerHistoryAlarmState = null (nullable);
+  definition_id:string (nullable);
+  /// The condition's details (OAR:188), typed per definition (generated
+  /// HistAlarmDetails; the previous-session alarm embeds the report,
+  /// manager_history_reports.fbs; acknowledge-all, definition_id null, is the
+  /// fallback arm, operator_alarm_owner.cpp:895-902). OD-470 (bh) 117.
+  details:HistAlarmDetails (required, json_tag: "", json_discriminator: "definition_id");
+  event_type:ManagerHistoryAlarmEventType;
+  occurred_at_ns:long;
+  occurred_at_wall:string (required);
+  owner_generation:ulong;
+  previous_state:ManagerHistoryAlarmState = null (nullable);
+  reason:string (nullable);
+  record_revision:ulong = null (nullable);
+  source_epoch:string (nullable);
+  source_id:string (nullable);
+  source_sequence:ulong = null (nullable);
+  /// SubjectValue (OAR:129-136), the shape of execution_command.fbs
+  /// OperatorAlarmAttentionSubject.
+  subject:OperatorAlarmAttentionSubject (nullable);
+}
+
+enum ManagerHistoryAlarmRejectionSchema : ubyte { v1 (json: "manyforge.alarm_condition_rejection.v1") }
+
+/// `manyforge.alarm` / `alarm_condition_rejected` (HAC:3790-3822), exactly
+/// 11 members.
+table ManagerHistoryAlarmRejectionPayload {
+  active:bool;
+  /// The shape of execution_command.fbs OperatorAlarmAttentionConfiguration.
+  active_configuration:OperatorAlarmAttentionConfiguration (nullable);
+  code:string (required);
+  /// As ManagerHistoryAlarmLifecyclePayload.correlations: only the five
+  /// operation definitions are refused, with their per-definition shape.
+  correlations:HistAlarmCorrelations (required, json_tag: "", json_discriminator: "definition_id");
+  definition_id:string (required);
+  message:string (required);
+  schema_version:ManagerHistoryAlarmRejectionSchema;
+  source_epoch:string (required);
+  source_id:string (required);
+  source_sequence:ulong;
+  subject:OperatorAlarmAttentionSubject (required);
+}
+
+// =========================================================================
+// The payload
+// =========================================================================
+
+/// ManagerHistoryEvent.payload, written `json_bare` (see the head comment):
+/// each value is its table's object, without a tag.
+union ManagerHistoryPayload {
+  activity:ManagerHistoryActivityPayload,
+  node_counts:ManagerHistoryNodeCountsPayload,
+  flight_recorder:ManagerHistoryFlightRecorderPayload,
+  model_attempt:ManagerHistoryModelAttempt,
+  operation_event:ManagerHistoryOperationEventPayload,
+  alarm_lifecycle:ManagerHistoryAlarmLifecyclePayload,
+  alarm_rejection:ManagerHistoryAlarmRejectionPayload,
+  client_incident:ManagerHistoryClientIncidentPayload,
+  previous_session_v3:ManagerHistoryPreviousSessionV3Payload,
+  previous_session_v4:ManagerHistoryPreviousSessionV4Payload,
+  clock_anchor:ManagerHistoryClockAnchorPayload,
+  loss:ManagerHistoryLossPayload
+}

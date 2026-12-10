@@ -14,6 +14,15 @@ namespace {
 
 using namespace manyforge::program_engine;
 using namespace manyforge::program_engine::test;
+
+/// The host's typed result of an ended leaf's `cancel` (CancelResult,
+/// l1_values.fbs:397-400: `outcome` is required).
+void AnswerCancel(Engine &engine, const std::uint64_t request_id) {
+  const SentRequest *sent = engine.host.Find(request_id);
+  ASSERT_NE(sent, nullptr);
+  ASSERT_EQ(sent->command, "cancel");
+  Deliver(engine.loop, ResultFrame(LinkId::kExecutionHost, request_id, sent->arm, {{"outcome", CanonicalValue(std::string("cancelling"))}}));
+}
 using Kind = LeafScript::Kind;
 
 [[nodiscard]] bool Has(const Journal &journal, const std::string &entry) {
@@ -174,7 +183,7 @@ TEST(Parallel, ReturnsOnlyWhenTheChildrenItEndedAreRecorded) {
   EXPECT_FALSE(Has(engine.journal, "enter:c"));
   EXPECT_FALSE(run.tree_end().has_value());
 
-  engine.Answer(2);
+  AnswerCancel(engine, 2);
   engine.Settle();
   EXPECT_TRUE(Has(engine.journal, "cancelled:a"));
   EXPECT_LT(At(engine.journal, "cancelled:a"), At(engine.journal, "enter:c"));
@@ -210,7 +219,7 @@ TEST(Parallel, APolicyThatCannotBeResolvedFailsBeforeAnyChildRuns) {
   EXPECT_TRUE(engine.journal.empty());
   ASSERT_EQ(observer.composite_failures.size(), 1U);
   EXPECT_EQ(observer.composite_failures[0].first, "p");
-  EXPECT_EQ(observer.composite_failures[0].second.code, "node_input_unavailable");
+  EXPECT_EQ(observer.composite_failures[0].second.code(), "node_input_unavailable");
 }
 
 TEST(Parallel, AnInvalidResolvedPolicyIsAnInvalidInput) {
@@ -226,17 +235,16 @@ TEST(Parallel, AnInvalidResolvedPolicyIsAnInvalidInput) {
   EXPECT_TRUE(engine.journal.empty());
   ASSERT_EQ(observer.composite_failures.size(), 1U);
   const NodeFailure &failure = observer.composite_failures[0].second;
-  EXPECT_EQ(failure.code, "node_input_unavailable");
-  EXPECT_EQ(failure.message,
+  EXPECT_EQ(failure.code(), "node_input_unavailable");
+  EXPECT_EQ(failure.message(),
             "invalid input success_policy from blackboard_key 'policy': "
             "parallel success_policy must be 'all' or 'one'");
-  EXPECT_EQ(failure.details,
-            (CanonicalValue::Object{
-                {"input_problem", CanonicalValue("invalid")},
-                {"path", CanonicalValue("success_policy")},
-                {"source_kind", CanonicalValue("blackboard_key")},
-                {"source_reference", CanonicalValue("policy")},
-            }));
+  manyforge::link::HistErrorDetailsNodeInputUnavailableIn details;
+  details.input_problem = manyforge::link::HistErrorDetailsNodeInputUnavailableInputProblem::invalid;
+  details.path = "success_policy";
+  details.source_kind = "blackboard_key";
+  details.source_reference = "policy";
+  EXPECT_EQ(failure, TypedError::Encode(failure.code(), failure.message(), details));
 }
 
 TEST(Parallel, ItsPolicyIsResolvedPerAttempt) {
@@ -272,7 +280,7 @@ TEST(Tree, ACapturedProgramTheEngineCannotRunIsRefused) {
   setup.leaves = &engine.leaves;
   auto refused = engine.loop.OpenRun(std::move(setup));
   ASSERT_TRUE(std::holds_alternative<TypedError>(refused));
-  EXPECT_EQ(std::get<TypedError>(refused).code,
+  EXPECT_EQ(std::get<TypedError>(refused).code(),
             "program_capture_resolution_failed");
 
   RunSetup empty;
@@ -292,10 +300,13 @@ using Statuses = std::map<std::string, CompositeStatus>;
 [[nodiscard]] Statuses StatusesOf(const ::manyforge::program_engine::Run &run) {
   Statuses statuses;
   // As shown: idle when not reached yet in the current pass (OD-458).
-  run.VisitNodes([&statuses](const NodeSpec &node, const CompositeStatus status, const bool not_reached) {
-    if (node.kind != NodeKind::kLeaf)
-      statuses.emplace(node.node_instance_id, not_reached ? CompositeStatus::kIdle : status);
-  });
+  const auto &image = run.image();
+  for (NodeIndex node = 0U; node < image.size(); ++node) {
+    if (image.kind(node) == NodeKind::kLeaf)
+      continue;
+    const NodeView view = run.View(node);
+    statuses.emplace(image.spec(node).node_instance_id, view.not_reached ? CompositeStatus::kIdle : view.status);
+  }
   return statuses;
 }
 
@@ -309,11 +320,12 @@ TEST(CompositeStatus, IdleBeforeEntryRunningWhileEnteredThenItsResult) {
                            Sequence("t", {Leaf("d")})}));
   EXPECT_EQ(StatusesOf(run), (Statuses{{"root", Status::kIdle}, {"p", Status::kIdle},
                                        {"s", Status::kIdle}, {"t", Status::kIdle}}));
-  const std::uint64_t opened = run.composite_revision();
+  run.ClearChangedNodes();
   engine.Settle();  // a (request 1) and c (request 2) wait
   EXPECT_EQ(StatusesOf(run), (Statuses{{"root", Status::kRunning}, {"p", Status::kRunning},
                                        {"s", Status::kRunning}, {"t", Status::kIdle}}));
-  EXPECT_NE(run.composite_revision(), opened);
+  // OD-470 (m) M5: the entered composites are reported changed.
+  EXPECT_FALSE(run.ChangedNodes().empty());
   engine.Answer(1);  // a succeeded: b (request 3)
   engine.Settle();
   EXPECT_EQ(StatusesOf(run).at("s"), Status::kRunning);

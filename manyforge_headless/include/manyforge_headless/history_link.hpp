@@ -7,7 +7,7 @@
 // RemoteEventHistoryStore, which HeadlessApiCore holds as its store, so every
 // Headless record, query, health read and disk signal goes to the one owner.
 //
-// Wire (SEQPACKET, RFC 8785 canonical JSON, the continuation packets of
+// Wire (SEQPACKET, RFC 8785 canonical JSON, the marked packets of
 // `manyforge_private_stream/packet_framing.hpp`, each message at most
 // kMaximumHistoryMessageBytes):
 //   request {"api_version":"manyforge.history_command.v1","command":<name>,...}
@@ -19,7 +19,9 @@
 //                     historian queue (written behind; a full queue drops and
 //                     counts, as before); no replies.
 //   append            {"event"} -> {"status": "stored"|"duplicate"}, committed
-//                     before the reply (the synchronous commits).
+//                     before the reply (the synchronous commits; the model
+//                     receiver's record of a refusal whose text it cuts,
+//                     OD-501 (3), OD-506 (77) S2).
 //   query, query_export  {"query"} -> a page.
 //   query_summaries   {"query"} -> the summary page value.
 //   captures          {"before_capture_id": <n>|null, "limit"} -> value.
@@ -36,20 +38,25 @@
 // Integers that may pass 2^53 (nanoseconds, sequences) travel as decimal
 // text.
 //
-// Threads (server): `mf_history` accepts; each connection is served on its own
-// thread (at most kMaximumHistoryConnections at once), so a long query or the
-// kept writes connection holds up no other request. A query waits on the
-// store's reader, a write only on the historian's queue lock (memory), an
-// append on the store's write. No lock is held across a socket call.
+// Threads (server): `mf_history` accepts and hands each connection to an idle
+// one of kMaximumHistoryConnections fixed workers, started with the server
+// (OD-470 (z) W11), or refuses it busy when none is idle, so a long query or
+// the kept writes connection holds up no other request. Each worker reads on
+// its own read connection of the store, opened with the server (OD-497 (20)
+// M14), so queries never wait for each other; a write waits only on the
+// historian's queue lock (memory), an append on the store's write. No lock
+// is held across a socket call.
 
 #include <manyforge_content_identity/canonical_value.hpp>
 #include <manyforge_headless/event_historian.hpp>
+#include <manyforge_private_stream/history_record.hpp>
 
+#include <array>
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <list>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -61,14 +68,16 @@
 
 namespace manyforge::headless {
 
+// The writers' shared names and bounds (history_record.hpp).
 inline constexpr std::string_view kManagerHistorySocketName =
-    "manager-history.sock";
+    private_stream::history::kManagerHistorySocketName;
 inline constexpr std::string_view kHistoryCommandApiVersion =
-    "manyforge.history_command.v1";
+    private_stream::history::kHistoryCommandApiVersion;
 inline constexpr std::string_view kHistoryCommandResponseApiVersion =
     "manyforge.history_command_response.v1";
 /// The canonical JSON ceiling (P2's and P4's bound, O24).
-inline constexpr std::size_t kMaximumHistoryMessageBytes = 16U * 1024U * 1024U;
+inline constexpr std::size_t kMaximumHistoryMessageBytes =
+    private_stream::history::kMaximumHistoryMessageBytes;
 inline constexpr std::size_t kMaximumHistoryConnections = 32U;
 /// A reply larger than one message comes in pages (each within the message
 /// bound, the next asked for with `next` on the same connection); Headless
@@ -147,11 +156,14 @@ private:
   Call(std::string_view command, content_identity::CanonicalValue::Object members);
 
   /// Sends one message on the kept writes connection (opened when needed);
-  /// false when it is lost. Under writes_mutex_.
-  [[nodiscard]] bool SendWriteLocked(const content_identity::CanonicalValue &message);
+  /// false when it is lost.
+  [[nodiscard]] bool SendWrite(const content_identity::CanonicalValue &message);
 
   std::filesystem::path root_;
-  std::mutex writes_mutex_;
+  // The writes connection: used only by the historian's writer thread
+  // (AppendBatch, ObserveDeliveryLoss) and closed by Close once that thread
+  // has ended (HeadlessApiCore::Shutdown), so no lock (OD-470 (q) V-M3: none
+  // is held across the connect and send any more).
   int writes_fd_{-1};
   std::atomic<bool> owner_losing_{false};
 };
@@ -207,17 +219,24 @@ public:
 
 private:
   struct Worker {
-    std::shared_ptr<std::atomic<bool>> done;
-    int fd{-1};
+    // Under mutex_: the connection handed over and not yet taken, and the
+    // one being served (Close shuts it down); -1 when none.
+    int handed{-1};
+    int serving{-1};
+    std::condition_variable_any wake;
+    /// This worker's read connection (M14), used by its thread only.
+    std::unique_ptr<SqliteEventHistoryStore::Reader> reader;
     std::jthread thread;
   };
 
   void Accept(const std::stop_token &stop) noexcept;
-  void Serve(int client) noexcept;
+  /// One fixed worker: serves each connection handed to it, one at a time.
+  void Work(const std::stop_token &stop, Worker &worker) noexcept;
+  void Serve(int client, SqliteEventHistoryStore::Reader &reader) noexcept;
   void ServeWrites(int client) noexcept;
   [[nodiscard]] content_identity::CanonicalValue
-  Answer(const std::string &command, const content_identity::CanonicalValue &request);
-  void Reap();
+  Answer(const std::string &command, const content_identity::CanonicalValue &request,
+         SqliteEventHistoryStore::Reader &reader);
 
   int listening_;
   std::shared_ptr<SqliteEventHistoryStore> store_;
@@ -226,7 +245,7 @@ private:
   int stop_fd_{-1};
   std::atomic<bool> closed_{false};
   std::mutex mutex_;
-  std::list<Worker> workers_;
+  std::array<Worker, kMaximumHistoryConnections> workers_;
   std::jthread acceptor_;
 };
 

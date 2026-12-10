@@ -26,9 +26,6 @@ if(NOT TARGET manyforge_core)
 endif()
 
 add_library(manyforge_ros2_control_execution
-  src/controller_binding.cpp
-  src/package.cpp
-  src/ros2_control_capability.cpp
   src/ros2_control_execution_backend.cpp
   src/volatile_motion_trace.cpp
   src/volatile_motion_trace_file.cpp
@@ -78,18 +75,6 @@ if(BUILD_TESTING)
       NO_DEFAULT_PATH REQUIRED)
     set(CMAKE_CROSSCOMPILING_EMULATOR
       env ROS_AUTOMATIC_DISCOVERY_RANGE=LOCALHOST "${MANYFORGE_RUN_RMW_ISOLATED}")
-    add_executable(test_ros2_control_execution_package
-      test/test_package.cpp)
-    target_link_libraries(test_ros2_control_execution_package PRIVATE
-      manyforge_ros2_control_execution GTest::gtest_main)
-    gtest_discover_tests(test_ros2_control_execution_package)
-
-    add_executable(test_ros2_capability
-      test/test_ros2_capability.cpp)
-    target_link_libraries(test_ros2_capability PRIVATE
-      manyforge_ros2_control_execution GTest::gtest_main)
-    gtest_discover_tests(test_ros2_capability)
-
     add_executable(test_ros2_control_execution_backend
       test/test_ros2_control_execution_backend.cpp)
     target_link_libraries(test_ros2_control_execution_backend PRIVATE
@@ -98,7 +83,6 @@ if(BUILD_TESTING)
 
     # Separately compiled adapter: timing hooks never enter the product target.
     add_library(manyforge_ros2_control_leaf_timing_test_support STATIC
-      src/controller_binding.cpp src/package.cpp src/ros2_control_capability.cpp
       src/ros2_control_execution_backend.cpp src/volatile_motion_trace.cpp
       src/volatile_motion_trace_file.cpp src/ros2_gripper_command_backend.cpp
       src/ros2_transport_resources.cpp src/scene_projection_worker.cpp)

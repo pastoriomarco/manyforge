@@ -346,9 +346,11 @@ export function PersistentKeyResetNotice({
 export interface PersistentKeyValuesSectionProps {
   /** The Applied Scenario project folder: the values follow it. */
   projectPath: string;
-  /** Re-read when the Applied Program or the live run changes. */
+  /** Re-read when the Applied Program, the live run or its values change. */
   appliedRevision: string;
   runId: number | null;
+  /** The live run's values revision (null without a run; OD-470 (bq)). */
+  valuesRevision: number | null;
   /** The current application start, for the display form of run numbers. */
   applicationStartId: ApplicationStartId | null;
   sceneResourceIds: readonly string[];
@@ -364,6 +366,7 @@ export function PersistentKeyValuesSection({
   projectPath,
   appliedRevision,
   runId,
+  valuesRevision,
   applicationStartId,
   sceneResourceIds,
   frameProgram,
@@ -390,7 +393,7 @@ export function PersistentKeyValuesSection({
         }
       });
     return () => controller.abort();
-  }, [appliedRevision, client, projectPath, readSequence, runId]);
+  }, [appliedRevision, client, projectPath, readSequence, runId, valuesRevision]);
 
   const perform = useCallback(async (
     action: () => Promise<PersistentKeyValues | null>,

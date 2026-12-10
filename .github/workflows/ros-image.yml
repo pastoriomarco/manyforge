@@ -9,8 +9,12 @@ name: ros-image
 # with unchanged inputs it builds nothing and only adds that tag. Its success
 # on a v* tag starts manyforge-image.yml. Rerun by hand with
 #   gh workflow run ros-image.yml --ref vX.Y.Z
+# Every push to dev runs it too (OD-470 (ba)): a push that changes the image
+# inputs builds the image, any other finds it and builds nothing. Its success
+# starts ros-integration.yml's per-push lanes in that image.
 on:
   push:
+    branches: [dev]
     tags: ['v*']
   workflow_dispatch:
 

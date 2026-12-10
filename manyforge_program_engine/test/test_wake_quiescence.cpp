@@ -7,13 +7,17 @@
 // changed by D5: the wait ends at the earliest node deadline, not a period).
 // Also the routing rules: a late answer of an ended attempt changes no other
 // attempt (E3), a closed link reaches every run (OD-405).
+//
+// OD-470 (aw): an arrival is judged at once and its run stepped until
+// quiescent in the arrival's turn (N6, B1); there is no inbox and no posting
+// thread (N1). Tests changed by it name B1 or N1; the coalescing test is
+// restored to 0.4.1's (every row reaches the wait, OD-470 (au)).
 
 #include "engine_test_support.hpp"
 
 #include <algorithm>
 #include <memory>
 #include <string>
-#include <thread>
 #include <type_traits>
 #include <vector>
 
@@ -22,6 +26,22 @@ namespace {
 using namespace manyforge::program_engine;
 using namespace manyforge::program_engine::test;
 using Kind = LeafScript::Kind;
+
+/// A declared rule_state subject (N4).
+[[nodiscard]] SubjectDeclaration Rule(const std::string &rule) {
+  SubjectDeclaration declaration;
+  declaration.fact = manyforge::link::L1Fact::rule_state;
+  declaration.first = rule;
+  return declaration;
+}
+
+/// A rule_state row carrying `value` (its `sequence`; 1 is the rule
+/// tripped, anything else clear).
+[[nodiscard]] CanonicalValue::Object RuleRow(const double value) {
+  return {{"installed", CanonicalValue(true)},
+          {"sequence", CanonicalValue(value)},
+          {"state", CanonicalValue(value == 1.0 ? "tripped" : "clear")}};
+}
 
 [[nodiscard]] std::size_t Count(const Journal &journal, const std::string &entry) {
   return static_cast<std::size_t>(
@@ -47,10 +67,12 @@ TEST(Wake, AWokenRunIsTickedAtOnceAndAlone) {
 }
 
 // test_a_run_woken_during_its_tick_is_ticked_again_right_after_never_twice_at_once
+// B1: the events made during the run's step are acted on in the same turn
+// (a second round), never twice at once.
 TEST(Wake, ARunWokenDuringItsTickIsTickedAgainRightAfterNeverTwiceAtOnce) {
   Engine engine;
   LeafScript a = Waits(Kind::kWaitCommand);
-  // Two events arrive while the run is being ticked: they coalesce.
+  // Two events arrive while the run is being stepped.
   a.on_enter = [&engine](const NodeAttempt &attempt) {
     engine.Poke(attempt.program_run_id, attempt.node_instance_id,
                 attempt.node_attempt_id);
@@ -59,9 +81,7 @@ TEST(Wake, ARunWokenDuringItsTickIsTickedAgainRightAfterNeverTwiceAtOnce) {
   };
   engine.leaves.scripts["a"] = a;
   ::manyforge::program_engine::Run &run = engine.Open(1, Leaf("a"));
-  ASSERT_TRUE(engine.loop.Turn());  // Tick 1: entered, waiting.
-  EXPECT_EQ(run.ticks(), 1U);
-  ASSERT_TRUE(engine.loop.Turn());  // Right after: tick 2 takes both events.
+  ASSERT_TRUE(engine.loop.Turn());  // Round 1: entered; round 2: acts.
   EXPECT_EQ(run.ticks(), 2U);
   EXPECT_EQ(run.tree_end(), TreeEnd::kSucceeded);
   EXPECT_FALSE(engine.loop.Turn());
@@ -77,8 +97,9 @@ TEST(Wake, AnAnswerWakesItsRunWithoutWaitingForAPeriod) {
   // No period: with every leaf waiting there is nothing to wake for.
   EXPECT_EQ(engine.loop.NextDeadline(), std::nullopt);
   engine.Answer(1);
-  ASSERT_TRUE(engine.loop.Turn());
+  // B1: acted on in the arrival's own turn.
   EXPECT_EQ(run.tree_end(), TreeEnd::kSucceeded);
+  EXPECT_FALSE(engine.loop.Turn());
 }
 
 // WakeSet.WakesOnlyTheRunsWatchingAChange
@@ -91,6 +112,8 @@ TEST(Wake, AFactWakesOnlyTheRunsWatchingItsSubject) {
   engine.leaves.scripts["a"] = a;
   engine.leaves.scripts["b"] = b;
   engine.leaves.scripts["c"] = Waits(Kind::kWaitCommand);
+  engine.Declare({Rule("r1"),
+                  Rule("r2")});
   ::manyforge::program_engine::Run &first = engine.Open(1, Leaf("a"));
   ::manyforge::program_engine::Run &second = engine.Open(2, Leaf("b"));
   ::manyforge::program_engine::Run &third = engine.Open(3, Leaf("c"));
@@ -98,19 +121,21 @@ TEST(Wake, AFactWakesOnlyTheRunsWatchingItsSubject) {
   const auto second_ticks = second.ticks();
   const auto third_ticks = third.ticks();
   engine.PostFact("rule_state", {{"rule_id", CanonicalValue("r1")}},
-                  {{"value", CanonicalValue(1.0)}});
+                  RuleRow(1.0));
   engine.Settle();
   EXPECT_EQ(first.tree_end(), TreeEnd::kSucceeded);
   EXPECT_EQ(second.ticks(), second_ticks);
   EXPECT_EQ(third.ticks(), third_ticks);
-  // A subject nobody watches wakes nothing.
+  // A subject nobody watches (not declared: not kept, B4) wakes nothing.
   engine.PostFact("rule_state", {{"rule_id", CanonicalValue("r3")}},
-                  {{"value", CanonicalValue(1.0)}});
+                  RuleRow(1.0));
   EXPECT_FALSE(engine.loop.Turn());
 }
 
-// WakeSet.CoalescesWakesFromAnyThreadAndEndsAtItsDeadline (changed by D5)
-TEST(Wake, EventsFromAnyThreadCoalesceAndTheWaitEndsAtTheEarliestDeadline) {
+// WakeSet.CoalescesWakesFromAnyThreadAndEndsAtItsDeadline (changed by D5;
+// N1: no posting threads; the engine-local events of one turn are acted on
+// together, in order)
+TEST(Wake, EventsOfOneTurnAreActedOnTogetherAndTheWaitEndsAtTheEarliestDeadline) {
   Engine engine;
   LeafScript a = Waits(Kind::kWaitCommand);
   a.keep_waiting = true;
@@ -123,16 +148,11 @@ TEST(Wake, EventsFromAnyThreadCoalesceAndTheWaitEndsAtTheEarliestDeadline) {
   const Nanoseconds opened = engine.clock.Now();
   engine.Settle();
   const auto ticks = run.ticks();
-  const auto signals = engine.waiter.signals.load();
-  std::thread poster([&engine] {
-    for (int i = 0; i < 3; ++i)
-      engine.Poke(1, "a", 1);
-  });
-  poster.join();
-  EXPECT_EQ(engine.waiter.signals.load(), signals + 1U);  // One wake.
+  for (int i = 0; i < 3; ++i)
+    engine.Poke(1, "a", 1);
   ASSERT_TRUE(engine.loop.Turn());
   EXPECT_FALSE(engine.loop.Turn());
-  EXPECT_EQ(run.ticks(), ticks + 1U);  // Three events, one tick.
+  EXPECT_EQ(run.ticks(), ticks + 1U);  // Three events, one round.
   EXPECT_EQ(Count(engine.journal, "resume:a"), 3U);
   // Nothing ready: the loop waits until the timer's deadline, nothing else.
   EXPECT_EQ(engine.loop.NextDeadline(), opened + 100 * kMs);
@@ -143,6 +163,8 @@ TEST(Quiescence, ARunWaitingOnAnInputMakesZeroTicksUntilTheEdge) {
   LeafScript a = Waits(Kind::kWaitFact);
   a.fact = RuleFact("r1");
   engine.leaves.scripts["a"] = a;
+  engine.Declare({Rule("r1"),
+                  Rule("other")});
   ::manyforge::program_engine::Run &run = engine.Open(1, Leaf("a"));
   engine.Settle();
   const auto ticks = run.ticks();
@@ -150,12 +172,12 @@ TEST(Quiescence, ARunWaitingOnAnInputMakesZeroTicksUntilTheEdge) {
   for (int step = 0; step < 1000; ++step) {
     engine.clock.Advance(1 * kMs);
     engine.PostFact("rule_state", {{"rule_id", CanonicalValue("other")}},
-                    {{"value", CanonicalValue(static_cast<double>(step))}});
+                    RuleRow(static_cast<double>(step)));
     EXPECT_FALSE(engine.loop.Turn());
   }
   EXPECT_EQ(run.ticks(), ticks);
   engine.PostFact("rule_state", {{"rule_id", CanonicalValue("r1")}},
-                  {{"value", CanonicalValue(1.0)}});
+                  RuleRow(1.0));
   engine.Settle();
   EXPECT_EQ(run.ticks(), ticks + 1U);
   EXPECT_EQ(run.tree_end(), TreeEnd::kSucceeded);
@@ -169,22 +191,25 @@ TEST(Quiescence, RunningWithoutADeclaredWaitCannotBeWritten) {
   EXPECT_TRUE(LeafStep::Running(Wait::ForCommand()).wait().has_value());
 }
 
+// OD-470 (au): every row of a subject reaches the waiting leaf, in arrival
+// order (0.4.1's test restored; S1's latest-per-subject coalescing withdrawn).
+// B1: each arrival is acted on in its own turn (0.4.1: one tick for both).
 TEST(Quiescence, CoalescingNeverLosesAnEdge) {
   Engine engine;
   LeafScript a = Waits(Kind::kWaitFact);
   a.fact = RuleFact("r1");
   a.keep_waiting = true;
   engine.leaves.scripts["a"] = a;
+  engine.Declare({Rule("r1")});
   ::manyforge::program_engine::Run &run = engine.Open(1, Leaf("a"));
   engine.Settle();
   const auto ticks = run.ticks();
   engine.PostFact("rule_state", {{"rule_id", CanonicalValue("r1")}},
-                  {{"value", CanonicalValue(1.0)}});
+                  RuleRow(1.0));
   engine.PostFact("rule_state", {{"rule_id", CanonicalValue("r1")}},
-                  {{"value", CanonicalValue(0.0)}});
+                  RuleRow(0.0));
   engine.Settle();
-  // One tick, both changes, in arrival order.
-  EXPECT_EQ(run.ticks(), ticks + 1U);
+  EXPECT_EQ(run.ticks(), ticks + 2U);
   EXPECT_EQ(Count(engine.journal, "fact:a:1"), 1U);
   EXPECT_EQ(Count(engine.journal, "fact:a:0"), 1U);
   EXPECT_LT(std::find(engine.journal.begin(), engine.journal.end(), "fact:a:1"),
@@ -226,7 +251,7 @@ TEST(Routing, AClosedLinkReachesEveryRunAndItsWaitingLeaves) {
   manyforge::engine_link::LinkClosed closed;
   closed.code = "execution_owner_connection_lost";
   closed.cause = manyforge::engine_link::CloseCause::kPeerClosed;
-  engine.inbox.PostLinkClosed(LinkId::kExecutionHost, closed);
+  engine.loop.LinkClosed(LinkId::kExecutionHost, closed);
   engine.Settle();
   EXPECT_EQ(one.tree_end(), TreeEnd::kFailed);
   EXPECT_EQ(two.tree_end(), TreeEnd::kFailed);
@@ -239,8 +264,7 @@ TEST(Routing, AClosedLinkReachesEveryRunAndItsWaitingLeaves) {
 TEST(Routing, ARequestTheLinkRefusesIsTheNodesResult) {
   Engine engine;
   RecordingObserver observer;
-  engine.host.refusal = manyforge::engine_link::LinkError{
-      "execution_command_oversized", "too large", {}, "program_runner"};
+  engine.host.refusal = TypedError::Plain("execution_command_oversized", "too large", "program_runner");
   engine.leaves.scripts["a"] = Waits(Kind::kWaitRequest);
   ::manyforge::program_engine::Run &run = engine.Open(1, Leaf("a"), &observer);
   engine.Settle();
@@ -255,7 +279,9 @@ TEST(Routing, ADormantRunKeepsItsEventsAndItsObserverSeesThemAtOnce) {
   engine.leaves.scripts["a"] = Waits(Kind::kWaitRequest);
   ::manyforge::program_engine::Run &run = engine.Open(1, Leaf("a"), &observer);
   engine.Settle();
-  run.SetTreeScheduled(false);  // A Halt.
+  // A Halt (OD-423). SetTreeScheduled(false) alone is a failure pause, whose
+  // judged results step at once (OD-499 (61)).
+  run.SetHalted(true);
   engine.Settle();
   const auto events = observer.events;
   engine.Answer(1);
@@ -263,7 +289,7 @@ TEST(Routing, ADormantRunKeepsItsEventsAndItsObserverSeesThemAtOnce) {
   EXPECT_EQ(observer.events, events + 1U);  // Seen when routed.
   EXPECT_EQ(Count(engine.journal, "resume:a"), 0U);
   EXPECT_FALSE(run.tree_end().has_value());
-  run.SetTreeScheduled(true);
+  run.SetHalted(false);  // Execute
   engine.Settle();
   EXPECT_EQ(run.tree_end(), TreeEnd::kSucceeded);
 }

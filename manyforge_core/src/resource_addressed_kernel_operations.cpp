@@ -978,82 +978,69 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
     operation_state_dto.runtime_scale_generation = RuntimeScaleGeneration(0U);
   }
 
-  std::optional<PreparedParticipantStopPlanDTO> ordinary_stop_plan;
-  std::optional<PreparedParticipantStopPlanDTO> fault_stop_plan;
-  {
-    PreparedParticipantStopPlanContextDTO stop_context{
-        operation_id,
-        operation_revision,
-        participant_id,
-        intent.program_revision,
-        intent.program_binding_id,
-        intent.program_run_id,
-        payload_kind == OperationParticipantPayloadKind::kMotion
-            ? resolved.value().default_operator_stop_profile
-            : std::optional<MotionInterruptStopProfileDTO>{},
-        payload_kind == OperationParticipantPayloadKind::kMotion &&
-                resolved.value().default_operator_stop_profile.has_value()
-            ? ParticipantStopProfilePurposeDTO::kOperator
-            : ParticipantStopProfilePurposeDTO::kOrdinary,
-        std::nullopt,
-        resolved.value().stop_node_category};
-    auto made_ordinary_stop_plan = MakePreparedParticipantStopPlan(
-        resolved.value().stop_readiness->value().resolved_stop_base_plan, std::move(stop_context),
-        binding.resources, resolved.value().retained_default_stop_limits);
-    if (!made_ordinary_stop_plan.ok()) {
-      return Result<OperationAcceptedDTO>::Err(made_ordinary_stop_plan.error());
-    }
-    if (payload_kind == OperationParticipantPayloadKind::kMotion &&
-        !resolved.value().default_fault_stop_profile.has_value() &&
-        controller_goal_cancel_stage_index(made_ordinary_stop_plan.value()) ==
-            made_ordinary_stop_plan.value().stage_commands.size()) {
-      return reject<OperationAcceptedDTO>(
-          "motion without a fault Stop profile requires a qualified controller-goal cancel",
-          "runtime_collision_cancel_unqualified", ErrorCode::kUnsupportedCapability);
-    }
-    auto made_fault_stop_plan = make_runtime_fault_stop_plan(
-        *resolved.value().stop_readiness,
-        payload_kind == OperationParticipantPayloadKind::kMotion
-            ? resolved.value().default_fault_stop_profile
-            : std::optional<MotionInterruptStopProfileDTO>{},
-        binding, resolved.value().retained_default_stop_limits, resolved.value().stop_node_category,
-        operation_id, operation_revision, participant_id, intent.program_revision,
-        intent.program_binding_id, intent.program_run_id);
-    if (!made_fault_stop_plan.ok()) {
-      return Result<OperationAcceptedDTO>::Err(made_fault_stop_plan.error());
-    }
-
-    ordinary_stop_plan = std::move(made_ordinary_stop_plan.value());
-    fault_stop_plan = std::move(made_fault_stop_plan.value());
+  PreparedParticipantStopPlanContextDTO stop_context{
+      operation_id,
+      operation_revision,
+      participant_id,
+      intent.program_revision,
+      intent.program_binding_id,
+      intent.program_run_id,
+      payload_kind == OperationParticipantPayloadKind::kMotion
+          ? resolved.value().default_operator_stop_profile
+          : std::optional<MotionInterruptStopProfileDTO>{},
+      payload_kind == OperationParticipantPayloadKind::kMotion &&
+              resolved.value().default_operator_stop_profile.has_value()
+          ? ParticipantStopProfilePurposeDTO::kOperator
+          : ParticipantStopProfilePurposeDTO::kOrdinary,
+      std::nullopt,
+      resolved.value().stop_node_category};
+  auto made_ordinary_stop_plan = MakePreparedParticipantStopPlan(
+      resolved.value().stop_readiness->value().resolved_stop_base_plan, std::move(stop_context),
+      binding.resources, resolved.value().retained_default_stop_limits);
+  if (!made_ordinary_stop_plan.ok()) {
+    return Result<OperationAcceptedDTO>::Err(made_ordinary_stop_plan.error());
   }
+  if (payload_kind == OperationParticipantPayloadKind::kMotion &&
+      !resolved.value().default_fault_stop_profile.has_value() &&
+      controller_goal_cancel_stage_index(*made_ordinary_stop_plan.value()) ==
+          made_ordinary_stop_plan.value()->stage_commands.size()) {
+    return reject<OperationAcceptedDTO>(
+        "motion without a fault Stop profile requires a qualified controller-goal cancel",
+        "runtime_collision_cancel_unqualified", ErrorCode::kUnsupportedCapability);
+  }
+  auto made_fault_stop_plan = make_runtime_fault_stop_plan(
+      *resolved.value().stop_readiness,
+      payload_kind == OperationParticipantPayloadKind::kMotion
+          ? resolved.value().default_fault_stop_profile
+          : std::optional<MotionInterruptStopProfileDTO>{},
+      binding, resolved.value().retained_default_stop_limits, resolved.value().stop_node_category,
+      operation_id, operation_revision, participant_id, intent.program_revision,
+      intent.program_binding_id, intent.program_run_id);
+  if (!made_fault_stop_plan.ok()) {
+    return Result<OperationAcceptedDTO>::Err(made_fault_stop_plan.error());
+  }
+
+  auto ordinary_stop_plan = std::move(made_ordinary_stop_plan.value());
+  auto fault_stop_plan = std::move(made_fault_stop_plan.value());
 
   std::optional<PreparedOperationParticipantDTO> prepared_command_product;
   if (payload_kind == OperationParticipantPayloadKind::kCapabilityCommand) {
     auto made = build_prepared_capability_command_participant(
         intent, std::get<CapabilityCommandIntentDTO>(intent.participants.front().payload),
-        resolved.value().binding, *resolved.value().stop_readiness,
-        resolved.value().retained_default_stop_limits, resolved.value().stop_node_category,
-        operation_id, operation_revision, participant_id, *ordinary_stop_plan);
+        resolved.value().binding, *resolved.value().stop_readiness, operation_id,
+        operation_revision, participant_id, ordinary_stop_plan);
     if (!made.ok()) {
       return Result<OperationAcceptedDTO>::Err(made.error());
     }
     prepared_command_product = std::move(made.value());
   }
 
-  std::shared_ptr<const PreparedParticipantStopPlanDTO> retained_stop_plan;
-  std::shared_ptr<const PreparedParticipantStopPlanDTO> retained_fault_stop_plan;
   std::shared_ptr<const PreparedOperationParticipantDTO> retained_command_product;
   std::map<OperationNumber, std::unique_ptr<ActiveOperation>>::node_type prepared_operation;
   std::shared_ptr<const detail::MotionResumeIntent> continuation;
   ReplayEntry prepared_replay{intent, accepted};
   bool dispatch_allowed = false;
   try {
-    if (ordinary_stop_plan)
-      retained_stop_plan =
-          std::make_shared<const PreparedParticipantStopPlanDTO>(std::move(*ordinary_stop_plan));
-    if (fault_stop_plan)
-      retained_fault_stop_plan =
-          std::make_shared<const PreparedParticipantStopPlanDTO>(std::move(*fault_stop_plan));
     if (prepared_command_product.has_value()) {
       retained_command_product = std::make_shared<const PreparedOperationParticipantDTO>(
           std::move(*prepared_command_product));
@@ -1068,9 +1055,9 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
                                                     resolved.value().retained_default_stop_limits,
                                                     resolved.value().stop_node_category,
                                                     resolved.value().default_operator_stop_profile,
-                                                    retained_stop_plan,
+                                                    ordinary_stop_plan,
                                                     resolved.value().default_fault_stop_profile,
-                                                    retained_fault_stop_plan,
+                                                    fault_stop_plan,
                                                     std::nullopt,
                                                     engine,
                                                     resolved.value().prepared_motion_engine,
@@ -1082,6 +1069,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
                                                     0U,
                                                     0U,
                                                     0U,
+                                                    false,
                                                     false,
                                                     false,
                                                     false,
@@ -1114,7 +1102,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
           *resolved.value().stop_readiness, requested_tcp_linear_speed_mps,
           *resolved.value().deployment_maximum_tcp_linear_speed_mps,
           resolved.value().retained_default_stop_limits, resolved.value().stop_node_category,
-          retained_stop_plan, retained_fault_stop_plan, continuation});
+          ordinary_stop_plan, fault_stop_plan, continuation});
       // A replacement that watches a signal carries its rule's actions, as
       // an ordinary start does (OD-223).
       if (!motion_request->motion_interrupt_scopes.empty()) {
@@ -1300,8 +1288,8 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
             *resolved.value().deployment_maximum_tcp_linear_speed_mps,
             resolved.value().retained_default_stop_limits,
             resolved.value().stop_node_category,
-            retained_stop_plan,
-            retained_fault_stop_plan,
+            ordinary_stop_plan,
+            fault_stop_plan,
             continuation}});
     // OD-418 (1): `accepted` is the answer once the operation is admitted;
     // planning admission and planning follow on the host's planning pool.
@@ -1356,6 +1344,7 @@ Result<OperationAcceptedDTO> ResourceAddressedExecutionKernel::execute(
           cancel_preparation = participant.stop_owns_reconciliation() &&
                                active_operation->terminal_stop_result().has_value();
           participant.prepare_in_flight = cancel_preparation;
+          if (!cancel_preparation) NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
           if (!cancel_preparation) wake_stop_after_preparation_borrow_locked(operation_id);
           if (participant.subordinate_id != 0U &&
               participant.subordinate_id != prepared_execution.value()) {
@@ -1407,6 +1396,7 @@ void ResourceAddressedExecutionKernel::prepare_admitted_motion(
         operation->state.stop_event_id.has_value() || operation->ended()) {
       if (operation != nullptr) {
         operation->participants.front().prepare_in_flight = false;
+        NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
         settle_completed_control_locked(operation_id);
         wake_stop_after_preparation_borrow_locked(operation_id);
         note_completed_retirement_locked(*operation);
@@ -1425,6 +1415,7 @@ void ResourceAddressedExecutionKernel::prepare_admitted_motion(
         !participant.prepared_dispatch_released) {
       participant.superseded_before_prepare = true;
       participant.prepare_in_flight = false;
+      NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
       settle_completed_control_locked(operation_id);
       wake_stop_after_preparation_borrow_locked(operation_id);
       superseded_while_queued = true;
@@ -1463,6 +1454,7 @@ void ResourceAddressedExecutionKernel::prepare_admitted_motion(
           // A timed-out Stop keeps this call's borrow until its late product
           // has been disposed of. The ended Stop cannot do cleanup.
           active_operation->participants.front().prepare_in_flight = cancel_preparation;
+          if (!cancel_preparation) NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
           if (!cancel_preparation) wake_stop_after_preparation_borrow_locked(operation_id);
         }
         auto* participant =
@@ -1529,6 +1521,7 @@ void ResourceAddressedExecutionKernel::finish_subordinate_admission(
     std::lock_guard state_lock(state_mutex_);
     if (auto* operation = find_active_operation_locked(operation_id)) {
       operation->participants.front().prepare_in_flight = false;
+      NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
       settle_completed_control_locked(operation_id);
       wake_stop_after_preparation_borrow_locked(operation_id);
     }
@@ -1600,9 +1593,16 @@ Result<OperationControlAcceptedDTO> ResourceAddressedExecutionKernel::apply_cont
   else
     commit_gate.emplace(*this, request.operation_id);
   auto& commit = *commit_gate;
-  if (completion_settlement && !commit.claimed())
+  if (completion_settlement && !commit.claimed()) {
+    // OD-499 (57) F11: the Kernel's own settlement is retried by a later
+    // reconcile pass (manual settlement) or at the gate's release
+    // (retirement); the release owes that pass.
+    std::lock_guard state_lock(state_mutex_);
+    if (auto* operation = find_active_operation_locked(request.operation_id))
+      operation->owe_reconcile_at_commit_release();
     return reject<OperationControlAcceptedDTO>("the operation's commit gate is held",
                                                "operation_control_busy");
+  }
   std::vector<ControlTarget> targets;
   bool reset_already_terminal = false;
   bool no_effect_preparation_retirement = false;
@@ -3059,18 +3059,6 @@ ResourceAddressedExecutionKernel::resolve_program_selection_locked(
   return Result<Indices>::Ok(std::move(indices));
 }
 
-bool ResourceAddressedExecutionKernel::program_node_effectful_locked(
-    const ProgramRunNumber& program_run_id, const std::size_t index) const {
-  if (!program_cycle_claim_run_.has_value() || !program_cycle_claim_run_->capture ||
-      program_cycle_claim_run_->program_run_id != program_run_id ||
-      !program_cycle_claim_run_->capture->table ||
-      index >= program_cycle_claim_run_->capture->table->nodes.size())
-    return true;
-  const auto& effects = program_cycle_claim_run_->capture->table->nodes[index].target_effects;
-  return std::any_of(effects.begin(), effects.end(),
-                     [](const auto& effect) { return effect.effectful; });
-}
-
 // ==== Holds and releases (stop state model §2.3, §3.4, §4; slice K2) ====
 
 namespace {
@@ -3188,20 +3176,6 @@ ProgramNodeHoldStateDTO ResourceAddressedExecutionKernel::node_display_state_loc
       return ProgramNodeHoldStateDTO::kHeld;
   }
   return ProgramNodeHoldStateDTO::kHeld;
-}
-
-bool ResourceAddressedExecutionKernel::cell_stopping_locked() const noexcept {
-  return stopping_count_ > 0U;
-}
-
-bool ResourceAddressedExecutionKernel::halt_releasable_locked(
-    const ProgramCycleClaimRun& run) const noexcept {
-  const auto& hold = run.hold;
-  return (hold.frozen == RunFrozenLevel::kHalt || hold.frozen == RunFrozenLevel::kRunnerLoss) &&
-         std::all_of(hold.stopping.begin(), hold.stopping.end(),
-                     [](const auto count) { return count == 0U; }) &&
-         std::all_of(hold.failed.begin(), hold.failed.end(),
-                     [](const auto count) { return count == 0U; });
 }
 
 bool ResourceAddressedExecutionKernel::manual_handover_allowed_locked() const noexcept {
@@ -3901,7 +3875,7 @@ Result<RuntimeScaleAcceptedDTO> ResourceAddressedExecutionKernel::set_runtime_sc
 
   // No blocking guard on this thread: a refused or mismatched effect is kept
   // as the operation's pending failure and recorded by the host's next
-  // reconcile pass (OD-149).
+  // reconcile pass (OD-149), which the kept failure wakes (OD-499 (57) F11).
   const auto mark_failed = [&](IResolvedParticipantExecutionEngine* engine, ErrorDTO failure,
                                const char* reason) {
     std::lock_guard state_lock(state_mutex_);
@@ -3916,6 +3890,8 @@ Result<RuntimeScaleAcceptedDTO> ResourceAddressedExecutionKernel::set_runtime_sc
     active_operation->pending_runtime_scale->failure = ActiveOperation::PendingRuntimeScaleFailure{
         engine, accepted.operation_revision, accepted.runtime_scale_generation,
         std::move(failure), reason};
+    // OD-499 (57) F11: the pending failure wakes the reconcile lane.
+    NotifyExecutionEventChange();
   };
   for (const auto& target : effect_targets) {
     const auto commanded = [&]() -> Result<ResolvedRuntimeScaleAcceptedDTO> {
@@ -4234,7 +4210,15 @@ void ResourceAddressedExecutionKernel::run_runtime_scale_step(
   // follows the guard's release (set_runtime_scale_impl).
   try {
     OperationCommitGuard commit(*this, operation_id, std::try_to_lock);
-    if (!commit.claimed()) return;
+    if (!commit.claimed()) {
+      // OD-499 (57) F11: the step stays pending; the gate's release owes the
+      // next reconcile pass.
+      std::lock_guard state_lock(state_mutex_);
+      if (auto* operation = find_active_operation_locked(operation_id);
+          operation != nullptr && operation->pending_runtime_scale.has_value())
+        operation->owe_reconcile_at_commit_release();
+      return;
+    }
     std::optional<ActiveOperation::PendingRuntimeScale> entry;
     {
       std::unique_lock state_lock(state_mutex_);

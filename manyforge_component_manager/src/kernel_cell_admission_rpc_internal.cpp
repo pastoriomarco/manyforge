@@ -2,8 +2,6 @@
 #include <manyforge_core/types/request_key.hpp>
 #include <manyforge_component_manager/kernel_cell_admission_rpc_internal.hpp>
 
-#include "manager_liveness_rpc_internal.hpp"
-
 #include <bit>
 #include <cmath>
 #include <cstdint>
@@ -75,13 +73,6 @@ public:
       v |= std::uint64_t(Byte()) << s;
     return v;
   }
-  std::uint32_t U32() {
-    const auto value = U64();
-    if (value > std::numeric_limits<std::uint32_t>::max()) {
-      Fail("uint32 value out of range");
-    }
-    return static_cast<std::uint32_t>(value);
-  }
   std::int64_t I64() { return static_cast<std::int64_t>(U64()); }
   std::string String() {
     auto n = U64();
@@ -91,7 +82,6 @@ public:
     pos_ += n;
     return v;
   }
-  bool HasRemaining() const { return pos_ < in_.size(); }
   void Finish() const {
     if (pos_ != in_.size())
       Fail("trailing packet fields");
@@ -352,65 +342,6 @@ core::ProgramCycleStatusDTO ProgramCycle(Reader &r) {
       })};
 }
 
-void Readiness(Writer &w, const core::CellAdmissionReadinessSnapshotDTO &x) {
-  w.Bool(x.program_cycle_status_current);
-  Opt(w, x.program_cycle_status,
-      [](Writer &w, const auto &v) { ProgramCycle(w, v); });
-  w.Bool(x.required_component_status_current);
-  w.U64(x.required_component_total);
-  w.U64(x.required_component_current_compatible_ready_converged);
-  w.Bool(x.deployment_status_current);
-  w.Bool(x.deployment_converged);
-  w.U64(x.blocking_fault_count);
-  w.U64(x.unresolved_owner_count);
-  w.U64(x.unsettled_effect_count);
-  if (x.program_runner_loss) {
-    const auto &loss = *x.program_runner_loss;
-    if (!core::ValidateProgramRunnerContactLoss(loss).ok())
-      Fail("invalid Program Runner contact loss");
-    w.Bool(true);
-    ProgramCycle(w, loss.established_cycle);
-    w.String(loss.failure_predicate);
-    w.String(loss.message);
-    Opt(w, loss.fault_code,
-        [](Writer &w, const std::string &code) { w.String(code); });
-  }
-}
-
-core::CellAdmissionReadinessSnapshotDTO Readiness(Reader &r) {
-  core::CellAdmissionReadinessSnapshotDTO x;
-  x.program_cycle_status_current = r.Bool();
-  x.program_cycle_status = Opt<core::ProgramCycleStatusDTO>(
-      r, [](Reader &r) { return ProgramCycle(r); });
-  x.required_component_status_current = r.Bool();
-  x.required_component_total = r.U32();
-  x.required_component_current_compatible_ready_converged = r.U32();
-  x.deployment_status_current = r.Bool();
-  x.deployment_converged = r.Bool();
-  x.blocking_fault_count = r.U32();
-  x.unresolved_owner_count = r.U32();
-  x.unsettled_effect_count = r.U32();
-  if (r.HasRemaining()) {
-    if (!r.Bool())
-      Fail("Program Runner loss extension must be present or omitted");
-    core::ProgramRunnerContactLossDTO loss{
-        ProgramCycle(r), r.String(), r.String(),
-        Opt<std::string>(r, [](Reader &r) { return r.String(); })};
-    if (!core::ValidateProgramRunnerContactLoss(loss).ok())
-      Fail("invalid Program Runner contact loss");
-    x.program_runner_loss = std::move(loss);
-  }
-  if (x.required_component_current_compatible_ready_converged >
-      x.required_component_total) {
-    Fail("readiness count exceeds total");
-  }
-  if (x.program_cycle_status.has_value() &&
-      !core::ValidateProgramCycleStatus(*x.program_cycle_status).ok()) {
-    Fail("invalid program-cycle status");
-  }
-  return x;
-}
-
 void RecoveryQuery(Writer &w,
                    const core::CellAdmissionRecoveryReceiptQueryDTO &x) {
   Intent(w, x.intent);
@@ -550,25 +481,18 @@ DispatchKernelCellAdmissionRpc(core::IKernelCellAdmissionPort &kernel,
 }
 std::string
 EncodeKernelCellAdmissionRpcRequest(const KernelCellAdmissionRpcPacket &x) {
+  // `cell_admission_update_readiness` and `cell_admission_publish_liveness`
+  // travel on the liveness channel, typed (host_liveness.fbs).
   const bool get = x.command == "cell_admission_get";
-  const bool readiness = x.command == "cell_admission_update_readiness";
-  const bool liveness = x.command == "cell_admission_publish_liveness";
   const bool acquire = x.command == "cell_admission_acquire";
   const bool release = x.command == "cell_admission_release";
   const bool recovery_receipt =
       x.command == "cell_admission_recovery_receipt";
   const bool program_reset_scene =
       x.command == "cell_admission_validate_program_reset_scene";
-  if (!get && !readiness && !liveness && !acquire && !release &&
-      !recovery_receipt && !program_reset_scene)
+  if (!get && !acquire && !release && !recovery_receipt && !program_reset_scene)
     Fail("unknown cell-admission command");
   if ((get && !std::holds_alternative<std::monostate>(x.request)) ||
-      (readiness &&
-       !std::holds_alternative<core::CellAdmissionReadinessSnapshotDTO>(
-           x.request)) ||
-      (liveness &&
-       !std::holds_alternative<core::ManagerLivenessObservationDTO>(
-           x.request)) ||
       (acquire &&
        !std::holds_alternative<core::CellAdmissionClaimIntentDTO>(x.request) &&
        !std::holds_alternative<ManagerApplyClaimAcquireRequest>(x.request)) ||
@@ -590,12 +514,9 @@ EncodeKernelCellAdmissionRpcRequest(const KernelCellAdmissionRpcPacket &x) {
       [&](const auto &v) {
         using T = std::decay_t<decltype(v)>;
         if constexpr (!std::is_same_v<T, std::monostate>) {
-          if constexpr (std::is_same_v<T,
-                                       core::CellAdmissionReadinessSnapshotDTO>)
-            Readiness(w, v);
-          else if constexpr (
-              std::is_same_v<T, core::ManagerLivenessObservationDTO>)
-            w.String(EncodeManagerLivenessRpcResponse(v));
+          if constexpr (std::is_same_v<T, core::CellAdmissionReadinessSnapshotDTO> ||
+                        std::is_same_v<T, core::ManagerLivenessObservationDTO>)
+            Fail("readiness and liveness are liveness-channel commands");
           else if constexpr (std::is_same_v<T,
                                             core::CellAdmissionClaimIntentDTO>) {
             Intent(w, v);
@@ -632,10 +553,6 @@ DecodeKernelCellAdmissionRpcRequest(std::string_view b) {
   KernelCellAdmissionRpcRequest x;
   if (command == "cell_admission_get")
     x = std::monostate{};
-  else if (command == "cell_admission_update_readiness")
-    x = Readiness(r);
-  else if (command == "cell_admission_publish_liveness")
-    x = DecodeManagerLivenessRpcResponse(r.String());
   else if (command == "cell_admission_acquire") {
     auto v = Intent(r);
     if (!core::ValidateCellAdmissionClaimIntent(v).ok())

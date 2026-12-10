@@ -65,8 +65,8 @@ struct ResolvedPreparedMotionExecutionRequestDTO final {
   double deployment_maximum_tcp_linear_speed_mps{};
   std::vector<HardStopResourceLimitDTO> retained_default_stop_limits;
   MotionInterruptNodeCategory stop_node_category{MotionInterruptNodeCategory::kGeneric};
-  std::shared_ptr<const PreparedParticipantStopPlanDTO> ordinary_stop_plan;
-  std::shared_ptr<const PreparedParticipantStopPlanDTO> fault_stop_plan;
+  VerifiedParticipantStopPlan ordinary_stop_plan;
+  std::optional<VerifiedParticipantStopPlan> fault_stop_plan;
   // Existing owner supplies semantic destinations only, never old dispatch authority.
   std::shared_ptr<const detail::MotionResumeIntent> continuation{};
   std::optional<ResolvedPreparedMotionReplacementContextDTO> replacement{};

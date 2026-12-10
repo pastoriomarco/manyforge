@@ -11,24 +11,10 @@ namespace {
 
 using Object = CanonicalValue::Object;
 
-[[nodiscard]] CanonicalValue Entry(const char *id, const char *owner_api) {
-  return Obj({{"id", Text(id)},
-              {"parameters", Arr({})},
-              {"execution", Obj({{"awaits_result", Flag(true)}, {"cancellable", Flag(true)},
-                                 {"owner_api", Text(owner_api)}})}});
-}
+/// The build's own catalog (OD-493: the catalog is no longer carried on L2).
+[[nodiscard]] const CatalogParameterRules &Rules() { return CatalogParameterRules::Build(); }
 
-[[nodiscard]] std::shared_ptr<const CatalogParameterRules> Rules() {
-  auto read = CatalogParameterRules::FromCatalog(
-      Obj({{"api_version", Text("manyforge.node_catalog.v4")},
-           {"entries", Arr({Entry("sequence", "orchestration.control_flow"),
-                            Entry("motion.move_to_pose", "kernel.operation"),
-                            Entry("io.wait_for_input", "kernel.command_target"),
-                            Entry("assistant.query_model", "assistant.model_request"),
-                            Entry("operator.request_choice", "orchestration.operator")})}}));
-  return std::get<std::shared_ptr<const CatalogParameterRules>>(read);
-}
-
+/// One registry row as the Manager projects it with no binding selected.
 [[nodiscard]] CanonicalValue Row(const char *node_id, const bool qualified = true, const char *deferred = nullptr) {
   CanonicalValue::Array reasons{Text("program_binding_unselected")};
   if (deferred != nullptr)
@@ -36,14 +22,66 @@ using Object = CanonicalValue::Object;
   return Obj({{"node_id", Text(node_id)}, {"engine_id", Text("program_engine")},
               {"implementation_id", Text(std::string(node_id) + "_v1")},
               {"executable_package_id", Text("manyforge_builtin")},
-              {"adapter_build_qualified", Flag(qualified)}, {"reason_codes", Arr(std::move(reasons))}});
+              {"adapter_build_qualified", Flag(qualified)}, {"authoring_available", Flag(true)},
+              {"binding_available", Flag(false)}, {"execution_available", Flag(false)},
+              {"implementation_identity_resolved", Flag(true)}, {"owner_health_available", Flag(true)},
+              {"reason_codes", Arr(std::move(reasons))}});
 }
 
-[[nodiscard]] Object Environment() {
-  return {{"environment_digest", Text("sha256:env")},
-          {"availability",
-           Obj({{"implementations", Arr({Row("sequence"), Row("motion.move_to_pose"), Row("io.wait_for_input"),
-                                         Row("assistant.query_model"), Row("operator.request_choice")})}})}};
+/// The Manager's typed node environment (NodeEnvironmentProjection) with
+/// these rows; owns its buffer.
+class NodeEnvironment {
+ public:
+  explicit NodeEnvironment(CanonicalValue::Array rows) {
+    namespace jv = link::json_view;
+    const CanonicalValue json = Obj(
+        {{"availability", Obj({{"binding_context", Text("unselected")},
+                               {"execution_available", Flag(false)},
+                               {"implementations", Arr(std::move(rows))},
+                               {"manager_runtime_converged", Flag(true)},
+                               {"portable_authoring_available", Flag(true)},
+                               {"reason_codes", Arr({Text("program_binding_unselected")})}})},
+         {"capability_offers", Arr({})},
+         {"catalog_digest", Text(std::string(params::kCatalogDigest))},
+         {"catalog_id", Text(std::string(params::kCatalogId))},
+         {"content_version", Text(std::string(params::kContentVersion))},
+         {"environment_digest", Text("sha256:env")},
+         {"graph_revision", Text("graph-1")},
+         {"package_environment", Obj({{"catalog_digest", Text(std::string(params::kCatalogDigest))},
+                                      {"catalog_id", Text(std::string(params::kCatalogId))},
+                                      {"content_version", Text(std::string(params::kContentVersion))},
+                                      {"environment_digest", Text("sha256:env")}})},
+         {"retained_bundle_id", Text("bundle-1")},
+         {"schema_version", Text("manyforge.node_environment_projection.v1")},
+         {"source", Obj({{"available", Flag(true)},
+                         {"freshness", Text("fresh")},
+                         {"known_gaps", Arr({})},
+                         {"projection_generation", Int(1)},
+                         {"receiver_age_ns", CanonicalValue()},
+                         {"selection_projection_generation", Int(1)},
+                         {"selection_source_content_digest", Text("sha256:selection")},
+                         {"selection_source_generation", Int(1)},
+                         {"selection_source_owner_id", Text("manager")},
+                         {"source_content_digest", Text("sha256:source")},
+                         {"source_generation", Int(1)},
+                         {"source_owner_id", Text("manager")},
+                         {"source_owner_kind", Text("manager")}})}});
+    flatbuffers::FlatBufferBuilder builder;
+    builder.Finish(flatbuffers::Offset<link::NodeEnvironmentProjection>(
+        jv::FromJson(builder, jv::TableIndex("NodeEnvironmentProjection"), json).o));
+    bytes_.assign(builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize());
+  }
+  operator const link::NodeEnvironmentProjection &() const {  // NOLINT(google-explicit-constructor)
+    return *flatbuffers::GetRoot<link::NodeEnvironmentProjection>(bytes_.data());
+  }
+
+ private:
+  std::vector<std::uint8_t> bytes_;
+};
+
+[[nodiscard]] NodeEnvironment Environment() {
+  return NodeEnvironment({Row("sequence"), Row("motion.move_to_pose"), Row("io.wait_for_input"),
+                          Row("assistant.query_model"), Row("operator.request_choice")});
 }
 
 TEST(NodeAvailability, OwnerPortsAreTheResolversTables) {
@@ -54,7 +92,7 @@ TEST(NodeAvailability, OwnerPortsAreTheResolversTables) {
   EXPECT_EQ(NodeOwnerPort("rules.set_active", "kernel.rules"), std::optional<std::string>("io_signals"));
   EXPECT_EQ(NodeOwnerPort("operator.request_choice", "orchestration.operator"), std::nullopt);
   EXPECT_EQ(NodeOwnerPort("logic.set_value", "orchestration.blackboard"), std::nullopt);
-  EXPECT_EQ(NodeOwnerPorts(Environment(), *Rules()),
+  EXPECT_EQ(NodeOwnerPorts(Environment(), Rules()),
             (std::vector<std::string>{"assistant_requests", "io_watches", "kernel_operations"}));
 }
 
@@ -63,7 +101,7 @@ TEST(NodeAvailability, EachRowJoinsItsAdapterBindingAndOwnerHealth) {
       {"assistant_requests", {false, {"program_runtime_owner_unavailable"}}},
       {"io_watches", {true, {}}},
       {"kernel_operations", {true, {}}}};
-  auto projected = ProjectNodeAvailability(Environment(), *Rules(), "sha256:binding", owners,
+  auto projected = ProjectNodeAvailability(Environment(), Rules(), "sha256:binding", owners,
                                            {"motion.move_to_pose", "sequence"});
   ASSERT_TRUE(std::holds_alternative<CanonicalValue>(projected));
   const Object &value = std::get<CanonicalValue>(projected).as_object();
@@ -77,13 +115,13 @@ TEST(NodeAvailability, EachRowJoinsItsAdapterBindingAndOwnerHealth) {
   EXPECT_EQ(Member(rows[0].as_object(), "reason_codes"), Arr({Text("program_runtime_owner_unavailable")}));
   EXPECT_TRUE(Member(rows[3].as_object(), "owner_port_name").is_null());  // operator.request_choice
   // A required node whose owner is unavailable makes the whole unavailable.
-  auto with_model = ProjectNodeAvailability(Environment(), *Rules(), "sha256:binding", owners,
+  auto with_model = ProjectNodeAvailability(Environment(), Rules(), "sha256:binding", owners,
                                             {"assistant.query_model", "sequence"});
   const Object &unavailable = std::get<CanonicalValue>(with_model).as_object();
   EXPECT_EQ(Member(unavailable, "execution_available"), Flag(false));
   EXPECT_EQ(Member(unavailable, "reason_codes"), Arr({Text("program_runtime_owner_unavailable")}));
   // The facts must name exactly the rows' ports.
-  auto missing = ProjectNodeAvailability(Environment(), *Rules(), "sha256:binding", {}, {"sequence"});
+  auto missing = ProjectNodeAvailability(Environment(), Rules(), "sha256:binding", {}, {"sequence"});
   EXPECT_TRUE(std::holds_alternative<TypedError>(missing));
 }
 

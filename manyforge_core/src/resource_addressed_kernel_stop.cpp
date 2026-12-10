@@ -989,11 +989,11 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
         auto& participant = operation.participants[ordinal];
         if (!participant_selected(operation_id, ordinal)) continue;
         auto& stop = participant.stop;
-        // Stop-qualified: Stop readiness, a Stop port, a prepared plan; a
-        // pneumatic non-motion transaction keeps today's revision-only row.
+        // Stop-qualified: Stop readiness, a Stop port (every participant
+        // holds its prepared plan); a pneumatic non-motion transaction keeps
+        // today's revision-only row.
         const bool qualified = participant.stop_readiness.has_value() &&
                                participant.stop_execution_port != nullptr &&
-                               participant.ordinary_stop_plan != nullptr &&
                                !participant.non_motion_transaction() &&
                                !released_pre_dispatch(participant);
         if (!qualified) continue;
@@ -1019,7 +1019,7 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
         // ---- Start a new attempt (P1/P6).
         const auto* selection = interrupt_selection_for(operation_id, ordinal);
         StopMode mode = StopMode::kOrdinary;
-        const PreparedParticipantStopPlanDTO* plan = participant.ordinary_stop_plan.get();
+        const VerifiedParticipantStopPlan* plan = &participant.ordinary_stop_plan;
         bool lane_hard_stop = false;
         if (selection != nullptr && selection->plan != nullptr) {
           mode = StopMode::kInterrupt;
@@ -1027,8 +1027,8 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
         } else if (fault_containment) {
           mode = StopMode::kFault;
           if (participant.payload_kind == OperationParticipantPayloadKind::kMotion &&
-              participant.fault_stop_plan != nullptr)
-            plan = participant.fault_stop_plan.get();
+              participant.fault_stop_plan)
+            plan = &*participant.fault_stop_plan;
         } else if (applied == StopKind::kHoldTimeout ||
                    (applied == StopKind::kOperationReset &&
                     !participant.default_operator_stop_profile.has_value())) {
@@ -1067,13 +1067,13 @@ std::uint32_t ResourceAddressedExecutionKernel::request_stop_locked(const StopRe
           work.selected_interrupt_suffix = true;
         } else if (fault_containment &&
                    participant.payload_kind == OperationParticipantPayloadKind::kMotion &&
-                   participant.fault_stop_plan == nullptr) {
+                   !participant.fault_stop_plan) {
           // Admission required this exact prepared cancel row; no profile is
           // invented.
-          work.current_stage_index = controller_goal_cancel_stage_index(*plan);
+          work.current_stage_index = controller_goal_cancel_stage_index(**plan);
         }
-        work.lane_hard_stop_requested = lane_hard_stop && !plan->stage_commands.empty();
-        if (work.lane_hard_stop_requested) work.current_stage_index = plan->stage_commands.size() - 1U;
+        work.lane_hard_stop_requested = lane_hard_stop && !(*plan)->stage_commands.empty();
+        if (work.lane_hard_stop_requested) work.current_stage_index = (*plan)->stage_commands.size() - 1U;
         // Stop lane index (§2.2). The bound excludes underflow; if it ever
         // happens that one participant fails typed, everything else proceeds.
         if (stop_lanes_.free_count == 0U) {
@@ -1394,8 +1394,8 @@ void ResourceAddressedExecutionKernel::complete_participant_stop_locked(
     const auto error_code = stop_error_code_index(stop.error);
     const auto containing_stage_kind =
         stop.plan != nullptr && stop.containing_stage != kNoStopStage &&
-                stop.containing_stage < stop.plan->stage_commands.size()
-            ? stop.plan->stage_commands[stop.containing_stage].resolved_stage.stage_kind
+                stop.containing_stage < (*stop.plan)->stage_commands.size()
+            ? (*stop.plan)->stage_commands[stop.containing_stage].resolved_stage.stage_kind
             : StopEscalationStageKind::kNominal;
     for (auto& record : stop_events_.records) {
       if (!record.event_id.nonzero() || record.result != StopEventResult::kPending ||
@@ -1630,7 +1630,7 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
       item.progress_in_flight = true;
       const auto operation_id = operation.state.operation_id;
       const auto stop_event = participant.stop.started_by;
-      const auto& plan = *participant.stop.plan;
+      const auto& plan = **participant.stop.plan;
       const auto& controller_goal_id = operation.state.participants[ordinal].command_id;
       if (item.takeover_stop) takeover_source_wakeup = operation_id;
       if (operation.journaled_stop_event_id != operation.state.stop_event_id.value_or(StopEventId(0U))) {
@@ -1782,9 +1782,8 @@ void ResourceAddressedExecutionKernel::ProgressStop(const StopControlWorkToken t
         static_cast<void>(stop_stage_attempt_executor_->Release(*attempt.handle));
         if (result.status == StopStageAttemptTakeStatus::kCompleted && result.result.has_value()) {
           auto valid = ValidateParticipantStopStageResult(
-              *result.result, participant.stop_readiness->value().resolved_stop_base_plan,
-              participant.binding, participant.retained_default_stop_limits,
-              participant.stop_node_category, participant.resources);
+              *result.result, *participant.stop_readiness, participant.binding,
+              participant.resources);
           if (valid.ok()) {
             item.retained_results.push_back(StopRetainedStageResult{
                 item.next_result_sequence++, observed_at, !attempt.superseded,

@@ -49,7 +49,7 @@ when any of them exits:
 
 | Process | Started as | Port | Role |
 | --- | --- | --- | --- |
-| Program runner | `manyforge_program_engine` (started by the Manager under the role `program_runner`) | (local sockets) | Program cycle: tree ticking, Run/Reset, cycle journal; Headless sends its commands and follows its control state over two private sockets in the Manager run root |
+| Program runner | `manyforge_program_engine` (started by the Manager under the role `program_runner`) | (local sockets) | Program cycle: tree ticking, Run/Reset; Headless sends its commands and follows its control state over two private sockets in the Manager run root |
 | Headless API | `python -m manyforge_headless_api serve` (started by the Manager) | 9010 | REST/WebSocket over the owners: components, cell latch, readiness, I/O, cycle, history, alarms |
 | Manager | `manyforge_manager_daemon` | (local sockets) | The application's one supervisor: mints the application start identity, starts and stops the other processes and the execution host; Apply journal and convergence |
 | Execution host | `manyforge_ros2_control_execution_host` (started by the Manager) | — | Kernel, planner, collision, component adapters and their processes (`ros2_control.launch.py`, drivers, bridges, the AI assistant's host and bridge) |

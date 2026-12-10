@@ -1422,8 +1422,8 @@ custom_tcp_rows(const ActivationDeploymentComponent &component,
                              "fb466dd341076cbdb6fc97558ad28bc46032d25daaf4d4bb9"
                              "d548bf642b83270"
                            : "sha256:"
-                             "65e6f4462981225916834490d4e3cb4d42b70611a2287e1b7"
-                             "6fdb1cbcabcb113")},
+                             "3091f21c31529cb1b386684fa603b6586b176b762bc24615e"
+                             "1fafc1b9df59e44")},
   });
 }
 
@@ -2347,21 +2347,8 @@ CanonicalValue compile_activation_deployment(
               {"per_resource_limits", CanonicalValue(std::move(resource_limits))},
               {"allow_natural_completion_on_short_path", member(controlled, "allow_natural_completion_on_short_path", "controlled stop")},
           };
-          const auto *legacy_fallback =
-              controlled.find_object_member("recoverable_substitution_mode");
           const auto *fallback_modes =
               controlled.find_object_member("fallback_stop_modes");
-          if (legacy_fallback && fallback_modes)
-            fail("controlled Stop has conflicting fallback fields");
-          if (legacy_fallback) {
-            if (text(member(controlled, "stop_mode", "controlled stop"),
-                     "stop mode") != "soft_on_path" ||
-                text(*legacy_fallback, "legacy fallback") != "spring_back_hold")
-              fail("invalid legacy Stop fallback");
-            controlled_parameters.emplace_back(
-                "fallback_stop_modes",
-                CanonicalValue(Array{CanonicalValue("spring_back_hold")}));
-          }
           if (fallback_modes) {
             const auto &modes =
                 array(*fallback_modes, "controlled Stop fallbacks");

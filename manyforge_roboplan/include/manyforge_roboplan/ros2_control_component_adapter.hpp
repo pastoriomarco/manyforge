@@ -1,5 +1,8 @@
 #pragma once
 
+#include <atomic>
+#include <limits>
+
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -43,17 +46,25 @@ public:
                               std::optional<std::chrono::nanoseconds> goal_result_bound = {});
 
   [[nodiscard]] core::ComponentState State(std::int64_t now_ns) const override;
+  /// OD-499 (57) F11: an open goal's result bound (`goal_result_bound`)
+  /// ends at a time; the handle's and the controller's reports are notified
+  /// where they are stored, the streams' classifications by their registry.
+  [[nodiscard]] std::optional<std::int64_t> NextStateChangeAt(std::int64_t now_ns) const override;
   [[nodiscard]] core::ActionResult Run(core::ComponentAction action,
                                        std::stop_token stop) override;
   [[nodiscard]] std::vector<core::Capability> capabilities() const override;
 
 private:
+  static constexpr std::int64_t kNoChange = std::numeric_limits<std::int64_t>::min();
   std::shared_ptr<RetainedRos2ControlRuntimeHandle> handle_;
   std::chrono::nanoseconds lifecycle_command_timeout_;
   MockResetPositionPhaseCallback reset_phase_;
   StreamsFn streams_;
   bool simulated_;
   std::optional<std::chrono::nanoseconds> goal_result_bound_;
+  /// When the open goal's result becomes overdue, as the last State() read
+  /// it (`kNoChange`: none pending).
+  mutable std::atomic<std::int64_t> result_overdue_at_{kNoChange};
 };
 
 /// The component adapter of a ros2_control lane family without vendor steps
@@ -73,6 +84,7 @@ public:
                                   std::function<core::Result<void>(std::stop_token)> restart_driver);
 
   [[nodiscard]] core::ComponentState State(std::int64_t now_ns) const override;
+  [[nodiscard]] std::optional<std::int64_t> NextStateChangeAt(std::int64_t now_ns) const override;
   [[nodiscard]] core::ActionResult Run(core::ComponentAction action,
                                        std::stop_token stop) override;
   [[nodiscard]] std::vector<core::Capability> capabilities() const override;

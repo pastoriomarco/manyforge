@@ -137,9 +137,11 @@ StopStageDispatchedGoalDTO stop_goal_for(const PreparedOperationParticipantDTO& 
                                          const ControllerGoalId& key,
                                          const TrajectoryDTO& trajectory) {
   const auto& motion = std::get<PreparedMotionExecutionDTO>(participant.payload);
-  std::vector<PreparedParticipantStopPlanDTO> stop_plans{participant.controller().ordinary_stop_plan};
-  if (participant.controller().fault_stop_plan) stop_plans.push_back(*participant.controller().fault_stop_plan);
-  for (const auto& scope : motion.interrupt_scopes) stop_plans.push_back(scope.stop_plan);
+  std::vector<std::shared_ptr<const PreparedParticipantStopPlanDTO>> stop_plans{
+      participant.controller().ordinary_stop_plan.shared()};
+  if (participant.controller().fault_stop_plan)
+    stop_plans.push_back(participant.controller().fault_stop_plan->shared());
+  for (const auto& scope : motion.interrupt_scopes) stop_plans.push_back(scope.stop_plan.shared());
   return StopStageDispatchedGoalDTO{key,
                                     trajectory,
                                     participant.operation_id,
@@ -175,8 +177,8 @@ StopStageDispatchedGoalDTO stop_goal_for(const PreparedOperationParticipantDTO& 
 std::optional<ParticipantStopStageResultDTO> no_goal_containment(
     const ResolvedParticipantStopStageDTO& stage, const IClock& clock,
     const TimePoint received_at, const std::uint64_t fence_sequence) {
-  if (stage.stage_index >= stage.participant_stop_plan.stage_commands.size()) return std::nullopt;
-  const auto& command = stage.participant_stop_plan.stage_commands[stage.stage_index];
+  if (stage.stage_index >= stage.participant_stop_plan->stage_commands.size()) return std::nullopt;
+  const auto& command = stage.participant_stop_plan->stage_commands[stage.stage_index];
   const auto& requirements = command.resolved_stage.evidence_requirements;
   if (requirements.empty() || fence_sequence == 0U) return std::nullopt;
   const auto epoch = command.resolved_stage.command_target.provider_runtime_epoch;
@@ -931,6 +933,7 @@ Result<void> ExecutionPortParticipant::BeginReplacementPreparationScaleHold(
   }
   // Same existing observation/wait seam and preparation deadline; no new timer.
   while (!cancellation.stop_requested() && clock_.now() < deadline) {
+    const auto seen = waiter_.generation();
     std::optional<ScaleHoldTrace> confirmed_trace;
     {
       std::lock_guard lock(mutex_);
@@ -960,7 +963,7 @@ Result<void> ExecutionPortParticipant::BeginReplacementPreparationScaleHold(
       trace_scale_hold(*confirmed_trace);
       return Result<void>::Ok();
     }
-    waiter_(deadline, cancellation);
+    waiter_.wait_after(seen, deadline, cancellation);
   }
   return refuse("motion_replacement_scale_hold_unconfirmed");
 }
@@ -1133,7 +1136,7 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
   };
   stage_keys();
   ExecutionHandle handle{
-      [this, candidate](std::int64_t timeout) { return WaitForCompletion(candidate, timeout); },
+      [this, candidate](const ExecutionWait& wait) { return WaitForCompletion(candidate, wait); },
       [this, candidate] {
         std::lock_guard lock(mutex_);
         return candidate->snapshot;
@@ -1280,7 +1283,8 @@ PreparedMotionReplacementDispatchDTO ExecutionPortParticipant::DispatchReplaceme
           std::min(join_started_at + allowance_ns, preparation_deadline_ns - 1))) {
     const auto* const staged = replacement_.get();
     lock.unlock();
-    while (clock_.now() < *until) waiter_(*until, std::stop_token{});
+    // A time wait: a controller report only re-checks the clock.
+    while (clock_.now() < *until) waiter_.wait_after(waiter_.generation(), *until, std::stop_token{});
     lock.lock();
     if (auto decided = decide()) return std::move(*decided);
     if (replacement_.get() != staged || replacement_->execution != candidate)
@@ -1671,6 +1675,68 @@ Result<void> ExecutionPortParticipant::RetirePreparedExecution(const std::uint64
   return Result<void>::Ok();
 }
 
+void ExecutionPortParticipant::WaitUntilQuiescent(const std::stop_token stop) {
+  // The port's facts move only when evaluated: each pass evaluates the
+  // running execution, then waits for the next controller report, readiness
+  // change (the binding's loss ends the execution), Stop stage end
+  // (`waiter_.notify`) or the moment the newest controller state turns stale
+  // (the lane's existing maximum age, which a quiet controller never reports).
+  // Read the generation before the check, so a change after it ends the wait.
+  while (!stop.stop_requested()) {
+    const auto seen = waiter_.generation();
+    std::optional<ScaleHoldTrace> released;
+    bool quiescent = false;
+    bool nothing_to_wait_for = false;
+    TimePoint until = kNoWaitDeadline;
+    {
+      std::unique_lock lock(mutex_);
+      if (execution_ && !execution_->terminal) {
+        try {
+          Evaluate(*execution_, lock);
+        } catch (const ExecutionCriticalFault&) {
+          // A critical fault outside a Stop does not end by itself; the
+          // caller's retirement reports the still running execution.
+          return;
+        }
+      }
+      released = std::exchange(released_scale_hold_trace_, std::nullopt);
+      quiescent = (!execution_ || execution_->terminal) && stop_stages_in_flight_ == 0U;
+      if (!quiescent && execution_ && !execution_->terminal && !execution_->stopping &&
+          !execution_->dispatch_pending) {
+        // Evaluate ends a lost binding or stale state with a cancel; one the
+        // port refused leaves the execution running with nothing left to
+        // report: the caller's retirement reports it.
+        auto& port = *execution_->port;
+        const auto readiness = port.ReadReadiness();
+        if (readiness.binding_epoch != execution_->epoch || !ready(readiness)) {
+          nothing_to_wait_for = true;
+        } else if (config_.stop.controller_state_max_age_ns > 0) {
+          const auto sample = port.ReadSample();
+          if (!sample || sample->binding_epoch != execution_->epoch) {
+            nothing_to_wait_for = true;
+          } else {
+            until = sample->local_receipt_stamp_ns + config_.stop.controller_state_max_age_ns + 1;
+            if (until <= clock_.now()) nothing_to_wait_for = true;
+          }
+        }
+      }
+    }
+    if (released) trace_scale_hold(*released);
+    if (quiescent || nothing_to_wait_for) return;
+    // Production waits block until a report, a Stop stage's end, the
+    // binding's loss, the freshness deadline or `stop` (no period).
+    waiter_.wait_after(seen, until, stop);
+  }
+}
+
+void ExecutionPortParticipant::WakeWaiters() noexcept {
+  if (waiter_.notify) waiter_.notify();
+}
+
+WakeGeneration ExecutionPortParticipant::ReadWakeGeneration() const noexcept {
+  return waiter_.generation ? waiter_.generation() : WakeGeneration{};
+}
+
 ExecutionHandle ExecutionPortParticipant::RejectedHandle(
     const PreparedOperationParticipantDTO& participant, const ControllerGoalId& goal_id,
     ErrorDTO error) const {
@@ -1678,7 +1744,7 @@ ExecutionHandle ExecutionPortParticipant::RejectedHandle(
   snapshot.timestamp_ns = clock_.now();
   snapshot.state = ExecutionState::kFailed;
   snapshot.error = std::move(error);
-  return ExecutionHandle{[](std::int64_t) { return true; },
+  return ExecutionHandle{[](const ExecutionWait&) { return true; },
                          [snapshot = std::move(snapshot)] { return snapshot; },
                          0U,
                          goal_id,
@@ -1824,7 +1890,7 @@ ExecutionHandle ExecutionPortParticipant::Dispatch(
 
   const auto generation = execution->generation;
   ExecutionHandle handle{
-      [this, execution](std::int64_t timeout_ns) { return WaitForCompletion(execution, timeout_ns); },
+      [this, execution](const ExecutionWait& wait) { return WaitForCompletion(execution, wait); },
       [this, execution] {
         std::lock_guard snapshot_lock(mutex_);
         return execution->snapshot;
@@ -1922,6 +1988,7 @@ void ExecutionPortParticipant::AwaitFreshStartSample() {
   if (!port) return;
   const auto deadline = clock_.now() + config_.completion_state_timeout_ns;
   while (true) {
+    const auto seen = waiter_.generation();
     const auto sample = port->ReadSample();
     const auto now = clock_.now();  // after the sample, as in Evaluate
     if (sample && sample->binding_epoch == port->ReadReadiness().binding_epoch &&
@@ -1930,7 +1997,7 @@ void ExecutionPortParticipant::AwaitFreshStartSample() {
       return;
     }
     if (now >= deadline) return;
-    waiter_(deadline, std::stop_token{});
+    waiter_.wait_after(seen, deadline, std::stop_token{});
   }
 }
 
@@ -1995,7 +2062,7 @@ ExecutionHandle ExecutionPortParticipant::execute_trajectory(const TrajectoryDTO
   snapshot.error = fault(ErrorCode::kExecutionRejected,
                          "The execution port participant executes prepared dispatches only",
                          "execution_port_prepared_dispatch_required");
-  return ExecutionHandle{[](std::int64_t) { return true; }, [snapshot] { return snapshot; }, 0U};
+  return ExecutionHandle{[](const ExecutionWait&) { return true; }, [snapshot] { return snapshot; }, 0U};
 }
 
 Result<void> ExecutionPortParticipant::sync_observed_state_before_planning() {
@@ -2007,7 +2074,7 @@ StopResultDTO ExecutionPortParticipant::stop() {
       std::chrono::nanoseconds(config_.stop.hard_stop_completion_timeout_ns);
   std::unique_lock lock(mutex_);
   if (!execution_ || execution_->terminal) {
-    return StopResultDTO{false, ErrorDTO{kErrorInvalidRequest, "No execution in flight", {}}};
+    return StopResultDTO{false, ErrorDTO{kErrorInvalidRequest, "No execution in flight", {}}, true};
   }
   const auto execution = execution_;
   const auto pending = pending_dispatch_ && pending_dispatch_->key == execution->key
@@ -2022,10 +2089,10 @@ StopResultDTO ExecutionPortParticipant::stop() {
   }
   lock.lock();
   if (execution_ != execution || execution->terminal)
-    return StopResultDTO{false, ErrorDTO{kErrorInvalidRequest, "No execution in flight", {}}};
+    return StopResultDTO{false, ErrorDTO{kErrorInvalidRequest, "No execution in flight", {}}, true};
   const auto sent = CancelExecution(*execution, lock, deadline);
   if (execution_ != execution)
-    return StopResultDTO{false, ErrorDTO{kErrorInvalidRequest, "Execution changed during cancellation", {}}};
+    return StopResultDTO{false, ErrorDTO{kErrorInvalidRequest, "Execution changed during cancellation", {}}, true};
   if (execution_ == execution && !execution->terminal && execution->critical_fault) {
     // The Kernel's hard stop after a critical fault ends
     // this execution InterventionRequired with the fault.
@@ -2090,12 +2157,15 @@ bool ExecutionPortParticipant::close_execution_progress_hazard(
 // --- Monitoring ---------------------------------------------------------------
 
 bool ExecutionPortParticipant::WaitForCompletion(const std::shared_ptr<Execution>& execution,
-                                                 const std::int64_t timeout_ns) {
+                                                 const ExecutionWait& wait) {
   // OD-221: ObserveSample's "released" line is printed after `mutex_`; so
   // is a take-over's "adopted" line (OD-175: never under the engine's or
   // the Kernel's locks either), on this worker's first call after it.
   std::optional<ScaleHoldTrace> released;
   std::optional<ScaleHoldTrace> adopted;
+  // Read before the evaluation (or by the caller before its own checks): a
+  // report or wake after it ends the wait below.
+  const auto seen = wait.seen ? *wait.seen : waiter_.generation();
   {
     std::unique_lock lock(mutex_);
     if (replacement_ && replacement_->execution == execution && execution_ != execution &&
@@ -2113,7 +2183,13 @@ bool ExecutionPortParticipant::WaitForCompletion(const std::shared_ptr<Execution
   }
   if (adopted) trace_scale_hold(*adopted);
   if (released) trace_scale_hold(*released);
-  waiter_(clock_.now() + std::max<std::int64_t>(0, timeout_ns), std::stop_token{});
+  const auto now = clock_.now();
+  const auto timeout_ns = wait.timeout_ns;
+  waiter_.wait_after(seen,
+                     timeout_ns == kWaitWithoutLimit || timeout_ns >= kNoWaitDeadline - now
+                         ? kNoWaitDeadline
+                         : now + std::max<std::int64_t>(0, timeout_ns),
+                     wait.stop);
   std::unique_lock lock(mutex_);
   Evaluate(*execution, lock);
   released = std::exchange(released_scale_hold_trace_, std::nullopt);
@@ -2565,23 +2641,29 @@ ParticipantStopStageResultDTO ExecutionPortParticipant::TranslateStopStageImpl(
     ParticipantStopStageResultDTO result{stage, StopStageAttemptDispositionDTO::kEffectUncertain,
         ParticipantStopStageOutcomeDTO::kFailed, std::nullopt, std::nullopt, std::nullopt,
         std::nullopt, std::nullopt, std::max<Duration>(0, clock_.now() - received_at), {}, error};
-    if (stage.stage_index < stage.participant_stop_plan.stage_commands.size()) {
-      const auto& command = stage.participant_stop_plan.stage_commands[stage.stage_index];
+    if (stage.stage_index < stage.participant_stop_plan->stage_commands.size()) {
+      const auto& command = stage.participant_stop_plan->stage_commands[stage.stage_index];
       for (const auto& item : command.resolved_stage.evidence_requirements)
         result.evidence_items.push_back(StopEvidenceItemDTO{
             item.requirement.evidence_item_id, item.requirement.evidence_kind,
             StopEvidenceItemStateDTO::kMissing, item.resolved_source, std::nullopt,
             std::nullopt, std::nullopt, std::nullopt, error});
     }
-    std::lock_guard lock(mutex_);
-    --stop_stages_in_flight_;
+    {
+      std::lock_guard lock(mutex_);
+      --stop_stages_in_flight_;
+    }
+    if (waiter_.notify) waiter_.notify();  // WaitUntilQuiescent
     return result;
   }
   if (fence_sequence && helper && !cancellation.stop_requested() &&
       (fenced_pending || !helper->HasLiveGoal())) {
     if (auto contained = no_goal_containment(stage, clock_, received_at, *fence_sequence)) {
-      std::lock_guard lock(mutex_);
-      --stop_stages_in_flight_;
+      {
+        std::lock_guard lock(mutex_);
+        --stop_stages_in_flight_;
+      }
+      if (waiter_.notify) waiter_.notify();  // WaitUntilQuiescent
       return std::move(*contained);
     }
   }
@@ -2648,6 +2730,8 @@ ParticipantStopStageResultDTO ExecutionPortParticipant::TranslateStopStageImpl(
     execution->last_stage_error = result.error;
     Evaluate(*execution, lock);
   }
+  lock.unlock();
+  if (waiter_.notify) waiter_.notify();  // WaitUntilQuiescent
   return result;
 }
 
@@ -2674,35 +2758,58 @@ void ExecutionPortParticipant::apply_runtime_velocity_scale(double scale,
   target_scale_ = scale;
   if (scale_frozen_ || preparation_scale_hold_ ||
       (execution_ && execution_->scale_hold_until_cursor_s)) return;  // target retained
+  auto value = scale;
+  const auto ramp_generation = ramp_generation_;
   if (ramp_) {
     ramp_->target = scale;
-    if (ramp_->value != ramp_->target && ramp_handle_ == 0U) {
-      last_ramp_tick_ = clock_.now();
-      ScheduleRampTickLocked();
+    if (ramp_->value == ramp_->target || ramp_handle_ != 0U) return;
+    // W7: the first step at once, never sooner than one period after the
+    // previous step; it steps one period's rate. Later steps (RampTick) step
+    // the real time elapsed since the previous step.
+    const auto period_ns = RampPeriodNs();
+    const auto now = clock_.now();
+    if (now < last_ramp_tick_ + period_ns) {
+      ScheduleRampTickAtLocked(last_ramp_tick_ + period_ns);
+      return;
     }
-    return;
+    const double step = ramp_->rate_per_s * static_cast<double>(period_ns) / 1e9;
+    last_ramp_tick_ = now;
+    ramp_->value = ramp_->value < ramp_->target ? std::min(ramp_->target, ramp_->value + step)
+                                                : std::max(ramp_->target, ramp_->value - step);
+    value = ramp_->value;
   }
   // No motion: nothing moves, the value applies to the next goal's start.
+  // With a motion, this sends the ramp's first step.
+  const bool ramp_step = ramp_.has_value();
   const auto port = port_;
   if (!port) return;
   const auto port_sequence = port->ReserveScaleSequence();
   scale_lock.unlock();
   lock.unlock();
-  const auto result = port->SetScale(scale, port_sequence);
+  const auto result = port->SetScale(value, port_sequence);
   lock.lock();
   scale_lock.lock();
   if (port_ == port && port->IsLatestScaleSequence(port_sequence) &&
       result.dispatch != ExecutionPortDispatch::kNotDispatched)
-    last_sent_scale_ = scale;
+    last_sent_scale_ = value;
+  if (ramp_step && ramp_generation == ramp_generation_ && ramp_ && !scale_frozen_ &&
+      !preparation_scale_hold_ && ramp_handle_ == 0U && ramp_->value != ramp_->target)
+    ScheduleRampTickLocked();
+}
+
+Duration ExecutionPortParticipant::RampPeriodNs() const {
+  return std::max<Duration>(1, static_cast<Duration>(1e9 / lane_.controller_update_rate_hz));
 }
 
 void ExecutionPortParticipant::ScheduleRampTickLocked() {
+  ScheduleRampTickAtLocked(clock_.now() + RampPeriodNs());
+}
+
+void ExecutionPortParticipant::ScheduleRampTickAtLocked(const TimePoint due) {
   if (scheduler_detach_started_) return;
-  const auto period_ns = static_cast<Duration>(1e9 / lane_.controller_update_rate_hz);
   const auto generation = ramp_generation_;
   ramp_handle_ = scheduler_.schedule(
-      clock_.now() + std::max<Duration>(1, period_ns),
-      [this, generation] { RampTick(generation); }, SchedulerPriority::ControllerCommand);
+      due, [this, generation] { RampTick(generation); }, SchedulerPriority::ControllerCommand);
 }
 
 void ExecutionPortParticipant::RampTick(const std::uint64_t ramp_generation) {

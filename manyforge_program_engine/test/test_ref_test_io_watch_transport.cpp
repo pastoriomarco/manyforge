@@ -54,9 +54,12 @@ TEST(IoWatchTransportReference, WatchCommandsSendTheRequestAndTheExactToken) {
   auto context = rig.Context("wait");
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_EQ(context.sent.size(), 1U);
-  const OutgoingRequest &register_request = context.Last();
+  const SentRequest &register_request = context.Last();
   EXPECT_EQ(register_request.command, "register_io_watch");
-  ASSERT_EQ(register_request.members.size(), 1U);  // only the request (not the Mock lane)
+  // The command is `{attribution, request}` (RegisterIoWatchCommand,
+  // execution_command.fbs:531-534): no Mock lane member.
+  ASSERT_EQ(register_request.members.size(), 2U);
+  EXPECT_NE(link::json_view::FindMember(register_request.members, "attribution"), nullptr);
   const auto &request = Member(register_request.members, "request").as_object();
   EXPECT_EQ(Member(request, "program_run_id"), Int(7));
   EXPECT_EQ(Member(request, "node_instance_id"), Text("wait"));
@@ -68,11 +71,15 @@ TEST(IoWatchTransportReference, WatchCommandsSendTheRequestAndTheExactToken) {
            {"scope", Obj({{"program_run_id", Int(1)},
                           {"node", Obj({{"node_instance_id", Text("wait")}, {"node_attempt_id", Int(1)}})}})}});
   const RequestRef watch = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, {{"registration", registration}})).running());
-  EXPECT_TRUE(action->Resume(context, FactOf(watch, std::string(el::kFactWatchMatched))).succeeded());
+  ASSERT_TRUE(JudgeAct(*action, context, AcceptedOf(context, watch, {{"registration", registration}})).running());
+  EXPECT_TRUE(JudgeAct(*action, context, FactOf(watch, "watch_matched", {{"matched_sample", CanonicalValue()}, {"observation", CanonicalValue()}})).succeeded());
   ASSERT_EQ(rig.after.requests.size(), 1U);
   EXPECT_EQ(rig.after.requests[0].command, "release_io_watch");
-  EXPECT_EQ(rig.after.requests[0].members, (CanonicalValue::Object{{"registration", registration}}));
+  // `{attribution, registration}` (ReleaseIoWatchCommand,
+  // execution_command.fbs:557-561).
+  ASSERT_EQ(rig.after.requests[0].members.size(), 2U);
+  EXPECT_NE(link::json_view::FindMember(rig.after.requests[0].members, "attribution"), nullptr);
+  EXPECT_EQ(Member(rig.after.requests[0].members, "registration"), registration);
 }
 
 // CHANGED-BY D8/D10 test_io_watch_transport.py::test_registration_echo_is_not_compared:
@@ -89,8 +96,8 @@ TEST(IoWatchTransportReference, RegistrationEchoIsNotCompared) {
            {"scope", Obj({{"program_run_id", Int(1)},
                           {"node", Obj({{"node_instance_id", Text("wait")}, {"node_attempt_id", Int(2)}})}})}});
   const RequestRef watch = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, {{"registration", echoed}})).running());
-  EXPECT_TRUE(action->Resume(context, FactOf(watch, std::string(el::kFactWatchMatched))).succeeded());
+  ASSERT_TRUE(JudgeAct(*action, context, AcceptedOf(context, watch, {{"registration", echoed}})).running());
+  EXPECT_TRUE(JudgeAct(*action, context, FactOf(watch, "watch_matched", {{"matched_sample", CanonicalValue()}, {"observation", CanonicalValue()}})).succeeded());
   ASSERT_EQ(rig.after.requests.size(), 1U);
   EXPECT_EQ(Member(rig.after.requests[0].members, "registration"), echoed);
 }
@@ -104,15 +111,27 @@ TEST(IoWatchTransportReference, HostErrorEnvelopesKeepTheirCodeAndReason) {
   auto action = rig.Make("io.wait_for_input", WaitParameters(), "wait");
   auto context = rig.Context("wait");
   ASSERT_TRUE(action->Enter(context).running());
-  el::Result result;
-  result.request_id = context.LastRef().request_id;
-  result.outcome = el::LinkError{"stale_generation", "I/O signal identity is no longer current",
-                                 {{"reason", Text("io_watch_generation_stale")}}, "kernel"};
-  const LeafStep refused = action->Resume(context, LinkFrame{context.LastRef().link, result});
+  const LeafStep refused = JudgeAct(
+      *action, context,
+      FrameOf(context.LastRef().link,
+              {{"type", Text("result")},
+               {"request_id", Int(static_cast<std::int64_t>(context.LastRef().request_id))},
+               {"ok", Flag(false)},
+               {"error", Obj({{"code", Text("stale_generation")},
+                              {"message", Text("I/O signal identity is no longer current")},
+                              {"details", Obj({{"reason", Text("io_watch_generation_stale")}})},
+                              {"producer", Text("kernel")}})}}));
   ASSERT_TRUE(refused.failed());
-  EXPECT_EQ(refused.failure()->code, "stale_generation");
-  EXPECT_EQ(Member(refused.failure()->details, "reason"), Text("io_watch_generation_stale"));
-  EXPECT_EQ(refused.failure()->producer, "kernel");
+  EXPECT_EQ(refused.failure()->code(), "stale_generation");
+  // The code has no details shape of its own: the reason is a fallback
+  // member, kept as text (OD-491).
+  ASSERT_EQ(refused.failure()->details_type(), link::HistErrorDetails::fallback);
+  const auto *members = refused.failure()->error().details_as_fallback()->rest_members();
+  ASSERT_NE(members, nullptr);
+  const auto *reason = members->LookupByKey("reason");
+  ASSERT_NE(reason, nullptr);
+  EXPECT_EQ(reason->value()->string_view(), "io_watch_generation_stale");
+  EXPECT_EQ(refused.failure()->producer(), "kernel");
 }
 
 }  // namespace

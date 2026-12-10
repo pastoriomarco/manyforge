@@ -9,6 +9,7 @@
 #include <cstring>
 #include <fstream>
 #include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -336,6 +337,42 @@ ActivationContentCollection collect_unreferenced_activation_content(
   remove_unreferenced(activation_root, kRawArtifacts, live_raw, result);
   remove_unreferenced(activation_root, kCatalogArtifacts, live_catalog, result);
   return result;
+}
+
+bool trim_prepared_activations(const std::filesystem::path &activation_root,
+                               const std::vector<core::ContentDigest> &keep) {
+  const Flock writers(activation_root / std::string(kWriterLockFilename),
+                      LOCK_EX | LOCK_NB);
+  if (!writers.held())
+    return false;
+  Names kept;
+  for (const auto &prepared_activation_id : keep)
+    add_digest(prepared_activation_id.value(), kept);
+  std::vector<std::filesystem::path> stored;
+  std::optional<std::pair<std::filesystem::file_time_type, std::filesystem::path>>
+      newest;
+  for (auto &path : list_directory(activation_root / "prepared-activations")) {
+    const auto name = path.filename().string();
+    std::error_code error;
+    if (name.size() != kHexLength + 5U || !name.ends_with(".json") ||
+        std::filesystem::symlink_status(path, error).type() !=
+            std::filesystem::file_type::regular)
+      continue;
+    const auto written = std::filesystem::last_write_time(path, error);
+    if (error)
+      continue;
+    if (!newest.has_value() || newest->first < written)
+      newest.emplace(written, path);
+    stored.push_back(std::move(path));
+  }
+  for (const auto &path : stored) {
+    if (kept.contains(path.stem().string()) || path == newest->second)
+      continue;
+    // A file another remover took first is simply gone.
+    std::error_code error;
+    std::filesystem::remove(path, error);
+  }
+  return true;
 }
 
 ActivationContentWriterLock::ActivationContentWriterLock(

@@ -10,7 +10,6 @@
 #include <sys/un.h>
 #include <unistd.h>
 
-#include <algorithm>
 #include <cerrno>
 #include <cstring>
 #include <utility>
@@ -123,17 +122,16 @@ ModelReceiverServer::ModelReceiverServer(const std::filesystem::path &manager_ru
                                          std::string application_start_id)
     : bound_(std::make_unique<Bound>(manager_run_root)) {
   receiver_ = std::make_unique<el::EngineLinkReceiver>(
-      el::kModelReceiverReceiver, std::move(application_start_id), [this](el::Request request) {
+      el::kModelReceiverReceiver, std::move(application_start_id), [this](el::ReceivedRequest request) {
         // On the link thread: memory only. One element per request (E5):
-        // anything but the model element is refused at once.
-        const auto kind = std::find_if(request.element.begin(), request.element.end(),
-                                       [](const auto &member) { return member.first == "kind"; });
-        if (kind == request.element.end() || !kind->second.is_string() ||
-            kind->second.as_string() != "model" || request.element.size() != 1U) {
-          static_cast<void>(receiver_->SendRefusal(
-              request.request_id,
-              el::LinkError{"model_receiver_request_invalid",
-                            "the model receiver serves only the model element", {}, "model_receiver"}));
+        // every L3 row names the model element (l3.fbs), so an element that
+        // also names a component or a command target is not the model
+        // element alone and is refused at once.
+        const link::L3Element *element = request.l3()->element();
+        if (element->component_id() != nullptr || element->command_target_id() != nullptr) {
+          const el::PlainError invalid("model_receiver_request_invalid",
+                                       "the model receiver serves only the model element", "model_receiver");
+          static_cast<void>(receiver_->SendRefusal(request.request_id(), invalid.in()));
           return;
         }
         {
@@ -153,28 +151,24 @@ ModelReceiverServer::ModelReceiverServer(const std::filesystem::path &manager_ru
 
 ModelReceiverServer::~ModelReceiverServer() { Close(); }
 
-std::optional<el::Request> ModelReceiverServer::Next(const std::chrono::milliseconds wait) {
+std::optional<el::ReceivedRequest> ModelReceiverServer::Next(const std::chrono::milliseconds wait) {
   std::unique_lock lock(mutex_);
   ready_.wait_for(lock, wait, [this] { return closed_ || !queue_.empty(); });
   if (closed_ || queue_.empty())
     return std::nullopt;
-  el::Request request = std::move(queue_.front());
+  el::ReceivedRequest request = std::move(queue_.front());
   queue_.pop_front();
   return request;
 }
 
-bool ModelReceiverServer::SendAccepted(const std::uint64_t request_id,
-                                       content_identity::CanonicalValue::Object value) {
-  return receiver_->SendAccepted(request_id, std::move(value));
-}
-
-bool ModelReceiverServer::SendResult(const std::uint64_t request_id,
-                                     content_identity::CanonicalValue::Object value) {
-  return receiver_->SendResult(request_id, std::move(value));
-}
-
-bool ModelReceiverServer::SendRefusal(const std::uint64_t request_id, el::LinkError error) {
-  return receiver_->SendRefusal(request_id, std::move(error));
+bool ModelReceiverServer::SendResult(const std::uint64_t request_id, std::string frame) {
+  if (frame.size() > el::kModelReceiverReceiver.maximum_frame_bytes) {
+    const el::PlainError too_large(el::kModelReceiverReceiver.frame_too_large_code,
+                                   "the result exceeds the link's frame bound",
+                                   el::kModelReceiverReceiver.producer);
+    return receiver_->SendRefusal(request_id, too_large.in());
+  }
+  return receiver_->Send(std::move(frame));
 }
 
 void ModelReceiverServer::Close() noexcept {

@@ -34,16 +34,20 @@ SELECTION_SCHEMA = "manyforge.workbench_session_selection.v3"
 # (contract 1.7 "Session report", 1.14; BS 4.4). v3: three journal families;
 # the Scene is held in memory and leaves no journal. v4: v3, the run's
 # application end and the older marker format of a session archived at an
-# upgrade. Headless still files a pending v3 or v2 report as recorded.
-REPORT_SCHEMA = "manyforge.workbench_previous_session.v4"
+# upgrade. v5: v4 without the `program_cycle` family (OD-498 (b): the Program
+# engine keeps no journal; the Kernel journal records its effects). Headless
+# still files a pending v4, v3 or v2 report as recorded.
+REPORT_SCHEMA = "manyforge.workbench_previous_session.v5"
 # Any other marker format: a session of an older build, found after an upgrade.
 OLDER_MARKER_SCHEMA = re.compile(r"manyforge\.workbench_session\.v[0-9]{1,4}")
 # Written once by the Manager at the end of its stop sequence:
 # <manager-run-root>/application-end.json, below current/.
 APPLICATION_END_SCHEMA = "manyforge.application_end.v1"
 APPLICATION_END_RELATIVE_PATH = Path("manager-run/application-end.json")
-_APPLICATION_ENDED_BY = frozenset({"process_exit", "stop_signal", "shutdown_runtime", "manager_failure"})
-JOURNAL_FAMILIES = ("program_cycle", "manager", "kernel_operation")
+_APPLICATION_ENDED_BY = frozenset(
+    {"process_exit", "stop_signal", "shutdown_runtime", "manager_failure", "execution_host_stream_lost"}
+)
+JOURNAL_FAMILIES = ("manager", "kernel_operation")
 MAXIMUM_REPORTED_OPERATIONS = 64
 _TERMINAL_OPERATION_STATES = (
     "completed", "stopped", "failed", "interrupted", "intervention_required", "cancelled_pre_dispatch",
@@ -151,13 +155,17 @@ def _application_end_value(value: object) -> bool:
             or not value["ended_at_wall"].endswith("Z")
             or datetime.fromisoformat(value["ended_at_wall"]).utcoffset() is None):
         return False
+    # A process exit names its process; a lost host event stream may name the
+    # execution host's exit its stop reaped (OD-518); every other end names none.
     process = value["process"]
     if process is None:
         return value["ended_by"] != "process_exit"
-    return (value["ended_by"] == "process_exit"
+    stream_lost = value["ended_by"] == "execution_host_stream_lost"
+    return ((value["ended_by"] == "process_exit" or stream_lost)
             and isinstance(process, dict)
             and set(process) == {"role", "pid", "exit_status", "signal", "core_dumped"}
             and isinstance(process["role"], str) and 1 <= len(process["role"]) <= 64
+            and (not stream_lost or process["role"] == "execution_host")
             and type(process["pid"]) is int and process["pid"] > 0
             and _optional_int(process["exit_status"]) and _optional_int(process["signal"])
             and (process["exit_status"] is None) != (process["signal"] is None)
@@ -263,7 +271,6 @@ def _readonly_database(path: Path) -> sqlite3.Connection:
 # The metadata table holding each writer's `records_lost` mark: records of
 # that start were not written. Files of older versions have no such column.
 _RECORDS_LOST_TABLES = {
-    "program-cycle.sqlite3": "program_cycle_metadata",
     "manager/manager-bootstrap-journal.sqlite3": "bootstrap_journal_metadata",
     "manager/manager-apply-journal.sqlite3": "apply_journal_metadata",
     "manager/active-bundle-publication.sqlite3": "publication_store_metadata",
@@ -277,22 +284,14 @@ def _effect_observations(folder: Path) -> tuple[str, list[str], list[str], list[
 
     Unknown formats
     and missing/native-WAL evidence remain unknown, independently of shutdown.
-    The schema version is the journal's own metadata (user_version, or the
-    Program metadata row); it is read, not pinned, except that a Program
-    journal older than schema 13 (the C++ Program engine's) is an unknown
-    format. A predicate that does not
+    The schema version is the journal's own metadata (user_version); it is
+    read, not pinned. A predicate that does not
     fit the journal's layout fails and leaves that family unknown. A family
     whose writer marked a file `records_lost` is incomplete: unknown, and its
     unfinished items are not reported as unresolved.
     """
     unknown, unresolved, incomplete = [], [], []
     sources = [
-        # Program journal schema 13 (the C++ Program engine): a cycle is
-        # unresolved by its state, its run, its claim or an in-flight command.
-        ("program_cycle", "program-cycle.sqlite3", None, [
-            "SELECT 1 FROM program_cycle WHERE state != 'idle_after_reset' OR program_run_id IS NOT NULL OR claim_json IS NOT NULL LIMIT 1",
-            "SELECT 1 FROM program_cycle_inflight_commands LIMIT 1",
-        ], []),
         # Journal schema 22: no disposition, reconciliation or Stop
         # surveillance columns. An unfinished Stop is an accepted Stop event
         # with no completion row whose ring record was not yet overwritten
@@ -324,13 +323,6 @@ def _effect_observations(folder: Path) -> tuple[str, list[str], list[str], list[
                     raise ValueError("journal references unknown")
                 if application is not None and (database.execute("PRAGMA application_id").fetchone() != (application,) or database.execute("PRAGMA user_version").fetchone()[0] < 1):
                     raise ValueError("unformatted journal schema")
-                if family == "program_cycle":
-                    # Schema 12 and older (the removed Python runner's) is
-                    # an unknown format, like an unformatted one.
-                    if database.execute("SELECT 1 FROM program_cycle_metadata WHERE singleton=1 AND schema_version >= 13").fetchone() is None:
-                        raise ValueError("unknown Program journal schema")
-                    if database.execute("SELECT singleton FROM program_cycle").fetchall() != [(1,)]:
-                        raise ValueError("Program owner row absent or invalid")
                 for query in queries:
                     if database.execute(query).fetchone() is not None:
                         unresolved.append(family)

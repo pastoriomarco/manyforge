@@ -36,10 +36,6 @@ DecodeRuntimeContractRequirement(std::string_view canonical_bytes);
 MakeRuntimeContractManifestSet(std::vector<RuntimeContractOfferDTO> offers);
 [[nodiscard]] Result<void> VerifyRuntimeContractManifestSet(
     const RuntimeContractManifestSetDTO& manifest_set);
-[[nodiscard]] Result<std::string> EncodeRuntimeContractManifestSet(
-    const RuntimeContractManifestSetDTO& manifest_set);
-[[nodiscard]] Result<RuntimeContractManifestSetDTO>
-DecodeRuntimeContractManifestSet(std::string_view canonical_bytes);
 
 /// Check immutable API/capability-ID compatibility only after both records have
 /// crossed their respective verification boundaries. Implementation-family and

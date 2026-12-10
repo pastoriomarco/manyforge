@@ -19,6 +19,11 @@ const TRIGGER_TEXT: Readonly<Record<ProgramFlightRecorderTriggerKind, string>> =
   cell_latched: 'cell latch',
 };
 
+/** OD-498 (e): the hint that a recorded error text is a cut copy. */
+export function ErrorCutHint() {
+  return <small className="muted" title="The recorded error text is cut at its byte limit.">(cut)</small>;
+}
+
 /** A recorded time as its local time of day with milliseconds; UTC in the tooltip. */
 function TimeOfDay({ utcNs }: { utcNs: string }) {
   return <time title={utcText(utcNs)}>{localText(utcNs).slice(11)}</time>;
@@ -85,7 +90,7 @@ export function FlightRecorderView({ recorder }: { recorder: ProgramFlightRecord
               <td>{attempt.outcome.replaceAll('_', ' ')}</td>
               <td><TimeOfDay utcNs={attempt.startedUtcNs} /></td>
               <td><TimeOfDay utcNs={attempt.finishedUtcNs} /></td>
-              <td>{attempt.errorCode ?? ''}</td>
+              <td>{attempt.errorCode ?? ''}{attempt.errorCut && <> <ErrorCutHint /></>}</td>
             </tr>
           ))}
         </tbody>

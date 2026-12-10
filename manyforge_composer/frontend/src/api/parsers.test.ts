@@ -245,7 +245,7 @@ function programFixture(): Record<string, unknown> {
     program_profile: 'manyforge-cell-v1',
     catalog: {
       api_version: 'manyforge.node_catalog.v4',
-      content_version: '5.1.0',
+      content_version: '5.2.0',
     },
     parameters: [{
       parameter_id: 'duration',
@@ -385,7 +385,7 @@ function programBindingFixture(
     graph_revision: `sha256:${'c'.repeat(64)}`,
     node_environment: {
       catalog_id: 'fixture_catalog',
-      content_version: '5.1.0',
+      content_version: '5.2.0',
       catalog_digest: digest,
       environment_digest: `sha256:${'a'.repeat(64)}`,
     },
@@ -827,6 +827,7 @@ describe('Program product projections', () => {
       tree_status: 'running',
       node_status_revision: 2,
       node_statuses: { root: 'running' },
+      values_revision: 0,
       active_operation_count: 1,
       operation_failures: [],
       reason_code: null,
@@ -1292,6 +1293,11 @@ describe('Program product projections', () => {
     const missing = runStatus();
     delete missing.node_wait_values;
     expect(() => parseProgramRunStatus(missing)).toThrow();
+    // OD-470 (ao): the run's Program-values revision, required.
+    expect(parseProgramRunStatus({ ...runStatus(), values_revision: 4 }).valuesRevision).toBe(4);
+    const withoutValues = runStatus();
+    delete withoutValues.values_revision;
+    expect(() => parseProgramRunStatus(withoutValues)).toThrow(/values_revision/);
     expect(() => parseProgramRunStatus({ ...runStatus(), schema_version: 'manyforge.program_run_status.v5' }))
       .toThrow(/schema_version/);
     const v7 = parseProgramRunStatus({
@@ -4219,6 +4225,20 @@ describe('headless projection parsers', () => {
       { channel: 'liveness', exchange: 'probe', peer: 'kernel', since_ns: 1 },
     ];
     expect(() => parseManagerStatusProjection(waiting)).toThrow();
+
+    // OD-529: the Manager's own fault, omittable.
+    expect(status.status.fault).toBeUndefined();
+    const faulted = structuredClone(statusWire);
+    (faulted.status as Record<string, unknown>).fault = {
+      code: 'manager_descriptors_exhausted',
+      details: { cause: 'process_limit', listener: 'manager_command' },
+    };
+    expect(parseManagerStatusProjection(faulted).status.fault).toEqual({
+      code: 'manager_descriptors_exhausted',
+      details: { cause: 'process_limit', listener: 'manager_command' },
+    });
+    (faulted.status as Record<string, unknown>).fault = { code: 'manager_descriptors_exhausted' };
+    expect(() => parseManagerStatusProjection(faulted)).toThrow();
 
     // OD-281: only the active configuration's record carries the receipt;
     // every other record carries null.

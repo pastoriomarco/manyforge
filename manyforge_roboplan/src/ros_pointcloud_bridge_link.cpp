@@ -1,5 +1,6 @@
 #include "ros_pointcloud_bridge_link.hpp"
 
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_ros2_control_execution/ros2_transport_resources.hpp>
 
 #include <stdexcept>
@@ -57,10 +58,14 @@ RosPointCloudBridgeLink::CreateState(
         [weak](const std_msgs::msg::Bool &message) {
           if (auto state = weak.lock()) {
             if (!state->active->load(std::memory_order_acquire)) return;
-            const std::lock_guard lock(state->mutex);
-            state->observed.watching = message.data;
-            if (!message.data)
-              state->observed.last_received_ns.reset();
+            {
+              const std::lock_guard lock(state->mutex);
+              state->observed.watching = message.data;
+              if (!message.data)
+                state->observed.last_received_ns.reset();
+            }
+            // OD-499 (57) F11: the component state reads it (lock-free).
+            core::NotifyComponentChange();
           }
         });
     state->received = state->node->create_subscription<std_msgs::msg::Header>(
@@ -69,8 +74,12 @@ RosPointCloudBridgeLink::CreateState(
           if (auto state = weak.lock()) {
             if (!state->active->load(std::memory_order_acquire)) return;
             const auto now = state->clock->now();
-            const std::lock_guard lock(state->mutex);
-            state->observed.last_received_ns = now;
+            {
+              const std::lock_guard lock(state->mutex);
+              state->observed.last_received_ns = now;
+            }
+            // OD-499 (57) F11: the component state reads it (lock-free).
+            core::NotifyComponentChange();
           }
         });
     result = owner ? owner->retain_entity(std::move(state)) : std::move(state);

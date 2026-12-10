@@ -5,9 +5,14 @@
 // per-consumer subscriptions.
 //
 // - `ExecutionEvents` keeps one subscription to `execution-events.sock` in the
-//   execution run root (the protocol of `execution_event_stream.v5`): it sends
-//   `subscribe_events {after_cursor}`, validates every message, treats three
-//   seconds without any message as a dead link and reconnects with a backoff
+//   execution run root, typed (execution_events.fbs `ExecutionEventFrame`
+//   "MFEV", marked packets; OD-470 (j), (p), (bl)): it sends its `hello` and
+//   its `subscribe {after_cursor}`, takes the host's `hello` (the schema
+//   version checked once, there; C22), then hands out every verified frame
+//   as its JSON view (schema_json, the link schemas' one converter). A host
+//   `error` frame ends the link with its own code, message, `truncated` and
+//   `history_event_id` (C18, C21; the "full" refusal among them). Three
+//   seconds without any frame is a dead link; it reconnects with a backoff
 //   from 0.1 s doubling to 2 s (back to 0.1 s after every delivered message),
 //   resuming strictly after the last delivered cursor.
 // - It keeps the pushed operations table and planning jobs of every `snapshot`
@@ -28,8 +33,10 @@
 // Rules: one leaf lock per mirror, per subscription and per subscriber list,
 // each held for a memory copy; no lock across a socket call;
 // the follower takes no GIL and calls no Python. One thread serves every
-// connection with one poll. `Close()` ends the follower at once through an
-// eventfd (a connect in progress ends within its limit).
+// connection with one poll, one packet per readable connection (a message's
+// packets gather in that connection's own buffer). `Close()` ends the
+// follower at once through an eventfd (a connect in progress ends within its
+// limit).
 
 #include <atomic>
 #include <chrono>
@@ -45,7 +52,11 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <utility>
 #include <vector>
+
+#include <manyforge_link_schema/execution_events_generated.h>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
 
 #include "manyforge_headless/gateway_core.hpp"
 
@@ -53,11 +64,6 @@ namespace manyforge::headless::gateway {
 
 inline constexpr std::string_view kExecutionEventsSocketFile =
     "execution-events.sock";
-inline constexpr std::string_view kEventStreamApiVersion =
-    "manyforge.execution_event_stream.v5";
-inline constexpr std::size_t kMaximumEventStreamMessageBytes =
-    4U * 1024U * 1024U;
-
 /// The pushed copy is unavailable: no snapshot yet, or the stream was lost.
 inline constexpr std::string_view kEventMirrorUnavailable =
     "execution_event_mirror_unavailable";
@@ -68,10 +74,19 @@ inline constexpr std::string_view kEventMirrorBehind =
 inline constexpr std::string_view kEventSubscriptionOverflow =
     "execution_event_subscription_overflow";
 
-/// Validates one stream packet (`decode_event_stream_message`): returns the
-/// message object, or throws GatewayError (`execution_event_stream_invalid`,
-/// or an `error` message's own code).
-[[nodiscard]] CanonicalValue DecodeEventStreamMessage(std::string_view payload);
+/// The client's opening of the stream, shared by every client of it (this
+/// follower, the Manager's subscription): its `hello` as `role` of the
+/// application start `application_start_id` (16-hex wire form), and its
+/// `subscribe` strictly after `after_cursor`; each one message, sent as
+/// marked packets. Throws GatewayError (`execution_event_stream_invalid`)
+/// when the schema's bound refuses it (a start id over its capacity).
+[[nodiscard]] std::string EncodeEventStreamHello(link::Role role,
+                                                 std::string_view application_start_id);
+[[nodiscard]] std::string EncodeEventStreamSubscribe(std::uint64_t after_cursor);
+
+/// One received message as its frame, verified with the schema's bounds;
+/// nullptr when it is not a valid `ExecutionEventFrame`. Points into `bytes`.
+[[nodiscard]] const link::ExecutionEventFrame *VerifiedEventFrame(std::string_view bytes);
 
 // ---------------------------------------------------------------------------
 // The pushed operations table and planning jobs (OD-213, OD-213 (1)).
@@ -225,9 +240,11 @@ struct ExecutionEventsOptions {
 
 class ExecutionEvents {
  public:
-  /// Pins `execution_run_root` (throws GatewayError like PinnedRunRoot).
-  explicit ExecutionEvents(std::filesystem::path execution_run_root,
-                           ExecutionEventsOptions options = {});
+  /// Pins `execution_run_root` (throws GatewayError like PinnedRunRoot);
+  /// `application_start_id` (16-hex wire form) goes in every `hello`.
+  ExecutionEvents(std::filesystem::path execution_run_root,
+                  std::string_view application_start_id,
+                  ExecutionEventsOptions options = {});
   ~ExecutionEvents();
   ExecutionEvents(const ExecutionEvents &) = delete;
   ExecutionEvents &operator=(const ExecutionEvents &) = delete;
@@ -237,9 +254,12 @@ class ExecutionEvents {
   /// Ends the follower at once and closes every subscription.
   void Close();
 
-  /// Every decoded message from now on, in order, plus
-  /// {"type": "disconnected", "code", "message"} at each link loss (a new
-  /// snapshot follows, then the messages after the last one taken).
+  /// Every frame from now on (after the host's `hello`), in order, as its
+  /// JSON view ({"type": "snapshot" | "event" | "state" | "progress" |
+  /// "heartbeat", ...}), plus {"type": "disconnected", "code", "message"} at
+  /// each link loss (with "truncated" and "history_event_id" when the host's
+  /// error frame carries them); a new snapshot follows, then the messages
+  /// after the last one taken.
   [[nodiscard]] std::shared_ptr<EventSubscription> Subscribe();
 
   /// True from a connection's snapshot until that connection is lost.
@@ -260,8 +280,24 @@ class ExecutionEvents {
 
  private:
   struct LinkFailure {
+    LinkFailure(std::string failure_code, std::string failure_message,
+                bool cut = false, std::string kept_in = {})
+        : code(std::move(failure_code)),
+          message(std::move(failure_message)),
+          truncated(cut),
+          history_event_id(std::move(kept_in)) {}
     std::string code;
     std::string message;
+    /// A host error frame's: its message was cut (C19), and the History
+    /// record keeping it whole (OD-501 (3); empty: none).
+    bool truncated;
+    std::string history_event_id;
+  };
+  /// One delivered frame: its JSON view and the stream cursor it carries.
+  struct Received {
+    EventMessage message;
+    link::ExecutionEventMessage type{link::ExecutionEventMessage::NONE};
+    std::optional<std::uint64_t> cursor;
   };
   /// One connection and its reconnect schedule (follower thread only).
   struct Link;
@@ -269,14 +305,14 @@ class ExecutionEvents {
   struct OwnFeed;
 
   void Run();
-  /// Connects and subscribes after `link.cursor`.
+  /// Connects and sends the opening (hello, subscribe after `link.cursor`).
   std::optional<LinkFailure> Open(Link &link);
-  /// Receives one packet from a readable link (`message` stays null when
-  /// there was none).
-  std::optional<LinkFailure> Receive(Link &link, EventMessage &message);
+  /// Receives one packet from a readable link; `received.message` stays null
+  /// until a whole frame past the host's hello arrived.
+  std::optional<LinkFailure> Receive(Link &link, Received &received);
   /// Applies one message of the shared connection and hands it out.
-  void Deliver(Link &link, const EventMessage &message);
-  void FeedOwn(OwnFeed &feed, const EventMessage &message);
+  void Deliver(Link &link, const Received &received);
+  void FeedOwn(OwnFeed &feed, const Received &received);
   void SharedLost(Link &link, const LinkFailure &failure);
   void OwnLost(OwnFeed &feed, const LinkFailure &failure);
   /// Prunes closed subscriptions and starts the own feeds that a detach or a
@@ -286,6 +322,8 @@ class ExecutionEvents {
   [[nodiscard]] std::vector<std::shared_ptr<EventSubscription>> Subscribers();
 
   PinnedRunRoot root_;
+  /// This client's `hello`, encoded once.
+  std::string hello_;
   ExecutionEventsOptions options_;
   PushedOperationMirror operations_;
   std::shared_ptr<FollowerSignal> signal_;
@@ -302,8 +340,6 @@ class ExecutionEvents {
 
   /// The shared connection's cursor (a new subscription starts there).
   std::atomic<std::uint64_t> cursor_{0};
-  // Follower thread only.
-  std::vector<char> receive_buffer_;
 };
 
 }  // namespace manyforge::headless::gateway

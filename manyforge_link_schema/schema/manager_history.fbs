@@ -1,0 +1,516 @@
+// M5, `manager-history.sock`: the Manager's historian (OD-470 (p)). Server:
+// the Manager's HistoryServer (manyforge_headless/src/history_link.cpp:542-746,
+// started manager_daemon.cpp:8310-8320); clients: Headless's
+// RemoteEventHistoryStore (history_link.cpp:360-540, held by
+// headless_api_core.cpp:820-824) and the model receiver's audit commit
+// (manyforge_headless/python/bindings.cpp:1209-1219,
+// manyforge_model_receiver/audit.py:25-28).
+//
+// Transport (unchanged): AF_UNIX SOCK_SEQPACKET, the continuation packets of
+// manyforge_private_stream/packet_framing.hpp. One request per connection,
+// one reply (history_link.cpp:640-680), except:
+// - `writes`: the kept connection of Headless's writes; after it every
+//   message is a `write_event` or a `write_loss`, with no reply
+//   (:426-455, 682-700);
+// - a reply over one message comes in pages: a `paged` header, then one
+//   `page` per `next` request on the same connection (:166-219, 391-416).
+// Each message is one root: requests ManagerHistoryRequest ("MFM5", this
+// file), replies ManagerHistoryReply ("MFMH", manager_history_reply.fbs). Per OD-470 (j) each carries
+// `schema_version` as its first field; a request of another version is
+// answered with the refusal `link_schema_version_mismatch` (OD-470 (v)).
+//
+// Integers today written as decimal text on this link (I-232: occurred_at_ns,
+// sequence, before_sequence, capture_id, *_utc_ns, loss, before_capture_id)
+// are typed integers here; the answers Headless relays to REST unchanged
+// (summary page, capture page, discovery, health, retention, capture
+// evidence: I-254..I-258) keep today's always-text members as `string`
+// fields ("decimal text"), the precedent of shared.fbs (accepted_sequence,
+// run_revision), so the public JSON keeps its shape: see the hand-back.
+include "manager_history_payloads.fbs";
+
+namespace manyforge.link;
+
+// =========================================================================
+// Events
+// =========================================================================
+
+/// The five severities: ManagerHistorySeverity, manager_history_payloads.fbs.
+
+/// HistorianEvent (HistoryEventWire history_link.cpp:248-257, HistoryEventFromWire
+/// :259-267). Producers: Headless's historian writer (records from P4 and its
+/// own), the Manager for commit_model_attempt (history_records.cpp:851-1013);
+/// consumer: the Manager's store (SqliteEventHistoryStore). The store's text
+/// rules (NFC, <= 1024 B id/component/type, wall <= 128 B, payload <= 256 KiB,
+/// event_historian.cpp:104-166) stay with the store.
+table ManagerHistoryEvent {
+  /// `"event-"` + 32 hex, computed by the producer over the event's canonical
+  /// form (content_identity.cpp:81-93, event_historian.cpp:168-215, 405-440);
+  /// the Manager never recomputes it for writes/append (I-239).
+  event_id:string (required);
+  component:string (required);
+  event_type:string (required);
+  severity:ManagerHistorySeverity;
+  /// int64, decimal text today (I-232); >= 0 at the store.
+  occurred_at_ns:long;
+  occurred_at_wall:string (required);
+  /// The record (`payload`, I-237): one of the History payload shapes,
+  /// written `json_bare` (manager_history_payloads.fbs head comment: the
+  /// shape is the table whose members it has; neither event_type nor a
+  /// schema_version member tells it alone).
+  payload:ManagerHistoryPayload (required, json_bare);
+}
+
+/// HistorianStoredEvent (HistoryStoredEventWire history_link.cpp:316-324,
+/// FromWire :326-335).
+table ManagerHistoryStoredEvent {
+  application_start_id:string (required);
+  clock_owner:string (nullable);
+  event:ManagerHistoryEvent (required);
+  /// int64 decimal text or null today.
+  occurred_at_utc_ns:long = null (nullable);
+  /// uint64 decimal text today.
+  sequence:ulong;
+  wall_clock_regressed:bool;
+}
+
+// =========================================================================
+// Queries
+// =========================================================================
+
+/// alarm_phase (sqlite_event_history_store.cpp:629-630).
+enum ManagerHistoryAlarmPhase : ubyte { all, activated, returned, acknowledged, raw }
+
+/// The 16 correlation names (kCorrelationKeys sqlite_event_history_store.cpp:250-253).
+enum ManagerHistoryCorrelationKey : ubyte {
+  program_run_id, operation_id, action_span_id, node_instance_id, node_attempt_id,
+  intervention_session_id, rule_id, incident_id, condition_id, alarm_condition_id,
+  activation_id, stop_event_id, resource_id, channel, phase, parent_node_attempt_id
+}
+
+/// One `correlations` member (an open-keyed object today, names validated at
+/// the store, sqlite_event_history_store.cpp:618-622).
+table ManagerHistoryCorrelation {
+  name:ManagerHistoryCorrelationKey;
+  /// 1-1024 B at the store.
+  value:string (required);
+}
+
+/// HistorianQuery (manyforge_headless/include/manyforge_headless/event_historian.hpp:112-132;
+/// HistoryQueryWire history_link.cpp:269-290, FromWire :292-314): 15 members,
+/// always sent, null when absent (I-241). The cross-member rules (I-241) stay
+/// with the store (ValidateQuery sqlite_event_history_store.cpp:603-664).
+/// A null application_start_id with a per-start filter means the store's own
+/// start (I-242).
+table ManagerHistoryQuery {
+  alarm_phase:ManagerHistoryAlarmPhase = null (nullable);
+  application_start_id:string (nullable);
+  before_sequence:ulong = null (nullable);
+  capture_id:ulong = null (nullable);
+  clock_owner:string (nullable);
+  /// Up to 256 (sqlite_event_history_store.cpp:606-607, the store's rule).
+  components:[string] (required, capacity: 256);
+  correlations:[ManagerHistoryCorrelation] (required, json_map);
+  end_ns:long = null (nullable);
+  end_utc_ns:long = null (nullable);
+  /// Up to 256 (sqlite_event_history_store.cpp:606-607).
+  event_types:[string] (required, capacity: 256);
+  /// 0-10000 at the store (kMaximumHistorianPageSize, :604-605); a JSON number today.
+  limit:ulong;
+  /// "" for none, else 3 characters to 256 B (:634-635).
+  search:string (required);
+  severities:[ManagerHistorySeverity] (required);
+  start_ns:long = null (nullable);
+  start_utc_ns:long = null (nullable);
+}
+
+// =========================================================================
+// Retention and captures (the store's evidence, relayed to REST unchanged)
+// =========================================================================
+
+enum ManagerHistoryRetentionSchema : ubyte { v4 (json: "manyforge.historian_retention.v4") }
+
+/// kRetentionClasses (sqlite_event_history_store.cpp:65-69).
+enum ManagerHistoryPartition : ubyte { routine, important, node_attempts }
+
+/// One partition (Retention sqlite_event_history_store.cpp:1501-1524).
+table ManagerHistoryRetentionPartition {
+  partition:ManagerHistoryPartition;
+  /// Decimal text today, as every count of the retention value.
+  record_byte_limit:string (required);
+  retained_count:string (required);
+  retained_bytes:string (required);
+  unknown_time_count:string (required);
+  regressed_time_count:string (required);
+  loss_counter_saturated:bool;
+  pruned_count:string (required);
+  pruned_bytes:string (required);
+  last_pruned_sequence:string (nullable);
+  first_recorded_utc_ns:string (nullable);
+  last_recorded_utc_ns:string (nullable);
+}
+
+/// The capture accounting (:1538-1549); decimal text today.
+table ManagerHistoryRetentionCaptures {
+  live_count:string (required);
+  open_count:string (required);
+  protected_count:string (required);
+  protected_bytes:string (required);
+  live_capture_limit:string (required);
+  protected_byte_limit:string (required);
+  retired_count:string (required);
+  released_rows:string (required);
+  released_bytes:string (required);
+  last_retired_capture_id:string (nullable);
+}
+
+/// An older History file found beside the store (OlderHistoryFiles :584-587).
+table ManagerHistoryOlderFile {
+  file_name:string (required);
+  /// Decimal text, null when unknown.
+  format:string (nullable);
+}
+
+/// `manyforge.historian_retention.v4` (Retention :1491-1561).
+table ManagerHistoryRetention {
+  schema_version:ManagerHistoryRetentionSchema;
+  /// Always the three classes, in class order (:1527-1528).
+  partitions:[ManagerHistoryRetentionPartition] (required);
+  captures:ManagerHistoryRetentionCaptures (required);
+  partition_row_limit:string (required);
+  /// Today the constant text "536870912".
+  database_page_byte_limit:string (required);
+  /// Today always false.
+  duration_guaranteed:bool;
+  prior_pruning_known:bool;
+  older_history_files:[ManagerHistoryOlderFile] (required);
+}
+
+/// historian_captures.state (schema CHECK sqlite_event_history_store.cpp:149).
+enum ManagerHistoryCaptureState : ubyte { open, closed, truncated, closed_by_restart }
+
+/// close_reason (CloseCapture callers :1634, 1648, 1682, 1684, 1777; restart :2078).
+enum ManagerHistoryCaptureCloseReason : ubyte { tail_duration, tail_rows, capture_bytes, restart }
+
+/// preceding_limit (schema CHECK :159).
+enum ManagerHistoryPrecedingLimit : ubyte { rows, bytes, history_start, pruned }
+
+enum ManagerHistoryCaptureCoverage : ubyte { complete, uncertain }
+
+/// The uncertainty reasons (:1887-1891).
+enum ManagerHistoryCaptureUncertainty : ubyte {
+  context_pruned_before_capture,
+  writer_delivery_loss_before_capture,
+  writer_delivery_loss_during_capture,
+  context_spans_writer_restart,
+  tail_interrupted_by_restart
+}
+
+enum ManagerHistoryCaptureContents : ubyte { retained_event_context }
+
+/// The capture's trigger summary: the members of the trigger's stored summary
+/// that exist (:1850-1866), each written only when present.
+table ManagerHistoryCaptureTrigger {
+  event_type:string (omittable);
+  component:string (omittable);
+  condition_severity:ManagerHistorySeverity = null (omittable);
+  message:string (omittable);
+}
+
+/// One recorded trigger (:1871-1873).
+table ManagerHistoryRecordedTrigger {
+  sequence:ulong;
+  event_id:string (required);
+}
+
+/// CaptureEvidence (sqlite_event_history_store.cpp:1827-1919). Numbers are
+/// JSON numbers today except the text members noted.
+table ManagerHistoryCapture {
+  /// Decimal text today.
+  capture_id:string (required);
+  state:ManagerHistoryCaptureState;
+  close_reason:ManagerHistoryCaptureCloseReason = null (nullable);
+  closure_recorded:bool;
+  first_sequence:ulong;
+  trigger_sequence:ulong;
+  last_sequence:ulong;
+  trigger_event_id:string (required);
+  trigger:ManagerHistoryCaptureTrigger (nullable);
+  /// Decimal text or null today.
+  opened_at_utc_ns:string (nullable);
+  preceding_rows:ulong;
+  preceding_limit:ManagerHistoryPrecedingLimit;
+  tail_rows:ulong;
+  /// Decimal text today.
+  capture_bytes:string (required);
+  trigger_count:ulong;
+  recorded_triggers:[ManagerHistoryRecordedTrigger] (required);
+  unrecorded_trigger_count:ulong;
+  retained_rows:ulong;
+  missing_sequences:ulong;
+  writer_delivery_loss_before:ulong;
+  /// A difference of two loss counts (:1885-1886).
+  writer_delivery_loss_during:long;
+  coverage:ManagerHistoryCaptureCoverage;
+  uncertainty:[ManagerHistoryCaptureUncertainty] (required);
+  contents:ManagerHistoryCaptureContents;
+}
+
+// =========================================================================
+// Answers
+// =========================================================================
+
+/// HistorianPage (HistoryPageWire history_link.cpp:337-346, FromWire
+/// :348-358): the answer of query and query_export. `capture` and `retention`
+/// were passed through unchecked (I-244); both are null for a `limit` 0 query
+/// (sqlite_event_history_store.cpp:1012-1014).
+table ManagerHistoryPage {
+  capture:ManagerHistoryCapture (nullable);
+  events:[ManagerHistoryStoredEvent] (required);
+  next_before_sequence:ulong = null (nullable);
+  retention:ManagerHistoryRetention (nullable);
+  truncated:bool;
+}
+
+enum ManagerHistoryEventSummarySchema : ubyte { v3 (json: "manyforge.historian_event_summary.v3") }
+
+/// HistorianSummaryEventValue (event_historian.cpp:514-537).
+table ManagerHistoryEventSummary {
+  component:string (required);
+  condition_id:string (nullable);
+  condition_severity:ManagerHistorySeverity;
+  clock_owner:string (nullable);
+  event_id:string (required);
+  event_type:string (required);
+  message:string (required);
+  /// Decimal text today.
+  occurred_at_ns:string (required);
+  occurred_at_wall:string (required);
+  /// Decimal text or null today.
+  occurred_at_utc_ns:string (nullable);
+  wall_clock_regressed:bool;
+  operation_id:string (nullable);
+  program_run_id:string (nullable);
+  schema_version:ManagerHistoryEventSummarySchema;
+  severity:ManagerHistorySeverity;
+}
+
+/// One summary row (event_historian.cpp:546-550).
+table ManagerHistorySummaryRow {
+  application_start_id:string (required);
+  event:ManagerHistoryEventSummary (required);
+  /// A JSON number here (text in ManagerHistoryStoredEvent, I-254).
+  sequence:ulong;
+}
+
+enum ManagerHistorySummaryPageSchema : ubyte { v3 (json: "manyforge.historian_summary_page.v3") }
+
+/// `manyforge.historian_summary_page.v3` (HistorianSummaryEnvelopeValue
+/// event_historian.cpp:555-566): the answer of query_summaries, relayed to
+/// REST unchanged (headless_api_core.cpp:1963).
+table ManagerHistorySummaryPage {
+  events:[ManagerHistorySummaryRow] (required);
+  next_before_sequence:ulong = null (nullable);
+  retention:ManagerHistoryRetention (nullable);
+  schema_version:ManagerHistorySummaryPageSchema;
+  truncated:bool;
+}
+
+enum ManagerHistoryCapturePageSchema : ubyte { v1 (json: "manyforge.historian_capture_page.v1") }
+
+/// `manyforge.historian_capture_page.v1` (Captures
+/// sqlite_event_history_store.cpp:968-1001), newest first, relayed to REST
+/// unchanged (headless_api_core.cpp:1989).
+table ManagerHistoryCapturePage {
+  schema_version:ManagerHistoryCapturePageSchema;
+  captures:[ManagerHistoryCapture] (required);
+  truncated:bool;
+  /// Decimal text or null today.
+  next_before_capture_id:string (nullable);
+  retention:ManagerHistoryRetention (required);
+}
+
+/// The discovery kinds: component, event_type, application_start_id or a
+/// correlation name (`channel` means component) (sqlite_event_history_store.cpp:1214-1216).
+enum ManagerHistoryDiscoveryKind : ubyte {
+  component, event_type, application_start_id,
+  program_run_id, operation_id, action_span_id, node_instance_id, node_attempt_id,
+  intervention_session_id, rule_id, incident_id, condition_id, alarm_condition_id,
+  activation_id, stop_event_id, resource_id, channel, phase, parent_node_attempt_id
+}
+
+enum ManagerHistoryDiscoverySchema : ubyte { v1 (json: "manyforge.historian_discovery.v1") }
+
+/// `manyforge.historian_discovery.v1` (Discover :1263-1267), relayed to REST
+/// unchanged (headless_api_core.cpp:1976).
+table ManagerHistoryDiscovery {
+  schema_version:ManagerHistoryDiscoverySchema;
+  kind:ManagerHistoryDiscoveryKind;
+  values:[string] (required);
+  truncated:bool;
+  next_after:string (nullable);
+}
+
+enum ManagerHistoryHealthSchema : ubyte { v2 (json: "manyforge.async_historian_health.v2") }
+
+/// AsyncHistorianHealthValue (event_historian.cpp:719-740; AsyncHistorianHealth
+/// event_historian.hpp:313-336): the answer of `health`, Headless's History
+/// health unchanged (headless_api_core.cpp:2127); `available` false feeds the
+/// loss alarm (history_link.cpp:516-521). Counts are JSON numbers today.
+table ManagerHistoryHealth {
+  accepted_count:ulong;
+  accepting:bool;
+  available:bool;
+  delivered_count:ulong;
+  delivery_failure_count:ulong;
+  duplicate_count:ulong;
+  error_code:string (nullable);
+  error_message:string (nullable);
+  health_generation:ulong;
+  overflow_count:ulong;
+  queue_capacity:ulong;
+  queue_depth:ulong;
+  schema_version:ManagerHistoryHealthSchema;
+  write_in_flight:bool;
+}
+
+/// `disk_signals` (history_link.cpp:737-743): Headless's OD-215 disk check
+/// ORs them with its own flags (headless_api_core.cpp:1506-1526).
+table ManagerHistoryDiskSignals {
+  losing:bool;
+  queue_full:bool;
+  storage_full:bool;
+}
+
+enum ManagerHistoryAppendStatus : ubyte { stored, duplicate }
+
+/// `append` (history_link.cpp:704-710): committed before the reply.
+table ManagerHistoryAppendResult {
+  status:ManagerHistoryAppendStatus;
+}
+
+/// `read` (history_link.cpp:725-730): null = absent.
+table ManagerHistoryReadResult {
+  event:ManagerHistoryStoredEvent (nullable);
+}
+
+// =========================================================================
+// The model receiver's audit record (ManagerHistoryModelAttempt:
+// manager_history_payloads.fbs, the payload of program_model_attempt)
+// =========================================================================
+
+enum ManagerHistoryModelAttemptReceiptSchema : ubyte { v1 (json: "manyforge.program_model_attempt_commit.v1") }
+
+/// `program_model_attempt_commit.v1` (ProgramModelAttemptReceipt
+/// history_records.cpp:1328-1336). Consumer: the model receiver's receipt
+/// check (audit.py:43-68).
+table ManagerHistoryModelAttemptReceipt {
+  event_id:string (required);
+  model_attempt_id:string (required);
+  schema_version:ManagerHistoryModelAttemptReceiptSchema;
+  status:ManagerHistoryAppendStatus;
+}
+
+// =========================================================================
+// Requests
+// =========================================================================
+
+/// `writes`: opens the kept connection (RemoteEventHistoryStore::SendWriteLocked
+/// history_link.cpp:426-439).
+table ManagerHistoryWritesOpen {}
+
+/// On the writes connection: one event, taken by the Manager's historian
+/// queue in arrival order (ServeWrites :682-700); no reply.
+table ManagerHistoryWriteEvent {
+  event:ManagerHistoryEvent (required);
+}
+
+/// On the writes connection: Headless's writer's cumulative loss count, sent
+/// before each batch (ObserveDeliveryLoss :457-466); no reply.
+table ManagerHistoryWriteLoss {
+  /// uint64 decimal text today.
+  loss:ulong;
+}
+
+table ManagerHistoryAppendRequest {
+  event:ManagerHistoryEvent (required);
+}
+
+/// `query`, `query_export`, `query_summaries`.
+table ManagerHistoryQueryRequest {
+  query:ManagerHistoryQuery (required);
+}
+
+/// `captures` (:487-491).
+table ManagerHistoryCapturesRequest {
+  before_capture_id:ulong = null (nullable);
+  /// 1-32 at the store (sqlite_event_history_store.cpp:970-971); a JSON number today.
+  limit:ulong;
+}
+
+/// `discover` (:503-512).
+table ManagerHistoryDiscoverRequest {
+  /// <= 1024 B, NFC; "" = from the start (:1214-1216).
+  after:string (required);
+  application_start_id:string (nullable);
+  kind:ManagerHistoryDiscoveryKind;
+  /// 1-32 at the store.
+  limit:ulong;
+}
+
+/// `read` (:475-480).
+table ManagerHistoryReadRequest {
+  /// uint64 decimal text today.
+  sequence:ulong;
+}
+
+table ManagerHistoryHealthRequest {}
+table ManagerHistoryDiskSignalsRequest {}
+
+/// `commit_model_attempt` (:519-521, 731-735).
+table ManagerHistoryCommitModelAttemptRequest {
+  record:ManagerHistoryModelAttempt (required);
+}
+
+/// `next`: asks for the next page of a paged reply on the same connection
+/// (:399); today its other content is not checked (I-233).
+table ManagerHistoryNextPage {}
+
+/// Union values named as today's `command` (history_link.cpp:704-745).
+/// `reply` (common.fbs): the ManagerHistoryResult value that answers it, in a
+/// `value` or `paged` reply body; "" = no reply (the `writes` connection's
+/// messages); `next` is answered by a `page` body. A refusal body may answer
+/// any request.
+/// `malformed_code` (OD-470 (bb) strictness): a query whose filter does not
+/// decode, or does not hold the schema's enums, is refused
+/// `historian_query_invalid` as today (sqlite_event_history_store.cpp:603-664),
+/// not the link's generic code, so the REST answer keeps its code.
+union ManagerHistoryCommand (reply_union: "ManagerHistoryResult") {
+  writes:ManagerHistoryWritesOpen (reply: ""),
+  write_event:ManagerHistoryWriteEvent (reply: ""),
+  write_loss:ManagerHistoryWriteLoss (reply: ""),
+  append:ManagerHistoryAppendRequest (reply: "append"),
+  query:ManagerHistoryQueryRequest (reply: "query", malformed_code: "historian_query_invalid"),
+  query_export:ManagerHistoryQueryRequest (reply: "query_export", malformed_code: "historian_query_invalid"),
+  query_summaries:ManagerHistoryQueryRequest (reply: "query_summaries", malformed_code: "historian_query_invalid"),
+  captures:ManagerHistoryCapturesRequest (reply: "captures"),
+  discover:ManagerHistoryDiscoverRequest (reply: "discover"),
+  read:ManagerHistoryReadRequest (reply: "read"),
+  health:ManagerHistoryHealthRequest (reply: "health"),
+  disk_signals:ManagerHistoryDiskSignalsRequest (reply: "disk_signals"),
+  commit_model_attempt:ManagerHistoryCommitModelAttemptRequest (reply: "commit_model_attempt"),
+  next:ManagerHistoryNextPage (reply: "")
+}
+
+/// One request message. request_bytes and answer_bytes: one message,
+/// kMaximumHistoryMessageBytes = 16 MiB
+/// (manyforge_headless/include/manyforge_headless/history_link.hpp:71).
+/// path "cold": History is written behind and read on request; no Stop,
+/// cancel or feedback travels here (history_link.hpp:13-20, 45-49).
+table ManagerHistoryRequest (schema_version: "1", json_api_version: "manyforge.history_command.v1",
+                             request_bytes: "16777216", answer_bytes: "16777216", path: "cold") {
+  schema_version:uint;
+  command:ManagerHistoryCommand (required, json_tag: "command", json_inline);
+}
+
+root_type ManagerHistoryRequest;
+file_identifier "MFM5";

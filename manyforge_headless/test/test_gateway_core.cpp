@@ -3,12 +3,19 @@
 // each fake owner serves one connection on its own thread and the test joins
 // it after the client call returned. The reply versions and the Manager reply
 // bound are checked against the owners' sources in this checkout.
+//
+// The host path speaks the execution host's real codec (C13, OD-470 (b),
+// (s), (br)): every host reply is written by the host's own writers
+// (CellAdmissionReply, RefuseKernel, Ok, FinishExecutionReply of
+// manyforge_roboplan, compiled in), and every request is read back through
+// the host's verifier bounds and its cell-admission decoder.
 
 #include <gtest/gtest.h>
 
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#include <fcntl.h>
 #include <unistd.h>
 
 #include <chrono>
@@ -26,8 +33,16 @@
 #include <string>
 #include <thread>
 
+#include <flatbuffers/flatbuffers.h>
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_link_schema/execution_command_generated.h>
+#include <manyforge_link_schema/execution_reply_generated.h>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/schema_json.hpp>
+#include <manyforge_private_stream/packet_framing.hpp>
 
+#include "cell_admission_command_codec.hpp"
+#include "execution_host_typed_values.hpp"
 #include "manyforge_headless/gateway_core.hpp"
 
 namespace {
@@ -36,8 +51,12 @@ namespace gw = manyforge::headless::gateway;
 namespace ci = manyforge::content_identity;
 using ci::CanonicalValue;
 
-constexpr const char *kHostOk =
-    R"({"api_version":"manyforge.execution_command_response.v7","command":"identity","ok":true})";
+namespace link = manyforge::link;
+namespace sj = manyforge::link::schema_json;
+namespace hd = manyforge::roboplan_backend::host_detail;
+namespace rd = manyforge::roboplan_backend::detail;
+namespace cm = manyforge::component_manager::detail;
+namespace mc = manyforge::core;
 
 /// A private run root: a fresh 0700 directory removed at the end.
 class RunRoot {
@@ -63,7 +82,8 @@ class RunRoot {
 class FakeOwner {
  public:
   FakeOwner(const std::filesystem::path &root, const std::string &leaf,
-            mode_t mode = 0600, int backlog = 4) {
+            mode_t mode = 0600, int backlog = 4)
+      : framed_(leaf.starts_with("manager-")) {
     listener_ = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
@@ -81,7 +101,9 @@ class FakeOwner {
   }
 
   /// Accepts one connection, reads the request, then sends `reply` (or
-  /// closes without one when nullopt).
+  /// closes without one when nullopt). A Manager reply is a framed message
+  /// (packet_framing.hpp: every packet marked, OD-470 (bl) 139), as the
+  /// Manager sends it; the execution host's reply is one packet.
   void Serve(std::optional<std::string> reply) {
     server_ = std::thread([this, reply = std::move(reply)] {
       const int connection = ::accept4(listener_, nullptr, nullptr, SOCK_CLOEXEC);
@@ -92,7 +114,11 @@ class FakeOwner {
       if (reply.has_value()) {
         int size = static_cast<int>(reply->size() + 4096U);
         ::setsockopt(connection, SOL_SOCKET, SO_SNDBUF, &size, sizeof(size));
-        ::send(connection, reply->data(), reply->size(), MSG_NOSIGNAL);
+        if (framed_)
+          static_cast<void>(manyforge::private_stream::SendMessage(
+              connection, -1, *reply, reply->size() + 1U, std::nullopt));
+        else
+          ::send(connection, reply->data(), reply->size(), MSG_NOSIGNAL);
       }
       ::close(connection);
     });
@@ -104,6 +130,7 @@ class FakeOwner {
   }
 
  private:
+  bool framed_;
   int listener_{-1};
   std::thread server_;
   std::string request_;
@@ -129,6 +156,63 @@ const CanonicalValue *Member(const CanonicalValue &value, std::string_view name)
   return value.find_object_member(name);
 }
 
+// --- the execution host's codec ---------------------------------------------
+
+/// A request frame through the host's verifier (the catalog's bounds and the
+/// identifier, execution_host_commands.cpp VerifiedExecutionCommand), or null.
+const link::ExecutionCommand *HostVerified(const std::string &frame) {
+  flatbuffers::Verifier::Options options;
+  options.max_depth = link::catalog::kExecutionCommandVerifierMaxDepth;
+  options.max_tables = link::catalog::kExecutionCommandVerifierMaxTables;
+  flatbuffers::Verifier verifier(reinterpret_cast<const std::uint8_t *>(frame.data()),
+                                 frame.size(), options);
+  return link::VerifyExecutionCommandBuffer(verifier) ? link::GetExecutionCommand(frame.data())
+                                                      : nullptr;
+}
+
+/// A verified request's members as the schema writes them (the union inline).
+CanonicalValue RequestView(const std::string &frame) {
+  const auto *command = HostVerified(frame);
+  EXPECT_NE(command, nullptr);
+  if (command == nullptr) return CanonicalValue(CanonicalValue::Object{});
+  return sj::ToCanonicalValue(reinterpret_cast<const flatbuffers::Table *>(command),
+                              sj::TableIndex("ExecutionCommand"));
+}
+
+/// One reply packet as the host finishes it (FinishExecutionReply).
+template <class Answer>
+std::string HostReply(Answer &&answer) {
+  flatbuffers::FlatBufferBuilder fbb;
+  const hd::ReplyOutcome outcome = answer(fbb);
+  const auto bytes = hd::typed_values::FinishExecutionReply(fbb, outcome);
+  return {reinterpret_cast<const char *>(bytes.data()), bytes.size()};
+}
+
+/// The host's own refusal (producer "kernel").
+std::string HostRefusal(std::string code, std::string message) {
+  return HostReply([&](flatbuffers::FlatBufferBuilder &) {
+    return hd::RefuseKernel(std::move(code), std::move(message));
+  });
+}
+
+/// The host's ok:true answer of a member-less rule effect (`set_rule_active`).
+std::string HostRuleEffect() {
+  return HostReply([](flatbuffers::FlatBufferBuilder &fbb) {
+    return hd::Ok(link::Reply::set_rule_active, link::CreateSetRuleActiveReply(fbb));
+  });
+}
+
+/// The host's cell-admission codec's answer of `command`.
+std::string CellAdmissionAnswer(const std::string &command,
+                                const cm::KernelCellAdmissionRpcResponse &response) {
+  return HostReply([&](flatbuffers::FlatBufferBuilder &fbb) {
+    return rd::CellAdmissionReply(fbb, command, response);
+  });
+}
+
+const CanonicalValue::Object kRuleMembers{{"rule_id", CanonicalValue("rule.1")},
+                                          {"active", CanonicalValue(true)}};
+
 TEST(GatewayTables, NamesAreUniqueAndSceneCommitIsSpecial) {
   std::set<std::string_view> names;
   for (const auto &spec : gw::HostCommands()) EXPECT_TRUE(names.insert(spec.name).second) << spec.name;
@@ -139,58 +223,89 @@ TEST(GatewayTables, NamesAreUniqueAndSceneCommitIsSpecial) {
   EXPECT_EQ(gw::FindHostCommand("read_component_model")->lane, gw::HostLane::kComponent);
 }
 
-TEST(GatewayOwnerLink, CanonicalRoundTrip) {
+TEST(GatewayOwnerLink, HostCodecRoundTrip) {
+  // The request is the host's typed frame of the command (link schema
+  // version, no JSON api_version); the host's answer comes back as the JSON
+  // the host's own JSON view of the same answer gives.
   RunRoot root;
-  FakeOwner owner(root.path(), "execution-command.sock");
-  owner.Serve(kHostOk);
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
-  const auto reply = gateway.Host("identity", {});
-  EXPECT_EQ(owner.Request(),
-            R"({"api_version":"manyforge.execution_command.v5","command":"identity"})");
-  EXPECT_EQ(ci::canonical_json(reply), kHostOk);
+  const cm::KernelCellAdmissionRpcResponse admission =
+      mc::AuthoringAdmissionDTO{true, mc::AdmissionGeneration{7U}};
+  const cm::KernelCellAdmissionRpcResponse refusal =
+      mc::ErrorDTO{"cell_admission_owner_unavailable", "the owner is starting", {}};
+  for (const auto *response : {&admission, &refusal}) {
+    std::filesystem::remove(root.path() / "execution-command.sock");
+    FakeOwner owner(root.path(), "execution-command.sock");
+    owner.Serve(CellAdmissionAnswer("cell_admission_get", *response));
+    const auto reply = gateway.Host("cell_admission_get", {});
+    EXPECT_EQ(ci::canonical_json(reply),
+              ci::canonical_json(rd::CellAdmissionResponseValue("cell_admission_get", *response)));
+    const auto *request = HostVerified(owner.Request());
+    ASSERT_NE(request, nullptr);
+    EXPECT_EQ(request->schema_version(), link::catalog::kExecutionCommandSchemaVersion);
+    ASSERT_EQ(request->command_type(), link::Command::cell_admission_get);
+    EXPECT_EQ(rd::DecodeCellAdmissionBody(*request->command_as_cell_admission_get()).command,
+              "cell_admission_get");
+  }
 }
 
 TEST(GatewayOwnerLink, OwnerRefusalIsAReply) {
   RunRoot root;
   FakeOwner owner(root.path(), "execution-command.sock");
-  const std::string refusal =
-      R"({"api_version":"manyforge.execution_command_response.v7","error":{"code":"x","details":{},"message":"m","producer":"kernel"},"ok":false})";
-  owner.Serve(refusal);
+  owner.Serve(HostRefusal("x", "m"));
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
-  EXPECT_EQ(ci::canonical_json(gateway.Host("identity", {})), refusal);
+  EXPECT_EQ(ci::canonical_json(gateway.Host("identity", {})),
+            R"({"api_version":"manyforge.execution_command_response.v7","error":{"code":"x","details":{},"message":"m","producer":"kernel"},"ok":false})");
 }
 
-TEST(GatewayOwnerLink, NonCanonicalReplyIsRefused) {
+TEST(GatewayOwnerLink, AReplyThatIsNotTheHostsFrameIsRefused) {
   RunRoot root;
-  FakeOwner owner(root.path(), "execution-command.sock");
-  owner.Serve(R"({"ok":true, "api_version":"manyforge.execution_command_response.v7"})");
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
-  EXPECT_EQ(CodeOf([&] { (void)gateway.Host("set_rule_active", {}); }),
-            "execution_command_response_invalid");
+  // Today's JSON form is not a frame; neither is a frame cut short.
+  const auto whole = HostRuleEffect();
+  for (const auto &reply :
+       {std::string(R"({"api_version":"manyforge.execution_command_response.v7","ok":true})"),
+        whole.substr(0, whole.size() - 4U)}) {
+    std::filesystem::remove(root.path() / "execution-command.sock");
+    FakeOwner owner(root.path(), "execution-command.sock");
+    owner.Serve(reply);
+    EXPECT_EQ(CodeOf([&] { (void)gateway.Host("set_rule_active", kRuleMembers); }),
+              "execution_command_response_invalid");
+  }
 }
 
-TEST(GatewayOwnerLink, WrongVersionAndNonBooleanOkAreRefused) {
+TEST(GatewayOwnerLink, AnotherReplySchemaVersionIsRefused) {
+  // C22: the version is checked at the link's first frame, here every reply.
+  auto json = gw::DecodeExecutionReply(HostRefusal("x", "m")).as_object();
+  json.emplace_back("schema_version",
+                    CanonicalValue(static_cast<double>(link::catalog::kExecutionReplySchemaVersion + 1U)));
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(sj::FromCanonicalValue(builder, sj::TableIndex("ExecutionReply"),
+                                        CanonicalValue(std::move(json))),
+                 link::ExecutionReplyIdentifier());
+  const std::string frame(reinterpret_cast<const char *>(builder.GetBufferPointer()),
+                          builder.GetSize());
+  EXPECT_EQ(CodeOf([&] { (void)gw::DecodeExecutionReply(frame); }),
+            "link_schema_version_mismatch");
+}
+
+TEST(GatewayOwnerLink, WrongReplyVersionIsRefused) {
   RunRoot root;
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
   {
     // v5 is the cell-admission reply version, not set_rule_active's.
     FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v5","ok":true})");
-    EXPECT_EQ(CodeOf([&] { (void)gateway.Host("set_rule_active", {}); }),
+    owner.Serve(CellAdmissionAnswer("cell_admission_get",
+                                    mc::AuthoringAdmissionDTO{true, mc::AdmissionGeneration{1U}}));
+    EXPECT_EQ(CodeOf([&] { (void)gateway.Host("set_rule_active", kRuleMembers); }),
               "execution_command_response_invalid");
   }
   std::filesystem::remove(root.path() / "execution-command.sock");
   {
+    // A v7 refusal is not the cell-admission codec's answer.
     FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v7","command":"cell_admission_get","ok":true})");
+    owner.Serve(HostRefusal("x", "m"));
     EXPECT_EQ(CodeOf([&] { (void)gateway.Host("cell_admission_get", {}); }),
-              "execution_command_response_invalid");
-  }
-  std::filesystem::remove(root.path() / "execution-command.sock");
-  {
-    FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v7","ok":1})");
-    EXPECT_EQ(CodeOf([&] { (void)gateway.Host("set_rule_active", {}); }),
               "execution_command_response_invalid");
   }
   std::filesystem::remove(root.path() / "manager-command.sock");
@@ -211,27 +326,19 @@ std::string ManagerReplyOfSize(std::size_t size) {
 }
 
 TEST(GatewayOwnerLink, CellAdmissionRepliesAreV5) {
-  // The host answers every cell-admission command with its cell-admission
-  // codec's v5 envelope, on the command or the component socket.
+  // The host answers the cell-admission commands with its cell-admission
+  // codec's v5 envelope, accepted or refused (naming the command).
   RunRoot root;
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
-  for (const auto &[command, leaf] :
-       std::map<std::string, std::string>{
-           {"cell_admission_get", "execution-command.sock"},
-           {"cell_admission_acquire", "execution-command.sock"},
-           {"cell_admission_release", "execution-command.sock"},
-           {"cell_admission_recovery_receipt", "execution-command.sock"},
-           {"cell_admission_publish_operator_alarm_attention",
-            "execution-component.sock"}}) {
-    for (const auto *ok : {"true", "false"}) {
-      std::filesystem::remove(root.path() / leaf);
-      FakeOwner owner(root.path(), leaf);
-      const std::string reply =
-          R"({"api_version":"manyforge.execution_command_response.v5","command":")" +
-          command + R"(","ok":)" + ok + "}";
-      owner.Serve(reply);
-      EXPECT_EQ(ci::canonical_json(gateway.Host(command, {})), reply) << command;
-    }
+  for (const cm::KernelCellAdmissionRpcResponse &response :
+       {cm::KernelCellAdmissionRpcResponse(mc::AuthoringAdmissionDTO{false, mc::AdmissionGeneration{3U}}),
+        cm::KernelCellAdmissionRpcResponse(mc::ErrorDTO{"cell_admission_busy", "busy", {}})}) {
+    std::filesystem::remove(root.path() / "execution-command.sock");
+    FakeOwner owner(root.path(), "execution-command.sock");
+    owner.Serve(CellAdmissionAnswer("cell_admission_get", response));
+    const auto reply = gateway.Host("cell_admission_get", {});
+    EXPECT_EQ(Member(reply, "api_version")->as_string(), gw::kCellAdmissionResponseApiVersion);
+    EXPECT_EQ(Member(reply, "command")->as_string(), "cell_admission_get");
   }
 }
 
@@ -308,6 +415,36 @@ TEST(GatewayOwnerLink, ManagerCallLimitEndsAWaitForASilentManager) {
   EXPECT_LT(elapsed, std::chrono::milliseconds(2000));
 }
 
+TEST(GatewayOwnerLink, HostLimitEndsTheWaitBesideAStopPipe) {
+  // A host that never answers, a caller's stop pipe never written and a
+  // limit: the limit ends the wait (C11), named as for the receive.
+  RunRoot root;
+  FakeOwner host(root.path(), "execution-command.sock");
+  int stop[2];
+  ASSERT_EQ(::pipe2(stop, O_CLOEXEC | O_NONBLOCK), 0);
+  const gw::PinnedRunRoot run_root(root.path(), "execution_owner_unavailable");
+  const auto limit = std::chrono::milliseconds(100);
+  const auto started = std::chrono::steady_clock::now();
+  try {
+    (void)gw::Exchange(run_root, "execution-command.sock", gw::OwnerProtocol::kExecutionHost,
+                       gw::kExecutionResponseApiVersion,
+                       CanonicalValue(CanonicalValue::Object{
+                           {"api_version", CanonicalValue(std::string(gw::kExecutionCommandApiVersion))},
+                           {"command", CanonicalValue("identity")}}),
+                       std::chrono::milliseconds(1000), limit, stop[0]);
+    ADD_FAILURE() << "a call to a silent host returned";
+  } catch (const gw::GatewayError &error) {
+    EXPECT_EQ(error.code(), "execution_owner_unavailable");
+    ASSERT_EQ(error.details().size(), 1U);
+    EXPECT_EQ(error.details()[0].second.as_string(), "limit_expired");
+  }
+  const auto elapsed = std::chrono::steady_clock::now() - started;
+  EXPECT_GE(elapsed, limit);
+  EXPECT_LT(elapsed, std::chrono::milliseconds(2000));
+  ::close(stop[0]);
+  ::close(stop[1]);
+}
+
 TEST(GatewayOwnerLink, PeerCloseWithoutReply) {
   RunRoot root;
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
@@ -330,7 +467,9 @@ TEST(GatewayOwnerLink, MissingOrUnsafeEndpoints) {
   EXPECT_EQ(CodeOf([&] { (void)gateway.Manager("apply_status", {}); }),
             "manager_command_unavailable");
   FakeOwner loose(root.path(), "execution-control.sock", 0666);
-  EXPECT_EQ(CodeOf([&] { (void)gateway.Host("stop", {}); }),
+  EXPECT_EQ(CodeOf([&] {
+              (void)gateway.Host("read_planning_job", {{"job_id", CanonicalValue("j")}});
+            }),
             "execution_owner_unavailable");
   EXPECT_EQ(CodeOf([&] {
               gw::Gateway missing(gw::GatewayConfig{root.path() / "absent",
@@ -359,11 +498,24 @@ TEST(GatewayOwnerLink, UnknownCommandsAndEnvelopeMembersAreRefused) {
               (void)gateway.Host("identity", {{"command", CanonicalValue("x")}});
             }),
             "execution_command_invalid");
+  // The schema refuses a shape before anything is sent (OD-470 (s)).
+  EXPECT_EQ(CodeOf([&] {
+              (void)gateway.Host("set_io_output",
+                                 {{"request", CanonicalValue(std::string("a"))}});
+            }),
+            "execution_command_invalid");
+  EXPECT_EQ(CodeOf([&] {
+              (void)gateway.Host("set_rule_active",
+                                 {{"rule_id", CanonicalValue("rule.1")},
+                                  {"active", CanonicalValue(true)},
+                                  {"unexpected", CanonicalValue(true)}});
+            }),
+            "execution_command_invalid");
   EXPECT_EQ(CodeOf([&] {
               (void)gateway.Host(
-                  "set_io_output",
-                  {{"request", CanonicalValue(std::string(
-                                   gw::kMaximumExecutionPacketBytes, 'a'))}});
+                  "read_planning_job",
+                  {{"job_id", CanonicalValue(std::string(
+                                  gw::kMaximumExecutionPacketBytes, 'a'))}});
             }),
             "execution_command_oversized");
 }
@@ -372,8 +524,9 @@ TEST(GatewayCommandKind, SuccessMustNameTheCommand) {
   RunRoot root;
   const auto gateway = MakeGateway(root, gw::AttributionTransport::kInternal);
   {
+    // identity answered with another command's value.
     FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v7","command":"targets","ok":true})");
+    owner.Serve(HostRuleEffect());
     EXPECT_EQ(CodeOf([&] { (void)gateway.Host("identity", {}); }),
               "execution_command_response_invalid");
   }
@@ -381,15 +534,15 @@ TEST(GatewayCommandKind, SuccessMustNameTheCommand) {
   {
     // A refusal need not name it.
     FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v7","ok":false})");
+    owner.Serve(HostRefusal("x", "m"));
     EXPECT_FALSE(Member(gateway.Host("identity", {}), "ok")->as_bool());
   }
   std::filesystem::remove(root.path() / "execution-command.sock");
   {
     // A command the Python never checked.
     FakeOwner owner(root.path(), "execution-command.sock");
-    owner.Serve(R"({"api_version":"manyforge.execution_command_response.v7","ok":true})");
-    EXPECT_TRUE(Member(gateway.Host("set_rule_active", {}), "ok")->as_bool());
+    owner.Serve(HostRuleEffect());
+    EXPECT_TRUE(Member(gateway.Host("set_rule_active", kRuleMembers), "ok")->as_bool());
   }
 }
 
@@ -411,31 +564,45 @@ TEST(GatewayManager, SceneOwnerReadIsTheBareCommand) {
 std::string AttributionSent(gw::AttributionTransport transport,
                             const std::string &command,
                             std::optional<std::string> principal,
+                            CanonicalValue::Object members = {},
                             const std::string &leaf = "execution-command.sock") {
   RunRoot root;
   FakeOwner owner(root.path(), leaf);
-  owner.Serve(std::string(R"({"api_version":"manyforge.execution_command_response.v7","command":")") +
-              command + R"(","ok":true})");
+  owner.Serve(HostRefusal("x", "m"));
   const auto gateway = MakeGateway(root, transport);
-  (void)gateway.Host(command, {}, std::move(principal));
-  const auto request = Parse(owner.Request());
+  (void)gateway.Host(command, std::move(members), std::move(principal));
+  const auto request = RequestView(owner.Request());
   const auto *attribution = Member(request, "attribution");
   return attribution == nullptr ? "none" : ci::canonical_json(*attribution);
 }
 
+/// A Mock input request the schema carries (set_mock_io_input).
+CanonicalValue::Object MockInputMembers() {
+  return {{"request",
+           CanonicalValue(CanonicalValue::Object{
+               {"schema_version", CanonicalValue("manyforge.mock_io_input_request.v3")},
+               {"program_binding_id", CanonicalValue("binding.1")},
+               {"signal", CanonicalValue(CanonicalValue::Object{
+                              {"component_id", CanonicalValue("io.1")},
+                              {"signal_name", CanonicalValue("di_0")}})},
+               {"expected_source_epoch", CanonicalValue("epoch.1")},
+               {"value", CanonicalValue(true)}})}};
+}
+
 TEST(GatewayAttribution, PerPolicy) {
   using T = gw::AttributionTransport;
-  EXPECT_EQ(AttributionSent(T::kInternal, "submit", std::nullopt),
+  // reset_active_tcp: a caller-attributed command whose only member is it.
+  EXPECT_EQ(AttributionSent(T::kInternal, "reset_active_tcp", std::nullopt),
             R"({"assurance":"unverified","principal_id":null,"transport":"internal"})");
-  EXPECT_EQ(AttributionSent(T::kHttp, "submit", std::nullopt),
+  EXPECT_EQ(AttributionSent(T::kHttp, "reset_active_tcp", std::nullopt),
             R"({"assurance":"unverified","principal_id":null,"transport":"http"})");
-  EXPECT_EQ(AttributionSent(T::kHttp, "submit", "operator.7"),
+  EXPECT_EQ(AttributionSent(T::kHttp, "reset_active_tcp", "operator.7"),
             R"({"assurance":"externally_authenticated","principal_id":"operator.7","transport":"http"})");
-  EXPECT_EQ(AttributionSent(T::kHttp, "set_mock_io_input", std::nullopt),
+  EXPECT_EQ(AttributionSent(T::kHttp, "set_mock_io_input", std::nullopt, MockInputMembers()),
             R"({"assurance":"unverified","principal_id":null,"transport":"internal"})");
   EXPECT_EQ(AttributionSent(T::kHttp, "identity", std::nullopt), "none");
-  EXPECT_EQ(AttributionSent(T::kInternal, "stop_program_run", std::nullopt,
-                            "execution-control.sock"),
+  EXPECT_EQ(AttributionSent(T::kInternal, "read_stop", std::nullopt,
+                            {{"event_id", CanonicalValue(1.0)}}, "execution-control.sock"),
             R"({"assurance":"unverified","principal_id":null,"transport":"internal"})");
 }
 
@@ -615,19 +782,25 @@ TEST(GatewayTables, HostReplyVersionsMatchTheHost) {
   }
   EXPECT_EQ(versions, (std::set<std::string>{host_version, admission_version}));
 
-  // The commands the host answers with the cell-admission codec: the
-  // candidates of its packet loop (execution_host_surface.cpp:4371-4375,
-  // answered by CellAdmissionResponseValue, cell_admission_command_codec.cpp:641-653).
+  // The commands the host answers with the cell-admission codec: the typed
+  // ExecutionCommand union's arms from `cell_admission_get` to its last
+  // (execution_host_surface.cpp, `type >= link::Command::cell_admission_get`;
+  // OD-470 (b)), read from the schema's union.
   const auto surface =
       ReadSource("manyforge_roboplan/src/execution_host_surface.cpp");
-  const auto loop = surface.find("for (const auto candidate :");
-  ASSERT_NE(loop, std::string::npos);
-  const auto list = surface.substr(loop, surface.find("})", loop) - loop);
+  ASSERT_NE(surface.find("type >= link::Command::cell_admission_get && type <= link::Command::MAX"),
+            std::string::npos);
+  const auto schema =
+      ReadSource("manyforge_link_schema/schema/execution_command.fbs");
+  const auto first = schema.find("  cell_admission_get:");
+  ASSERT_NE(first, std::string::npos);
+  const auto list = schema.substr(first, schema.find('}', first) - first);
   std::set<std::string> cell_admission;
-  const std::regex literal(R"re("([a-z_]+)")re");
-  for (std::sregex_iterator it(list.begin(), list.end(), literal), end; it != end; ++it)
+  const std::regex arm(R"re(([a-z_]+):[A-Za-z]+)re");
+  for (std::sregex_iterator it(list.begin(), list.end(), arm), end; it != end; ++it)
     cell_admission.insert((*it)[1].str());
   ASSERT_TRUE(cell_admission.contains("cell_admission_get"));
+  ASSERT_TRUE(cell_admission.contains("cell_admission_publish_operator_alarm_attention"));
 
   for (const auto &spec : gw::HostCommands()) {
     const bool admission = cell_admission.contains(std::string(spec.name));

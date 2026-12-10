@@ -169,13 +169,18 @@ void ValidateApplicationEnd(const CanonicalValue &end, const std::string &code) 
           code, "previous-session application end is invalid");
   const auto ended_by = RequiredString(end, "ended_by");
   Require((ended_by == "process_exit" || ended_by == "stop_signal" ||
-           ended_by == "shutdown_runtime" || ended_by == "manager_failure") &&
+           ended_by == "shutdown_runtime" || ended_by == "manager_failure" ||
+           ended_by == "execution_host_stream_lost") &&
               PreviousSessionUtcText(RequiredMember(end, "ended_at_wall")),
           code, "previous-session application end is invalid");
-  // A process exit names its process; every other ending names none.
+  // A process exit names its process; a lost host event stream may name the
+  // execution host's exit its stop reaped (OD-518); every other ending names
+  // none.
   const auto &process = RequiredMember(end, "process");
-  Require((ended_by == "process_exit") != process.is_null(), code,
-          "previous-session application end is invalid");
+  const bool stream_lost = ended_by == "execution_host_stream_lost";
+  Require(process.is_null() ? ended_by != "process_exit"
+                            : ended_by == "process_exit" || stream_lost,
+          code, "previous-session application end is invalid");
   if (process.is_null()) return;
   Require(process.is_object() && process.as_object().size() == 5U, code,
           "previous-session ended process is invalid");
@@ -185,6 +190,7 @@ void ValidateApplicationEnd(const CanonicalValue &end, const std::string &code) 
     return value.is_null() || PreviousSessionInteger(value, -static_cast<double>(kMaximumSafeInteger));
   };
   Require(role.size() <= 256U && content_identity::is_utf8_nfc(role) &&
+              (!stream_lost || role == "execution_host") &&
               PreviousSessionInteger(RequiredMember(process, "pid"), 1.0) &&
               nullable_integer("exit_status") && nullable_integer("signal") &&
               std::holds_alternative<bool>(RequiredMember(process, "core_dumped").storage()),
@@ -224,6 +230,11 @@ std::optional<std::string> PreviousSessionEndMessage(const CanonicalValue &repor
     return "ManyForge did not close correctly last time: the Manager failed at " +
            RequiredString(*end, "ended_at_wall") + std::string(kKept);
   }
+  if (RequiredString(*end, "ended_by") == "execution_host_stream_lost") {
+    return "ManyForge did not close correctly last time: the execution host's "
+           "event stream was lost at " +
+           RequiredString(*end, "ended_at_wall") + std::string(kKept);
+  }
   if (RequiredMember(*end, "process").is_null()) return std::nullopt;
   const auto &process = RequiredMember(*end, "process");
   const auto integer = [&](const std::string_view name) {
@@ -261,7 +272,10 @@ HistorianEvent PreviousSessionReportEvent(const CanonicalValue &report) {
   // pending is filed as recorded, its "scene" family kept.
   const auto version = text("schema_version");
   const bool version2 = version == "manyforge.workbench_previous_session.v2";
-  const bool version4 = version == "manyforge.workbench_previous_session.v4";
+  // v5 (OD-498 (b)): v4's members; the Program engine keeps no journal, so
+  // the families are the Manager's and the Kernel's.
+  const bool version5 = version == "manyforge.workbench_previous_session.v5";
+  const bool version4 = version == "manyforge.workbench_previous_session.v4" || version5;
   Require(version == "manyforge.workbench_previous_session.v3" || version2 || version4,
           code, "previous-session report version is unsupported");
   Require(report.as_object().size() == (version4 ? 15U : 11U), code,
@@ -289,6 +303,9 @@ HistorianEvent PreviousSessionReportEvent(const CanonicalValue &report) {
   std::vector<std::string_view> expected{"program_cycle", "manager", "kernel_operation"};
   if (version2) {
     expected.insert(expected.begin() + 1, "scene");
+  }
+  if (version5) {
+    expected.erase(expected.begin());
   }
   Require(families.is_array() && families.as_array().size() == expected.size(),
           code, "previous-session report must name its version's journal families");
@@ -909,7 +926,11 @@ HeadlessApiCore::HeadlessApiCore(HeadlessApiCoreConfig config,
       disk_records_adapter_{config_.owner_id + ".disk-records-adapter",
                             "runtime_health",
                             "manyforge.alarm_adapter.runtime_health_condition",
-                            {}, 0U, 0U, {}, std::nullopt} {
+                            {}, 0U, 0U, {}, std::nullopt},
+      manager_fault_adapter_{config_.owner_id + ".manager-fault-adapter",
+                             "runtime_health",
+                             "manyforge.alarm_adapter.runtime_health_condition",
+                             {}, 0U, 0U, {}, std::nullopt} {
   RegisterAdapterEpochLocked(runtime_health_adapter_,
                              config_.application_start_id + ".runtime-health");
   // The retained refusals are this owner's own state and start empty, so the
@@ -930,6 +951,12 @@ HeadlessApiCore::HeadlessApiCore(HeadlessApiCoreConfig config,
                              config_.application_start_id + ".disk-records");
   alarm_owner_.CompleteSourceSnapshot(disk_records_adapter_.source_id,
                                       disk_records_adapter_.source_epoch,
+                                      AlarmConditionQuality::kGood);
+  // The Manager's fault (OD-529) starts absent; this start's Manager raises it.
+  RegisterAdapterEpochLocked(manager_fault_adapter_,
+                             config_.application_start_id + ".manager-fault");
+  alarm_owner_.CompleteSourceSnapshot(manager_fault_adapter_.source_id,
+                                      manager_fault_adapter_.source_epoch,
                                       AlarmConditionQuality::kGood);
   // One clock anchor per start: Headless's event clock, the host's raw
   // CLOCK_MONOTONIC (the Kernel's and Runner's clock) and UTC, read back to
@@ -1844,6 +1871,7 @@ CanonicalValue HeadlessApiCore::OperatorAlarmMotionAttention() {
 CanonicalValue HeadlessApiCore::ApplyManagerStatusFrame(
     const std::string_view frame) {
   auto result = manager_status_.Apply(frame);
+  if (result.control_changed) ObserveManagerFault();
   return CanonicalValue(CanonicalValue::Object{
       {"control_changed", CanonicalValue(result.control_changed)},
       // OD-400: History's recorder takes these on the follower thread.
@@ -1853,6 +1881,22 @@ CanonicalValue HeadlessApiCore::ApplyManagerStatusFrame(
       {"tick_advanced", CanonicalValue(result.tick_advanced)},
       {"viewer_changed", CanonicalValue(result.viewer_changed)},
   });
+}
+
+void HeadlessApiCore::ObserveManagerFault() {
+  const auto view = manager_status_.Load();
+  const auto &value = view->sections[ManagerStatusMirror::kManager].last_valid;
+  const auto *fault = value != nullptr ? value->payload.find_object_member("fault") : nullptr;
+  // Raised once; the fault stays for this Manager start (the condition
+  // fingerprint makes a repeat a no-op).
+  if (fault == nullptr) return;
+  std::lock_guard lock(mutex_);
+  Require(!shutdown_, "headless_api_closed", "headless API core is closed");
+  const auto mutation = SubmitAdapterUpdateLocked(
+      manager_fault_adapter_, std::string(kManagerDescriptorsExhaustedAlarm),
+      AlarmSubject{"cell", config_.cell_id, {}}, true,
+      RequiredMember(*fault, "details"), CanonicalValue(CanonicalValue::Object{}));
+  static_cast<void>(DeliverFactsLocked(mutation.lifecycle_facts));
 }
 
 bool HeadlessApiCore::MarkManagerStatusDisconnected() {
@@ -3162,18 +3206,21 @@ void HeadlessApiCore::RefreshSceneAdapterLocked(
 
   // Each new carried-object-lost event whose attachment has
   // `on_grasp_lost.raise_alarm` raises its dedicated alarm once. It returns at
-  // once and stays listed until acknowledged; nothing is blocked.
+  // once and stays listed until acknowledged; nothing is blocked. A loss whose
+  // gripper signal fails after it was first listed turns `raise_alarm` on
+  // later (OD-499 (53) W2-2): it raises then, once.
   RegisterAdapterEpochLocked(scene_pose_adapter_, source_epoch);
   std::set<std::string> published;
   if (const auto *losses = state.find_object_member("carried_object_losses")) {
     for (const auto &loss : losses->as_array()) {
       const auto event_id = RequiredString(loss, "event_id");
-      published.insert(event_id);
-      if (raised_carried_object_losses_.contains(event_id) ||
-          !RequiredBool(RequiredMember(loss, "on_grasp_lost"),
-                        "raise_alarm")) {
+      if (raised_carried_object_losses_.contains(event_id)) {
+        published.insert(event_id);
         continue;
       }
+      if (!RequiredBool(RequiredMember(loss, "on_grasp_lost"), "raise_alarm"))
+        continue;
+      published.insert(event_id);
       const AlarmSubject subject{"scene_resource",
                                  RequiredString(loss, "scene_resource_id"), {}};
       CanonicalValue::Object loss_fields{
@@ -3184,6 +3231,9 @@ void HeadlessApiCore::RefreshSceneAdapterLocked(
       // The typed publication error of a fail-closed loss.
       if (const auto *signal_error = loss.find_object_member("signal_error"))
         loss_fields.emplace_back("signal_error", *signal_error);
+      // A carrier Stop that never reached the Kernel (OD-499 (53) W2-1).
+      if (const auto *stop_error = loss.find_object_member("stop_error"))
+        loss_fields.emplace_back("stop_error", *stop_error);
       const CanonicalValue loss_details(std::move(loss_fields));
       for (const bool active : {true, false}) {
         const auto raised = SubmitAdapterUpdateLocked(

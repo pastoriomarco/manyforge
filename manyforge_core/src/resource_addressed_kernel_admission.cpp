@@ -353,8 +353,10 @@ Result<void> ResourceAddressedExecutionKernel::validate_manual_operation_settlem
 }
 
 Result<void> ResourceAddressedExecutionKernel::reconcile_manual_operation_admission() {
-  std::unique_lock submission_lock(submission_mutex_, std::try_to_lock);
-  if (!submission_lock.owns_lock()) return Result<void>::Ok();
+  // OD-499 (57) F11: held elsewhere, the holder's release owes this lane a
+  // pass (KernelOwingMutex).
+  if (!submission_mutex_.try_lock_or_owe()) return Result<void>::Ok();
+  std::unique_lock submission_lock(submission_mutex_, std::adopt_lock);
   std::optional<OperationStateDTO> terminal;
   RequestKey settlement_key;
   std::vector<std::pair<IResolvedParticipantExecutionEngine*, std::string>> cancelled_commands;

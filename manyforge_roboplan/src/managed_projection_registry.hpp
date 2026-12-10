@@ -155,6 +155,8 @@ public:
   void ReclaimRetiredProjections();
 
   /// Waits for accepted projection work; only after request ingress closed.
+  /// Drain has one shutdown owner: a second, concurrent Drain may return
+  /// before the first has joined the workers.
   void Drain();
 
   [[nodiscard]] std::shared_ptr<RetainedPlannerSceneProjection>
@@ -173,8 +175,13 @@ public:
       std::shared_ptr<const RetainedSceneFrameResolver> frame_resolver);
 
 private:
+  friend class ManagedProjectionRegistryTestAccess;
+
   class Impl;
   std::unique_ptr<Impl> impl_;
+  /// Test latch: runs in Drain once the worker handles are taken and the
+  /// registry mutex is released, before the joins. Empty in production.
+  std::function<void()> drain_joining_for_test_;
 };
 
 } // namespace manyforge::roboplan_backend

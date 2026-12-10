@@ -50,10 +50,6 @@ enum class StopLeadInAnchor {
   kMeasured,
 };
 
-[[nodiscard]] inline std::string_view stop_lead_in_anchor_string(const StopLeadInAnchor anchor) {
-  return anchor == StopLeadInAnchor::kMeasured ? "measured" : "commanded";
-}
-
 [[nodiscard]] inline constexpr std::optional<StopLeadInAnchor> stop_lead_in_anchor_from_string(
     std::string_view value) noexcept {
   if (value == "commanded") return StopLeadInAnchor::kCommanded;
@@ -438,103 +434,6 @@ struct ControlledStopResultDTO {
   /// kDiagnosticOther`.
   InterruptStructuredValue diagnostics;
 };
-
-/// Validate the bounded, self-consistent result returned by a controlled-stop
-/// backend. This is deliberately separate from stop-profile validation: the
-/// profile is immutable input, while this function closes the untrusted
-/// backend-result boundary before the Kernel uses any result field as stop
-/// evidence. It does not authorize a stronger Kernel stage; a mode mismatch is
-/// only provenance for the Kernel's already-prepared escalation/substitution
-/// rules.
-[[nodiscard]] inline std::optional<std::string> controlled_stop_result_field_error(
-    const MotionInterruptStopProfileDTO& requested_profile, const ControlledStopResultDTO& result) {
-  const auto known_mode = [](MotionInterruptStopMode mode) {
-    switch (mode) {
-      case MotionInterruptStopMode::kSpringBackHold:
-      case MotionInterruptStopMode::kSoftOnPath:
-      case MotionInterruptStopMode::kHardDeceleration:
-      case MotionInterruptStopMode::kSpringBackFast:
-        return true;
-    }
-    return false;
-  };
-  const auto known_command_source = [](MotionInterruptStopCommandSource source) {
-    switch (source) {
-      case MotionInterruptStopCommandSource::kFjtPreemptHold:
-      case MotionInterruptStopCommandSource::kFjtPreemptPathRamp:
-      case MotionInterruptStopCommandSource::kJtcSpeedScalingRamp:
-      case MotionInterruptStopCommandSource::kJtcCancelDecelerateOnCancel:
-      case MotionInterruptStopCommandSource::kJtcCancelUnprofiledHold:
-      case MotionInterruptStopCommandSource::kRobotNativeStop:
-      case MotionInterruptStopCommandSource::kDiagnosticOther:
-        return true;
-    }
-    return false;
-  };
-  const auto finite_nonnegative = [](const std::optional<double>& value) {
-    return !value.has_value() || (std::isfinite(*value) && *value >= 0.0);
-  };
-
-  if (!known_mode(result.executed_stop_mode)) {
-    return "executed_stop_mode_invalid";
-  }
-  if (!known_command_source(result.stop_command_source)) {
-    return "stop_command_source_invalid";
-  }
-  if (result.confirmation_latency_ns < 0) {
-    return "confirmation_latency_negative";
-  }
-  if (!finite_nonnegative(result.stop_distance_rad) ||
-      !finite_nonnegative(result.path_deviation_max_rad) ||
-      !finite_nonnegative(result.initial_path_deviation_rad)) {
-    return "controlled_stop_numeric_evidence_invalid";
-  }
-  if (const auto diagnostics_error = interrupt_structured_value_error(result.diagnostics)) {
-    return "controlled_stop_diagnostics_" + *diagnostics_error;
-  }
-  if (!result.accepted && !result.error.has_value()) {
-    return "rejected_result_missing_error";
-  }
-  if (!result.accepted && result.backend_stop_confirmed) {
-    return "rejected_result_cannot_be_confirmed";
-  }
-  if (result.error.has_value() && (result.error->code.empty() || result.error->message.empty())) {
-    return "controlled_stop_error_invalid";
-  }
-
-  const bool mode_differs = result.executed_stop_mode != requested_profile.stop_mode;
-  if (mode_differs) {
-    if (result.accepted && result.fallback_reason.has_value() &&
-        !motion_interrupt_stop_profile_id_valid(*result.fallback_reason)) {
-      return "recoverable_substitution_reason_invalid";
-    }
-  } else if (result.accepted && result.fallback_reason.has_value()) {
-    return "recoverable_substitution_reason_without_mode_change";
-  }
-
-  if (result.completed_by_natural_completion &&
-      (requested_profile.stop_mode == MotionInterruptStopMode::kHardDeceleration ||
-       !requested_profile.allow_natural_completion_on_short_path || !result.accepted ||
-       !result.backend_stop_confirmed || result.error.has_value() || mode_differs)) {
-    return "natural_completion_result_invalid";
-  }
-
-  if (result.accepted && result.backend_stop_confirmed && !mode_differs &&
-      result.stop_command_source == MotionInterruptStopCommandSource::kDiagnosticOther) {
-    const auto carries_stable_reason = [&](std::string_view key) {
-      const auto found = result.diagnostics.find(std::string(key));
-      if (found == result.diagnostics.end()) {
-        return false;
-      }
-      const auto* text = std::get_if<std::string>(&found->second);
-      return text != nullptr && motion_interrupt_stop_profile_id_valid(*text);
-    };
-    if (!carries_stable_reason("command_source") && !carries_stable_reason("reason")) {
-      return "diagnostic_command_source_reason_missing";
-    }
-  }
-  return std::nullopt;
-}
 
 /// Per-move binding that arms a `kMove`-scoped interrupt policy for
 /// exactly one `ExecuteRequestDTO`.

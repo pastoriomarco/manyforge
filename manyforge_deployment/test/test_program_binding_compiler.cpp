@@ -1500,47 +1500,24 @@ TEST(ProgramBindingCompilerTest, ReadbackRejectsForgedNonExecutableOutcome) {
                manyforge::deployment::PreparedActivationInputError);
 }
 
-TEST(ProgramBindingCompilerTest,
-     PreparedActivationStoreKeepsOnlyTheMostRecentlyWrittenValues) {
+TEST(ProgramBindingCompilerTest, PreparedActivationStoreWritesRemoveNoValue) {
+  // OD-507 (P2): only the Manager's trim removes a stored value; a write
+  // (or a re-adoption) never does.
   namespace d = manyforge::deployment;
   ScopedTrustedRoot root;
   const auto product = make_pneumatic_product(root.path());
   ScopedTrustedRoot store;
   const d::FilesystemPreparedActivationRepository repository(store.path());
-  const auto stored_count = [&] {
-    std::size_t count = 0U;
-    for (const auto &entry : std::filesystem::directory_iterator(
-             store.path() / "prepared-activations"))
-      count += entry.path().extension() == ".json" ? 1U : 0U;
-    return count;
-  };
-  constexpr std::size_t kExtra = 4U;
   std::vector<d::PreparedActivationInput> values;
-  for (std::size_t index = 0U;
-       index < d::kMaximumRetainedPreparedActivations + kExtra; ++index) {
+  for (std::size_t index = 0U; index < 10U; ++index) {
     values.push_back(prepare_v3(root.path(), product, "gripper",
                              "/fixtures/scenario-" + std::to_string(index) +
                                  ".readback.scenario"));
     ASSERT_TRUE(repository.put_if_absent(values.back()));
-    EXPECT_LE(stored_count(), d::kMaximumRetainedPreparedActivations);
   }
-  EXPECT_EQ(stored_count(), d::kMaximumRetainedPreparedActivations);
-  for (std::size_t index = 0U; index < values.size(); ++index)
-    EXPECT_EQ(repository.get_verified(values[index].prepared_activation_id()) !=
-                  nullptr,
-              index >= kExtra)
-        << index;
-
-  // Re-adopting the oldest retained value makes it the most recent: the next
-  // write removes the one after it instead.
-  EXPECT_FALSE(repository.put_if_absent(values[kExtra]));
-  ASSERT_TRUE(repository.put_if_absent(prepare_v3(
-      root.path(), product, "gripper", "/fixtures/scenario-new.readback.scenario")));
-  EXPECT_EQ(stored_count(), d::kMaximumRetainedPreparedActivations);
-  EXPECT_NE(repository.get_verified(values[kExtra].prepared_activation_id()),
-            nullptr);
-  EXPECT_EQ(repository.get_verified(values[kExtra + 1U].prepared_activation_id()),
-            nullptr);
+  EXPECT_FALSE(repository.put_if_absent(values.front()));
+  for (const auto &value : values)
+    EXPECT_NE(repository.get_verified(value.prepared_activation_id()), nullptr);
 }
 
 TEST(ProgramBindingCompilerTest, NoProgramReadbackProvesAbsenceWithoutInventingABinding) {

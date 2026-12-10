@@ -7,12 +7,17 @@ name: cpp-unit
 # Deployment's own tests need the expression binding; they run under
 # ASan/UBSan in the heavy tier and in local-ci. The nightly schedule runs this
 # on dev and seeds the ccache that pushes and PRs restore.
+# The Program engine's tests read the link schemas, the real producers'
+# fixtures (Headless, the model receiver, the host's engine routing) and the
+# shipped examples: a change to any of them runs this workflow too.
 on:
   pull_request:
     paths:
       - "manyforge_core/**"
       - "manyforge_content_identity/**"
       - "manyforge_private_stream/**"
+      - "manyforge_link_schema/**"
+      - "manyforge_program_engine/**"
       - "manyforge_persistence/**"
       - "manyforge_scene/**"
       - "manyforge_component_manager/**"
@@ -20,7 +25,11 @@ on:
       - "manyforge_behavior/**"
       - "manyforge_example_models/**"
       - "manyforge_collision/**"
-      - "manyforge_program_engine/**"
+      - "manyforge_headless_api/**"
+      - "manyforge_model_receiver/**"
+      - "manyforge_roboplan/src/execution_host_engine_routing.*"
+      - "manyforge_roboplan/test/test_execution_host_engine_routing.cpp"
+      - "examples/**"
       - "tests/cpp/**"
       - ".github/workflows/cpp-unit.yml"
   push:
@@ -29,6 +38,8 @@ on:
       - "manyforge_core/**"
       - "manyforge_content_identity/**"
       - "manyforge_private_stream/**"
+      - "manyforge_link_schema/**"
+      - "manyforge_program_engine/**"
       - "manyforge_persistence/**"
       - "manyforge_scene/**"
       - "manyforge_component_manager/**"
@@ -36,7 +47,11 @@ on:
       - "manyforge_behavior/**"
       - "manyforge_example_models/**"
       - "manyforge_collision/**"
-      - "manyforge_program_engine/**"
+      - "manyforge_headless_api/**"
+      - "manyforge_model_receiver/**"
+      - "manyforge_roboplan/src/execution_host_engine_routing.*"
+      - "manyforge_roboplan/test/test_execution_host_engine_routing.cpp"
+      - "examples/**"
       - "tests/cpp/**"
       - ".github/workflows/cpp-unit.yml"
   schedule:
@@ -161,21 +176,26 @@ jobs:
             testing: -DMANYFORGE_CONTENT_IDENTITY_BUILD_TESTING=ON
           - package: manyforge_private_stream
             testing: -DMANYFORGE_PRIVATE_STREAM_BUILD_TESTING=ON
-          - package: manyforge_persistence
-            testing: -DMANYFORGE_PERSISTENCE_BUILD_TESTING=ON
-          - package: manyforge_scene
-            testing: -DBUILD_TESTING=ON -DMANYFORGE_SCENE_GTEST_TIMEOUT_SECONDS=60
-          - package: manyforge_component_manager
-            testing: -DBUILD_TESTING=ON -DMANYFORGE_GTEST_TIMEOUT_SECONDS=60
+            flatbuffers: true
+          - package: manyforge_link_schema
+            testing: -DMANYFORGE_LINK_SCHEMA_BUILD_TESTING=ON
+            flatbuffers: true
           # Standalone (top-level) graph, as scripts/test-all.sh engine; its
           # fixture-freshness tests import the headless API and model receiver.
           - package: manyforge_program_engine
             testing: >-
               -DMANYFORGE_PROGRAM_ENGINE_BUILD_TESTING=ON
               -DMANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS=60
+            flatbuffers: true
             pip: >-
               fastapi==0.135.3 uvicorn[standard]==0.44.0 httpx==0.28.1
               websockets==16.0
+          - package: manyforge_persistence
+            testing: -DMANYFORGE_PERSISTENCE_BUILD_TESTING=ON
+          - package: manyforge_scene
+            testing: -DBUILD_TESTING=ON -DMANYFORGE_SCENE_GTEST_TIMEOUT_SECONDS=60
+          - package: manyforge_component_manager
+            testing: -DBUILD_TESTING=ON -DMANYFORGE_GTEST_TIMEOUT_SECONDS=60
           # Pinocchio and Coal from the dev image's cmeel pins (Dockerfile);
           # Eigen and the urdfdom headers from apt, as in the images.
           - package: manyforge_collision
@@ -220,6 +240,28 @@ jobs:
             echo "CMAKE_PREFIX_PATH=$cmeel" >> "$GITHUB_ENV"
             echo "LD_LIBRARY_PATH=$cmeel/lib" >> "$GITHUB_ENV"
           fi
+      # The link schemas need the pinned FlatBuffers (flatc and headers) as the
+      # images build it (Dockerfile; scripts/setup-docker.sh
+      # FLATBUFFERS_PINNED_REF), installed under the workspace.
+      - name: Restore the pinned FlatBuffers
+        if: ${{ matrix.flatbuffers }}
+        id: flatbuffers
+        uses: actions/cache@v4
+        with:
+          path: .flatbuffers-25.12.19
+          key: flatbuffers-25.12.19-7e163021e59cca4f8e1e35a7c828b5c6b7915953-${{ runner.os }}-${{ runner.arch }}
+      - name: Build the pinned FlatBuffers
+        if: ${{ matrix.flatbuffers && steps.flatbuffers.outputs.cache-hit != 'true' }}
+        run: |
+          git init -q /tmp/flatbuffers
+          git -C /tmp/flatbuffers fetch -q --depth 1 https://github.com/google/flatbuffers.git \
+            7e163021e59cca4f8e1e35a7c828b5c6b7915953
+          git -C /tmp/flatbuffers checkout -q FETCH_HEAD
+          cmake -S /tmp/flatbuffers -B /tmp/flatbuffers-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DFLATBUFFERS_BUILD_TESTS=OFF -DFLATBUFFERS_BUILD_FLATHASH=OFF \
+            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/.flatbuffers-25.12.19"
+          cmake --build /tmp/flatbuffers-build --target flatc flatbuffers
+          cmake --install /tmp/flatbuffers-build
       - name: Restore ccache
         uses: actions/cache/restore@v4
         with:
@@ -229,10 +271,12 @@ jobs:
       - name: Configure and build
         env:
           TESTING_ARGS: ${{ matrix.testing }}
+          FLATBUFFERS_ARGS: >-
+            ${{ matrix.flatbuffers && format('-DMANYFORGE_FLATBUFFERS_ROOT={0}/.flatbuffers-25.12.19', github.workspace) || '' }}
         run: |
           # shellcheck disable=SC2086
           cmake -S "${{ matrix.package }}" -B "$BUILD" -G Ninja \
-            -DCMAKE_BUILD_TYPE=Release $TESTING_ARGS
+            -DCMAKE_BUILD_TYPE=Release $TESTING_ARGS $FLATBUFFERS_ARGS
           cmake --build "$BUILD"
           ccache --show-stats
       - name: Save ccache

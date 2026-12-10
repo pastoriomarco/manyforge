@@ -1,0 +1,88 @@
+// M5 `manager-history.sock`, the replies: the second root of the link
+// (manager_history.fbs holds the requests and every value table). One reply
+// per request on the connection; none on the kept `writes` connection
+// (history_link.cpp:426-455, 682-700).
+include "manager_history.fbs";
+
+namespace manyforge.link;
+
+
+/// The answer's value; the union value names the command it answers.
+union ManagerHistoryResult {
+  append:ManagerHistoryAppendResult,
+  query:ManagerHistoryPage,
+  query_export:ManagerHistoryPage,
+  query_summaries:ManagerHistorySummaryPage,
+  captures:ManagerHistoryCapturePage,
+  discover:ManagerHistoryDiscovery,
+  read:ManagerHistoryReadResult,
+  health:ManagerHistoryHealth,
+  disk_signals:ManagerHistoryDiskSignals,
+  commit_model_attempt:ManagerHistoryModelAttemptReceipt
+}
+
+/// `{ok:true, value}` (Reply history_link.cpp:151-156).
+table ManagerHistoryValueReply {
+  value:ManagerHistoryResult (required, json_tag: "");
+}
+
+/// `{ok:false, error:{code, message}}` (Refusal :158-164; no details, I-223).
+/// Codes: historian_request_invalid, historian_wire_invalid,
+/// historian_owner_busy, historian_query_invalid,
+/// historian_query_budget_exceeded, historian_closed, historian_storage_*,
+/// historian_capture_not_found, historian_event_identity_conflict,
+/// headless_program_model_attempt_invalid,
+/// headless_projection_response_oversized (I-223..I-245, I-261).
+table ManagerHistoryRefusal {
+  code:string (required);
+  message:string (required);
+}
+
+/// The list member a paged reply splits (SendPaged :166-219: the value's
+/// largest list): the events of a page or summary page, or the captures of
+/// a capture page. A discovery list (<= 32 values of <= 1 KiB) never reaches
+/// the message bound, and no other answer has a list.
+enum ManagerHistoryPagedList : ubyte { events, captures }
+
+/// `{ok:true, pages:<name>, value:<the value with that list empty>}` (:198-203).
+table ManagerHistoryPagedReply {
+  pages:ManagerHistoryPagedList;
+  value:ManagerHistoryResult (required, json_tag: "");
+}
+
+table ManagerHistoryStoredEventItems { items:[ManagerHistoryStoredEvent] (required); }
+table ManagerHistorySummaryItems { items:[ManagerHistorySummaryRow] (required); }
+table ManagerHistoryCaptureItems { items:[ManagerHistoryCapture] (required); }
+
+/// The items of one page, of the paged value's list.
+union ManagerHistoryPageItems {
+  stored_events:ManagerHistoryStoredEventItems,
+  summaries:ManagerHistorySummaryItems,
+  captures:ManagerHistoryCaptureItems
+}
+
+/// `{ok:true, items:[...], last:<bool>}` (:205-218), one per `next`; each at
+/// most 15 MiB of items but at least one (:204-216).
+table ManagerHistoryPageReply {
+  items:ManagerHistoryPageItems (required, json_tag: "", json_inline);
+  last:bool;
+}
+
+union ManagerHistoryReplyBody {
+  value:ManagerHistoryValueReply,
+  refusal:ManagerHistoryRefusal,
+  paged:ManagerHistoryPagedReply,
+  page:ManagerHistoryPageReply
+}
+
+/// One reply message (the same 16 MiB bound; the paged reply's assembly
+/// bound, 64 MiB kMaximumHistoryAssembledBytes history_link.hpp:77, stays
+/// Headless's).
+table ManagerHistoryReply (schema_version: "1", json_api_version: "manyforge.history_command_response.v1",
+                           request_bytes: "16777216", answer_bytes: "16777216", path: "cold") {
+  schema_version:uint;
+  body:ManagerHistoryReplyBody (required, json_tag: "", json_inline);
+}
+
+root_type ManagerHistoryReply;
+file_identifier "MFMH";

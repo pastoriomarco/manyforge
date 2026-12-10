@@ -31,38 +31,55 @@ class QuietLog final : public LogSink {
   std::vector<std::pair<core::LogSeverity, std::string>> lines;
 };
 
-/// Every owner request, answered by the test.
+[[nodiscard]] Object Accepted(const Object &frame);
+
+/// Every owner request, answered by the test: recorded as its link carries
+/// it (link_frame_support.hpp Recorded).
 class ScriptedRequests final : public OwnerRequests {
  public:
   struct Sent {
     RequestRef ref;
     RunId run{};
-    LinkId link{};
-    OutgoingRequest request;
+    SentRequest request;
     OwnerAnswerSink *sink{nullptr};
     bool answered{false};
   };
-  std::variant<RequestRef, TypedError> Send(const RunId run, const LinkId link, OutgoingRequest request,
+  std::variant<RequestRef, TypedError> Send(const RunId run, const OutgoingRequest &request,
                                             OwnerAnswerSink &sink) override {
-    const RequestRef ref{link, next++};
-    sent.push_back(Sent{ref, run, link, std::move(request), &sink, false});
+    const RequestRef ref{request.link(), next++};
+    sent.push_back(Sent{ref, run, Recorded(request, ref.request_id), &sink, false});
     return ref;
   }
   /// The publication frames sent (their `request` members), in order.
   [[nodiscard]] std::vector<std::size_t> Frames() const {
     std::vector<std::size_t> frames;
     for (std::size_t i = 0U; i < sent.size(); ++i)
-      if (sent[i].request.command == kPublicationCommand)
+      if (sent[i].request.command == "publish_program_bbkeys")
         frames.push_back(i);
     return frames;
   }
   [[nodiscard]] const Object &FrameMembers(const std::size_t index) const {
     return Member(sent.at(index).request.members, "request").as_object();
   }
-  void Answer(const std::size_t index, el::Result result) {
+  /// Answers request `index` with its result `value` (its arm's table).
+  void Answer(const std::size_t index, Object value) {
+    const Sent &row = sent.at(index);
+    Answer(index, ResultFrame(row.ref.link, row.ref.request_id, row.request.arm, std::move(value)));
+  }
+  void Answer(const std::size_t index, const HeldEvent &answer) {
     Sent &row = sent.at(index);
     row.answered = true;
-    row.sink->OnAnswer(row.ref, ReceiverAnswer(std::move(result)));
+    row.sink->OnAnswer(row.ref, answer.frame());
+  }
+  /// The host accepts publication frame `index`.
+  void Accept(const std::size_t index) { Answer(index, Accepted(FrameMembers(index))); }
+  /// The publication's refusal: `code`, `reason` as its fallback detail.
+  void Refuse(const std::size_t index, std::string code, const std::string &reason = {}) {
+    const Sent &row = sent.at(index);
+    Object details;
+    if (!reason.empty())
+      details.emplace_back("reason", Text(reason));
+    Answer(index, RefusalFrame(row.ref.link, row.ref.request_id, std::move(code), std::move(details)));
   }
   std::vector<Sent> sent;
   std::uint64_t next{1U};
@@ -90,7 +107,7 @@ class RecordingLatch final : public PublicationFaultLatch {
 
 class Applied final : public AppliedValueSource {
  public:
-  std::variant<AppliedValues, TypedError> FromApplied(const Object &) override {
+  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &) override {
     AppliedValues values;
     values.activation.record_digest = "sha256:applied";
     values.activation.project_path = kProject;
@@ -107,42 +124,93 @@ class Applied final : public AppliedValueSource {
                Persistent("total", "int64", Int(1)), Key("count", "int64")});
 };
 
-[[nodiscard]] el::Result Ok(Object value) {
-  el::Result result;
-  result.outcome = std::move(value);
-  return result;
+/// The host's publication reply (accepted, naming the frame's sequence).
+[[nodiscard]] Object Accepted(const Object &frame) {
+  return {{"status", Text("accepted")},
+          {"program_binding_id", Member(frame, "program_binding_id")},
+          {"active_publication_generation", Member(frame, "active_publication_generation")},
+          {"cycle_generation", Member(frame, "cycle_generation")},
+          {"program_run_id", CanonicalValue()},
+          {"source_epoch", Text("epoch-1")},
+          {"accepted_sequence", Member(frame, "message_sequence")}};
 }
 
-[[nodiscard]] CanonicalValue Catalog() {
-  const auto entry = [](const char *id, const char *owner_api) {
-    return Obj({{"id", Text(id)},
-                {"parameters", Arr({})},
-                {"execution", Obj({{"awaits_result", Flag(true)}, {"cancellable", Flag(true)},
-                                   {"owner_api", Text(owner_api)}})}});
-  };
-  return Obj({{"api_version", Text("manyforge.node_catalog.v4")},
-              {"entries", Arr({entry("sequence", "orchestration.control_flow"),
-                               entry("motion.move_until_signal", "kernel.operation")})}});
-}
+const std::string kRevision = "sha256:" + std::string(64U, 'e');
 
-/// A Program whose interrupt move's condition reads `door` (or none).
-[[nodiscard]] CanonicalValue ProgramDocument(const bool condition) {
+/// A Program whose interrupt move's condition reads `door` (or none), in
+/// the typed L2 form (OD-493: the condition is `{compare {operand, op, value}}`);
+/// with `rule_state`, `all` of that and `interrupt_state.curtain == tripped`.
+[[nodiscard]] CanonicalValue ProgramDocument(const bool condition, const bool rule_state = false) {
   Object parameters;
-  if (condition)
+  const CanonicalValue door =
+      Obj({{"compare", Obj({{"operand", Obj({{"key", Text("door")}})}, {"op", Text("==")}, {"value", Flag(true)}})}});
+  if (condition && !rule_state)
+    parameters.emplace_back("interrupt_condition", door);
+  if (condition && rule_state)
     parameters.emplace_back(
         "interrupt_condition",
-        Obj({{"kind", Text("compare")}, {"operand", Obj({{"key", Text("door")}})}, {"equals", Flag(true)}}));
+        Obj({{"all", Arr({door, Obj({{"compare", Obj({{"operand", Obj({{"key", Text("interrupt_state.curtain")}})},
+                                                      {"op", Text("==")},
+                                                      {"value", Text("tripped")}})}})})}}));
   const CanonicalValue move = Obj({{"node_id", Text("motion.move_until_signal")},
                                    {"instance_id", Text("probe")},
                                    {"parameters", Obj(std::move(parameters))},
                                    {"children", Arr({})}});
   return Obj({{"api_version", Text("manyforge.program.v5")},
-              {"program_revision", Text("sha256:" + std::string(64U, 'e'))},
-              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}})},
+              {"program_revision", Text(kRevision)},
+              {"program_profile", Text("standard")},
+              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")},
+                               {"content_version", Text(std::string(params::kContentVersion))}})},
               {"tree", Obj({{"node_id", Text("sequence")},
                             {"instance_id", Text("root")},
                             {"parameters", Obj({})},
                             {"children", Arr({move})}})}});
+}
+
+[[nodiscard]] CanonicalValue Environment() {
+  return Obj({{"catalog_digest", Text(std::string(params::kCatalogDigest))},
+              {"catalog_id", Text(std::string(params::kCatalogId))},
+              {"content_version", Text(std::string(params::kContentVersion))},
+              {"environment_digest", Text("sha256:environment")}});
+}
+
+/// A Program binding document with these target bindings.
+[[nodiscard]] CanonicalValue BindingDocument(const std::string &binding, CanonicalValue::Array targets) {
+  return Obj({{"api_version", Text("manyforge.program_binding.v4")},
+              {"collision_body_bindings", Arr({})},
+              {"collision_rule_bodies", Arr({})},
+              {"component_bindings", Arr({})},
+              {"frame_bindings", Arr({})},
+              {"graph_revision", Text("graph-1")},
+              {"node_environment", Environment()},
+              {"node_policies", Arr({})},
+              {"program_binding_id", Text(binding)},
+              {"program_revision", Text(kRevision)},
+              {"provenance", Obj({{"binding_compiler_contract_digest", Text("sha256:compiler")},
+                                  {"resolved_output_records", Arr({})},
+                                  {"source_records", Arr({})}})},
+              {"retained_bundle_id", Text("bundle-1")},
+              {"signal_bindings", Arr({})},
+              {"target_bindings", Arr(std::move(targets))}});
+}
+
+[[nodiscard]] CanonicalValue RobotTarget() {
+  return Obj({{"component_id", Text("robot")}, {"command_target_id", Text("arm")}});
+}
+
+/// F7 `active_tcp` of `robot` with `entry` (null: none), as the host sends it.
+[[nodiscard]] HeldEvent ActiveTcpFact(const std::string &robot, CanonicalValue entry) {
+  return FrameOf(LinkId::kExecutionHost,
+                 {{"type", Text("fact")},
+                  {"edges", Arr({})},
+                  {"edge_count", CanonicalValue(0.0)},
+                  {"fact", Text("system_value")},
+                  {"subject", Obj({{"kind", Text("active_tcp")}, {"target", Obj({{"component_id", Text(robot)}})}})},
+                  {"value", Obj({{"entry", std::move(entry)}, {"registration_generation", Int(1)}, {"sequence", Int(1)}})}},
+                 {{"SystemValueValue", "active_tcp"}});
+}
+[[nodiscard]] const link::ActiveTcpValue &ActiveTcpOf(const HeldEvent &fact) {
+  return *fact.frame().l1_fact()->fact_as_system_value()->value_as_active_tcp();
 }
 
 class CellValueSourceTest : public ::testing::Test {
@@ -169,7 +237,7 @@ class CellValueSourceTest : public ::testing::Test {
     source_->SetFaultLatch(&latch_);
     source_->SetLog(&source_log_);
     context_.cycle_generation = 7U;
-    context_.latest_fact = [this](const FactKey &key) -> const Object * {
+    context_.latest_fact = [this](const FactKey &key) -> const KeptFact * {
       const auto found = facts_.find(key);
       return found == facts_.end() ? nullptr : &found->second;
     };
@@ -186,43 +254,113 @@ class CellValueSourceTest : public ::testing::Test {
       answered = false;
       for (std::size_t i = 0U; i < requests_.sent.size(); ++i) {
         auto &row = requests_.sent[i];
-        if (row.answered || row.request.command == kPublicationCommand)
+        if (row.answered || row.request.command == "publish_program_bbkeys")
           continue;
         const std::string command = row.request.command;
         if (command == "applied_selection" && selection_refusal_.has_value()) {
-          el::Result refused;
-          refused.outcome = el::LinkError{*selection_refusal_, "refused", {}, "manager"};
-          requests_.Answer(i, std::move(refused));
+          requests_.Answer(i, RefusalFrame(row.ref.link, row.ref.request_id, *selection_refusal_,
+                                           selection_refusal_details_, "refused", "manager"));
           answered = true;
           break;
         }
         Object value;
         if (command == "applied_selection")
+          value = Object{{"read", Text(command)}, {"value", Selection()}};
+        else if (command == "applied_program")
           value = Object{{"read", Text(command)},
-                         {"value", Obj({{"program_revision", Text("sha256:" + std::string(64U, 'e'))},
+                         {"value", Obj({{"program", ProgramDocument(condition_, rule_state_condition_)}, {"program_revision", Text(kRevision)}})}};
+        else if (command == "applied_binding")
+          value = Object{{"read", Text(command)},
+                         {"value", Obj({{"program_binding", BindingDocument(binding_, binding_targets_)},
+                                        {"program_binding_id", Text(binding_)}})}};
+        else if (command == "program_frame_facts")
+          value = Object{{"read", Text(command)},
+                         {"value", Obj({{"applied_record_digest", Text("sha256:applied")},
                                         {"program_binding_id", Text(binding_)},
+                                        {"program_revision", Text(kRevision)},
                                         {"retained_bundle_id", Text("bundle-1")},
                                         {"graph_revision", Text("graph-1")},
-                                        {"scenario_id", Text("cell")},
-                                        {"project_path", Text(kProject)}})}};
-        else if (command == "applied_program")
-          value = Object{{"program", ProgramDocument(condition_)}};
-        else if (command == "applied_binding")
-          value = Object{{"program_binding", binding_document_}};
-        else if (command == "retained_model_map")
-          value = Object{};
+                                        {"components", Arr({})},
+                                        {"frames", Arr({})}})}};
         else if (command == "node_environment")
-          value = Object{{"catalog", Catalog()}};
+          value = Object{{"read", Text(command)}, {"value", NodeEnvironment()}};
         else if (command == "targets")
           value = Object{{"identity", Obj({{"active_publication_generation", Int(generation_)},
+                                           {"application_start_id", Text(std::string(kStart))},
+                                           {"cell_id", Text("cell")},
+                                           {"control_management_mode", Text("component_lifecycle")},
+                                           {"graph_revision", Text("graph-1")},
                                            {"retained_bundle_id", Text(host_bundle_)},
-                                           {"graph_revision", Text("graph-1")}})},
-                         {"targets", Obj({})}};
-        requests_.Answer(i, Ok(std::move(value)));
+                                           {"schema_version", Text("manyforge.execution_identity.v3")}})},
+                         {"targets", Obj({{"components", Arr({})},
+                                          {"schema_version", Text("manyforge.execution_targets.v1")}})}};
+        requests_.Answer(i, std::move(value));
         answered = true;
         break;
       }
     }
+  }
+  /// The Applied selection's value (AppliedSelection).
+  [[nodiscard]] CanonicalValue Selection() const {
+    return Obj({{"assistant_mode", Text("forbidden")},
+                {"assistant_projection", CanonicalValue()},
+                {"baseline_program_binding_id", Text(binding_)},
+                {"deployment_revision", Text("deployment-1")},
+                {"graph_revision", Text("graph-1")},
+                {"node_environment_digest", Text("sha256:environment")},
+                {"owner_identities", Arr({})},
+                {"preparation_digest", Text("sha256:preparation")},
+                {"program", Text(kRevision)},
+                {"program_binding", Text(binding_)},
+                {"program_frame_facts",
+                 Obj({{"identities", Obj({{"graph_revision", Text("graph-1")},
+                                          {"program_binding_id", Text(binding_)},
+                                          {"program_revision", Text(kRevision)},
+                                          {"record_digest", Text("sha256:applied")},
+                                          {"retained_bundle_id", Text("bundle-1")}})}})},
+                {"program_binding_id", Text(binding_)},
+                {"program_revision", Text(kRevision)},
+                {"retained_bundle_id", Text("bundle-1")},
+                {"source_document_digest", Text("sha256:doc")},
+                {"scenario_id", Text("cell")},
+                {"project_path", Text(kProject)},
+                {"schema_version", Text("manyforge.applied_selection.v1")},
+                {"simulation_scene", CanonicalValue()},
+                {"source", Obj({{"record_digest", Text("sha256:applied")},
+                                {"semantic_content_digest", Text("sha256:semantic")},
+                                {"source_generation", Int(1)},
+                                {"source_owner_id", Text("manager")}})}});
+  }
+  /// The node environment (its identity; OD-493: no catalog on L2).
+  [[nodiscard]] static CanonicalValue NodeEnvironment() {
+    return Obj({{"availability", Obj({{"binding_context", Text("unselected")},
+                                      {"execution_available", Flag(true)},
+                                      {"implementations", Arr({})},
+                                      {"manager_runtime_converged", Flag(true)},
+                                      {"portable_authoring_available", Flag(true)},
+                                      {"reason_codes", Arr({})}})},
+                {"capability_offers", Arr({})},
+                {"catalog_digest", Text(std::string(params::kCatalogDigest))},
+                {"catalog_id", Text(std::string(params::kCatalogId))},
+                {"content_version", Text(std::string(params::kContentVersion))},
+                {"environment_digest", Text("sha256:environment")},
+                {"graph_revision", Text("graph-1")},
+                {"package_environment", Environment()},
+                {"retained_bundle_id", Text("bundle-1")},
+                {"schema_version", Text("manyforge.node_environment_projection.v1")},
+                {"source", Obj({{"available", Flag(true)},
+                                {"freshness", Text("fresh")},
+                                {"known_gaps", Arr({})},
+                                {"projection_generation", Int(1)},
+                                {"receiver_age_ns", CanonicalValue()},
+                                {"selection_projection_generation", Int(1)},
+                                {"selection_source_content_digest", Text("sha256:selection")},
+                                {"selection_source_generation", Int(1)},
+                                {"selection_source_owner_id", Text("manager")},
+                                {"source_content_digest", Text("sha256:source")},
+                                {"source_generation", Int(1)},
+                                {"source_owner_id", Text("manager")},
+                                {"source_owner_kind", Text("manager")}})}});
   }
   void Follow() {
     source_->Follow();
@@ -248,9 +386,12 @@ class CellValueSourceTest : public ::testing::Test {
   std::string host_bundle_{"bundle-1"};
   std::int64_t generation_{5};
   bool condition_{true};
+  bool rule_state_condition_{false};
   std::optional<std::string> selection_refusal_;
-  CanonicalValue binding_document_{Obj({})};
-  std::map<FactKey, Object> facts_;
+  /// The refusal's details (its code's own details shape).
+  Object selection_refusal_details_;
+  CanonicalValue::Array binding_targets_;
+  std::map<FactKey, KeptFact> facts_;
 };
 
 // test_cell_level_source_between_runs_has_no_run_and_never_stops_one and
@@ -262,7 +403,7 @@ TEST_F(CellValueSourceTest, TheBetweenRunsBaselineHasNoRunAndCarriesTheStoredAnd
   ASSERT_EQ(frames.size(), 1U);
   const auto &sent = requests_.sent[frames[0]];
   EXPECT_EQ(sent.run, RunId{0});  // outside any run
-  EXPECT_EQ(sent.link, LinkId::kExecutionHost);
+  EXPECT_EQ(sent.ref.link, LinkId::kExecutionHost);
   const Object &frame = requests_.FrameMembers(frames[0]);
   EXPECT_TRUE(Member(frame, "program_run_id").is_null());
   EXPECT_TRUE(Member(frame, "claim_generation").is_null());
@@ -279,7 +420,7 @@ TEST_F(CellValueSourceTest, TheBetweenRunsBaselineHasNoRunAndCarriesTheStoredAnd
 // test_every_new_applied_publication_is_a_new_between_run_source.
 TEST_F(CellValueSourceTest, ARepeatedNoticeIsANoOpAndEveryNewAppliedPublicationIsANewSource) {
   Follow();
-  requests_.Answer(requests_.Frames().at(0), Accepted());
+  requests_.Accept(requests_.Frames().at(0));
   Follow();  // The same publication notice: no-op.
   EXPECT_EQ(requests_.Frames().size(), 1U);
   const ValuePublisher *first = source_->publisher();
@@ -334,9 +475,10 @@ TEST_F(CellValueSourceTest, NoKeysMeansNoSource) {
 // a follow that fails changes no source and never fences.
 TEST_F(CellValueSourceTest, AFailedFollowKeepsTheSourceAndNeverFences) {
   Follow();
-  requests_.Answer(requests_.Frames().at(0), Accepted());
+  requests_.Accept(requests_.Frames().at(0));
   const ValuePublisher *source = source_->publisher();
   selection_refusal_ = "manager_command_unavailable";
+  selection_refusal_details_ = {{"reason", Text("limit_expired")}};
   context_.cycle_generation = 8U;
   Follow();
   EXPECT_EQ(source_->publisher(), source);
@@ -372,18 +514,23 @@ TEST_F(CellValueSourceTest, AFollowAskedForDuringAnotherRunsAfterItAndOlderReads
 // test_refused_between_run_baseline_is_declared_lost_without_fence.
 TEST_F(CellValueSourceTest, ARefusedBaselineIsDeclaredLostAndAConfirmedLossLeavesNoFence) {
   Follow();
-  requests_.Answer(requests_.Frames().at(0), Refused("program_bb_sequence_stale"));
+  requests_.Refuse(requests_.Frames().at(0), "program_bb_scope_stale");
   auto frames = requests_.Frames();
   ASSERT_EQ(frames.size(), 2U);
   const Object &loss = requests_.FrameMembers(frames[1]);
-  EXPECT_EQ(Member(loss, "kind"), Text("update"));
-  EXPECT_EQ(Member(loss, "message_sequence"), Text("18446744073709551615"));
-  EXPECT_EQ(Member(loss, "previous_sequence"), Text("18446744073709551614"));
+  // OD-498 (c), C22: the loss is its own kind at the next sequence; OD-499
+  // (52): an arm without value members.
+  EXPECT_EQ(Member(loss, "kind"), Text("lost"));
+  EXPECT_EQ(Member(loss, "message_sequence"), Text("2"));
+  bool carries_values = false;
+  for (const auto &member : loss)
+    carries_values = carries_values || member.first == "values";
+  EXPECT_FALSE(carries_values);
   EXPECT_TRUE(Member(loss, "program_run_id").is_null());
   EXPECT_EQ(Member(loss, "cycle_generation"), Int(7));
   EXPECT_EQ(source_->publisher(), nullptr);  // No edit lands in a dead store.
   EXPECT_TRUE(latch_.latched.has_value());
-  requests_.Answer(frames[1], Refused("bb_sequence_gap", std::string(kSequenceGapReason)));
+  requests_.Refuse(frames[1], "bb_sequence_gap", std::string(kSourceLostReason));
   EXPECT_FALSE(latch_.latched.has_value());
   EXPECT_EQ(source_->open_losses(), 0U);
   // A repeated notice of the same scope is not a recovery: refused and
@@ -391,15 +538,15 @@ TEST_F(CellValueSourceTest, ARefusedBaselineIsDeclaredLostAndAConfirmedLossLeave
   Follow();
   frames = requests_.Frames();
   ASSERT_EQ(frames.size(), 3U);
-  requests_.Answer(frames[2], Refused("program_bb_sequence_stale"));
+  requests_.Refuse(frames[2], "program_bb_scope_stale");
   frames = requests_.Frames();
-  requests_.Answer(frames.back(), Refused("bb_sequence_gap", std::string(kSequenceGapReason)));
+  requests_.Refuse(frames.back(), "bb_sequence_gap", std::string(kSourceLostReason));
   EXPECT_FALSE(latch_.latched.has_value());
   // The next Reset (a new Idle cycle) establishes a fresh, accepted source.
   context_.cycle_generation = 8U;
   Follow();
   frames = requests_.Frames();
-  requests_.Answer(frames.back(), Accepted());
+  requests_.Accept(frames.back());
   ASSERT_NE(source_->publisher(), nullptr);
   EXPECT_EQ(source_->publisher()->scope().cycle_generation, 8U);
   EXPECT_TRUE(source_->publisher()->baseline_accepted());
@@ -413,13 +560,13 @@ TEST_F(CellValueSourceTest, ARefusedBaselineIsDeclaredLostAndAConfirmedLossLeave
 TEST_F(CellValueSourceTest, APendingBaselineIsSentAgainOnTheReadyFact) {
   context_.rule_keys = {"total"};
   Follow();
-  requests_.Answer(requests_.Frames().at(0), Refused("bb_source_not_ready"));
+  requests_.Refuse(requests_.Frames().at(0), "bb_source_not_ready");
   ASSERT_NE(source_->publisher(), nullptr);
   EXPECT_TRUE(source_->publisher()->pending());
   EXPECT_FALSE(latch_.latched.has_value());
   // An edit meanwhile only commits; the next baseline carries it.
   bool done = false;
-  source_->Mirror({MirroredEdit{"total", Int(9)}}, WriteOrigin{}, [&done] { done = true; });
+  source_->Mirror({InputEdit{"total", Int(9)}}, WriteOrigin{}, [&done] { done = true; });
   EXPECT_TRUE(done);
   EXPECT_EQ(requests_.Frames().size(), 1U);
   source_->SourceReady();
@@ -427,30 +574,30 @@ TEST_F(CellValueSourceTest, APendingBaselineIsSentAgainOnTheReadyFact) {
   ASSERT_EQ(frames.size(), 2U);
   EXPECT_EQ(Member(requests_.FrameMembers(frames[1]), "kind"), Text("baseline"));
   EXPECT_EQ(FrameRows(frames[1]).at("total"), Text("9"));
-  requests_.Answer(frames[1], Accepted());
+  requests_.Accept(frames[1]);
   EXPECT_TRUE(source_->publisher()->baseline_accepted());
 }
 
 // test_between_run_loss_not_confirmed_by_the_kernel_fences_as_before.
 TEST_F(CellValueSourceTest, ALossTheHostDoesNotConfirmKeepsTheFence) {
   Follow();
-  requests_.Answer(requests_.Frames().at(0), Refused("program_bb_sequence_stale"));
-  requests_.Answer(requests_.Frames().at(1), Refused("program_bb_scope_stale"));
+  requests_.Refuse(requests_.Frames().at(0), "program_bb_scope_stale");
+  requests_.Refuse(requests_.Frames().at(1), "program_bb_scope_stale");
   EXPECT_TRUE(latch_.latched.has_value());
   ASSERT_EQ(latch_.messages.size(), 1U);
-  EXPECT_NE(latch_.messages[0].find("program_bb_sequence_stale"), std::string::npos);
+  EXPECT_NE(latch_.messages[0].find("program_bb_scope_stale"), std::string::npos);
   EXPECT_EQ(source_->open_losses(), 1U);
 }
 
 // test_late_reply_for_a_superseded_between_run_source_releases_the_fence.
 TEST_F(CellValueSourceTest, TheAckedBaselineOfANewerSourceSettlesAnUnconfirmedLoss) {
   Follow();
-  requests_.Answer(requests_.Frames().at(0), Refused("program_bb_sequence_stale"));
-  requests_.Answer(requests_.Frames().at(1), Refused("program_bb_scope_stale"));
+  requests_.Refuse(requests_.Frames().at(0), "program_bb_scope_stale");
+  requests_.Refuse(requests_.Frames().at(1), "program_bb_scope_stale");
   ASSERT_TRUE(latch_.latched.has_value());
   context_.cycle_generation = 8U;  // Reset: a new Idle cycle.
   Follow();
-  requests_.Answer(requests_.Frames().back(), Accepted());
+  requests_.Accept(requests_.Frames().back());
   EXPECT_FALSE(latch_.latched.has_value());
   EXPECT_EQ(source_->open_losses(), 0U);
 }
@@ -458,12 +605,12 @@ TEST_F(CellValueSourceTest, TheAckedBaselineOfANewerSourceSettlesAnUnconfirmedLo
 // test_unacked_successor_does_not_release_the_fence.
 TEST_F(CellValueSourceTest, ARefusedSuccessorDoesNotReleaseTheFence) {
   Follow();
-  requests_.Answer(requests_.Frames().at(0), Refused("program_bb_sequence_stale"));
-  requests_.Answer(requests_.Frames().at(1), Refused("program_bb_scope_stale"));
+  requests_.Refuse(requests_.Frames().at(0), "program_bb_scope_stale");
+  requests_.Refuse(requests_.Frames().at(1), "program_bb_scope_stale");
   context_.cycle_generation = 8U;
   Follow();
-  requests_.Answer(requests_.Frames().at(2), Refused("program_bb_sequence_stale"));
-  requests_.Answer(requests_.Frames().at(3), Refused("program_bb_scope_stale"));
+  requests_.Refuse(requests_.Frames().at(2), "program_bb_scope_stale");
+  requests_.Refuse(requests_.Frames().at(3), "program_bb_scope_stale");
   EXPECT_TRUE(latch_.latched.has_value());
   EXPECT_EQ(source_->open_losses(), 2U);
 }
@@ -471,13 +618,13 @@ TEST_F(CellValueSourceTest, ARefusedSuccessorDoesNotReleaseTheFence) {
 // test_fence_waits_for_every_unconfirmed_loss.
 TEST_F(CellValueSourceTest, TheFenceWaitsForEveryUnconfirmedLoss) {
   Follow();
-  requests_.Answer(requests_.Frames().at(0), Refused("program_bb_sequence_stale"));
+  requests_.Refuse(requests_.Frames().at(0), "program_bb_scope_stale");
   context_.cycle_generation = 8U;
   Follow();
-  requests_.Answer(requests_.Frames().at(2), Refused("program_bb_sequence_stale"));
+  requests_.Refuse(requests_.Frames().at(2), "program_bb_scope_stale");
   // The first loss is confirmed, the second is not.
-  requests_.Answer(requests_.Frames().at(1), Refused("bb_sequence_gap", std::string(kSequenceGapReason)));
-  requests_.Answer(requests_.Frames().at(3), Refused("program_bb_scope_stale"));
+  requests_.Refuse(requests_.Frames().at(1), "bb_sequence_gap", std::string(kSourceLostReason));
+  requests_.Refuse(requests_.Frames().at(3), "program_bb_scope_stale");
   EXPECT_TRUE(latch_.latched.has_value());
   EXPECT_EQ(source_->open_losses(), 1U);
 }
@@ -486,7 +633,7 @@ TEST_F(CellValueSourceTest, TheFenceWaitsForEveryUnconfirmedLoss) {
 // begins; test_source_creation_holds_no_lock_across_host_reads, last line).
 TEST_F(CellValueSourceTest, ARunStartRetiresTheSourceAndNoSourceIsInstalledWhileARunIsOpen) {
   Follow();
-  requests_.Answer(requests_.Frames().at(0), Accepted());
+  requests_.Accept(requests_.Frames().at(0));
   source_->Retire();
   EXPECT_EQ(source_->publisher(), nullptr);
   context_.run_open = true;
@@ -500,35 +647,35 @@ TEST_F(CellValueSourceTest, ARunStartRetiresTheSourceAndNoSourceIsInstalledWhile
 TEST_F(CellValueSourceTest, AnIdleEditIsMirroredAndItsReplyFollowsTheHostsAnswer) {
   context_.rule_keys = {"total"};
   Follow();
-  requests_.Answer(requests_.Frames().at(0), Accepted());
+  requests_.Accept(requests_.Frames().at(0));
   WriteOrigin origin;
   origin.value_source = "runtime_control";
   bool done = false;
-  source_->Mirror({MirroredEdit{"total", Int(9)}}, origin, [&done] { done = true; });
+  source_->Mirror({InputEdit{"total", Int(9)}}, origin, [&done] { done = true; });
   auto frames = requests_.Frames();
   ASSERT_EQ(frames.size(), 2U);
   EXPECT_EQ(FrameRows(frames[1]), (std::map<std::string, CanonicalValue>{{"total", Text("9")}}));
   EXPECT_FALSE(done);  // the reply waits for the host
-  requests_.Answer(frames[1], Accepted());
+  requests_.Accept(frames[1]);
   EXPECT_TRUE(done);
   // A Reset of the key: back to its `initial:`.
   done = false;
-  source_->Mirror({MirroredEdit{"total", std::nullopt}}, origin, [&done] { done = true; });
+  source_->Mirror({InputEdit{"total", std::nullopt}}, origin, [&done] { done = true; });
   frames = requests_.Frames();
   ASSERT_EQ(frames.size(), 3U);
   EXPECT_EQ(FrameRows(frames[2]), (std::map<std::string, CanonicalValue>{{"total", Text("1")}}));
-  requests_.Answer(frames[2], Accepted());
+  requests_.Accept(frames[2]);
   EXPECT_TRUE(done);
   // An edit of a key no rule reads sends nothing: answered at once.
   done = false;
-  source_->Mirror({MirroredEdit{"count", Int(3)}}, origin, [&done] { done = true; });
+  source_->Mirror({InputEdit{"count", Int(3)}}, origin, [&done] { done = true; });
   EXPECT_TRUE(done);
   EXPECT_EQ(requests_.Frames().size(), 3U);
 }
 
 TEST_F(CellValueSourceTest, AnIdleEditWithNoSourceIsAnsweredAtOnce) {
   bool done = false;
-  source_->Mirror({MirroredEdit{"total", Int(9)}}, WriteOrigin{}, [&done] { done = true; });
+  source_->Mirror({InputEdit{"total", Int(9)}}, WriteOrigin{}, [&done] { done = true; });
   EXPECT_TRUE(done);
   EXPECT_TRUE(requests_.sent.empty());
 }
@@ -540,34 +687,62 @@ TEST_F(CellValueSourceTest, W0KeepsAnActiveTcpStoreWithoutAPublisher) {
   const std::string key = ActiveTcpKey("robot", "arm");
   applied_.program = Program({Key("door", "bool", KeyAccess::kReadWrite, CanonicalValue(false)),
                               Key(key, "tcp_entry", KeyAccess::kRead)});
-  binding_document_ = Obj({{"target_bindings",
-                            Arr({Obj({{"target", Obj({{"component_id", Text("robot")}, {"command_target_id", Text("arm")}})},
-                                      {"robot_tcps", Arr({})}})})}});
-  const CanonicalValue entry = Obj({{"target", Obj({{"component_id", Text("robot")}, {"command_target_id", Text("arm")}})},
-                                    {"frame", Obj({{"component_id", Text("robot")}, {"frame_id", Text("tcp")}})}});
-  facts_[ActiveTcpFactKey("robot")] = Object{{"entry", entry}};
+  binding_targets_ = {Obj({{"capability_bindings", Arr({})},
+                           {"collision_body_references", Arr({})},
+                           {"frame_associations", Arr({})},
+                           {"frame_references", Arr({})},
+                           {"resource_role_bindings", Arr({})},
+                           {"robot_tcps", Arr({})},
+                           {"signal_references", Arr({})},
+                           {"target", RobotTarget()}})};
+  const CanonicalValue entry =
+      Obj({{"target", RobotTarget()}, {"frame", Obj({{"component_id", Text("robot")}, {"frame_id", Text("tcp")}})}});
+  const HeldEvent seeded = ActiveTcpFact("robot", entry);
+  facts_[ActiveTcpFactKey("robot")].Keep(seeded.message(), &ActiveTcpOf(seeded));
   condition_ = false;  // W0: no Program key, no rule key
   Follow();
   EXPECT_TRUE(requests_.Frames().empty());
   EXPECT_EQ(source_->publisher(), nullptr);
   ASSERT_NE(source_->store(), nullptr);
   EXPECT_EQ(std::get<CanonicalValue>(source_->store()->Read(key)), entry);
-  source_->OnActiveTcp("robot", Object{{"entry", CanonicalValue()}});
+  source_->OnActiveTcp("robot", ActiveTcpOf(ActiveTcpFact("robot", CanonicalValue())));
   EXPECT_EQ(std::get<ReadFailure>(source_->store()->Read(key)).problem, ReadProblem::kNoValue);
-  source_->OnActiveTcp("robot", Object{{"entry", entry}});
+  source_->OnActiveTcp("robot", ActiveTcpOf(seeded));
   EXPECT_EQ(std::get<CanonicalValue>(source_->store()->Read(key)), entry);
 }
 
-// The between-runs store follows F6 (`interrupt_state.<rule>`).
+// OD-510 (9): a node condition reading `interrupt_state.<rule>` does not
+// put the rule state into the between-runs union: the host reads its own
+// rule state; the condition's Program key is still published.
+TEST_F(CellValueSourceTest, TheRuleStateANodeConditionReadsIsNeverPublished_OD510_9) {
+  applied_.program = Program({Key("door", "bool", KeyAccess::kReadWrite, CanonicalValue(false)),
+                              Key("interrupt_state.curtain", "string", KeyAccess::kRead)});
+  rule_state_condition_ = true;
+  context_.rule_states = {{"curtain", link::RuleState::clear}};
+  Follow();
+  const auto frames = requests_.Frames();
+  ASSERT_EQ(frames.size(), 1U);
+  EXPECT_EQ(FrameRows(frames[0]), (std::map<std::string, CanonicalValue>{{"door", CanonicalValue(false)}}));
+  requests_.Answer(frames[0], Accepted(requests_.FrameMembers(frames[0])));
+  Pump();
+  // A rule-state change sends nothing; the store still follows it.
+  source_->OnRuleState("curtain", link::RuleState::tripped);
+  Pump();
+  EXPECT_EQ(requests_.Frames().size(), 1U);
+  EXPECT_EQ(std::get<CanonicalValue>(source_->store()->Read(InterruptStateKey("curtain"))), Text("tripped"));
+}
+
+// The between-runs store follows F6 (`interrupt_state.<rule>`), for the
+// Program keys computed from it.
 TEST_F(CellValueSourceTest, TheRuleStatesSeedAndFollowTheStore) {
   applied_.program = Program({Key("door", "bool", KeyAccess::kReadWrite, CanonicalValue(false)),
                               Key("interrupt_state.curtain", "string", KeyAccess::kRead)});
-  context_.rule_states = {{"curtain", std::string("clear")}};
+  context_.rule_states = {{"curtain", link::RuleState::clear}};
   Follow();
   ASSERT_NE(source_->store(), nullptr);
   const std::string key = InterruptStateKey("curtain");
   EXPECT_EQ(std::get<CanonicalValue>(source_->store()->Read(key)), Text("clear"));
-  source_->OnRuleState("curtain", std::string("tripped"));
+  source_->OnRuleState("curtain", link::RuleState::tripped);
   EXPECT_EQ(std::get<CanonicalValue>(source_->store()->Read(key)), Text("tripped"));
   source_->OnRuleState("curtain", std::nullopt);
   EXPECT_EQ(std::get<ReadFailure>(source_->store()->Read(key)).problem, ReadProblem::kNoValue);

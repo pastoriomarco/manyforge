@@ -304,10 +304,6 @@ class NativeLauncherConfig:
         return self.current_root / "application-processes.json"
 
     @property
-    def program_cycle_journal(self) -> Path:
-        return self.current_root / "program-cycle.sqlite3"
-
-    @property
     def artifact_root(self) -> Path:
         return self.current_root / "artifacts"
 
@@ -525,8 +521,6 @@ def native_commands(
         str(config.manager_run_root),
         "--execution-run-root",
         str(config.execution_run_root),
-        "--cycle-journal-path",
-        str(config.program_cycle_journal),
         "--persistent-key-register-directory",
         str(config.persistent_key_register_directory),
         "--manager-liveness-socket",
@@ -1546,9 +1540,10 @@ class NativeLauncher:
             raise ValueError("owner response must be a JSON object")
         return value
 
-    def _program_runner_health(self) -> dict[str, Any]:
+    def _program_runner_health(self, application_start_id: str) -> dict[str, Any]:
         """The runner's health over its command socket in the Manager run
-        root (through ``manyforge_headless_py``, as Headless reaches it)."""
+        root (through ``manyforge_headless_py``, as Headless reaches it); its
+        Hello names ``application_start_id``, the one Headless reports."""
 
         try:
             from manyforge_headless_api.program_runner_client import (
@@ -1557,7 +1552,9 @@ class NativeLauncher:
             )
 
             return ProgramRunnerClient(
-                self.config.manager_run_root, timeout_seconds=2.0
+                self.config.manager_run_root,
+                application_start_id=application_start_id,
+                timeout_seconds=2.0,
             ).health()
         except ImportError as error:
             raise ValueError(f"Program runner link is unavailable: {error}") from error
@@ -1582,9 +1579,19 @@ class NativeLauncher:
             }
         headless_url = f"{endpoint_urls.get(ServiceKind.HEADLESS, self.config.headless_url)}api/health"
         composer_url = f"{endpoint_urls.get(ServiceKind.COMPOSER, self.config.composer_url)}api/health"
+        # Headless first: its health names the application start, which the
+        # Program runner's Hello carries (OD-516 (1)); the runner is probed
+        # only after Headless answered with it.
+        application_start_id: str | None = None
+
+        def runner() -> dict[str, Any]:
+            if application_start_id is None:
+                raise ValueError("Headless has not reported the application start yet")
+            return self._program_runner_health(application_start_id)
+
         endpoints: tuple[tuple[str, Callable[[], dict[str, Any]]], ...] = (
             ("headless", lambda: self._response(headless_url)),
-            ("program_runner", self._program_runner_health),
+            ("program_runner", runner),
             ("composer", lambda: self._response(composer_url)),
         )
         rows: list[ReadinessObservation] = []
@@ -1595,6 +1602,8 @@ class NativeLauncher:
             try:
                 payload = read()
                 if component == "headless":
+                    if isinstance(payload.get("application_start_id"), str):
+                        application_start_id = payload["application_start_id"]
                     ready = payload.get("status") == "ready" and payload.get("headless_projection_ready") is True
                     schema = "manyforge.headless_health.v1"
                 elif component == "program_runner":

@@ -5,19 +5,21 @@
 //
 //   manyforge_program_engine --application-start-id <16 lowercase hex>
 //       --execution-run-root <dir> --manager-run-root <dir>
-//       --cycle-journal-path <file>
 //       [--manager-liveness-socket <path> --cell-id <id>]
 //       [--persistent-key-register-directory <dir>]
 //   (engine_options.hpp maps the Python runner's options.)
 //
-// Threads: this thread is the one event loop (DriveLoop). Each kept link
-// (L1, L2) has its own reader and writer (EngineLinkPort). The records writer
-// carries History records to P4 and log lines to stderr (OD-419); the cycle
-// journal and the stored-values register have their own disk writers. P1 has
-// an intake and a replier thread beside the command server's listener, P2 a
-// writer beside the status publisher's acceptor and writers, P3 the liveness
-// server's one thread, P4 its acceptor (program_link.hpp). Nothing on the
-// loop waits on a peer, a socket or a disk.
+// Threads: this thread is the one event loop (EventLoop::RunUntil, OD-470
+// (aw) N1): one epoll set holding the kept links (L1, L2; L3 once
+// connected), which the loop reads and writes itself (EngineLinkPort: no
+// reader or writer thread, no inbox), P1 and P2 (their listening sockets and
+// the Manager's one connection each: ProgramCommandPort, StatusPort; OD-470
+// (aw) N8, (w)), and the wake descriptor the stop signal writes. The records
+// writer carries History records to P4 and log lines to stderr (OD-419); P4's
+// acceptor is the gateway's (program_link.hpp); P3 is the liveness server's
+// one thread (N7); the stored-values register has its own disk writer.
+// Nothing on the loop waits on a peer, a socket or a
+// disk.
 //
 // Manager loss (DL-31, OD-121 (1)): nothing here reacts to a quiet Manager;
 // there is no timer. A broken L2 is a component fault (OD-405, the loop's
@@ -27,10 +29,9 @@
 // The run starter is S2.7's (run_starter.hpp); the Applied Program's
 // initial scene for the scene preparation (SceneTargetSource) is still owed.
 
+#include "manyforge_program_engine/catalog_rules.hpp"
 #include "manyforge_program_engine/clock.hpp"
-#include "manyforge_program_engine/cycle_journal.hpp"
 #include "manyforge_program_engine/cycle_owner.hpp"
-#include "manyforge_program_engine/engine_inbox.hpp"
 #include "manyforge_program_engine/engine_link_port.hpp"
 #include "manyforge_program_engine/engine_liveness.hpp"
 #include "manyforge_program_engine/engine_options.hpp"
@@ -40,6 +41,7 @@
 #include "manyforge_program_engine/history_records.hpp"
 #include "manyforge_program_engine/model_link.hpp"
 #include "manyforge_program_engine/persistent_register.hpp"
+#include "manyforge_program_engine/program_command_port.hpp"
 #include "manyforge_program_engine/records_writer.hpp"
 #include "manyforge_program_engine/run_owner.hpp"
 #include "manyforge_program_engine/run_starter.hpp"
@@ -87,7 +89,7 @@ void HandleStopSignal(int) {
 class StartRefused : public std::runtime_error {
  public:
   explicit StartRefused(engine::TypedError error)
-      : std::runtime_error(error.message), error_(std::move(error)) {}
+      : std::runtime_error(std::string(error.message())), error_(std::move(error)) {}
   [[nodiscard]] const engine::TypedError &error() const noexcept { return error_; }
 
  private:
@@ -109,46 +111,7 @@ void InstallSignalHandlers() {
     throw std::runtime_error("cannot ignore SIGPIPE");
 }
 
-// --- The gateway's sockets behind the surface's interfaces. ---
-
-class CommandSocketTransport final : public engine::CommandTransport {
- public:
-  explicit CommandSocketTransport(gateway::ProgramCommandServer &server) : server_(server) {}
-  std::optional<engine::CommandRequest> Next() override {
-    for (;;) {
-      // The server ends a waiting Next at its Close; the hour is only the
-      // re-check of that (as app.py's 3600 s), never a limit on a request.
-      auto request = server_.Next(std::chrono::hours(1));
-      if (request.has_value())
-        return engine::CommandRequest{request->token, std::move(request->bytes)};
-      if (closed_.load(std::memory_order_acquire))
-        return std::nullopt;
-    }
-  }
-  void Reply(const std::uint64_t token, std::string bytes) override {
-    server_.Reply(token, bytes);
-  }
-  void Close() {
-    closed_.store(true, std::memory_order_release);
-    server_.Close();
-  }
-
- private:
-  gateway::ProgramCommandServer &server_;
-  std::atomic<bool> closed_{false};
-};
-
-class StatusSocketOutlet final : public engine::StatusOutlet {
- public:
-  explicit StatusSocketOutlet(gateway::ProgramStatusPublisher &publisher)
-      : publisher_(publisher) {}
-  void Publish(std::string program_cycle, const bool critical) override {
-    publisher_.Publish(std::move(program_cycle), critical);
-  }
-
- private:
-  gateway::ProgramStatusPublisher &publisher_;
-};
+// --- P4's socket behind the records writer's channel. ---
 
 class RecordsSocketChannel final : public engine::RecordsChannel {
  public:
@@ -168,15 +131,14 @@ class RecordsSocketChannel final : public engine::RecordsChannel {
 
 int Serve(const engine::EngineOptions &options) {
   engine::SteadyMonotonicClock clock;
-  engine::EventFdWaiter eventfd_waiter(clock);
-  g_wake_fd.store(eventfd_waiter.fd(), std::memory_order_release);
+  engine::EventFdWaiter wake;
+  g_wake_fd.store(wake.fd(), std::memory_order_release);
   engine::LoopProgress progress;
-  engine::ProgressWaiter waiter(eventfd_waiter, progress);
-  engine::EngineInbox inbox(clock, waiter);
 
   // P4 first: every record and log line from here on goes through the one
   // records writer.
-  gateway::ProgramRecordsPublisher records_socket(options.manager_run_root);
+  gateway::ProgramRecordsPublisher records_socket(options.manager_run_root,
+                                                 engine::EncodeP4Hello(options.application_start_id));
   records_socket.Start();
   RecordsSocketChannel channel(records_socket);
   engine::RecordsWriter log(
@@ -196,14 +158,12 @@ int Serve(const engine::EngineOptions &options) {
     stored_values = std::move(std::get<std::unique_ptr<engine::PersistentRegister>>(opened));
   }
 
-  // The cycle journal (R16): a new file each start.
-  auto created = engine::SqliteJournalFile::Create(options.cycle_journal_path, engine::CycleRow{});
-  if (auto *refused = std::get_if<engine::TypedError>(&created))
-    throw StartRefused(std::move(*refused));
-  const auto journal_file = std::move(std::get<std::unique_ptr<engine::SqliteJournalFile>>(created));
-  engine::CycleJournal journal(*journal_file, log);
+  // The build's catalog rules (OD-493 D3), read once here so that no run
+  // start pays for it (OD-497 (34)).
+  static_cast<void>(engine::CatalogParameterRules::Build());
 
-  engine::EventLoop loop(clock, inbox, log);
+  engine::EventLoop loop(clock, log);
+  loop.SetWakeFd(wake.fd());
   // Only the first connect is limited (contract §1, "A broken connection").
   const auto connect_limit = gateway::GatewayConfig{}.connect_limit;
   const gateway::PinnedRunRoot host_root(options.execution_run_root,
@@ -211,47 +171,46 @@ int Serve(const engine::EngineOptions &options) {
   engine::EngineLinkPort host(
       engine::LinkId::kExecutionHost,
       host_root.Connect(manyforge::engine_link::kExecutionEngineSocketName, connect_limit),
-      manyforge::engine_link::kExecutionHostLink, options.application_start_id, inbox);
+      manyforge::engine_link::kExecutionHostLink, options.application_start_id, loop);
   const gateway::PinnedRunRoot manager_root(options.manager_run_root,
                                             std::string(codes::kManagerCommandUnavailable));
   engine::EngineLinkPort manager(
       engine::LinkId::kManager,
       manager_root.Connect(manyforge::engine_link::kManagerEngineSocketName, connect_limit),
-      manyforge::engine_link::kManagerLink, options.application_start_id, inbox);
+      manyforge::engine_link::kManagerLink, options.application_start_id, loop);
   // L3 (S2.6): connected at the first run start whose Program has a model
   // node; never reopened.
   engine::ModelLinkPort model(
       [&manager_root, connect_limit] {
         return manager_root.Connect(manyforge::engine_link::kModelReceiverSocketName, connect_limit);
       },
-      options.application_start_id, inbox);
+      options.application_start_id, loop);
   loop.AttachLink(engine::LinkId::kExecutionHost, host);
   loop.AttachLink(engine::LinkId::kManager, manager);
   loop.AttachLink(engine::LinkId::kModelReceiver, model);
 
-  engine::SurfaceState surface;
-  // P2.
-  gateway::ProgramStatusPublisher status_socket(options.manager_run_root);
-  status_socket.Start();
-  StatusSocketOutlet outlet(status_socket);
-  engine::StatusPublication status(outlet, surface);
   // P3.
   engine::EngineLiveness liveness(
       engine::LivenessIdentity{options.cell_id.value_or(std::string()),
                                std::string(engine::kEngineOwnerId),
                                options.application_start_id},
-      surface, progress, log, options.manager_liveness_socket.has_value());
+      progress, log, options.manager_liveness_socket.has_value());
   std::unique_ptr<gateway::ProgramLivenessServer> liveness_socket;
-  // P1.
-  gateway::ProgramCommandServer command_socket(options.manager_run_root);
-  CommandSocketTransport transport(command_socket);
-  engine::ProgramCommandIntake intake(
-      transport,
-      [&inbox](engine::OperatorCommand command) { inbox.PostOperatorCommand(std::move(command)); },
-      surface, liveness,
+  // P2 and P1 on the loop: their sockets bound now; the Manager's
+  // connections are taken in the loop's turns. A lost one latches the
+  // Manager link's fault (OD-470 (bd)).
+  const gateway::ProgramSocket status_socket(options.manager_run_root, gateway::kProgramStatusSocketName);
+  engine::StatusPort status(status_socket.fd(), loop, liveness, options.application_start_id, log);
+  const gateway::ProgramSocket command_socket(options.manager_run_root, gateway::kProgramCommandSocketName);
+  // The value reads are answered fresh from the cycle owner (OD-470 (w)),
+  // which is made below with this port as its reply side.
+  const engine::CycleOwner *cycle = nullptr;
+  engine::ProgramCommandPort commands(
+      command_socket.fd(), loop, liveness, liveness, status,
       engine::SurfaceFacts{options.application_start_id,
                            [&log] { return log.AttemptHealth(); },
-                           [&log] { return log.RecordHealth(); }});
+                           [&log] { return log.RecordHealth(); }},
+      [&cycle] { return cycle->CurrentValues(); }, log);
 
   engine::LoopOwnerRequests requests(loop);
   // S2.7: the Applied Program read into the run's setup. The simulator owner
@@ -260,7 +219,9 @@ int Serve(const engine::EngineOptions &options) {
       engine::RunStarterConfig{options.application_start_id, stored_values.get(),
                                options.manager_liveness_socket.has_value()});
   engine::AppliedSceneTargets scene_targets;  // RP-09 (S2.7)
-  engine::CycleOwner owner(clock, loop, requests, starter, intake, status, journal, scene_targets);
+  engine::CycleOwner owner(clock, loop, requests, starter, commands, status, scene_targets);
+  cycle = &owner;
+  status.Attach(owner);
   // History on P4 (run started and finished, attempts, instant-node counts,
   // flight recorders, Reset outcomes), the runner fault of a publication
   // fault, the stored-value commands.
@@ -268,26 +229,19 @@ int Serve(const engine::EngineOptions &options) {
   engine::AppliedProgramValues applied_values;
   owner.SetHistory(&history);
   owner.SetFaultLatch(&liveness);
-  owner.SetValuesSink(&surface);
   owner.SetModelLink(model);
   owner.SetStoredValues(stored_values.get(), &applied_values, &log);
-  // The first frame is the surface's state before any socket answers.
-  owner.PublishInitial();
-  static_cast<void>(status.WritePending());
-  status.Start();
   if (options.manager_liveness_socket.has_value()) {
     liveness_socket = std::make_unique<gateway::ProgramLivenessServer>(
         *options.manager_liveness_socket,
         [&liveness](const std::string_view packet) { return liveness.Handle(packet); });
     liveness_socket->Start();
   }
-  command_socket.Start();
-  intake.Start();
   // An already Applied Program gets its between-runs value source at start
   // (its reads are owner requests; the loop takes their answers).
   owner.EstablishBetweenRunsSource();
 
-  engine::DriveLoop(loop, waiter, progress, g_stop, [&log, &liveness](std::string message) {
+  loop.RunUntil(g_stop, progress, [&log, &liveness](std::string message) {
     log.Line(manyforge::core::LogSeverity::kError, engine::kEngineInternalErrorCode, message);
     liveness.LatchInternalError(std::move(message));
   });
@@ -295,16 +249,13 @@ int Serve(const engine::EngineOptions &options) {
   // Shutdown: commands first, then status and liveness, the links, the
   // disk writers, and P4 last (its writer's queued records are counted lost).
   g_wake_fd.store(-1, std::memory_order_release);
-  transport.Close();
-  intake.Close();
+  commands.Close();
+  status.Close();
   if (liveness_socket != nullptr)
     liveness_socket->Close();
-  status.Close();
-  status_socket.Close();
   model.Close();
   manager.Close();
   host.Close();
-  journal.Close();
   stored_values.reset();
   records_socket.Close();
   return 0;
@@ -323,10 +274,10 @@ int main(int argc, char **argv) {
     InstallSignalHandlers();
     auto parsed = engine::ParseEngineOptions(std::vector<std::string>(argv + 1, argv + argc));
     if (const auto *refused = std::get_if<engine::TypedError>(&parsed))
-      return refuse(refused->code, refused->message);
+      return refuse(refused->code(), refused->message());
     return Serve(std::get<engine::EngineOptions>(parsed));
   } catch (const StartRefused &refused) {
-    return refuse(refused.error().code, refused.error().message);
+    return refuse(refused.error().code(), refused.error().message());
   } catch (const gateway::GatewayError &error) {
     return refuse(error.code(), error.what());
   } catch (const std::exception &error) {

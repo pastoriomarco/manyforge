@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <algorithm>
+#include <variant>
+#include <functional>
 #include <chrono>
 #include <manyforge_core/time/fake_clock.hpp>
 #include <memory>
@@ -11,6 +14,7 @@
 #include <vector>
 
 #include "host_component_runtime.hpp"
+#include <manyforge_roboplan/io_output_writer.hpp>
 #include "direct_control_target.hpp"
 
 namespace manyforge::roboplan_backend::host_detail {
@@ -106,6 +110,7 @@ TEST(HostComponentRuntime, FeedsTheLatchWithEveryComponentOnEveryChange) {
   auto robot = std::make_shared<InstantAdapter>();
   auto io = std::make_shared<InstantAdapter>();
   static_cast<void>(runtime.SetComponents({{"robot", robot}, {"io", io}}));
+  runtime.Refresh();  // the host lane's next pass (OD-510 (1))
 
   robot->set(ComponentLifecycle::kFault, ComponentActivity::kIdle);
   runtime.Refresh();
@@ -129,7 +134,9 @@ TEST(HostComponentRuntime, RemovedComponentsLeaveThePublication) {
   auto robot = std::make_shared<InstantAdapter>();
   auto io = std::make_shared<InstantAdapter>();
   static_cast<void>(runtime.SetComponents({{"robot", robot}, {"io", io}}));
+  runtime.Refresh();  // the host lane's next pass (OD-510 (1))
   static_cast<void>(runtime.SetComponents({{"robot", robot}}));
+  runtime.Refresh();  // the host lane's next pass (OD-510 (1))
 
   const auto publication = runtime.Read();
   ASSERT_EQ(publication.states.size(), 1U);
@@ -186,6 +193,7 @@ TEST(HostComponentRuntime, LeavingComponentsAreUnpublishedBeforeTheirProcessesSt
   // replace_current: the candidate's set, with the replaced "io".
   auto replacement = std::make_shared<InstantAdapter>();
   static_cast<void>(runtime.SetComponents({{"robot", robot}, {"io", replacement}}));
+  runtime.Refresh();  // the host lane's next pass (OD-510 (1))
   const auto publication = runtime.Read();
   ASSERT_EQ(publication.states.size(), 2U);
   EXPECT_EQ(publication.states[1].component_id, "io");
@@ -207,6 +215,7 @@ TEST(HostComponentRuntime, RefusedApplyCoordinatesTheInstalledComponentsAgain) {
   io->set(ComponentLifecycle::kFault, ComponentActivity::kUnknown);
 
   static_cast<void>(runtime.SetComponents({{"robot", robot}, {"io", io}}));
+  runtime.Refresh();  // the host lane's next pass (OD-510 (1))
   const auto publication = runtime.Read();
   ASSERT_EQ(publication.states.size(), 2U);
   EXPECT_EQ(publication.states[1].component_id, "io");
@@ -271,6 +280,7 @@ TEST(HostComponentRuntime, RetainedAdapterKeepsItsLastAction) {
 
   static_cast<void>(
       runtime.SetComponents({{"robot", robot}, {"io", std::make_shared<InstantAdapter>()}}));
+  runtime.Refresh();  // the host lane's next pass (OD-510 (1))
 
   const auto publication = runtime.Read();
   ASSERT_EQ(publication.states.size(), 2U);
@@ -369,6 +379,7 @@ TEST(HostComponentRuntime, SharedTransportFaultIsPublishedWithUnknownActivity) {
   auto io = std::make_shared<InstantAdapter>();
   io->set(ComponentLifecycle::kEnabled, ComponentActivity::kIdle);
   static_cast<void>(runtime.SetComponents({{"io", io}}));
+  runtime.Refresh();  // the host lane's next pass (OD-510 (1))
   const auto states = runtime.Read().states;
   ASSERT_EQ(states.size(), 1U);
   EXPECT_EQ(states[0].lifecycle, ComponentLifecycle::kFault);
@@ -502,6 +513,93 @@ core::DesiredControlConfigurationDTO CompiledRouteOf(const std::string &binding)
       core::ActivationSetId{"activation"},
       {{core::ControlBindingId{binding}, core::ControlBindingRevision{digest},
         core::ControlRouteId{"route"}}}};
+}
+
+// ---------------------------------------------------------------------------
+// OD-330 (a): the output write's Stop epoch
+
+/// An output writer like a device's: a Stop before the send prevents the
+/// write; once sent, the write completes with the device's result.
+class SendingWriter final : public core::IComponentAdapter, public IIoOutputWriter {
+ public:
+  ComponentState State(std::int64_t now_ns) const override {
+    ComponentState state;
+    state.observed_at_ns = now_ns;
+    return state;
+  }
+  core::ActionResult Run(ComponentAction, std::stop_token) override { return {}; }
+  std::vector<core::Capability> capabilities() const override { return {}; }
+  SetOutputResult SetOutput(std::string_view, std::variant<bool, double>, std::stop_token stop) override {
+    if (stop.stop_requested())
+      return {ActionOutcome::kFailed,
+              core::ActionError{"component_action_interrupted_by_stop", "not sent", std::nullopt, std::nullopt}};
+    ++sent;
+    if (on_send) on_send();
+    return {ActionOutcome::kSucceeded, std::nullopt};
+  }
+  int sent{};
+  std::function<void()> on_send;
+};
+
+/// A Stop naming `named` among the cell's sorted components `cell`.
+struct StopOf final {
+  std::shared_ptr<const core::StopComponentTable> table;
+  std::vector<std::uint64_t> bits;
+  StopOf(const std::vector<std::string> &cell, const std::vector<std::string> &named) {
+    auto rows = std::make_shared<core::StopComponentTable>();
+    bits.assign(1U, 0U);
+    for (std::size_t index = 0U; index < cell.size(); ++index) {
+      rows->emplace_back(cell[index]);
+      if (std::find(named.begin(), named.end(), cell[index]) != named.end()) bits[0] |= 1ULL << index;
+    }
+    table = std::move(rows);
+  }
+  [[nodiscard]] core::StopComponentInterrupts operator()() const { return {false, bits, table.get()}; }
+};
+
+TEST(IoWriteStopEpoch, ACoveringStopBeforeTheSendPreventsTheWrite) {
+  core::FakeClock clock;
+  Recorder recorder;
+  HostComponentRuntime runtime(clock, HooksFor(recorder));
+  auto io = std::make_shared<SendingWriter>();
+  static_cast<void>(runtime.SetComponents({{"io", io}, {"robot", std::make_shared<InstantAdapter>()}}));
+  const auto admitted = runtime.AdapterForEffect("io");
+  runtime.InterruptActions(StopOf({"io", "robot"}, {"io"})());
+  const auto written = io->SetOutput("Q0", true, admitted.stop);
+  EXPECT_EQ(written.error->code, "component_action_interrupted_by_stop");
+  EXPECT_EQ(io->sent, 0);
+  // A write admitted after the Stop takes the next epoch.
+  EXPECT_FALSE(runtime.AdapterForEffect("io").stop.stop_requested());
+  EXPECT_EQ(io->SetOutput("Q0", true, runtime.AdapterForEffect("io").stop).outcome, ActionOutcome::kSucceeded);
+}
+
+TEST(IoWriteStopEpoch, AWriteAlreadySentCompletesWithItsResult) {
+  core::FakeClock clock;
+  Recorder recorder;
+  HostComponentRuntime runtime(clock, HooksFor(recorder));
+  auto io = std::make_shared<SendingWriter>();
+  static_cast<void>(runtime.SetComponents({{"io", io}}));
+  const auto admitted = runtime.AdapterForEffect("io");
+  io->on_send = [&] { runtime.InterruptActions(core::StopComponentInterrupts{true, {}, nullptr}); };
+  EXPECT_EQ(io->SetOutput("Q0", true, admitted.stop).outcome, ActionOutcome::kSucceeded);
+  EXPECT_TRUE(admitted.stop.stop_requested());
+  EXPECT_EQ(io->sent, 1);
+}
+
+TEST(IoWriteStopEpoch, AStopNotCoveringTheComponentDoesNotCancel) {
+  core::FakeClock clock;
+  Recorder recorder;
+  HostComponentRuntime runtime(clock, HooksFor(recorder));
+  auto io = std::make_shared<SendingWriter>();
+  auto other = std::make_shared<SendingWriter>();
+  static_cast<void>(runtime.SetComponents({{"io", io}, {"io2", other}, {"robot", std::make_shared<InstantAdapter>()}}));
+  const auto admitted = runtime.AdapterForEffect("io");
+  const auto stopped = runtime.AdapterForEffect("io2");
+  runtime.InterruptActions(StopOf({"io", "io2", "robot"}, {"io2", "robot"})());
+  EXPECT_FALSE(admitted.stop.stop_requested());
+  EXPECT_TRUE(stopped.stop.stop_requested());
+  EXPECT_EQ(io->SetOutput("Q0", true, admitted.stop).outcome, ActionOutcome::kSucceeded);
+  EXPECT_EQ(io->sent, 1);
 }
 
 TEST(HostComponentRuntime, OnlyComponentsWithCompiledRoutesHaveRoutesToOpen) {

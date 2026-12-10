@@ -19,7 +19,7 @@ TEST(RuntimeReference, ARecoveryIdentityThatDoesNotMatchTheAppliedGraphRefusesTh
   CycleRig rig;
   rig.Post(1U, "start_run", CycleRig::StartMembers(), "k-start");
   rig.AnswerSelection();
-  rig.AnswerManager({{"read", Text("node_environment")}, {"value", CanonicalValue(Object{})}});
+  rig.AnswerManager(CycleRig::Environment());
   rig.AnswerManager({{"read", Text("run_readiness")},
                      {"value", CanonicalValue(Object{{"can_execute", CanonicalValue(true)}})}});
   Object targets = CycleRig::Targets(true);

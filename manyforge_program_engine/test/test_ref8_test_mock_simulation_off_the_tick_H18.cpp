@@ -21,14 +21,18 @@ TEST(MockSimulationOffTheTickH18, AHoldBeforeAdmissionKeepsWaitingWhileTheStopSt
   OwnerRig rig;
   rig.Scope({"arm_move"}, {}, 2U);  // The Stop holds the node (the reference's held {"node"} at revision 2).
   rig.Refuse(rig.Submit("arm_move"), "program_node_stop_fence_active");
-  ASSERT_EQ(rig.RecordedFor("arm_move"), 1U);
-  ASSERT_FALSE(rig.owner->recorded().empty());
-  EXPECT_EQ(rig.owner->recorded()[0].outcome.kind, StopOutcomeKind::kHoldAdmission);
-  EXPECT_EQ(rig.owner->recorded()[0].outcome.hold_revision, std::optional<std::uint64_t>(2U));
+  const auto *hold = rig.Hold("arm_move");
+  ASSERT_NE(hold, nullptr);
+  EXPECT_EQ(hold->outcome.kind, StopOutcomeKind::kHoldAdmission);
+  EXPECT_EQ(hold->outcome.hold_revision, std::optional<std::uint64_t>(2U));
+  const auto first = *hold;
   rig.Scope({"arm_move"}, {}, 2U);  // Still held at the same revision: still waiting, nothing more recorded.
-  EXPECT_EQ(rig.RecordedFor("arm_move"), 1U);
-  ASSERT_FALSE(rig.owner->recorded().empty());
-  EXPECT_EQ(rig.owner->recorded()[0].outcome.kind, StopOutcomeKind::kHoldAdmission);
+  hold = rig.Hold("arm_move");
+  ASSERT_NE(hold, nullptr);
+  EXPECT_EQ(hold->outcome.kind, StopOutcomeKind::kHoldAdmission);
+  EXPECT_EQ(hold->outcome.hold_revision, first.outcome.hold_revision);
+  EXPECT_EQ(hold->node_attempt_id, first.node_attempt_id);
+  EXPECT_EQ(rig.owner->NodeStatuses().at("arm_move"), "waiting");
 }
 
 }  // namespace

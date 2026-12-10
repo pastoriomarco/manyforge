@@ -314,6 +314,32 @@ describe('Program command settlement', () => {
     );
   });
 
+  // W13 (OD-470 (z), (ao)): a Program-value change alone (the run's
+  // `valuesRevision`, no run or node-status change) is a new projection, so
+  // the Key values section reads again.
+  it('takes a values-revision-only change as a new run projection', () => {
+    const run = {
+      runRevision: 5,
+      nodeStatusRevision: 8,
+      valuesRevision: 2,
+      capture: { programRunId: 1 },
+      nodeStatuses: { first: 'running' },
+    } as unknown as ProgramRunStatus;
+    const written = { ...run, valuesRevision: 3 } as ProgramRunStatus;
+    expect(programRunProjectionKey(written)).not.toBe(programRunProjectionKey(run));
+    expect(programRunProjectionKey({ ...run })).toBe(programRunProjectionKey(run));
+    const controls = {
+      programRunId: 1,
+      runRevision: 5,
+      runtimeControls: { runtimeControlRevision: 9 },
+    } as ProgramRuntimeControlProjection;
+    expect(programRuntimeAfterSnapshot(run, controls, {
+      programRunId: 1,
+      run: written,
+      runtimeControls: controls,
+    } as Parameters<typeof programRuntimeAfterSnapshot>[2]).run).toBe(written);
+  });
+
   it('retains unchanged run data while accepting new control and node revisions', () => {
     const run = {
       runRevision: 5,

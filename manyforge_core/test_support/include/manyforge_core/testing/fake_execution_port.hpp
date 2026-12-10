@@ -35,8 +35,9 @@ namespace manyforge::core::testing {
 ///
 /// Goal records follow the port's ring: beyond `kExecutionGoalRecordCapacity`
 /// records the oldest terminal record is dropped (reads as `nullopt`);
-/// non-terminal records are never dropped, and a new goal is refused as
-/// `kNotReady` while every record is unfinished.
+/// non-terminal records are never dropped. A new goal is refused as the real
+/// port refuses it: `kStaleKey` for a key already used, `kNotReady` while the
+/// binding is not active and bound or every record is unfinished.
 class FakeExecutionPort final : public IExecutionPort {
  public:
   struct SubmitCall {
@@ -72,7 +73,7 @@ class FakeExecutionPort final : public IExecutionPort {
     if (token && !token->TryAdmit())
       return {ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kStaleKey, std::nullopt};
     commands_.emplace_back(SubmitCall{key, trajectory});
-    if (RingFullLocked()) return NotReady();
+    if (const auto refused = RefusedLocked(key)) return *refused;
     const auto result = NextResultLocked();
     if (result.dispatch != ExecutionPortDispatch::kNotDispatched) {
       RegisterPendingLocked(key);
@@ -87,7 +88,7 @@ class FakeExecutionPort final : public IExecutionPort {
     if (token && !token->TryAdmit())
       return {ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kStaleKey, std::nullopt};
     commands_.emplace_back(ReplaceCall{active_key, next_key, trajectory, std::nullopt});
-    if (RingFullLocked()) return NotReady();
+    if (const auto refused = RefusedLocked(next_key)) return *refused;
     const auto result = NextResultLocked();
     if (result.dispatch != ExecutionPortDispatch::kNotDispatched) {
       RegisterPendingLocked(next_key);
@@ -103,7 +104,7 @@ class FakeExecutionPort final : public IExecutionPort {
     if (token && !token->TryAdmit())
       return {ExecutionPortDispatch::kNotDispatched, ExecutionPortRefusal::kStaleKey, std::nullopt};
     commands_.emplace_back(ReplaceCall{active_key, next_key, trajectory, start});
-    if (RingFullLocked()) return NotReady();
+    if (const auto refused = RefusedLocked(next_key)) return *refused;
     const auto result = NextResultLocked();
     if (result.dispatch != ExecutionPortDispatch::kNotDispatched) RegisterPendingLocked(next_key);
     return result;
@@ -278,6 +279,19 @@ class FakeExecutionPort final : public IExecutionPort {
     return std::count_if(goals_.begin(), goals_.end(), [](const auto& entry) {
              return entry.second.phase != ExecutionGoalPhase::kTerminal;
            }) >= static_cast<std::ptrdiff_t>(kExecutionGoalRecordCapacity);
+  }
+
+  /// The real port's own refusals of a new goal, in its order
+  /// (Ros2ControlExecutionBackend::SendGoal; C13): a key already used, a
+  /// binding not active and bound, every record unfinished.
+  std::optional<ExecutionPortCommandResultDTO> RefusedLocked(const ControllerGoalId& key) const {
+    if (goals_.find(key) != goals_.end())
+      return ExecutionPortCommandResultDTO{ExecutionPortDispatch::kNotDispatched,
+                                           ExecutionPortRefusal::kStaleKey, std::nullopt};
+    if (!readiness_.controller_bound || !readiness_.controller_active ||
+        !readiness_.hardware_active || RingFullLocked())
+      return NotReady();
+    return std::nullopt;
   }
 
   static ExecutionPortCommandResultDTO NotReady() {

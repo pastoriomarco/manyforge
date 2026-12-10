@@ -1,9 +1,16 @@
 #include "execution_host_engine_facts.hpp"
 
+#include "execution_host_typed_values.hpp"
+
+#include <manyforge_link_schema/encoder.hpp>
+#include <manyforge_link_schema/l1_encode.generated.hpp>
+#include <manyforge_link_schema/l1_values_encode.generated.hpp>
+
 #include <pthread.h>
 
 #include <algorithm>
 #include <array>
+#include <cstring>
 #include <iterator>
 #include <limits>
 #include <type_traits>
@@ -11,20 +18,17 @@
 namespace manyforge::roboplan_backend::host_detail::engine_facts {
 namespace {
 
-[[nodiscard]] CanonicalValue Number(const std::uint64_t value) {
-  return CanonicalValue(static_cast<double>(value));
-}
+namespace cat = link::catalog;
+namespace tv = typed_values;
+using flatbuffers::FlatBufferBuilder;
+using flatbuffers::Offset;
 
-/// F4's value names an operation the Kernel retired (`resident: false`).
-[[nodiscard]] bool Retired(const CanonicalValue::Object &value) {
-  for (const auto &[name, member] : value)
-    if (name == "resident")
-      return member.is_bool() && !member.as_bool();
-  return false;
-}
+/// The publisher's builder starts at this size and keeps the largest it grew
+/// to (FlatBufferBuilder::Clear keeps its buffer).
+constexpr std::size_t kInitialFrameBytes = 64U * 1024U;
 
-/// The kinds, in the order one read sends them (F8, F19, F5, F3, F4, F6, F7
-/// and F18 baselines, F9, F1, O20): within one Kernel section's mark the
+/// The kinds, in the order one read publishes them (F8, F19, F5, F3, F4, F6,
+/// F7 and F18 baselines, F9, F1, O20): within one Kernel section's mark the
 /// Stop record precedes the scope that names it (contract §4, R3).
 constexpr std::array<std::uint32_t, 10U> kKinds{
     core::kFactMarkCell,       core::kFactMarkResetCapability, core::kFactMarkStopRecords,
@@ -32,28 +36,106 @@ constexpr std::array<std::uint32_t, 10U> kKinds{
     core::kFactMarkBaselines,  core::kFactMarkJobs,            core::kFactMarkWatches,
     core::kFactMarkValueSources};
 
-[[nodiscard]] std::string Key(std::string_view fact, const CanonicalValue::Object &subject) {
-  std::string key(fact);
-  key.push_back('\n');
-  key += content_identity::canonical_json(CanonicalValue(subject));
-  return key;
+/// F7's subject kinds in the subject key.
+constexpr std::uint8_t kActiveTcpKind = static_cast<std::uint8_t>(link::SystemValueSubject::active_tcp);
+constexpr std::uint8_t kGraspLostKind = static_cast<std::uint8_t>(link::SystemValueSubject::grasp_lost);
+
+/// A current_facts answer the publisher hands to its reply (Reply::Result,
+/// back through the router's Sink into Answer) is sent at once: it is
+/// already at its position. Set only around that call, on the publisher
+/// thread; any other result is sequenced (R1, R3, R4).
+thread_local bool t_answering_read = false;
+
+struct AnsweringRead {
+  AnsweringRead() noexcept : previous(std::exchange(t_answering_read, true)) {}
+  ~AnsweringRead() { t_answering_read = previous; }
+  bool previous;
+};
+
+[[nodiscard]] bool Ordered(const L1Fact type) noexcept {
+  return cat::FactFormOf(type) == cat::FactForm::kOrdered;
+}
+[[nodiscard]] bool HasSubjectSlot(const L1Fact type) noexcept {
+  const auto form = cat::FactFormOf(type);
+  return form == cat::FactForm::kOrdered || form == cat::FactForm::kLatest;
+}
+
+[[nodiscard]] link::RuleState RuleStateOf(const core::IoGlobalRuleState state) noexcept {
+  switch (state) {
+    case core::IoGlobalRuleState::kInactive: return link::RuleState::inactive;
+    case core::IoGlobalRuleState::kClear: return link::RuleState::clear;
+    case core::IoGlobalRuleState::kTripped: return link::RuleState::tripped;
+    case core::IoGlobalRuleState::kUnknown: break;
+  }
+  return link::RuleState::unknown;
+}
+
+[[nodiscard]] std::uint64_t NonNegative(const std::int64_t value) noexcept {
+  return value < 0 ? 0U : static_cast<std::uint64_t>(value);
+}
+
+[[nodiscard]] Offset<link::TargetReference> WriteTarget(FlatBufferBuilder &fbb, const std::string_view component,
+                                                        const std::string_view target) {
+  const auto component_id = fbb.CreateString(component);
+  const auto command_target_id = fbb.CreateString(target);
+  return link::CreateTargetReference(fbb, component_id, command_target_id);
+}
+
+/// F1's `io` arm value (IoWatchMatch): the matched sample and observation,
+/// each null when the Kernel has none.
+[[nodiscard]] Offset<link::IoWatchMatch> WriteIoWatchMatch(FlatBufferBuilder &fbb,
+                                                          const core::IoWatchResultDTO &met) {
+  const auto sample = met.matched_sample ? tv::WriteIoMatchedSample(fbb, *met.matched_sample)
+                                         : Offset<link::IoMatchedSample>{};
+  const auto observation = met.observation ? tv::WriteIoSignalObservation(fbb, *met.observation)
+                                           : Offset<link::IoSignalObservation>{};
+  return link::CreateIoWatchMatch(fbb, sample, observation);
+}
+
+[[nodiscard]] std::string_view FrameBytes(const FlatBufferBuilder &fbb) noexcept {
+  return {reinterpret_cast<const char *>(fbb.GetBufferPointer()), fbb.GetSize()};
 }
 
 }  // namespace
 
-CanonicalValue::Object RequestSubject(const std::uint64_t request_id) {
-  return {{"request_id", Number(request_id)}};
+// ---------------------------------------------------------------------------
+// Shared writers
+
+Offset<link::RunScopeValue> WriteRunScopeValue(FlatBufferBuilder &fbb, const RunScopeRead &read) {
+  const auto scope = tv::WriteProgramExecutionScope(fbb, read.scope);
+  const auto hold = read.stop_facts.program_run_hold
+                        ? tv::WriteProgramRunHold(fbb, *read.stop_facts.program_run_hold)
+                        : Offset<link::ProgramRunHold>{};
+  const auto last = read.stop_facts.last_stop_event_id
+                        ? flatbuffers::Optional<std::uint64_t>(read.stop_facts.last_stop_event_id->value())
+                        : flatbuffers::Optional<std::uint64_t>();
+  return link::CreateRunScopeValue(fbb, scope, hold, last, read.stop_facts.stop_progress_sequence);
 }
 
-CanonicalValue::Object RequestIndexSubject(const std::uint64_t request_id,
-                                           const std::uint32_t index) {
-  return {{"index", CanonicalValue(static_cast<double>(index))},
-          {"request_id", Number(request_id)}};
+Offset<link::RuleWatchMatch> WriteRuleWatchMatch(FlatBufferBuilder &fbb, const core::IoRuleStateFactDTO &match) {
+  const auto rule_id = fbb.CreateString(match.rule_id.value());
+  const auto state = link::CreateRuleWatchMatchState(fbb, NonNegative(match.changed_at_ns), rule_id,
+                                                     match.sequence, RuleStateOf(match.state));
+  return link::CreateRuleWatchMatch(fbb, state);
 }
 
-EngineFactPublisher::EngineFactPublisher(Source source, Sink sink)
-    : source_(std::move(source)), sink_(std::move(sink)) {
+// ---------------------------------------------------------------------------
+// The publisher
+
+EngineFactPublisher::EngineFactPublisher(Source source, Sink sink, const Capacities capacities)
+    : source_(std::move(source)), sink_(std::move(sink)), fbb_(kInitialFrameBytes) {
   marks_.reserve(core::ExecutionFactMarks::kCapacity);
+  key_.reserve(256U);
+  // Configuration: the singleton subjects, and F5's frames (a "queued"
+  // fact: FactEdgeCapacity(stop_record) frames per Stop-ring record).
+  Key(L1Fact::cell, 0U);
+  static_cast<void>(Subject(L1Fact::cell, 0U));
+  Key(L1Fact::reset_position_capability, 0U);
+  static_cast<void>(Subject(L1Fact::reset_position_capability, 0U));
+  Key(L1Fact::value_source_ready, 0U);
+  static_cast<void>(Subject(L1Fact::value_source_ready, 0U));
+  sink_.add_frame_slots(std::size_t{cat::FactEdgeCapacity(L1Fact::stop_record, 0U)} *
+                        capacities.stop_ring_records);
 }
 
 EngineFactPublisher::~EngineFactPublisher() { Stop(); }
@@ -99,20 +181,35 @@ std::deque<EngineFactPublisher::Sequenced> EngineFactPublisher::Take() {
   return taken;
 }
 
-void EngineFactPublisher::Accepted(const std::uint64_t request_id, CanonicalValue::Object value) {
-  Push(AcceptedEntry{request_id, std::move(value)});
+bool EngineFactPublisher::Answer(std::string frame) {
+  const auto *root = link::GetL1Frame(frame.data());
+  const auto *result = root->message_as_result();
+  // `accepted`: its producer's order is the link's (R2); nothing of the
+  // request is published before it is accepted (F1, F9 are bound after it).
+  if (result == nullptr) return sink_.send(std::move(frame));
+  const std::uint64_t request_id = result->request_id();
+  if (t_answering_read) {
+    SendResult(request_id, std::move(frame));
+    return true;
+  }
+  Push(ResultEntry{request_id, std::move(frame)});
+  return true;
 }
 
-void EngineFactPublisher::Result(const std::uint64_t request_id, CanonicalValue::Object value) {
-  Push(ResultEntry{request_id, std::move(value)});
+bool EngineFactPublisher::Refuse(const std::uint64_t request_id, const LinkErrorIn &error) {
+  // Cold path: encoded here (the view lives for this call only) by the
+  // receivers' one refusal encoder (its fallback for a producer defect
+  // included, OD-506 (83) L3), then ordered with the results.
+  auto frame = engine_link::EncodeReceiverRefusal(engine_link::kExecutionHostReceiver, request_id, error);
+  if (t_answering_read) {
+    SendResult(request_id, std::move(frame));
+    return true;
+  }
+  Push(ResultEntry{request_id, std::move(frame)});
+  return true;
 }
 
-void EngineFactPublisher::Refusal(const std::uint64_t request_id, engine_link::LinkError error) {
-  Push(ResultEntry{request_id, std::move(error)});
-}
-
-void EngineFactPublisher::BindOperation(const std::uint64_t request_id,
-                                        const std::uint64_t operation_id) {
+void EngineFactPublisher::BindOperation(const std::uint64_t request_id, const std::uint64_t operation_id) {
   Push(BindOperationEntry{request_id, operation_id});
 }
 
@@ -124,27 +221,65 @@ void EngineFactPublisher::BindPlanningJob(const std::uint64_t request_id, std::s
   Push(BindJobEntry{request_id, std::move(job_id)});
 }
 
-void EngineFactPublisher::NoteValueSourcePending(const std::uint64_t program_run_id,
-                                                 ReadyProbe probe) {
+void EngineFactPublisher::NoteValueSourcePending(const std::uint64_t program_run_id, ReadyProbe probe) {
   Push(PendingSourceEntry{program_run_id, std::move(probe)});
 }
 
-void EngineFactPublisher::PushElementFact(const std::string_view fact,
-                                          CanonicalValue::Object subject,
-                                          CanonicalValue::Object value) {
-  Push(ElementFactEntry{std::string(fact), std::move(subject), std::move(value)});
+void EngineFactPublisher::OpenRun(const std::uint64_t program_run_id, const std::uint32_t nodes) {
+  Push(OpenRunEntry{program_run_id, nodes});
 }
 
-void EngineFactPublisher::PushChange(const std::string_view fact, CanonicalValue::Object subject,
-                                     CanonicalValue::Object value) {
-  Push(ChangeEntry{std::string(fact), std::move(subject), std::move(value)});
-}
+void EngineFactPublisher::CloseRun(const std::uint64_t program_run_id) { Push(CloseRunEntry{program_run_id}); }
 
-void EngineFactPublisher::CloseRun(const std::uint64_t program_run_id) {
-  Push(CloseRunEntry{program_run_id});
-}
+void EngineFactPublisher::ReleaseFrameSlots(const std::size_t frames) { Push(ReleaseSlotsEntry{frames}); }
+
+void EngineFactPublisher::PushActiveTcp(ActiveTcpRead change) { Push(ChangeEntry{std::move(change)}); }
+
+void EngineFactPublisher::PushGraspLost(GraspLostRead loss) { Push(ChangeEntry{std::move(loss)}); }
+
+void EngineFactPublisher::PushGripperStatus(GripperStatusRead change) { Push(ChangeEntry{std::move(change)}); }
 
 void EngineFactPublisher::Resync() { Push(ResyncEntry{}); }
+
+void EngineFactPublisher::CurrentFacts(const std::uint64_t request_id, const link::CurrentFactsMembers &members,
+                                       std::function<bool(std::string)> answer) {
+  std::vector<SubjectKey> subjects;
+  subjects.reserve(members.subjects()->size());
+  for (const auto *row : *members.subjects()) {
+    if (const auto *system = row->subject_as_system_value()) {
+      if (const auto *tcp = system->subject_as_active_tcp())
+        subjects.push_back({L1Fact::system_value, static_cast<std::uint8_t>(link::SystemValueSubject::active_tcp),
+                            tcp->target()->component_id()->str(), {}});
+      else if (const auto *lost = system->subject_as_grasp_lost())
+        subjects.push_back({L1Fact::system_value, static_cast<std::uint8_t>(link::SystemValueSubject::grasp_lost),
+                            lost->target()->component_id()->str(), lost->target()->command_target_id()->str()});
+    } else if (const auto *gripper = row->subject_as_gripper_status()) {
+      subjects.push_back(
+          {L1Fact::gripper_status, 0U, gripper->component_id()->str(), gripper->command_target_id()->str()});
+    } else if (const auto *rule = row->subject_as_rule_state()) {
+      subjects.push_back({L1Fact::rule_state, 0U, rule->rule_id()->str(), {}});
+    }
+  }
+  Push(CurrentFactsEntry{request_id, std::move(subjects), std::move(answer)});
+}
+
+std::uint32_t EngineFactPublisher::KindOfFact(const L1Fact fact) noexcept {
+  switch (fact) {
+    case L1Fact::cell: return core::kFactMarkCell;
+    case L1Fact::reset_position_capability: return core::kFactMarkResetCapability;
+    case L1Fact::stop_record: return core::kFactMarkStopRecords;
+    case L1Fact::run_scope: return core::kFactMarkRunScope;
+    case L1Fact::operation_assessment: return core::kFactMarkOperations;
+    case L1Fact::rule_state: return core::kFactMarkRuleStates;
+    case L1Fact::system_value:
+    case L1Fact::gripper_status: return core::kFactMarkBaselines;
+    case L1Fact::job: return core::kFactMarkJobs;
+    case L1Fact::watch_matched: return core::kFactMarkWatches;
+    case L1Fact::value_source_ready: return core::kFactMarkValueSources;
+    case L1Fact::NONE: break;
+  }
+  return 0U;
+}
 
 // --- One iteration ----------------------------------------------------------
 
@@ -162,9 +297,9 @@ void EngineFactPublisher::RunOnce() {
   // the one sequence they were given when they were made visible.
   const bool overflow = core::execution_fact_marks().Take(marks_);
   auto entries = Take();
-  // The latest mark of a kind wins its position: a kind is read and sent
-  // once, where its last mark (or bind) of this batch stands, never ahead of
-  // a frame handed over before that mark.
+  // The latest mark of a kind wins its position: a kind is read and
+  // published once, where its last mark (or bind) of this batch stands,
+  // never ahead of a result handed over before that mark.
   std::array<std::uint64_t, kKinds.size()> last{};
   const auto note = [&](const std::uint64_t sequence, const std::uint32_t kinds) {
     for (std::size_t k = 0U; k < kKinds.size(); ++k)
@@ -197,18 +332,19 @@ void EngineFactPublisher::RunOnce() {
     Publish(due, !full && mark == marks_.end() && entry == entries.end());
   }
   if (full) Publish(core::kFactMarkAll, true);
+  AnswerHeldReads();
 }
 
-void EngineFactPublisher::Publish(const std::uint32_t kinds, const bool last) {
-  if (kinds == 0U) return;
+bool EngineFactPublisher::Publish(const std::uint32_t kinds, const bool last) {
+  if (kinds == 0U) return true;
   const auto cut = ReadCut(kinds);
   // Handed over while the read ran (the iteration's last step only, so
   // nothing overtakes a frame handed over before): what comes before the
   // first result or bind was decided before what the read shows and goes
-  // first (a commit decided before a Stop precedes the Stop's facts, R4); a
-  // result may have been decided after a change the read showed and a bind
-  // needs its own read: they and everything after them wait for the next
-  // iteration, ahead of everything handed over since (R1, R3).
+  // first (R4); a result may have been decided after a change the read
+  // showed and a bind needs its own read: they and everything after them
+  // wait for the next iteration, ahead of everything handed over since (R1,
+  // R3).
   auto during = last ? Take() : std::deque<Sequenced>{};
   const auto rest = std::find_if(during.begin(), during.end(), [](const Sequenced &item) {
     return std::holds_alternative<ResultEntry>(item.entry) || KindsOf(item.entry) != 0U;
@@ -218,39 +354,131 @@ void EngineFactPublisher::Publish(const std::uint32_t kinds, const bool last) {
   if (rest != during.end()) {
     {
       std::lock_guard lock(mutex_);
-      queue_.insert(queue_.begin(), std::make_move_iterator(rest),
-                    std::make_move_iterator(during.end()));
+      queue_.insert(queue_.begin(), std::make_move_iterator(rest), std::make_move_iterator(during.end()));
     }
     core::execution_fact_marks().Wake();
   }
+  return !cut.busy;
+}
+
+void EngineFactPublisher::SendResult(const std::uint64_t request_id, std::string frame) {
+  // R1, R7: the request's own facts first, read now; none after.
+  RefreshRequest(request_id);
+  static_cast<void>(sink_.send(std::move(frame)));
+  watches_.erase(request_id);
+  Key(L1Fact::watch_matched, request_id);
+  Forget();
+  for (auto job = jobs_.begin(); job != jobs_.end();) {
+    if (job->second == request_id)
+      job = jobs_.erase(job);
+    else
+      ++job;
+  }
+  Key(L1Fact::job, request_id);
+  Forget();
+  // F4 stays bound until the operation retires (OD-396).
+}
+
+void EngineFactPublisher::AnswerCurrentFacts(CurrentFactsEntry &read) {
+  // Cold (once per between-runs follow): its own encoder, copying the held
+  // values (the frames last published) as the generated Copy writes them.
+  link::Encoder encoder(cat::kL1FrameAnswerBytes, cat::kL1FrameAnswerOffsets, false);
+  encoder.Begin();
+  auto &fbb = encoder.builder();
+  std::vector<link::CurrentFactValueRowIn> rows(read.subjects.size());
+  for (std::size_t i = 0U; i < read.subjects.size(); ++i) {
+    const auto &key = read.subjects[i];
+    const bool system = key.fact == L1Fact::system_value;
+    Key(key.fact, system ? key.kind : 0U, key.first, key.second);
+    const auto held = held_.find(key_);
+    // Null: the host holds no value for the subject (every kind the read
+    // needs was read completely, so this is never a value it could not read).
+    const link::L1FactFrame *fact = nullptr;
+    if (held != held_.end() && !held->second.frame.empty())
+      fact = link::GetL1Frame(held->second.frame.data())->message_as_fact();
+    auto &row = rows[i].current;
+    switch (key.fact) {
+      case L1Fact::gripper_status: {
+        const auto *value = fact != nullptr ? fact->fact_as_gripper_status() : nullptr;
+        const auto copied = value != nullptr ? link::Copy(encoder, *value->value()) : Offset<link::GripperStatusValue>{};
+        const auto subject = link::CreateGripperStatusSubject(fbb, fbb.CreateString(key.second),
+                                                              fbb.CreateString(key.first));
+        row.type = link::CurrentFactValue::gripper_status;
+        row.built = link::CreateGripperStatusCurrent(fbb, subject, copied).Union();
+        break;
+      }
+      case L1Fact::rule_state: {
+        const auto *value = fact != nullptr ? fact->fact_as_rule_state() : nullptr;
+        const auto copied = value != nullptr ? link::Copy(encoder, *value->value()) : Offset<link::RuleStateValue>{};
+        const auto subject = link::CreateRuleStateSubject(fbb, fbb.CreateString(key.first));
+        row.type = link::CurrentFactValue::rule_state;
+        row.built = link::CreateRuleStateCurrent(fbb, subject, copied).Union();
+        break;
+      }
+      case L1Fact::system_value: {
+        const auto *value = fact != nullptr ? fact->fact_as_system_value() : nullptr;
+        const auto copied = value != nullptr ? link::CopySystemValueValue(encoder, value->value_type(), value->value())
+                                             : Offset<void>{};
+        const auto kind = static_cast<link::SystemValueSubject>(key.kind);
+        Offset<void> subject;
+        if (kind == link::SystemValueSubject::active_tcp)
+          subject = link::CreateActiveTcpSubject(fbb, link::CreateComponentReference(fbb, fbb.CreateString(key.first)))
+                        .Union();
+        else
+          subject = link::CreateGraspLostSubject(fbb, WriteTarget(fbb, key.first, key.second)).Union();
+        row.type = link::CurrentFactValue::system_value;
+        row.built = link::CreateSystemValueCurrent(fbb, kind, subject,
+                                                   value != nullptr ? value->value_type() : link::SystemValueValue::NONE,
+                                                   copied)
+                        .Union();
+        break;
+      }
+      default:
+        // CurrentFactSubject declares only the three arms above.
+        break;
+    }
+  }
+  link::CurrentFactsResultIn values;
+  values.values = {rows.data(), rows.size()};
+  const auto value = link::Encode(encoder, values);
+  link::L1ResultFrameIn result;
+  result.request_id = read.request_id;
+  result.value.type = link::L1Result::run_current_facts;
+  result.value.built = value.Union();
+  link::L1FrameIn root;
+  root.message = {link::L1Message::result, &result};
+  const auto bytes = encoder.Finish(link::Encode(encoder, root), link::L1FrameIdentifier());
+  if (bytes.empty()) {
+    // Over the link's bound or a subject over its schema capacity: the
+    // read's typed refusal, the profile's frame-too-large code (its result
+    // refused by its encoder, engine_link.hpp ReceiverProfile).
+    const auto &profile = engine_link::kExecutionHostReceiver;
+    const engine_link::PlainError too_large(profile.frame_too_large_code,
+                                            "the current facts exceed the link's frame bound", profile.producer);
+    const AnsweringRead answering;
+    static_cast<void>(read.answer(engine_link::EncodeReceiverRefusal(profile, read.request_id, too_large.in())));
+    return;
+  }
+  const AnsweringRead answering;
+  static_cast<void>(read.answer(std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size())));
+}
+
+void EngineFactPublisher::AnswerHeldReads() {
+  if (held_reads_.empty()) return;
+  std::uint32_t kinds = 0U;
+  for (const auto &read : held_reads_)
+    for (const auto &key : read.subjects) kinds |= KindOfFact(key.fact);
+  if (!Publish(kinds, false)) return;  // Still busy: held until the next wake.
+  for (auto &read : held_reads_) AnswerCurrentFacts(read);
+  held_reads_.clear();
 }
 
 void EngineFactPublisher::Process(Entry &entry) {
   std::visit(
       [this](auto &item) {
         using T = std::decay_t<decltype(item)>;
-        if constexpr (std::is_same_v<T, AcceptedEntry>) {
-          static_cast<void>(sink_.accepted(item.request_id, std::move(item.value)));
-        } else if constexpr (std::is_same_v<T, ResultEntry>) {
-          // R1, R7: the request's own facts first, read now; none after.
-          RefreshRequest(item.request_id);
-          if (auto *value = std::get_if<CanonicalValue::Object>(&item.outcome))
-            static_cast<void>(sink_.result(item.request_id, std::move(*value)));
-          else
-            static_cast<void>(sink_.refusal(
-                item.request_id, std::move(std::get<engine_link::LinkError>(item.outcome))));
-          const auto subject = RequestSubject(item.request_id);
-          watches_.erase(item.request_id);
-          Forget(kWatchMatched, subject);
-          for (auto job = jobs_.begin(); job != jobs_.end();) {
-            if (job->second == item.request_id) {
-              job = jobs_.erase(job);
-            } else {
-              ++job;
-            }
-          }
-          Forget(kJob, subject);
-          // F4 stays bound until the operation retires (OD-396).
+        if constexpr (std::is_same_v<T, ResultEntry>) {
+          SendResult(item.request_id, std::move(item.frame));
         } else if constexpr (std::is_same_v<T, BindOperationEntry>) {
           operations_[item.request_id] = item.operation_id;
         } else if constexpr (std::is_same_v<T, BindWatchEntry>) {
@@ -259,26 +487,61 @@ void EngineFactPublisher::Process(Entry &entry) {
           jobs_[item.job_id] = item.request_id;
         } else if constexpr (std::is_same_v<T, PendingSourceEntry>) {
           pending_sources_[item.program_run_id] = std::move(item.probe);
-        } else if constexpr (std::is_same_v<T, ElementFactEntry>) {
-          // An element's event, sent as it is: each one is its own state
-          // change (no coalescing across two commits).
-          static_cast<void>(
-              sink_.fact(std::move(item.fact), std::move(item.subject), std::move(item.value)));
-        } else if constexpr (std::is_same_v<T, ChangeEntry>) {
-          // OD-422 (2): every change, in its order; the subject's last sent
-          // value follows it, so the cut never repeats it.
-          if (NewerRevision(Key(item.fact, item.subject), item.value))
-            SendIfChanged(item.fact, std::move(item.subject), std::move(item.value));
+        } else if constexpr (std::is_same_v<T, OpenRunEntry>) {
+          // Configuration of the run (before its first fact): F3, ordered,
+          // with FactEdgeCapacity(run_scope, captured nodes) entries; its
+          // value source, latest.
+          runs_[item.program_run_id] = item.nodes;
+          Key(L1Fact::run_scope, item.program_run_id);
+          static_cast<void>(Subject(L1Fact::run_scope, cat::FactEdgeCapacity(L1Fact::run_scope, item.nodes)));
+          Key(L1Fact::value_source_ready, item.program_run_id);
+          static_cast<void>(Subject(L1Fact::value_source_ready, 0U));
         } else if constexpr (std::is_same_v<T, CloseRunEntry>) {
           pending_sources_.erase(item.program_run_id);
-          Forget(kRunScope, {{"program_run_id", Number(item.program_run_id)}});
+          runs_.erase(item.program_run_id);
+          Key(L1Fact::run_scope, item.program_run_id);
+          Forget();
+          Key(L1Fact::value_source_ready, item.program_run_id);
+          Forget();
           if (scope_run_ == item.program_run_id) scope_run_.reset();
+        } else if constexpr (std::is_same_v<T, ReleaseSlotsEntry>) {
+          // After the results handed over before it are on the link.
+          sink_.remove_frame_slots(item.frames);
+        } else if constexpr (std::is_same_v<T, ChangeEntry>) {
+          // OD-422: each change in its order; the link keeps the latest (F7)
+          // or the latest with its edges (F18).
+          std::visit(
+              [this](const auto &change) {
+                using C = std::decay_t<decltype(change)>;
+                if constexpr (std::is_same_v<C, ActiveTcpRead>)
+                  PublishActiveTcp(change, false);
+                else if constexpr (std::is_same_v<C, GraspLostRead>)
+                  PublishGraspLost(change, false);
+                else
+                  PublishGripperStatus(change, false);
+              },
+              item);
+        } else if constexpr (std::is_same_v<T, CurrentFactsEntry>) {
+          // OD-470 (bg): the current value of each declared subject. The
+          // kinds they belong to are read at this position and their changes
+          // published first, so the answer is the state the link stands at
+          // and the changes that follow it are exactly the later ones. A
+          // kind read by try_lock while an Apply holds the composition is
+          // incomplete: the read is held, never answered "absent" for a
+          // value it could not read, and answered at the first later wake
+          // whose read is complete (the Apply's install marks every kind).
+          std::uint32_t kinds = 0U;
+          for (const auto &key : item.subjects) kinds |= KindOfFact(key.fact);
+          if (held_reads_.empty() && Publish(kinds, false))
+            AnswerCurrentFacts(item);
+          else
+            held_reads_.push_back(std::move(item));  // In arrival order.
         } else if constexpr (std::is_same_v<T, ResyncEntry>) {
-          // The engine link is (again) held: every subject is sent anew at
-          // this position (a full read, KindsOf).
-          last_sent_.clear();
-          last_revision_.clear();
-          newest_stop_pushed_.reset();
+          // The engine link is (again) held: every subject is published anew
+          // at this position (a full read, KindsOf). Declared subjects stay
+          // declared (the link's table is the receiver's, for its lifetime).
+          for (auto &[key, held] : held_) held.frame.clear();
+          newest_stop_published_.reset();
           open_stops_.clear();
         }
       },
@@ -286,55 +549,60 @@ void EngineFactPublisher::Process(Entry &entry) {
 }
 
 void EngineFactPublisher::RefreshRequest(const std::uint64_t request_id) {
-  const auto subject = RequestSubject(request_id);
   if (const auto operation = operations_.find(request_id); operation != operations_.end()) {
-    auto rows = source_.read_operations({operation->second});
+    const auto rows = source_.read_operations({operation->second});
     if (rows.empty()) {
       operations_.erase(operation);
-      Forget(kOperationAssessment, subject);
+      Key(L1Fact::operation_assessment, request_id);
+      Forget();
     } else {
-      const bool retired = Retired(rows.front().second);
-      SendIfChanged(kOperationAssessment, subject, std::move(rows.front().second));
-      if (retired) {  // its last F4 (`resident: false`)
-        operations_.erase(operation);
-        Forget(kOperationAssessment, subject);
-      }
+      PublishOperation(request_id, rows.front());
+      if (!rows.front().resident) operations_.erase(operation);  // its last F4
     }
   }
   if (const auto watch = watches_.find(request_id); watch != watches_.end()) {
-    if (auto met = watch->second()) {
-      SendIfChanged(kWatchMatched, subject, std::move(*met));
+    if (const auto met = watch->second()) {
+      PublishWatch(request_id, *met);
       watches_.erase(watch);
     }
   }
-  if (!jobs_.empty()) {
-    for (auto &[job_id, value] : source_.read_jobs()) {
-      const auto bound = jobs_.find(job_id);
-      if (bound != jobs_.end() && bound->second == request_id)
-        SendIfChanged(kJob, subject, std::move(value));
+  if (!jobs_.empty())
+    for (const auto &job : source_.read_jobs()) {
+      const auto bound = jobs_.find(job.job_id);
+      if (bound != jobs_.end() && bound->second == request_id) PublishJob(request_id, job.state);
     }
-  }
 }
 
 EngineFactPublisher::Cut EngineFactPublisher::ReadCut(const std::uint32_t kinds) {
   Cut cut;
   cut.kinds = kinds;
   const auto read = [kinds](const std::uint32_t kind) { return (kinds & kind) != 0U; };
-  if (read(core::kFactMarkCell)) cut.cell = source_.read_cell();
-  if (read(core::kFactMarkRunScope | core::kFactMarkStopRecords))
-    cut.run_scope = source_.read_run_scope();
-  // F5: every event since the newest pushed (a few Stops between two reads
-  // each get their record), and the open ones again.
+  if (read(core::kFactMarkCell)) {
+    // F8 is written by its source at its read; its frame is kept until the
+    // cut is published (the builder serves the facts in between).
+    fbb_.Clear();
+    if (const auto value = source_.write_cell ? source_.write_cell(fbb_) : std::nullopt) {
+      const auto subject = link::CreateCellSubject(fbb_);
+      FinishFact(L1Fact::cell, link::CreateCellFact(fbb_, subject, *value).Union(), 0U);
+      cell_frame_.assign(FrameBytes(fbb_));
+      cut.cell = true;
+    }
+  }
+  if (read(core::kFactMarkRunScope | core::kFactMarkStopRecords)) cut.run_scope = source_.read_run_scope();
+  // F5: every event since the newest published (a few Stops between two
+  // reads each get their record), and the open ones again.
   if (read(core::kFactMarkStopRecords))
-    if (const auto newest = cut.run_scope.last_stop_event_id) {
-      std::uint64_t from = newest_stop_pushed_ ? *newest_stop_pushed_ + 1U : *newest;
-      if (*newest >= from && *newest - from >= kMaximumStopRecordsPerCut)
-        from = *newest - kMaximumStopRecordsPerCut + 1U;
+    if (const auto &newest_id = cut.run_scope.stop_facts.last_stop_event_id) {
+      const std::uint64_t newest = newest_id->value();
+      std::uint64_t from = newest_stop_published_ ? *newest_stop_published_ + 1U : newest;
+      if (newest >= from && newest - from >= kMaximumStopRecordsPerCut) from = newest - kMaximumStopRecordsPerCut + 1U;
       std::set<std::uint64_t> ids = open_stops_;
-      for (auto id = from; id <= *newest; ++id) ids.insert(id);
+      for (auto id = from; id <= newest; ++id) ids.insert(id);
       for (const auto id : ids)
-        if (auto record = source_.read_stop(id)) cut.stops.emplace_back(id, std::move(*record));
-        else open_stops_.erase(id);  // Left the ring.
+        if (auto record = source_.read_stop(id))
+          cut.stops.push_back(std::move(*record));
+        else
+          open_stops_.erase(id);  // Left the ring.
     }
   if (read(core::kFactMarkOperations) && !operations_.empty()) {
     std::vector<std::uint64_t> ids;
@@ -359,144 +627,373 @@ EngineFactPublisher::Cut EngineFactPublisher::ReadCut(const std::uint32_t kinds)
       if (auto met = watch()) cut.watches.emplace_back(request_id, std::move(*met));
   if (read(core::kFactMarkValueSources))
     for (auto &[run, probe] : pending_sources_)
-      if (auto ready = probe()) cut.ready.emplace_back(run, std::move(*ready));
+      if (probe()) cut.ready.push_back(run);
+  // A source read by try_lock answers nullopt while the composition is held
+  // (an Apply): the cut did not see its current value. Only those: F7, F18
+  // and F19 answer nullopt for a failed try_lock alone. F8's none means no
+  // cell (no Kernel installed): a value that does not exist, never held.
+  cut.busy = (read(core::kFactMarkBaselines) &&
+              (!cut.system_values || (source_.read_gripper_statuses && !cut.gripper_statuses))) ||
+             (read(core::kFactMarkResetCapability) && source_.read_reset_position_capability &&
+              !cut.reset_position_capability);
   return cut;
 }
 
 void EngineFactPublisher::SendCut(const Cut &cut) {
   // F8.
-  if (cut.cell) SendIfChanged(kCell, {}, *cut.cell);
-  // F19: the baseline, then on every change (latest per subject).
-  if (cut.reset_position_capability)
-    SendIfChanged(kResetPositionCapability, {}, *cut.reset_position_capability);
+  if (cut.cell) {
+    Key(L1Fact::cell, 0U);
+    auto &held = Subject(L1Fact::cell, 0U);
+    if (held.frame != cell_frame_) {
+      held.frame.assign(cell_frame_);
+      static_cast<void>(sink_.publish(held.subject, cell_frame_));
+    }
+  }
+  // F19.
+  if (cut.reset_position_capability) PublishResetCapability(*cut.reset_position_capability);
   // F5, by event id.
-  for (const auto &[id, record] : cut.stops) {
-    SendIfChanged(kStopRecord, {{"event_id", Number(id)}}, record);
-    // StopEventStatusValue encodes completion as the state token.
-    const auto state = std::find_if(record.begin(), record.end(), [](const auto &member) {
-      return member.first == "state";
-    });
-    if (state != record.end() && state->second.is_string() && state->second.as_string() == "complete") {
+  for (const auto &record : cut.stops) {
+    const std::uint64_t id = record.event_id.value();
+    PublishStop(record);
+    if (record.complete) {
       // Complete: no later change; not read again.
       open_stops_.erase(id);
-      Forget(kStopRecord, {{"event_id", Number(id)}});
+      Key(L1Fact::stop_record, id);
+      Forget();
     } else {
       open_stops_.insert(id);
     }
-    if (!newest_stop_pushed_ || id > *newest_stop_pushed_) newest_stop_pushed_ = id;
+    if (!newest_stop_published_ || id > *newest_stop_published_) newest_stop_published_ = id;
   }
-  if ((cut.kinds & core::kFactMarkStopRecords) != 0U && cut.run_scope.last_stop_event_id &&
-      (!newest_stop_pushed_ || *cut.run_scope.last_stop_event_id > *newest_stop_pushed_))
-    newest_stop_pushed_ = cut.run_scope.last_stop_event_id;
+  const auto &last_stop = cut.run_scope.stop_facts.last_stop_event_id;
+  if ((cut.kinds & core::kFactMarkStopRecords) != 0U && last_stop &&
+      (!newest_stop_published_ || last_stop->value() > *newest_stop_published_))
+    newest_stop_published_ = last_stop->value();
   // F3: the claimed run's scope; a run no longer claimed is forgotten.
   if ((cut.kinds & core::kFactMarkRunScope) != 0U) {
-    if (scope_run_ && scope_run_ != cut.run_scope.program_run_id)
-      Forget(kRunScope, {{"program_run_id", Number(*scope_run_)}});
+    if (scope_run_ && scope_run_ != cut.run_scope.program_run_id) {
+      // Its subject stays declared until close_run; its value is published
+      // anew if the run is claimed again.
+      Key(L1Fact::run_scope, *scope_run_);
+      if (const auto held = held_.find(key_); held != held_.end()) held->second.frame.clear();
+    }
     scope_run_ = cut.run_scope.program_run_id;
-    if (scope_run_)
-      SendIfChanged(kRunScope, {{"program_run_id", Number(*scope_run_)}}, cut.run_scope.value);
+    if (scope_run_) PublishRunScope(*scope_run_, cut.run_scope);
   }
   // F4, by request id.
   for (const auto &[request_id, operation_id] : cut.queried_operations) {
     const auto bound = operations_.find(request_id);
     if (bound == operations_.end() || bound->second != operation_id) continue;
     const auto found = std::find_if(cut.operations.begin(), cut.operations.end(),
-                                    [&](const auto &row) { return row.first == operation_id; });
-    const auto subject = RequestSubject(request_id);
+                                    [&](const OperationRead &row) { return row.operation_id == operation_id; });
     if (found == cut.operations.end()) {
-      Forget(kOperationAssessment, subject);
+      Key(L1Fact::operation_assessment, request_id);
+      Forget();
       operations_.erase(bound);
       continue;
     }
-    const bool retired = Retired(found->second);
-    SendIfChanged(kOperationAssessment, subject, found->second);
-    if (retired) {  // its last F4 (`resident: false`): no longer pushed
-      Forget(kOperationAssessment, subject);
-      operations_.erase(bound);
-    }
+    PublishOperation(request_id, *found);
+    if (!found->resident) operations_.erase(bound);  // its last F4: no longer published
   }
   // F6. A rule an Apply dropped gets one last row, `installed: false` (the
-  // F4 `resident: false` pattern), and is not pushed again.
+  // F4 `resident: false` pattern), and is not published again.
   if ((cut.kinds & core::kFactMarkRuleStates) != 0U) {
-    std::set<std::string> installed;
-    for (const auto &[rule_id, value] : cut.rules) {
-      SendIfChanged(kRuleState, {{"rule_id", CanonicalValue(rule_id)}}, value);
-      installed.insert(rule_id);
+    std::set<std::string, std::less<>> installed;
+    for (const auto &rule : cut.rules) {
+      PublishRule(rule);
+      installed.insert(rule.rule_id.value());
     }
     for (const auto &rule_id : rules_)
-      if (!installed.contains(rule_id)) {
-        const CanonicalValue::Object subject{{"rule_id", CanonicalValue(rule_id)}};
-        SendIfChanged(kRuleState, subject, {{"installed", CanonicalValue(false)}});
-        Forget(kRuleState, subject);
-      }
+      if (!installed.contains(rule_id)) PublishRuleDropped(rule_id);
     rules_ = std::move(installed);
   }
-  // F7.
-  if (cut.system_values)
-    for (const auto &row : *cut.system_values) SendIfNew(kSystemValue, row.subject, row.value);
-  // F18: the baseline only; its changes are pushed (OD-422 (1)).
+  // F7: the baseline only (its changes are pushed, OD-422 (2)).
+  if (cut.system_values) {
+    for (const auto &row : cut.system_values->active_tcp) PublishActiveTcp(row, true);
+    for (const auto &row : cut.system_values->grasp_lost) PublishGraspLost(row, true);
+  }
+  // F18: the baseline when newer than what was published (OD-422 (1)).
   if (cut.gripper_statuses)
-    for (const auto &row : *cut.gripper_statuses) SendIfNew(kGripperStatus, row.subject, row.value);
+    for (const auto &row : *cut.gripper_statuses) PublishGripperStatus(row, true);
   // F9: only jobs a request of the engine opened.
-  for (const auto &[job_id, value] : cut.jobs)
-    if (const auto bound = jobs_.find(job_id); bound != jobs_.end())
-      SendIfChanged(kJob, RequestSubject(bound->second), value);
+  for (const auto &job : cut.jobs)
+    if (const auto bound = jobs_.find(job.job_id); bound != jobs_.end()) PublishJob(bound->second, job.state);
   // F1: once per watch (a met watch stays met at its source).
-  for (const auto &[request_id, value] : cut.watches) {
-    if (watches_.erase(request_id) == 0U) continue;  // Ended meanwhile.
-    SendIfChanged(kWatchMatched, RequestSubject(request_id), value);
+  for (const auto &[request_id, met] : cut.watches) {
+    if (!watches_.contains(request_id)) continue;  // Ended meanwhile.
+    PublishWatch(request_id, met);
+    watches_.erase(request_id);
   }
   // O20: once per pending source.
-  for (const auto &[run, value] : cut.ready) {
+  for (const auto run : cut.ready) {
     if (pending_sources_.erase(run) == 0U) continue;
-    // The run-less source between runs is named by a null run.
-    static_cast<void>(sink_.fact(std::string(kValueSourceReady),
-                                 {{"program_run_id", run == 0U ? CanonicalValue() : Number(run)}}, value));
+    PublishReady(run);
   }
 }
 
-void EngineFactPublisher::SendIfChanged(const std::string_view fact,
-                                        CanonicalValue::Object subject,
-                                        CanonicalValue::Object value) {
-  auto encoded = content_identity::canonical_json(CanonicalValue(value));
-  auto [row, inserted] = last_sent_.try_emplace(Key(fact, subject));
-  if (!inserted && row->second == encoded) return;
-  row->second = std::move(encoded);
-  static_cast<void>(sink_.fact(std::string(fact), std::move(subject), std::move(value)));
+// --- Subjects and encoding --------------------------------------------------
+
+const std::string &EngineFactPublisher::Key(const L1Fact fact, const std::uint64_t number,
+                                            const std::string_view first, const std::string_view second) {
+  key_.clear();
+  key_.push_back(static_cast<char>(fact));
+  char bytes[sizeof(number)];
+  std::memcpy(bytes, &number, sizeof(number));
+  key_.append(bytes, sizeof(bytes));
+  key_.append(first);
+  key_.push_back('\0');
+  key_.append(second);
+  return key_;
 }
 
-bool EngineFactPublisher::NewerRevision(const std::string &key,
-                                        const CanonicalValue::Object &value) {
-  for (const auto &[name, member] : value) {
-    if (name != "revision" || !member.is_number()) continue;
-    const auto [row, inserted] = last_revision_.try_emplace(key, member.as_number());
-    if (inserted) return true;
-    if (row->second >= member.as_number()) return false;
-    row->second = member.as_number();
-    return true;
+EngineFactPublisher::Held &EngineFactPublisher::Subject(const L1Fact fact, const std::uint32_t edge_capacity) {
+  auto found = held_.find(key_);
+  if (found == held_.end()) found = held_.emplace(key_, Held{}).first;
+  Held &held = found->second;
+  if (!HasSubjectSlot(fact)) return held;
+  if (held.subject == kNoSubject) {
+    // A free index whose last fact the link already sent, else a new one.
+    const auto reusable =
+        std::find_if(free_subjects_.begin(), free_subjects_.end(), [this](const std::uint32_t index) {
+          return !sink_.pending(index);
+        });
+    if (reusable != free_subjects_.end()) {
+      held.subject = *reusable;
+      free_subjects_.erase(reusable);
+    } else {
+      held.subject = next_subject_++;
+    }
+    held.edge_capacity = edge_capacity;
+    sink_.declare(held.subject, edge_capacity);
+  } else if (held.edge_capacity < edge_capacity) {
+    held.edge_capacity = edge_capacity;
+    sink_.declare(held.subject, edge_capacity);
   }
+  if (placeholders_.size() < held.edge_capacity)
+    placeholders_.resize(held.edge_capacity, link::FactEdge(~0U, 0xFFU, ~0U, ~0U));
+  return held;
+}
+
+void EngineFactPublisher::Forget() {
+  const auto found = held_.find(key_);
+  if (found == held_.end()) return;
+  if (found->second.subject != kNoSubject) free_subjects_.push_back(found->second.subject);
+  held_.erase(found);
+}
+
+void EngineFactPublisher::FinishFact(const L1Fact type, const Offset<void> fact, const std::uint32_t edge_capacity) {
+  // 145 A: an "ordered" fact carries its placeholders (every field ~0) and
+  // edge_count ~0; the link's writer fills them in place.
+  const std::uint32_t count = Ordered(type) ? edge_capacity : 0U;
+  const auto edges = fbb_.CreateVectorOfStructs(placeholders_.data(), count);
+  const auto frame = link::CreateL1FactFrame(fbb_, type, fact, edges, count == 0U ? 0U : ~std::uint32_t{0U});
+  fbb_.Finish(link::CreateL1Frame(fbb_, link::L1Message::fact, frame.Union()), link::L1FrameIdentifier());
+}
+
+bool EngineFactPublisher::EmitIf(const L1Fact type, const std::uint32_t edge_capacity, const bool only_first) {
+  Held &held = Subject(type, edge_capacity);
+  const auto bytes = FrameBytes(fbb_);
+  if (only_first && !held.frame.empty()) return false;
+  if (held.frame == bytes) return false;
+  held.frame.assign(bytes);
+  // "queued"/"pending": a frame slot (subject unused); else the subject's.
+  static_cast<void>(sink_.publish(held.subject == kNoSubject ? 0U : held.subject, std::string(bytes)));
   return true;
 }
 
-void EngineFactPublisher::SendIfNew(const std::string_view fact, CanonicalValue::Object subject,
-                                    CanonicalValue::Object value) {
-  const auto key = Key(fact, subject);
-  // A subject with a `revision` (F18): the cut's value is sent when it is
-  // newer than what was sent, so it never replaces a newer change and is not
-  // lost behind an older one handed over while the cut was read. Otherwise
-  // only as the subject's first value.
-  const bool revisioned = std::any_of(value.begin(), value.end(), [](const auto &member) {
-    return member.first == "revision" && member.second.is_number();
-  });
-  if (revisioned ? !NewerRevision(key, value) : last_sent_.contains(key)) return;
-  auto [row, inserted] = last_sent_.try_emplace(key);
-  row->second = content_identity::canonical_json(CanonicalValue(value));
-  static_cast<void>(sink_.fact(std::string(fact), std::move(subject), std::move(value)));
+void EngineFactPublisher::Emit(const L1Fact type, const std::uint32_t edge_capacity) {
+  static_cast<void>(EmitIf(type, edge_capacity, false));
 }
 
-void EngineFactPublisher::Forget(const std::string_view fact,
-                                 const CanonicalValue::Object &subject) {
-  last_sent_.erase(Key(fact, subject));
+void EngineFactPublisher::PublishRunScope(const std::uint64_t run, const RunScopeRead &read) {
+  const auto nodes = runs_.find(run);
+  // A run's F3 is declared at its OpenRun (before its open_run answer,
+  // which precedes its F3, OD-429): a run the publisher was not told of has
+  // no subject to publish into.
+  if (nodes == runs_.end()) return;
+  const auto capacity = cat::FactEdgeCapacity(L1Fact::run_scope, nodes->second);
+  Key(L1Fact::run_scope, run);
+  static_cast<void>(Subject(L1Fact::run_scope, capacity));
+  fbb_.Clear();
+  const auto subject = link::CreateRunScopeSubject(fbb_, run);
+  const auto value = WriteRunScopeValue(fbb_, read);
+  FinishFact(L1Fact::run_scope, link::CreateRunScopeFact(fbb_, subject, value).Union(), capacity);
+  Emit(L1Fact::run_scope, capacity);
+}
+
+void EngineFactPublisher::PublishStop(const core::StopEventStatusDTO &stop) {
+  Key(L1Fact::stop_record, stop.event_id.value());
+  fbb_.Clear();
+  const auto subject = link::CreateStopRecordSubject(fbb_, stop.event_id.value());
+  const auto value = tv::WriteStopStatus(fbb_, stop);
+  FinishFact(L1Fact::stop_record, link::CreateStopRecordFact(fbb_, subject, value).Union(), 0U);
+  Emit(L1Fact::stop_record, 0U);
+}
+
+void EngineFactPublisher::PublishOperation(const std::uint64_t request_id, const OperationRead &read) {
+  Key(L1Fact::operation_assessment, request_id);
+  fbb_.Clear();
+  const auto subject = link::CreateRequestSubject(fbb_, request_id);
+  const auto operation = tv::WriteOperationTableState(fbb_, read.operation);
+  Offset<link::RecoveryAssessment> assessment;
+  Offset<flatbuffers::Vector<Offset<link::RecoveryParticipant>>> participants;
+  if (read.recovery) {
+    assessment = tv::WriteRecoveryAssessment(fbb_, read.recovery->assessment);
+    participants = tv::WriteRecoveryParticipants(fbb_, read.recovery->participants);
+  } else {
+    participants = fbb_.CreateVector(std::vector<Offset<link::RecoveryParticipant>>{});
+  }
+  const auto value =
+      link::CreateOperationAssessmentValue(fbb_, operation, read.operation_id, assessment, participants, read.resident);
+  FinishFact(L1Fact::operation_assessment, link::CreateOperationAssessmentFact(fbb_, subject, value).Union(), 0U);
+  Emit(L1Fact::operation_assessment, 0U);
+  // Its last row (`resident: false`): the subject is forgotten.
+  if (!read.resident) Forget();
+}
+
+void EngineFactPublisher::PublishRule(const core::IoRuleStateFactDTO &rule) {
+  const auto capacity = cat::FactEdgeCapacity(L1Fact::rule_state, 0U);
+  Key(L1Fact::rule_state, 0U, rule.rule_id.value());
+  static_cast<void>(Subject(L1Fact::rule_state, capacity));
+  fbb_.Clear();
+  const auto subject = link::CreateRuleStateSubject(fbb_, fbb_.CreateString(rule.rule_id.value()));
+  std::vector<Offset<flatbuffers::String>> keys;
+  keys.reserve(rule.read_keys.size());
+  for (const auto &key : rule.read_keys) keys.push_back(fbb_.CreateString(key));
+  const auto read_keys = fbb_.CreateVector(keys);
+  const auto value = link::CreateRuleStateValue(fbb_, NonNegative(rule.changed_at_ns), true, read_keys, rule.sequence,
+                                                RuleStateOf(rule.state));
+  FinishFact(L1Fact::rule_state, link::CreateRuleStateFact(fbb_, subject, value).Union(), capacity);
+  Emit(L1Fact::rule_state, capacity);
+}
+
+void EngineFactPublisher::PublishRuleDropped(const std::string &rule_id) {
+  const auto capacity = cat::FactEdgeCapacity(L1Fact::rule_state, 0U);
+  Key(L1Fact::rule_state, 0U, rule_id);
+  static_cast<void>(Subject(L1Fact::rule_state, capacity));
+  fbb_.Clear();
+  const auto subject = link::CreateRuleStateSubject(fbb_, fbb_.CreateString(rule_id));
+  const auto value = link::CreateRuleStateValue(fbb_, flatbuffers::nullopt, false);
+  FinishFact(L1Fact::rule_state, link::CreateRuleStateFact(fbb_, subject, value).Union(), capacity);
+  Emit(L1Fact::rule_state, capacity);
+  Forget();
+}
+
+void EngineFactPublisher::PublishActiveTcp(const ActiveTcpRead &read, const bool baseline) {
+  Key(L1Fact::system_value, kActiveTcpKind, read.component_id);
+  fbb_.Clear();
+  const auto target = link::CreateComponentReference(fbb_, fbb_.CreateString(read.component_id));
+  const auto subject = link::CreateActiveTcpSubject(fbb_, target);
+  const auto entry = read.entry ? tv::WriteTcpEntryReference(fbb_, *read.entry) : Offset<link::TcpEntryReference>{};
+  const auto value = link::CreateActiveTcpValue(fbb_, entry, read.registration_generation, read.sequence);
+  FinishFact(L1Fact::system_value,
+             link::CreateSystemValueFact(fbb_, link::SystemValueSubject::active_tcp, subject.Union(),
+                                         link::SystemValueValue::active_tcp, value.Union())
+                 .Union(),
+             0U);
+  // A baseline only as the subject's first value; a change when it differs.
+  static_cast<void>(EmitIf(L1Fact::system_value, 0U, baseline));
+}
+
+void EngineFactPublisher::PublishGraspLost(const GraspLostRead &read, const bool baseline) {
+  Key(L1Fact::system_value, kGraspLostKind, read.component_id, read.command_target_id);
+  fbb_.Clear();
+  const auto subject = link::CreateGraspLostSubject(fbb_, WriteTarget(fbb_, read.component_id, read.command_target_id));
+  const auto object = fbb_.CreateString(read.object);
+  const auto sequence = fbb_.CreateString(read.sequence);
+  const auto value = link::CreateGraspLostValue(fbb_, object, sequence);
+  FinishFact(L1Fact::system_value,
+             link::CreateSystemValueFact(fbb_, link::SystemValueSubject::grasp_lost, subject.Union(),
+                                         link::SystemValueValue::grasp_lost, value.Union())
+                 .Union(),
+             0U);
+  static_cast<void>(EmitIf(L1Fact::system_value, 0U, baseline));
+}
+
+void EngineFactPublisher::PublishGripperStatus(const GripperStatusRead &read, const bool baseline) {
+  const auto capacity = cat::FactEdgeCapacity(L1Fact::gripper_status, 0U);
+  Key(L1Fact::gripper_status, 0U, read.component_id, read.command_target_id);
+  // A status (baseline or change) is published only when newer than the one
+  // published for its subject, so a baseline never replaces a newer change
+  // and is not lost behind an older one handed over while it was read.
+  Held &held = Subject(L1Fact::gripper_status, capacity);
+  if (!held.frame.empty()) {
+    const auto *published = link::GetL1Frame(held.frame.data())->message_as_fact()->fact_as_gripper_status();
+    if (published != nullptr && published->value()->revision() >= read.revision) return;
+  }
+  static_cast<void>(baseline);
+  fbb_.Clear();
+  const auto subject = link::CreateGripperStatusSubject(fbb_, fbb_.CreateString(read.command_target_id),
+                                                        fbb_.CreateString(read.component_id));
+  const auto configuration_id = fbb_.CreateString(read.active_control_configuration_id);
+  const auto source_epoch = fbb_.CreateString(read.source_epoch);
+  const auto source_id = fbb_.CreateString(read.source_id);
+  const auto source_revision = fbb_.CreateString(read.source_revision);
+  const auto value = link::CreateGripperStatusValue(
+      fbb_, read.active_control_configuration_generation, configuration_id, read.command_id, read.generation,
+      read.grasp_confirmed ? flatbuffers::Optional<bool>(*read.grasp_confirmed) : flatbuffers::Optional<bool>(),
+      read.revision, source_epoch, source_id, source_revision, read.state);
+  FinishFact(L1Fact::gripper_status, link::CreateGripperStatusFact(fbb_, subject, value).Union(), capacity);
+  Emit(L1Fact::gripper_status, capacity);
+}
+
+void EngineFactPublisher::PublishResetCapability(const ResetCapabilityRead &read) {
+  Key(L1Fact::reset_position_capability, 0U);
+  fbb_.Clear();
+  const auto subject = link::CreateResetPositionCapabilitySubject(fbb_);
+  Offset<link::DeploymentIdentity> identity;
+  if (const auto &expected = read.expected_deployment_identity) {
+    const auto start = fbb_.CreateString(expected->application_start_id);
+    const auto graph = fbb_.CreateString(expected->graph_revision);
+    const auto bundle = fbb_.CreateString(expected->retained_bundle_id);
+    identity = link::CreateDeploymentIdentity(fbb_, expected->active_publication_generation, start, graph, bundle);
+  }
+  const auto reason = read.reason ? fbb_.CreateString(*read.reason) : Offset<flatbuffers::String>{};
+  const auto value = link::CreateResetPositionCapabilityValue(fbb_, read.available, identity, reason);
+  FinishFact(L1Fact::reset_position_capability,
+             link::CreateResetPositionCapabilityFact(fbb_, subject, value).Union(), 0U);
+  Emit(L1Fact::reset_position_capability, 0U);
+}
+
+void EngineFactPublisher::PublishJob(const std::uint64_t request_id, const link::PlanningJobState state) {
+  Key(L1Fact::job, request_id);
+  fbb_.Clear();
+  const auto subject = link::CreateRequestSubject(fbb_, request_id);
+  const auto value = link::CreateJobValue(fbb_, state);
+  FinishFact(L1Fact::job, link::CreateJobFact(fbb_, subject, value).Union(), 0U);
+  Emit(L1Fact::job, 0U);
+}
+
+void EngineFactPublisher::PublishWatch(const std::uint64_t request_id, const WatchMet &met) {
+  Key(L1Fact::watch_matched, request_id);
+  fbb_.Clear();
+  const auto subject = link::CreateRequestSubject(fbb_, request_id);
+  Offset<void> value;
+  link::WatchMatch type = link::WatchMatch::NONE;
+  if (const auto *io = std::get_if<core::IoWatchResultDTO>(&met)) {
+    type = link::WatchMatch::io;
+    value = WriteIoWatchMatch(fbb_, *io).Union();
+  } else {
+    type = link::WatchMatch::rule;
+    value = WriteRuleWatchMatch(fbb_, std::get<core::IoRuleStateFactDTO>(met)).Union();
+  }
+  FinishFact(L1Fact::watch_matched, link::CreateWatchMatchedFact(fbb_, subject, type, value).Union(), 0U);
+  Emit(L1Fact::watch_matched, 0U);
+}
+
+void EngineFactPublisher::PublishReady(const std::uint64_t run) {
+  // The run-less source between runs is named by a null run (subject 0).
+  Key(L1Fact::value_source_ready, run);
+  fbb_.Clear();
+  const auto subject = link::CreateValueSourceReadySubject(
+      fbb_, run == 0U ? flatbuffers::Optional<std::uint64_t>() : flatbuffers::Optional<std::uint64_t>(run));
+  const auto value = link::CreateValueSourceReadyValue(fbb_, run);
+  FinishFact(L1Fact::value_source_ready, link::CreateValueSourceReadyFact(fbb_, subject, value).Union(), 0U);
+  // Published once per pending source (each note its own readiness), so not
+  // deduplicated against an earlier readiness of the same run.
+  Held &held = Subject(L1Fact::value_source_ready, 0U);
+  held.frame.assign(FrameBytes(fbb_));
+  static_cast<void>(sink_.publish(held.subject, std::string(FrameBytes(fbb_))));
 }
 
 }  // namespace manyforge::roboplan_backend::host_detail::engine_facts

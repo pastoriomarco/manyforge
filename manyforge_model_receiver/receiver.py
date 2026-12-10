@@ -38,15 +38,28 @@ _NO_WAIT_LIMIT_S: Final = 86_400.0  # One wait call; the loop ends on close.
 
 
 class ReceiverLink(Protocol):
-    """``manyforge_headless_py.ModelReceiverLink``."""
+    """``manyforge_headless_py.ModelReceiverLink``: the generated-codec adapter
+    of the typed L3 link (OD-499 (62) B14). A request is today's JSON view
+    {request_id, program_run_id, node, command, members}; a result names the
+    request's ``command`` (its L3Result value is the one answering it)."""
 
     def next_request(self, timeout_s: float) -> dict[str, Any] | None: ...
 
-    def send_result(self, request_id: int, value: dict[str, Any]) -> bool: ...
+    def send_result(self, request_id: int, command: str, value: dict[str, Any]) -> bool: ...
 
     def send_refusal(
-        self, request_id: int, code: str, message: str, details: dict[str, Any]
-    ) -> bool: ...
+        self,
+        request_id: int,
+        command: str,
+        code: str,
+        message: str,
+        details: dict[str, Any],
+        history_event_id: str | None = None,
+    ) -> bool:
+        """A typed refusal of the request's ``command``; a cut text names
+        ``history_event_id`` (the record keeping it whole), or the link keeps
+        it in its own History record (OD-501 (3), OD-506 (77) S2)."""
+        ...
 
     def close(self) -> None: ...
 
@@ -109,6 +122,7 @@ class ModelReceiver:
         ):
             self._link.send_refusal(
                 request_id,
+                str(command),
                 "model_receiver_request_invalid",
                 "the model receiver serves the assistant nodes' requests and their cancel",
                 {"command": str(command)},
@@ -169,6 +183,7 @@ class ModelReceiver:
                 entry,
                 lambda: self._link.send_result(
                     entry.request_id,
+                    call.node_id,
                     {
                         "message": "assistant task was cancelled",
                         "outcome": "interrupted",
@@ -181,7 +196,7 @@ class ModelReceiver:
                 entry, ModelNodeFailure("model_request_timeout", "model request timed out")
             )
         else:
-            self._answer(entry, lambda: self._link.send_result(entry.request_id, answer))
+            self._answer(entry, lambda: self._link.send_result(entry.request_id, call.node_id, answer))
 
     def _cancel(self, request_id: int, target: Any) -> None:
         # The port's `cancel`: the open attempt's audit is committed as
@@ -205,6 +220,7 @@ class ModelReceiver:
                     entry,
                     lambda: self._link.send_result(
                         entry.request_id,
+                        call.node_id,
                         {
                             "message": "assistant task was cancelled",
                             "outcome": "interrupted",
@@ -213,7 +229,7 @@ class ModelReceiver:
                     ),
                 )
         # A cancel of a call already answered completes with nothing to do.
-        self._link.send_result(request_id, {})
+        self._link.send_result(request_id, "cancel", {})
 
     def _timeout(self, entry: _Open) -> None:
         # The port's deadline in `_refresh`: the open attempt is audited
@@ -257,7 +273,12 @@ class ModelReceiver:
         self._answer(
             entry,
             lambda: self._link.send_refusal(
-                entry.request_id, failure.reason_code, str(failure), details
+                entry.request_id,
+                entry.call.node_id,
+                failure.reason_code,
+                str(failure),
+                details,
+                failure.history_event_id,
             ),
         )
 

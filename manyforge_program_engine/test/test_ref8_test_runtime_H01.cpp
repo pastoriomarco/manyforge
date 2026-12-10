@@ -20,21 +20,6 @@ void Reset(CycleRig &rig, const std::uint64_t reply, Object options, const std::
   rig.Post(reply, "reset_cycle", std::move(options), key);
 }
 
-void RefuseHost(CycleRig &rig, const std::string &command, const std::string &code, Object details = {},
-                const std::string &message = "refused") {
-  const el::Request *sent = rig.Last(command);
-  if (sent == nullptr) {
-    ADD_FAILURE() << "no host request `" << command << "` to refuse";
-    return;
-  }
-  el::Result result;
-  result.seq = ++rig.engine.seq;
-  result.request_id = sent->request_id;
-  result.outcome = el::LinkError{code, message, std::move(details), "kernel"};
-  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, result);
-  rig.engine.Settle();
-}
-
 [[nodiscard]] std::string FailureCode(const CycleRig &rig) {
   const CanonicalValue failure = Member(FrameOf(rig.owner), "failure");
   return failure.is_object() ? Member(failure.as_object(), "code").as_string() : std::string();
@@ -52,25 +37,16 @@ void RefuseHost(CycleRig &rig, const std::string &command, const std::string &co
   return ended.empty() ? Object{} : ended[0].as_object();
 }
 
-/// Answers each Reset-side request of these kinds that has not been answered
-/// yet (the run's close on both links and the claim release), then settles.
-/// A request refused by the test is marked answered by the caller.
-void AnswerNewReleases(CycleRig &rig, std::set<std::uint64_t> &answered) {
+/// Answers each host `close_run` and `reset_rule_activation` of a Reset not
+/// answered yet, never its claim release (the caller answers or refuses
+/// that one), then settles.
+void AnswerCloseAndRules(CycleRig &rig, std::set<std::uint64_t> &answered) {
   for (bool progress = true; progress;) {
     progress = false;
     for (const auto &request : rig.engine.host.sent)
-      if ((request.command == "close_run" || request.command == "cell_admission_release") &&
+      if ((request.command == "close_run" || request.command == "reset_rule_activation") &&
           answered.insert(request.request_id).second) {
         rig.engine.Answer(request.request_id);
-        progress = true;
-      }
-    for (const auto &request : rig.manager.sent)
-      if (request.command == "close_run" && answered.insert(request.request_id).second) {
-        el::Result result;
-        result.seq = ++rig.engine.seq;
-        result.request_id = request.request_id;
-        result.outcome = Object{};
-        rig.engine.inbox.PostFrame(LinkId::kManager, result);
         progress = true;
       }
     if (progress)
@@ -78,23 +54,28 @@ void AnswerNewReleases(CycleRig &rig, std::set<std::uint64_t> &answered) {
   }
 }
 
-/// A run that ended, whose Reset's close succeeded; the claim release is then
-/// sent and refused with a known rejection.
+/// A run that ended under its Reset (the containment Stop answered); the
+/// host closed the run in settling; Releasing then sends the rule reset and
+/// the run claim release (DX-4298; no Manager scene `close_run`, OD-470 (z)).
+/// The rule reset is answered and the claim release refused with a known
+/// rejection.
 void RefuseTheReleaseOfAResetAfterItsRun(CycleRig &rig, std::set<std::uint64_t> &answered) {
   rig.Start();
   Reset(rig, 2U, {});
+  ASSERT_EQ(Count(rig, "stop_program_run"), 1U);
   rig.ProgramEnd();
+  rig.AnswerHost("stop_program_run", {});
   ASSERT_EQ(Count(rig, "close_run"), 1U);
-  AnswerNewReleases(rig, answered);
+  EXPECT_EQ(Count(rig, "cell_admission_release"), 0U);  // the claim goes once the run is closed
+  AnswerCloseAndRules(rig, answered);
+  ASSERT_EQ(Count(rig, "reset_rule_activation"), 1U);
   ASSERT_EQ(Count(rig, "cell_admission_release"), 1U);
-  const el::Request *release = rig.Last("cell_admission_release");
-  ASSERT_NE(release, nullptr);
-  answered.insert(release->request_id);
-  RefuseHost(rig, "cell_admission_release", "settlement_validator_unavailable", {},
+  for (const auto &request : rig.manager.sent)
+    EXPECT_NE(request.command, "close_run");
+  rig.RefuseHost("cell_admission_release", "settlement_validator_unavailable", {},
              "settlement validator is unavailable");
 }
 
-}  // namespace
 
 // KEEP-AS-REFERENCE test_draft_applied_mismatch_is_rechecked_without_retained_receipts (the
 // refusal part): a Run whose draft revision differs from the Applied
@@ -122,12 +103,11 @@ TEST(RuntimeRef8H01, ADraftNotEqualToTheAppliedRevisionIsRefusedBeforeAnyClaimAn
 
 // KEEP-AS-REFERENCE test_release_failure_is_visible_and_only_known_rejection_can_resume (the known
 // rejection; the unknown-outcome half has no engine counterpart since R2
-// drops the reconciliation flag): a Reset whose claim release is refused
-// ends terminal_awaiting_reset with the refusal's code; the next Reset
-// releases again and ends idle at the next generation.
-// DX: disabled until reworked for the new Reset order (containment Stop answered,
-// close_run before the claim release); SX-owned, see ROUND-H-LEDGER.md.
-TEST(RuntimeRef8H01, DISABLED_AKnownReleaseRefusalEndsTheResetAndTheNextResetReleasesAgain) {
+// drops the reconciliation flag), in the Reset order of DX-4298: a Reset
+// whose claim release is refused ends terminal_awaiting_reset with the
+// refusal's code; the next Reset releases again and ends idle at the next
+// generation.
+TEST(RuntimeRef8H01, AKnownReleaseRefusalEndsTheResetAndTheNextResetReleasesAgain) {
   CycleRig rig;
   std::set<std::uint64_t> answered;
   RefuseTheReleaseOfAResetAfterItsRun(rig, answered);
@@ -135,19 +115,18 @@ TEST(RuntimeRef8H01, DISABLED_AKnownReleaseRefusalEndsTheResetAndTheNextResetRel
   EXPECT_EQ(FailureCode(rig), "settlement_validator_unavailable");
 
   Reset(rig, 3U, {}, kResetKeyRetry);
-  AnswerNewReleases(rig, answered);
+  AnswerCloseAndRules(rig, answered);
+  ASSERT_NE(rig.Last("cell_admission_release"), nullptr);
+  rig.AnswerRelease();
   EXPECT_EQ(Count(rig, "cell_admission_release"), 2U);
   EXPECT_EQ(rig.owner.state(), CycleState::kIdleAfterReset);
   EXPECT_EQ(rig.owner.cycle_generation(), 2U);
 }
 
-// DIVERGENCE (test_release_failure_is_visible_and_only_known_rejection_can_resume expects
-// the failure's `failed_phase` == "releasing" next to its code and message):
-// the engine's ResetFailed (cycle_owner.cpp:1326-1337) keeps the cause only,
-// with no failed phase. Expected to fail until the failure records its phase.
-// DX: disabled until reworked for the new Reset order (containment Stop answered,
-// close_run before the claim release); SX-owned, see ROUND-H-LEDGER.md.
-TEST(RuntimeRef8H01, DISABLED_AReleaseRefusalRecordsTheReleasingPhaseOfItsFailure) {
+// test_release_failure_is_visible_and_only_known_rejection_can_resume expects
+// the failure's `failed_phase` == "releasing" next to its code and message
+// (cycle_journal.py `fail_reset`: every failed Reset records its phase).
+TEST(RuntimeRef8H01, AReleaseRefusalRecordsTheReleasingPhaseOfItsFailure) {
   CycleRig rig;
   std::set<std::uint64_t> answered;
   RefuseTheReleaseOfAResetAfterItsRun(rig, answered);
@@ -157,4 +136,5 @@ TEST(RuntimeRef8H01, DISABLED_AReleaseRefusalRecordsTheReleasingPhaseOfItsFailur
   EXPECT_EQ(Member(failure.as_object(), "message"), Text("settlement validator is unavailable"));
 }
 
+}  // namespace
 }  // namespace manyforge::program_engine::test

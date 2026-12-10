@@ -1,8 +1,9 @@
 #include "manyforge_component_manager/manager_apply_journal.hpp"
 
+#include <manyforge_core/types/projection_common.hpp>
+#include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_deployment/apply_fence_qualification.hpp>
 
-#include <openssl/evp.h>
 #include <sqlite3.h>
 
 #include <manyforge_persistence/sqlite_read_only_preflight.hpp>
@@ -31,7 +32,6 @@
 #include <map>
 #include <mutex>
 #include <set>
-#include <span>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -122,6 +122,8 @@ constexpr std::string_view kFenceReleasedDigestDomain =
     "manyforge.component-manager-fence-released.v1";
 constexpr std::string_view kTerminalOutcomeDigestDomain =
     "manyforge.component-manager-terminal-outcome.v4";
+constexpr std::string_view kDigestApiVersion =
+    "manyforge.component-manager-apply-journal.v2";
 constexpr int kBusyTimeoutMilliseconds = 10000;
 constexpr std::int64_t kWalCheckpointTargetBytes = 16LL * 1024LL * 1024LL;
 constexpr std::int64_t kExpectedSchemaObjectCardinality = 27;
@@ -521,17 +523,9 @@ void ValidateBoundedText(const std::string_view value,
   }
 }
 
-bool IsSha256Digest(const std::string_view value) {
-  return value.size() == 71U && value.starts_with("sha256:") &&
-         std::all_of(value.begin() + 7, value.end(), [](const char character) {
-           return (character >= '0' && character <= '9') ||
-                  (character >= 'a' && character <= 'f');
-         });
-}
-
 void ValidateDigest(const std::string_view value,
                     const std::string_view label) {
-  if (!IsSha256Digest(value)) {
+  if (!core::IsExactLowercaseSha256Digest(value)) {
     throw std::invalid_argument(std::string(label) +
                                 " must be a lowercase sha256 digest");
   }
@@ -548,43 +542,11 @@ std::int64_t CheckedSigned(const std::uint64_t value,
   return static_cast<std::int64_t>(value);
 }
 
-std::string Hex(const std::span<const unsigned char> bytes) {
-  constexpr std::array<char, 16> kHex{
-      '0', '1', '2', '3', '4', '5', '6', '7',
-      '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-  };
-  std::string result;
-  result.reserve(bytes.size() * 2U);
-  for (const auto byte : bytes) {
-    result.push_back(kHex[byte >> 4U]);
-    result.push_back(kHex[byte & 0x0FU]);
-  }
-  return result;
-}
+using content_identity::CanonicalValue;
+using content_identity::nonnegative_int64_value;
 
-std::string RawDigest(const std::span<const std::byte> bytes) {
-  std::array<unsigned char, EVP_MAX_MD_SIZE> output{};
-  unsigned int output_length = 0;
-  auto *context = EVP_MD_CTX_new();
-  if (context == nullptr) {
-    throw ManagerApplyJournalIntegrityError("cannot allocate SHA-256 context");
-  }
-  const auto release = [&]() { EVP_MD_CTX_free(context); };
-  if (EVP_DigestInit_ex(context, EVP_sha256(), nullptr) != 1 ||
-      EVP_DigestUpdate(context, bytes.data(), bytes.size()) != 1 ||
-      EVP_DigestFinal_ex(context, output.data(), &output_length) != 1) {
-    release();
-    throw ManagerApplyJournalIntegrityError("SHA-256 computation failed");
-  }
-  release();
-  return "sha256:" +
-         Hex(std::span<const unsigned char>(output.data(), output_length));
-}
-
-std::string RawDigest(const std::string_view value) {
-  return RawDigest(std::as_bytes(std::span(value.data(), value.size())));
-}
-
+// Length-prefixed `name=value` storage encoding of the bounded cause
+// details (`EncodeCauseDetails`).
 void AppendField(std::string &record, const std::string_view name,
                  const std::string_view value) {
   record.append(std::to_string(name.size()));
@@ -597,17 +559,38 @@ void AppendField(std::string &record, const std::string_view name,
   record.push_back('\n');
 }
 
-// The Apply number (contract 1.16.1) in a digest record: decimal text.
-void AppendField(std::string &record, const std::string_view name,
-                 const ApplyId apply_id) {
-  AppendField(record, name, std::to_string(apply_id.value()));
+[[nodiscard]] CanonicalValue Text(const std::string_view value) {
+  return CanonicalValue(std::string(value));
 }
 
 // A request key (contract 1.4) in a digest record: 32 lowercase hex.
-void AppendField(std::string &record, const std::string_view name,
-                 const core::RequestKey &key) {
+[[nodiscard]] CanonicalValue Text(const core::RequestKey &key) {
   const auto text = core::FormatRequestKey(key);
-  AppendField(record, name, std::string_view(text.data(), text.size()));
+  return CanonicalValue(std::string(text.data(), text.size()));
+}
+
+// A failure's free text (message, cause detail values) in a digest record:
+// the sha256 of its exact bytes, so any text the failure carries is recorded
+// as it is today (no NFC or UTF-8 precondition on a failed Apply's record)
+// and the digest still binds it.
+[[nodiscard]] CanonicalValue FreeText(const std::string_view value) {
+  return CanonicalValue(content_identity::sha256_digest(value));
+}
+
+[[nodiscard]] CanonicalValue Number(const std::int64_t value) {
+  return nonnegative_int64_value(value);
+}
+
+// The Apply number (contract 1.16.1) in a digest record.
+[[nodiscard]] CanonicalValue Number(const ApplyId apply_id) {
+  return nonnegative_int64_value(static_cast<std::int64_t>(apply_id.value()));
+}
+
+// The shared content-identity digest of one journal record.
+[[nodiscard]] std::string RecordDigest(const std::string_view domain,
+                                       CanonicalValue::Object members) {
+  return content_identity::framed_sha256(domain, kDigestApiVersion,
+                                         CanonicalValue(std::move(members)));
 }
 
 [[nodiscard]] std::string_view KeyBytes(const core::RequestKey &key) {
@@ -623,7 +606,7 @@ void AppendField(std::string &record, const std::string_view name,
 }
 
 /// The bounded cause details of a retained failure, length-prefixed in key
-/// order like the digest records (`AppendField`); empty for no details.
+/// order (`AppendField`); empty for no details.
 [[nodiscard]] std::string EncodeCauseDetails(
     const std::map<std::string, std::string> &details) {
   std::string encoded;
@@ -762,58 +745,60 @@ EncodedIntent EncodeIntent(const ManagerApplyIntentDTO &intent) {
                 EncodeParentAuthoringClaim(*intent.parent_authoring_claim))
           : std::nullopt;
 
-  std::string record;
-  AppendField(record, "domain", kDigestDomain);
-  AppendField(record, "request_key", intent.request_context.request_key);
-  AppendField(record, "source_label", intent.request_context.source_label);
-  AppendField(record, "scene_initialization",
-              ToString(intent.scene_initialization));
-  AppendField(record, "apply_id", intent.apply_id);
-  AppendField(record, "apply_generation", std::to_string(generation));
-  AppendField(record, "cell_id", intent.cell_id.value());
-  AppendField(
-      record, "predecessor_retained_bundle_id",
-      intent.expected_active_projection_revision.retained_bundle_id.value());
-  AppendField(
-      record, "predecessor_graph_revision",
-      intent.expected_active_projection_revision.graph_revision.value());
-  AppendField(record, "predecessor_scene_id",
-              intent.expected_active_projection_revision.scene_revision.scene_id
-                  .value());
-  AppendField(record, "predecessor_scene_revision_id",
-              std::to_string(scene_revision));
-  AppendField(record, "predecessor_scene_content_hash",
-              intent.expected_active_projection_revision.scene_revision
-                  .content_hash.value());
-  AppendField(record, "candidate_retained_bundle_id",
-              intent.candidate_retained_bundle_id.value());
-  AppendField(record, "candidate_graph_revision",
-              intent.candidate_graph_revision.value());
-  AppendField(record, "captured_input_digest",
-              intent.prepared_activation.captured_input_digest.value());
-  AppendField(record, "deployment_revision",
-              intent.prepared_activation.deployment_revision.value());
-  // Empty only for a non-executable Program; a bound id is a digest.
-  AppendField(record, "program_binding_id",
-              intent.prepared_activation.program_binding_id.has_value()
-                  ? intent.prepared_activation.program_binding_id->value()
-                  : std::string{});
-  AppendField(record, "prepared_activation_id",
-              intent.prepared_activation.prepared_activation_id.value());
-  AppendField(record, "prepared_activation_receipt_json",
-              intent.prepared_activation.canonical_receipt_json);
-  AppendField(record, "admission_context_kind",
-              expected_admission_generation.has_value()
-                  ? "direct"
-                  : "parent_authoring_claim");
-  AppendField(record, "expected_admission_generation",
-              expected_admission_generation.has_value()
-                  ? std::to_string(*expected_admission_generation)
-                  : "");
-  AppendField(record, "parent_authoring_claim",
-              parent_authoring_claim.value_or(""));
+  const auto &predecessor = intent.expected_active_projection_revision;
+  const auto &prepared = intent.prepared_activation;
+  auto digest = RecordDigest(
+      kDigestDomain,
+      {
+          {"request_key", Text(intent.request_context.request_key)},
+          {"source_label", Text(intent.request_context.source_label)},
+          {"scene_initialization",
+           Text(ToString(intent.scene_initialization))},
+          {"apply_id", Number(intent.apply_id)},
+          {"apply_generation", Number(generation)},
+          {"cell_id", Text(intent.cell_id.value())},
+          {"predecessor_retained_bundle_id",
+           Text(predecessor.retained_bundle_id.value())},
+          {"predecessor_graph_revision",
+           Text(predecessor.graph_revision.value())},
+          {"predecessor_scene_id",
+           Text(predecessor.scene_revision.scene_id.value())},
+          {"predecessor_scene_revision_id", Number(scene_revision)},
+          {"predecessor_scene_content_hash",
+           Text(predecessor.scene_revision.content_hash.value())},
+          {"candidate_retained_bundle_id",
+           Text(intent.candidate_retained_bundle_id.value())},
+          {"candidate_graph_revision",
+           Text(intent.candidate_graph_revision.value())},
+          {"captured_input_digest",
+           Text(prepared.captured_input_digest.value())},
+          {"deployment_revision", Text(prepared.deployment_revision.value())},
+          // Null only for a non-executable Program; a bound id is a digest.
+          {"program_binding_id",
+           prepared.program_binding_id.has_value()
+               ? Text(prepared.program_binding_id->value())
+               : CanonicalValue(nullptr)},
+          {"prepared_activation_id",
+           Text(prepared.prepared_activation_id.value())},
+          {"prepared_activation_receipt_json",
+           Text(prepared.canonical_receipt_json)},
+          {"admission_context_kind",
+           Text(expected_admission_generation.has_value()
+                    ? "direct"
+                    : "parent_authoring_claim")},
+          {"expected_admission_generation",
+           expected_admission_generation.has_value()
+               ? Number(*expected_admission_generation)
+               : CanonicalValue(nullptr)},
+          // The claim is the binary cell-admission packet: the record
+          // binds the sha256 of its exact bytes.
+          {"parent_authoring_claim",
+           parent_authoring_claim.has_value()
+               ? FreeText(*parent_authoring_claim)
+               : CanonicalValue(nullptr)},
+      });
   return {generation, scene_revision, expected_admission_generation,
-          parent_authoring_claim, RawDigest(record)};
+          parent_authoring_claim, std::move(digest)};
 }
 
 std::int64_t CheckedNonnegativeSigned(const std::uint64_t value,
@@ -1398,17 +1383,17 @@ EncodeFenceReleaseIntent(const ManagerApplyFenceReleaseIntentDTO &intent) {
       EncodeFenceReleaseRequest(intent.release_request),
       {},
   };
-  std::string record;
-  AppendField(record, "domain", kFenceReleaseIntentDigestDomain);
-  AppendField(record, "scene_completion_digest",
-              intent.scene_completion_digest.value());
-  AppendField(record, "fence_acceptance_digest",
-              intent.fence_acceptance_digest.value());
-  AppendField(record, "apply_id", owner.apply_id);
-  AppendField(record, "apply_generation",
-              std::to_string(encoded.apply_generation));
-  AppendField(record, "release_request_encoding", encoded.release_request);
-  encoded.digest = RawDigest(record);
+  encoded.digest = RecordDigest(
+      kFenceReleaseIntentDigestDomain,
+      {
+          {"scene_completion_digest",
+           Text(intent.scene_completion_digest.value())},
+          {"fence_acceptance_digest",
+           Text(intent.fence_acceptance_digest.value())},
+          {"apply_id", Number(owner.apply_id)},
+          {"apply_generation", Number(encoded.apply_generation)},
+          {"release_request_encoding", Text(encoded.release_request)},
+      });
   return encoded;
 }
 
@@ -1432,15 +1417,15 @@ EncodeFenceReleasedRecord(const ManagerApplyFenceReleasedDTO &record_value) {
       EncodeFenceReleased(record_value.released_fence),
       {},
   };
-  std::string digest_record;
-  AppendField(digest_record, "domain", kFenceReleasedDigestDomain);
-  AppendField(digest_record, "fence_release_intent_digest",
-              record_value.fence_release_intent_digest.value());
-  AppendField(digest_record, "apply_id", owner.apply_id);
-  AppendField(digest_record, "apply_generation",
-              std::to_string(encoded.apply_generation));
-  AppendField(digest_record, "released_fence_encoding", encoded.released_fence);
-  encoded.digest = RawDigest(digest_record);
+  encoded.digest = RecordDigest(
+      kFenceReleasedDigestDomain,
+      {
+          {"fence_release_intent_digest",
+           Text(record_value.fence_release_intent_digest.value())},
+          {"apply_id", Number(owner.apply_id)},
+          {"apply_generation", Number(encoded.apply_generation)},
+          {"released_fence_encoding", Text(encoded.released_fence)},
+      });
   return encoded;
 }
 
@@ -1463,12 +1448,11 @@ EncodeTerminalOutcome(const ManagerApplyTerminalOutcomeDTO &outcome) {
       ToString(outcome.state),
       {},
   };
-  std::string record;
-  AppendField(record, "domain", kTerminalOutcomeDigestDomain);
-  AppendField(record, "apply_id", outcome.apply_id);
-  AppendField(record, "apply_generation",
-              std::to_string(encoded.apply_generation));
-  AppendField(record, "outcome_state", encoded.state);
+  CanonicalValue::Object record{
+      {"apply_id", Number(outcome.apply_id)},
+      {"apply_generation", Number(encoded.apply_generation)},
+      {"outcome_state", Text(encoded.state)},
+  };
   if (outcome.state == ManagerApplyTerminalOutcomeState::kSucceeded) {
     ValidateDigest(outcome.fence_released_digest->value(),
                    "fence_released_digest");
@@ -1479,22 +1463,26 @@ EncodeTerminalOutcome(const ManagerApplyTerminalOutcomeDTO &outcome) {
     const auto &candidate = *outcome.candidate_projection_revision;
     encoded.candidate_scene_revision_id = CheckedSigned(
         candidate.scene_revision.revision_id, "candidate_scene_revision_id");
-    AppendField(record, "fence_released_digest",
-                outcome.fence_released_digest->value());
-    AppendField(record, "scene_completion_digest",
-                outcome.scene_completion_digest->value());
-    AppendField(record, "publication_receipt_digest",
-                outcome.publication_receipt_digest->value());
-    AppendField(record, "candidate_retained_bundle_id",
-                candidate.retained_bundle_id.value());
-    AppendField(record, "candidate_graph_revision",
-                candidate.graph_revision.value());
-    AppendField(record, "candidate_scene_id",
-                candidate.scene_revision.scene_id.value());
-    AppendField(record, "candidate_scene_revision_id",
-                std::to_string(*encoded.candidate_scene_revision_id));
-    AppendField(record, "candidate_scene_content_hash",
-                candidate.scene_revision.content_hash.value());
+    record.insert(
+        record.end(),
+        {
+            {"fence_released_digest",
+             Text(outcome.fence_released_digest->value())},
+            {"scene_completion_digest",
+             Text(outcome.scene_completion_digest->value())},
+            {"publication_receipt_digest",
+             Text(outcome.publication_receipt_digest->value())},
+            {"candidate_retained_bundle_id",
+             Text(candidate.retained_bundle_id.value())},
+            {"candidate_graph_revision",
+             Text(candidate.graph_revision.value())},
+            {"candidate_scene_id",
+             Text(candidate.scene_revision.scene_id.value())},
+            {"candidate_scene_revision_id",
+             Number(*encoded.candidate_scene_revision_id)},
+            {"candidate_scene_content_hash",
+             Text(candidate.scene_revision.content_hash.value())},
+        });
   } else {
     const auto &failure = *outcome.failure;
     ValidateDigest(failure.intent_digest.value(), "intent_digest");
@@ -1507,19 +1495,27 @@ EncodeTerminalOutcome(const ManagerApplyTerminalOutcomeDTO &outcome) {
                         kMaximumManagerApplyFailureCodeBytes, "cause_code");
     ValidateBoundedText(failure.producer,
                         kMaximumManagerApplyFailureProducerBytes, "producer");
-    AppendField(record, "intent_digest", failure.intent_digest.value());
-    AppendField(record, "failure_phase", ToString(failure.phase));
-    AppendField(record, "failure_code", failure.failure_code);
-    AppendField(record, "failure_message", failure.failure_message);
-    AppendField(record, "effect_disposition",
-                ToString(failure.effect_disposition));
-    AppendField(record, "cause_code", failure.cause_code);
-    AppendField(record, "cause_details",
-                EncodeCauseDetails(failure.cause_details));
-    AppendField(record, "producer", failure.producer);
-    AppendField(record, "effect_boundary", ToString(failure.effect_boundary));
+    CanonicalValue::Object cause_details;
+    for (const auto &[key, value] : failure.cause_details) {
+      cause_details.emplace_back(key, FreeText(value));
+    }
+    record.insert(
+        record.end(),
+        {
+            {"intent_digest", Text(failure.intent_digest.value())},
+            {"failure_phase", Text(ToString(failure.phase))},
+            {"failure_code", Text(failure.failure_code)},
+            {"failure_message", FreeText(failure.failure_message)},
+            {"effect_disposition",
+             Text(ToString(failure.effect_disposition))},
+            {"cause_code", Text(failure.cause_code)},
+            {"cause_details", CanonicalValue(std::move(cause_details))},
+            {"producer", Text(failure.producer)},
+            {"effect_boundary", Text(ToString(failure.effect_boundary))},
+        });
   }
-  encoded.digest = RawDigest(record);
+  encoded.digest =
+      RecordDigest(kTerminalOutcomeDigestDomain, std::move(record));
   return encoded;
 }
 
@@ -1639,19 +1635,19 @@ EncodeAffectedScope(const ContentDigest &intent_digest,
           affected_scope.component_delta),
       {},
   };
-  std::string record;
-  AppendField(record, "domain", kAffectedScopeDigestDomain);
-  AppendField(record, "intent_digest", intent_digest.value());
-  AppendField(record, "apply_id", affected_scope.apply_id);
-  AppendField(record, "apply_generation",
-              std::to_string(encoded.apply_generation));
-  AppendField(record, "components_encoding", encoded.components);
-  AppendField(record, "domains_encoding", encoded.domains);
-  AppendField(record, "bindings_encoding", encoded.bindings);
-  AppendField(record, "resources_encoding", encoded.resources);
-  AppendField(record, "busy_disposition", encoded.busy_disposition);
-  AppendField(record, "component_delta_encoding", encoded.component_delta);
-  encoded.digest = RawDigest(record);
+  encoded.digest = RecordDigest(
+      kAffectedScopeDigestDomain,
+      {
+          {"intent_digest", Text(intent_digest.value())},
+          {"apply_id", Number(affected_scope.apply_id)},
+          {"apply_generation", Number(encoded.apply_generation)},
+          {"components_encoding", Text(encoded.components)},
+          {"domains_encoding", Text(encoded.domains)},
+          {"bindings_encoding", Text(encoded.bindings)},
+          {"resources_encoding", Text(encoded.resources)},
+          {"busy_disposition", Text(encoded.busy_disposition)},
+          {"component_delta_encoding", Text(encoded.component_delta)},
+      });
   return encoded;
 }
 
@@ -1718,34 +1714,31 @@ EncodeFenceAttempt(const ContentDigest &intent_digest,
       EncodeActiveConfigurations(intent.expected_active_control_configurations),
       {},
   };
-  std::string record;
-  AppendField(record, "domain", kFenceAttemptDigestDomain);
-  AppendField(record, "intent_digest", intent_digest.value());
-  AppendField(record, "affected_scope_digest", affected_scope_digest.value());
-  AppendField(record, "apply_id", intent.owner_transaction.apply_id);
-  AppendField(record, "apply_generation",
-              std::to_string(encoded.apply_generation));
-  AppendField(record, "request_key", intent.owner_request_context.request_key);
-  AppendField(record, "source_label",
-              intent.owner_request_context.source_label);
-  AppendField(record, "components_encoding", encoded.components);
-  AppendField(record, "domains_encoding", encoded.domains);
-  AppendField(record, "bindings_encoding", encoded.bindings);
-  AppendField(record, "resources_encoding", encoded.resources);
-  AppendField(record, "busy_disposition",
-              core::to_string(intent.busy_disposition));
-  AppendField(record, "expected_retained_bundle_id",
-              intent.expected_retained_bundle_id.value());
-  AppendField(record, "expected_graph_revision",
-              intent.expected_graph_revision.value());
-  AppendField(record, "expected_operation_resource_generation",
-              std::to_string(encoded.operation_generation));
-  AppendField(record, "expected_fence_generation",
-              std::to_string(encoded.fence_generation));
-  AppendField(record, "active_configurations_encoding",
-              encoded.active_configurations);
-  AppendField(record, "reason", intent.reason);
-  encoded.digest = RawDigest(record);
+  encoded.digest = RecordDigest(
+      kFenceAttemptDigestDomain,
+      {
+          {"intent_digest", Text(intent_digest.value())},
+          {"affected_scope_digest", Text(affected_scope_digest.value())},
+          {"apply_id", Number(intent.owner_transaction.apply_id)},
+          {"apply_generation", Number(encoded.apply_generation)},
+          {"request_key", Text(intent.owner_request_context.request_key)},
+          {"source_label", Text(intent.owner_request_context.source_label)},
+          {"components_encoding", Text(encoded.components)},
+          {"domains_encoding", Text(encoded.domains)},
+          {"bindings_encoding", Text(encoded.bindings)},
+          {"resources_encoding", Text(encoded.resources)},
+          {"busy_disposition", Text(core::to_string(intent.busy_disposition))},
+          {"expected_retained_bundle_id",
+           Text(intent.expected_retained_bundle_id.value())},
+          {"expected_graph_revision",
+           Text(intent.expected_graph_revision.value())},
+          {"expected_operation_resource_generation",
+           Number(encoded.operation_generation)},
+          {"expected_fence_generation", Number(encoded.fence_generation)},
+          {"active_configurations_encoding",
+           Text(encoded.active_configurations)},
+          {"reason", Text(intent.reason)},
+      });
   return encoded;
 }
 
@@ -1794,24 +1787,22 @@ EncodeFenceAcceptance(const ApplyId &apply_id,
       std::string(core::to_string(accepted.replay_status)),
       {},
   };
-  std::string record;
-  AppendField(record, "domain", kFenceAcceptanceDigestDomain);
-  AppendField(record, "fence_attempt_digest", fence_attempt_digest.value());
-  AppendField(record, "apply_id", apply_id);
-  AppendField(record, "apply_generation",
-              std::to_string(encoded.apply_generation));
-  AppendField(record, "configuration_fence_id",
-              accepted.configuration_fence_id.value());
-  AppendField(record, "configuration_fence_generation",
-              std::to_string(encoded.fence_generation));
-  AppendField(record, "captured_components_encoding", encoded.components);
-  AppendField(record, "captured_domains_encoding", encoded.domains);
-  AppendField(record, "captured_bindings_encoding", encoded.bindings);
-  AppendField(record, "captured_resources_encoding", encoded.resources);
-  AppendField(record, "accepted_at_ns",
-              std::to_string(accepted.accepted_at_ns));
-  AppendField(record, "replay_status", encoded.replay_status);
-  encoded.digest = RawDigest(record);
+  encoded.digest = RecordDigest(
+      kFenceAcceptanceDigestDomain,
+      {
+          {"fence_attempt_digest", Text(fence_attempt_digest.value())},
+          {"apply_id", Number(apply_id)},
+          {"apply_generation", Number(encoded.apply_generation)},
+          {"configuration_fence_id",
+           Text(accepted.configuration_fence_id.value())},
+          {"configuration_fence_generation", Number(encoded.fence_generation)},
+          {"captured_components_encoding", Text(encoded.components)},
+          {"captured_domains_encoding", Text(encoded.domains)},
+          {"captured_bindings_encoding", Text(encoded.bindings)},
+          {"captured_resources_encoding", Text(encoded.resources)},
+          {"accepted_at_ns", Number(accepted.accepted_at_ns)},
+          {"replay_status", Text(encoded.replay_status)},
+      });
   return encoded;
 }
 
@@ -2151,24 +2142,24 @@ EncodedRuntimeConvergenceIntent EncodeRuntimeConvergenceIntent(
       EncodeRuntimePlanRows(intent.runtime_units),
       {},
   };
-  std::string record;
-  AppendField(record, "domain", kRuntimeConvergenceIntentDigestDomain);
-  AppendField(record, "intent_digest", intent_digest.value());
-  AppendField(record, "apply_id", intent.apply_id);
-  AppendField(record, "apply_generation",
-              std::to_string(encoded.apply_generation));
-  AppendField(record, "candidate_retained_bundle_id",
-              intent.candidate_retained_bundle_id.value());
-  AppendField(record, "candidate_graph_revision",
-              intent.candidate_graph_revision.value());
-  AppendField(record, "fence_acceptance_digest",
-              intent.fence_acceptance_digest.value());
-  AppendField(record, "predecessor_publication_generation",
-              std::to_string(encoded.predecessor_publication_generation));
-  AppendField(record, "predecessor_public_pointer_digest",
-              intent.predecessor_public_pointer_digest.value());
-  AppendField(record, "runtime_units_encoding", encoded.runtime_units);
-  encoded.digest = RawDigest(record);
+  encoded.digest = RecordDigest(
+      kRuntimeConvergenceIntentDigestDomain,
+      {
+          {"intent_digest", Text(intent_digest.value())},
+          {"apply_id", Number(intent.apply_id)},
+          {"apply_generation", Number(encoded.apply_generation)},
+          {"candidate_retained_bundle_id",
+           Text(intent.candidate_retained_bundle_id.value())},
+          {"candidate_graph_revision",
+           Text(intent.candidate_graph_revision.value())},
+          {"fence_acceptance_digest",
+           Text(intent.fence_acceptance_digest.value())},
+          {"predecessor_publication_generation",
+           Number(encoded.predecessor_publication_generation)},
+          {"predecessor_public_pointer_digest",
+           Text(intent.predecessor_public_pointer_digest.value())},
+          {"runtime_units_encoding", Text(encoded.runtime_units)},
+      });
   return encoded;
 }
 
@@ -2196,23 +2187,21 @@ EncodedRuntimeStagedReady EncodeRuntimeStagedReady(
       EncodeRuntimeStagedReadyRows(staged_ready.runtime_units),
       {},
   };
-  std::string record;
-  AppendField(record, "domain", kRuntimeStagedReadyDigestDomain);
-  AppendField(record, "runtime_convergence_intent_digest",
-              staged_ready.runtime_convergence_intent_digest.value());
-  AppendField(record, "apply_id", staged_ready.apply_id);
-  AppendField(record, "apply_generation",
-              std::to_string(encoded.apply_generation));
-  AppendField(record, "staged_ready_generation",
-              std::to_string(encoded.staged_ready_generation));
-  AppendField(record, "predecessor_publication_generation",
-              std::to_string(encoded.predecessor_publication_generation));
-  AppendField(record, "predecessor_public_pointer_digest",
-              staged_ready.predecessor_public_pointer_digest.value());
-  AppendField(record, "evaluated_at_ns",
-              std::to_string(encoded.evaluated_at_ns));
-  AppendField(record, "runtime_evidence_encoding", encoded.runtime_evidence);
-  encoded.digest = RawDigest(record);
+  encoded.digest = RecordDigest(
+      kRuntimeStagedReadyDigestDomain,
+      {
+          {"runtime_convergence_intent_digest",
+           Text(staged_ready.runtime_convergence_intent_digest.value())},
+          {"apply_id", Number(staged_ready.apply_id)},
+          {"apply_generation", Number(encoded.apply_generation)},
+          {"staged_ready_generation", Number(encoded.staged_ready_generation)},
+          {"predecessor_publication_generation",
+           Number(encoded.predecessor_publication_generation)},
+          {"predecessor_public_pointer_digest",
+           Text(staged_ready.predecessor_public_pointer_digest.value())},
+          {"evaluated_at_ns", Number(encoded.evaluated_at_ns)},
+          {"runtime_evidence_encoding", Text(encoded.runtime_evidence)},
+      });
   return encoded;
 }
 
@@ -2239,29 +2228,29 @@ EncodedPrivateMaterialization EncodePrivateMaterialization(
                     "retained_bundle_canonical_byte_size"),
       {},
   };
-  std::string record;
-  AppendField(record, "domain", kPrivateMaterializationDigestDomain);
-  AppendField(record, "authoritative_scene_snapshot_digest",
-              materialization.authoritative_scene_snapshot_digest.value());
-  AppendField(record, "apply_id", materialization.apply_id);
-  AppendField(record, "apply_generation",
-              std::to_string(encoded.apply_generation));
   const auto &candidate = materialization.candidate_projection_revision;
-  AppendField(record, "candidate_retained_bundle_id",
-              candidate.retained_bundle_id.value());
-  AppendField(record, "candidate_graph_revision",
-              candidate.graph_revision.value());
-  AppendField(record, "candidate_scene_id",
-              candidate.scene_revision.scene_id.value());
-  AppendField(record, "candidate_scene_revision_id",
-              std::to_string(encoded.candidate_scene_revision_id));
-  AppendField(record, "candidate_scene_content_hash",
-              candidate.scene_revision.content_hash.value());
-  AppendField(record, "retained_bundle_canonical_content_digest",
-              materialization.retained_bundle_canonical_content_digest.value());
-  AppendField(record, "retained_bundle_canonical_byte_size",
-              std::to_string(encoded.retained_bundle_canonical_byte_size));
-  encoded.digest = RawDigest(record);
+  encoded.digest = RecordDigest(
+      kPrivateMaterializationDigestDomain,
+      {
+          {"authoritative_scene_snapshot_digest",
+           Text(materialization.authoritative_scene_snapshot_digest.value())},
+          {"apply_id", Number(materialization.apply_id)},
+          {"apply_generation", Number(encoded.apply_generation)},
+          {"candidate_retained_bundle_id",
+           Text(candidate.retained_bundle_id.value())},
+          {"candidate_graph_revision", Text(candidate.graph_revision.value())},
+          {"candidate_scene_id",
+           Text(candidate.scene_revision.scene_id.value())},
+          {"candidate_scene_revision_id",
+           Number(encoded.candidate_scene_revision_id)},
+          {"candidate_scene_content_hash",
+           Text(candidate.scene_revision.content_hash.value())},
+          {"retained_bundle_canonical_content_digest",
+           Text(materialization.retained_bundle_canonical_content_digest
+                    .value())},
+          {"retained_bundle_canonical_byte_size",
+           Number(encoded.retained_bundle_canonical_byte_size)},
+      });
   return encoded;
 }
 
@@ -2297,31 +2286,29 @@ EncodePublicationReceipt(const ManagerApplyPublicationReceiptDTO &publication) {
                     "publication_generation"),
       {},
   };
-  std::string record;
-  AppendField(record, "domain", kPublicationReceiptDigestDomain);
-  AppendField(record, "private_materialization_content_digest",
-              publication.private_materialization_content_digest.value());
-  AppendField(record, "apply_id", transaction->apply_id);
-  AppendField(record, "apply_generation",
-              std::to_string(encoded.apply_generation));
   const auto &candidate = receipt.request.candidate_projection_revision;
-  AppendField(record, "candidate_retained_bundle_id",
-              candidate.retained_bundle_id.value());
-  AppendField(record, "candidate_graph_revision",
-              candidate.graph_revision.value());
-  AppendField(record, "candidate_scene_id",
-              candidate.scene_revision.scene_id.value());
-  AppendField(record, "candidate_scene_revision_id",
-              std::to_string(encoded.candidate_scene_revision_id));
-  AppendField(record, "candidate_scene_content_hash",
-              candidate.scene_revision.content_hash.value());
-  AppendField(record, "expected_previous_publication_generation",
-              std::to_string(encoded.expected_previous_publication_generation));
-  AppendField(record, "publication_generation",
-              std::to_string(encoded.publication_generation));
-  AppendField(record, "durable_public_pointer_content_digest",
-              receipt.durable_public_pointer_content_digest.value());
-  encoded.digest = RawDigest(record);
+  encoded.digest = RecordDigest(
+      kPublicationReceiptDigestDomain,
+      {
+          {"private_materialization_content_digest",
+           Text(publication.private_materialization_content_digest.value())},
+          {"apply_id", Number(transaction->apply_id)},
+          {"apply_generation", Number(encoded.apply_generation)},
+          {"candidate_retained_bundle_id",
+           Text(candidate.retained_bundle_id.value())},
+          {"candidate_graph_revision", Text(candidate.graph_revision.value())},
+          {"candidate_scene_id",
+           Text(candidate.scene_revision.scene_id.value())},
+          {"candidate_scene_revision_id",
+           Number(encoded.candidate_scene_revision_id)},
+          {"candidate_scene_content_hash",
+           Text(candidate.scene_revision.content_hash.value())},
+          {"expected_previous_publication_generation",
+           Number(encoded.expected_previous_publication_generation)},
+          {"publication_generation", Number(encoded.publication_generation)},
+          {"durable_public_pointer_content_digest",
+           Text(receipt.durable_public_pointer_content_digest.value())},
+      });
   return encoded;
 }
 
@@ -2370,7 +2357,8 @@ void ValidateApplyJournalMetadata(sqlite3 *database, const CellId &cell_id) {
   }
   if (row.Integer(0) != 1 || row.Text(1) != kManagerApplyJournalSchemaId ||
       row.Integer(2) != kManagerApplyJournalSchemaVersion ||
-      row.Text(3) != RawDigest(detail::kEmbeddedManagerApplyJournalSchema)) {
+      row.Text(3) != content_identity::sha256_digest(
+                         detail::kEmbeddedManagerApplyJournalSchema)) {
     throw ManagerApplyJournalIntegrityError("Apply-journal metadata mismatch");
   }
   if (row.Text(4) != cell_id.value()) {
@@ -3068,7 +3056,8 @@ public:
           ") VALUES (1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)");
       metadata.Bind(1, kManagerApplyJournalSchemaId);
       metadata.Bind(2, kManagerApplyJournalSchemaVersion);
-      metadata.Bind(3, RawDigest(detail::kEmbeddedManagerApplyJournalSchema));
+      metadata.Bind(3, content_identity::sha256_digest(
+                           detail::kEmbeddedManagerApplyJournalSchema));
       metadata.Bind(4, cell_id_.value());
       metadata.Bind(5, static_cast<std::int64_t>(kMaximumManagerApplyIntents));
       metadata.Bind(
@@ -3197,7 +3186,10 @@ public:
 
   // Posts one write unit while mutex_ is held, so the file order equals the
   // memory order. The writer counts a record it drops or cannot write.
+  // Every change of the held records is posted here: it numbers the
+  // inventory (ReadRevisedStatusInventory).
   void PostLocked(const std::vector<SqlWrite> &writes) {
+    ++status_revision_;
     persistence::SqliteRecord record;
     for (const auto &write : writes) {
       record.Statement(write.sql);
@@ -4931,7 +4923,8 @@ public:
         cell_id_,
         std::string(kManagerApplyJournalSchemaId),
         kManagerApplyJournalSchemaVersion,
-        RawDigest(detail::kEmbeddedManagerApplyJournalSchema),
+        content_identity::sha256_digest(
+            detail::kEmbeddedManagerApplyJournalSchema),
         static_cast<std::int64_t>(applies_.size()),
         static_cast<std::int64_t>(apply_ids.size()),
         static_cast<std::int64_t>(requests_.size()),
@@ -5337,7 +5330,8 @@ public:
         cell_id_,
         std::string(kManagerApplyJournalSchemaId),
         kManagerApplyJournalSchemaVersion,
-        RawDigest(detail::kEmbeddedManagerApplyJournalSchema),
+        content_identity::sha256_digest(
+            detail::kEmbeddedManagerApplyJournalSchema),
         intent_count,
         distinct_apply_ids,
         static_cast<std::int64_t>(request_identities.size()),
@@ -5374,6 +5368,8 @@ public:
   // The authority after open, guarded by `mutex_`; the file follows it.
   std::map<ApplyKey, ApplyRecords> applies_;
   std::map<RequestKey, ApplyKey> requests_;
+  // Rises with each posted change of `applies_` (PostLocked).
+  std::uint64_t status_revision_{};
   std::int64_t newest_accepted_sequence_{};
   // The file bytes the held rows take (RowFileBytes) and the part of the
   // page limit they may take (od212). Set at open.
@@ -5438,12 +5434,17 @@ SqliteManagerApplyJournal::ReadIntent(
 
 std::vector<PersistedManagerApplyStatus>
 SqliteManagerApplyJournal::ReadStatusInventory() const {
+  return ReadRevisedStatusInventory().statuses;
+}
+
+ManagerApplyStatusInventory
+SqliteManagerApplyJournal::ReadRevisedStatusInventory() const {
   std::lock_guard lock(impl_->mutex_);
   impl_->RequireOpen();
-  std::vector<PersistedManagerApplyStatus> result;
-  result.reserve(impl_->applies_.size());
+  ManagerApplyStatusInventory result{impl_->status_revision_, {}};
+  result.statuses.reserve(impl_->applies_.size());
   for (const auto &entry : impl_->applies_) {
-    result.push_back(entry.second.status);
+    result.statuses.push_back(entry.second.status);
   }
   return result;
 }

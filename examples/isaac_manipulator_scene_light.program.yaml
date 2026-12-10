@@ -1,9 +1,9 @@
 api_version: manyforge.program.v5
-program_revision: sha256:0b35ba7be1064daad9395d7d2b4cc7eff52dc2475fc7ef19ddf96d6e46c8df4e
+program_revision: sha256:e3b15fb844dcd52e65f49212b5f40f4078daff05280d76bf702acb2e7e74ebea
 program_profile: manyforge-cell-v1
 catalog:
   api_version: manyforge.node_catalog.v4
-  content_version: 5.1.0
+  content_version: 5.2.0
 compatibility:
   assistant: optional
   requires:

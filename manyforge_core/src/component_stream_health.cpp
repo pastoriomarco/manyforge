@@ -1,4 +1,5 @@
 #include <manyforge_core/component_stream_health.hpp>
+#include <manyforge_core/execution_event_change_signal.hpp>
 
 #include <algorithm>
 #include <limits>
@@ -249,6 +250,9 @@ struct ComponentStreamHealth::Shared final {
         }
         changes.emplace_back(component, std::move(verdict));
       }
+      // A classification changed what a component state reads (OD-499 (57)
+      // F11): the host reads its adapters again.
+      if (!self->dirty.empty()) NotifyComponentChange();
       self->dirty.clear();
       // One timer for the earliest deadline.
       if (self->timer && self->timer_at_ns <= now) self->timer.reset();

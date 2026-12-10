@@ -5,21 +5,24 @@
 #include <manyforge_deployment/artifact_codec.hpp>
 
 #include <fcntl.h>
+#include <poll.h>
 #include <signal.h>
+#include <sys/epoll.h>
 #include <sys/prctl.h>
 #include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstring>
 #include <iostream>
 #include <set>
 #include <stdexcept>
 #include <system_error>
-#include <thread>
 
 extern char **environ;
 
@@ -158,10 +161,13 @@ ApplicationProcessSupervisor::ApplicationProcessSupervisor(
   const auto text = core::FormatApplicationStartId(application_start_id);
   application_start_text_.assign(text.data(), text.size());
   running_.reserve(specs_.size());
+  exits_ = ::epoll_create1(EPOLL_CLOEXEC);
+  if (exits_ < 0) FailErrno("create the application process exit set", errno);
 }
 
 ApplicationProcessSupervisor::~ApplicationProcessSupervisor() {
-  static_cast<void>(StopAll([] { return false; }));
+  static_cast<void>(StopAll(-1, {}));
+  ::close(exits_);
 }
 
 void ApplicationProcessSupervisor::StartImmediate() {
@@ -263,7 +269,21 @@ void ApplicationProcessSupervisor::Launch(const std::size_t spec_index) {
               count == static_cast<ssize_t>(sizeof(child_error)) ? child_error
                                                                  : EIO);
   }
-  running_.push_back({spec_index, pid});
+  // The child's pidfd (readable once it exited, before it is reaped) joins
+  // the exit set; a child that cannot be watched is not kept running.
+  const int pidfd = static_cast<int>(::syscall(SYS_pidfd_open, pid, 0U));
+  epoll_event watch{};
+  watch.events = EPOLLIN;
+  if (pidfd < 0 || ::epoll_ctl(exits_, EPOLL_CTL_ADD, pidfd, &watch) != 0) {
+    const int error = errno;
+    static_cast<void>(::kill(pid, SIGKILL));
+    int status = 0;
+    while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {
+    }
+    if (pidfd >= 0) ::close(pidfd);
+    FailErrno("watch " + RoleText(spec.role), error);
+  }
+  running_.push_back({spec_index, pid, pidfd});
   core::LogLine(core::LogSeverity::kInfo, core::LogText("started ", RoleText(spec.role),
                                    " pid=", pid));
 }
@@ -281,58 +301,73 @@ std::optional<ApplicationProcessExit> ApplicationProcessSupervisor::PollExit() {
         specs_[child->spec_index].role, WIFSIGNALED(status),
         WIFSIGNALED(status) ? WTERMSIG(status) : WEXITSTATUS(status),
         child->pid, WIFSIGNALED(status) && WCOREDUMP(status) != 0};
-    running_.erase(child);
+    Forget(static_cast<std::size_t>(child - running_.begin()));
     return exit;
   }
   return std::nullopt;
 }
 
+void ApplicationProcessSupervisor::Forget(const std::size_t index) noexcept {
+  ::close(running_[index].pidfd);
+  running_.erase(running_.begin() + static_cast<std::ptrdiff_t>(index));
+}
+
 bool ApplicationProcessSupervisor::StopAll(
-    const std::function<bool()> &force_requested) noexcept {
-  bool killed_any = false;
-  // Reverse list order: Composer, the runner, Headless (build spec 3.3).
-  while (!running_.empty()) {
-    const auto child = running_.back();
-    running_.pop_back();
-    const auto role = core::ApplicationRoleText(specs_[child.spec_index].role);
-    bool killed = false;
-    const auto kill_child = [&] {
-      static_cast<void>(::kill(child.pid, SIGKILL));
-      std::cerr << "{\"code\":\"application_process_killed\",\"role\":\""
-                << role << "\",\"pid\":" << child.pid << "}\n";
-      killed = true;
-      killed_any = true;
-    };
-    if (force_requested()) {
-      kill_child();
-    } else {
-      static_cast<void>(::kill(child.pid, SIGTERM));
-      core::LogLine(core::LogSeverity::kInfo, core::LogText("application stop: waiting at ", role,
-                                      ": pid=", child.pid, " to exit"));
+    const int forced_fd, const std::function<void()> &forced) noexcept {
+  // OD-470 (z) W4: all processes stop in parallel. Each gets its SIGTERM at
+  // once (list order reversed: Composer, the runner, Headless), then the stop
+  // waits for every exit, logged as it comes.
+  if (running_.empty()) return false;
+  const auto role_of = [&](const Running &child) {
+    return core::ApplicationRoleText(specs_[child.spec_index].role);
+  };
+  const auto kill_child = [&](const Running &child) {
+    static_cast<void>(::kill(child.pid, SIGKILL));
+    std::cerr << "{\"code\":\"application_process_killed\",\"role\":\""
+              << role_of(child) << "\",\"pid\":" << child.pid << "}\n";
+  };
+  pollfd force{forced_fd, POLLIN, 0};
+  bool killed = forced_fd >= 0 && ::poll(&force, 1, 0) == 1 && (force.revents & POLLIN) != 0;
+  if (killed && forced) forced();
+  for (auto child = running_.rbegin(); child != running_.rend(); ++child) {
+    if (killed) {
+      kill_child(*child);
+      continue;
     }
-    // No time limit: the exit (waitpid) ends the wait, or a second stop
-    // request, which kills the process.
-    while (true) {
+    static_cast<void>(::kill(child->pid, SIGTERM));
+    core::LogLine(core::LogSeverity::kInfo,
+                  core::LogText("application stop: waiting at ", role_of(*child),
+                                ": pid=", child->pid, " to exit"));
+  }
+  // No time limit: the exits (their pidfds) end the wait, or a second stop
+  // request (`forced_fd`), which kills every process still running.
+  while (!running_.empty()) {
+    for (std::size_t index = running_.size(); index-- > 0U;) {
+      const auto child = running_[index];
       int status = 0;
       const auto result = ::waitpid(child.pid, &status, WNOHANG);
-      if (result == child.pid) {
+      if (result == 0 || (result < 0 && errno == EINTR)) continue;
+      if (result == child.pid)
         core::LogLine(core::LogSeverity::kInfo,
-                      core::LogText("application stop: ", role,
+                      core::LogText("application stop: ", role_of(child),
                                     " exited pid=", child.pid,
                                     WIFSIGNALED(status) ? " signal=" : " status=",
                                     WIFSIGNALED(status) ? WTERMSIG(status)
                                                         : WEXITSTATUS(status)));
-        break;
-      }
-      if (result < 0 && errno != EINTR) break;
-      if (!killed && force_requested()) {
-        kill_child();
-        continue;
-      }
-      std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      Forget(index);
+    }
+    if (running_.empty()) break;
+    std::array<pollfd, 2U> ready{{{exits_, POLLIN, 0}, {forced_fd, POLLIN, 0}}};
+    const nfds_t count = forced_fd >= 0 && !killed ? 2U : 1U;
+    if (::poll(ready.data(), count, -1) < 0) continue;  // EINTR
+    if (count == 2U && (ready[1].revents & POLLIN) != 0) {
+      killed = true;
+      if (forced) forced();
+      for (auto child = running_.rbegin(); child != running_.rend(); ++child)
+        kill_child(*child);
     }
   }
-  return killed_any;
+  return killed;
 }
 
 }  // namespace manyforge::headless

@@ -73,9 +73,13 @@ bool copy_vector(const std::vector<double> &source,
 }
 bool make_goal(const TrajectoryDTO &trajectory,
                const ExecutionLaneFactsDTO &lane,
+               const std::vector<std::string> &trajectory_joint_names,
                control_msgs::action::FollowJointTrajectory::Goal &goal,
                bool replacement) {
-  const auto order = joint_mapping(trajectory.joint_names, lane.joint_names);
+  // The trajectory's column of each controller joint, in the lane's order.
+  const auto order = joint_mapping(
+      trajectory.joint_names,
+      trajectory_joint_names.empty() ? lane.joint_names : trajectory_joint_names);
   if (!order || trajectory.waypoints.empty())
     return false;
   goal.trajectory.joint_names = lane.joint_names;
@@ -224,6 +228,17 @@ struct Ros2ControlExecutionBackend::State {
   bool ready() const {
     return !closed && readiness.controller_bound &&
            readiness.controller_active && readiness.hardware_active;
+  }
+  /// W10: wakes the participant's waits on a controller report.
+  void notify_change() const noexcept {
+    if (config.change_signal) config.change_signal->Notify();
+  }
+  /// OD-499 (57) F11: a goal report changed what the component state reads
+  /// (`ReadGoalActivity`), or what the Kernel's pass samples (feedback
+  /// progress): the host's reconciliation lane runs. Lock-free.
+  void notify_goal_report() const noexcept {
+    notify_change();
+    core::NotifyComponentChange();
   }
   bool records_full() const {
     return std::count_if(goals.begin(), goals.end(), [](const auto &entry) {
@@ -397,6 +412,7 @@ void Ros2ControlExecutionBackend::ObserveReadinessImpl(
   bool loss_pending = false;
   std::size_t overflow_skips = 0;
   bool readiness_changed = false;
+  bool facts_changed = false;
   {
     std::lock_guard command_lock(state_->command_mutex);
     std::lock_guard facts_lock(state_->mutex);
@@ -407,7 +423,9 @@ void Ros2ControlExecutionBackend::ObserveReadinessImpl(
                         state_->readiness.controller_active != readiness.controller_active ||
                         state_->readiness.hardware_active != readiness.hardware_active;
     state_->readiness = readiness;
+    facts_changed = readiness_changed;
     if (!state_->ready()) {
+      facts_changed = true;
       state_->stop_fence.fetch_add(1, std::memory_order_acq_rel);
       state_->scale_admission_generation.fetch_add(1,
                                                    std::memory_order_acq_rel);
@@ -441,6 +459,10 @@ void Ros2ControlExecutionBackend::ObserveReadinessImpl(
   // OD-456: a readiness flag's transition is an input of the published
   // Reset-position capability (F19); marked after both locks are released.
   if (readiness_changed) core::PostExecutionFactMarks(core::kFactMarkResetCapability);
+  // W10 (OD-507 P5): the participant's waits have no period; a readiness
+  // change, or goals ended unknown on lost readiness, wakes them like a
+  // controller report.
+  if (facts_changed) state_->notify_change();
   // OD-221: printed after the locks are released.
   for (std::size_t index = 0; index < overflow_skips; ++index)
     std::fprintf(stderr, "manyforge_loss_cancel status=skipped reason=overflow\n");
@@ -597,6 +619,9 @@ void Ros2ControlExecutionBackend::close_admission_impl(
   // OD-456: closing clears the readiness flags (F19's input); marked after
   // the locks are released.
   core::PostExecutionFactMarks(core::kFactMarkResetCapability);
+  // W10 (OD-507 P5): goals ended unknown and the sample is gone; the
+  // participant's waits (no period) read them now.
+  state_->notify_change();
   // OD-221: printed after the locks are released.
   for (std::size_t index = 0; index < overflow_skips; ++index)
     std::fprintf(stderr, "manyforge_loss_cancel status=skipped reason=overflow\n");
@@ -731,7 +756,8 @@ ExecutionPortCommandResultDTO Ros2ControlExecutionBackend::SendGoal(
   }
   Action::Goal goal;
   if (!key.nonzero() ||
-      !make_goal(trajectory, state_->config.lane_facts, goal,
+      !make_goal(trajectory, state_->config.lane_facts,
+                 state_->config.trajectory_joint_names, goal,
                  active_key.has_value()))
     return refused(ExecutionPortRefusal::kInvalidInput,
                    "Invalid full-PVA trajectory or goal key");
@@ -1237,6 +1263,7 @@ void Ros2ControlExecutionBackend::ReceiveCancelResponse(
     }
     state->shutdown_cv.notify_all();
   }
+  state->notify_goal_report();
   if (!state->ready() || found == state->goals.end() || found->second.retired ||
       found->second.cancel_sequence != cancel_sequence || !response ||
       response->return_code !=
@@ -1248,6 +1275,7 @@ void Ros2ControlExecutionBackend::ReceiveCancelResponse(
       mechanism_id(response->goals_canceling.front().goal_id.uuid) ==
           goal.observation.mechanism_goal_id)
     goal.observation.cancel_ack_local_receipt_stamp = state->clock.now();
+  state->notify_goal_report();
 }
 ExecutionPortCommandResultDTO
 Ros2ControlExecutionBackend::SetScaleImpl(double value, std::uint64_t sequence) {
@@ -1611,6 +1639,7 @@ void Ros2ControlExecutionBackend::ReceiveResponse(
       }
     }
   }
+  state->notify_goal_report();
   // OD-221: printed after the lock is released.
   if (owner_closed_skip)
     std::fprintf(
@@ -1680,6 +1709,7 @@ void Ros2ControlExecutionBackend::ReceiveFeedback(
   if (state->config.motion_trace)
     state->config.motion_trace->Observe(goal.trace_token, goal.observation);
   lock.unlock();
+  state->notify_goal_report();
   // OD-221: the first-feedback line is printed after the facts lock.
   if (first_feedback) {
     const auto written = std::fprintf(
@@ -1719,6 +1749,7 @@ void Ros2ControlExecutionBackend::ReceiveResult(
     goal.cancel_attempt->cancel_admission_open.store(false, std::memory_order_release);
   if (state->config.motion_trace)
     state->config.motion_trace->Observe(goal.trace_token, goal.observation);
+  state->notify_goal_report();
 }
 
 void Ros2ControlExecutionBackend::ReceiveGatedState(
@@ -1787,7 +1818,18 @@ void Ros2ControlExecutionBackend::ReceiveState(
       state->timing.received_samples.value_or(0U) + 1U;
   if (state->config.motion_trace)
     state->config.motion_trace->Sample(state->config.action_name, sample);
+  // OD-499 (57) F11: the component state reads only whether the reference
+  // still moves after a cancelled goal (`decelerating`); the host's lane
+  // runs when that changes, not on every sample.
+  const auto moving = [](const std::optional<ExecutionControllerSampleDTO> &row) {
+    return row && std::any_of(row->reference_velocities_rad_s.begin(),
+                              row->reference_velocities_rad_s.end(),
+                              [](const double velocity) { return velocity != 0.0; });
+  };
+  const bool was_moving = moving(state->sample);
   state->sample = std::move(sample);
+  state->notify_change();
+  if (moving(state->sample) != was_moving) core::NotifyComponentChange();
 }
 std::optional<ExecutionGoalObservationDTO>
 Ros2ControlExecutionBackend::ReadGoal(const ControllerGoalId &key) const {

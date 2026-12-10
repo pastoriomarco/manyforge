@@ -28,6 +28,8 @@
 
 #include <manyforge_program_engine/history_records.hpp>
 
+#include "p4_record_frame.hpp"
+
 namespace manyforge::headless {
 namespace {
 
@@ -545,8 +547,7 @@ TEST(EventHistorian, DetailReadsMaximumLegalPrimaryKeyWithoutArithmetic) {
 
 TEST(EventHistorian, LongServiceNanosecondsRemainExactAndRestartable) {
   const auto legacy = Event(1U);
-  const auto legacy_persistence =
-      content_identity::canonical_json(HistorianPersistenceValue(legacy));
+  const auto legacy_persistence = HistorianPersistenceJson(legacy);
   EXPECT_NE(legacy_persistence.find("manyforge.historian_event.v1"),
             std::string::npos);
   EXPECT_NE(legacy_persistence.find("\"occurred_at_ns\":101"),
@@ -780,7 +781,7 @@ TEST(EventHistorian, DiscoveryAndExportUseBoundedExactContinuations) {
   EXPECT_LE(content_identity::canonical_json(exported).size(), 1024U * 1024U);
   const auto &event = rows.front();
   EXPECT_EQ(event.find_object_member("persistence_digest")->as_string(),
-            content_identity::sha256_digest(content_identity::canonical_json(HistorianPersistenceValue(store.Read(5)->event))));
+            content_identity::sha256_digest(HistorianPersistenceJson(store.Read(5)->event)));
 }
 
 TEST(EventHistorian, UnselectableHistoricalReferenceValuesCannotStrandDiscovery) {
@@ -873,6 +874,7 @@ TEST(EventHistorian, BatchCommitsTheEventsBeforeAFailureAndRollsBackOnlyTheFaili
   ASSERT_EQ(store.Append(Event(1U)), IEventHistoryStore::AppendStatus::kStored);
   auto conflicting = Event(1U);
   conflicting.payload = CanonicalValue(CanonicalValue::Object{{"index", CanonicalValue("other")}});
+  conflicting.payload_json = content_identity::canonical_json(conflicting.payload);
   const std::vector<HistorianEvent> batch{Event(2U), Event(1U), conflicting, Event(3U)};
   const auto result = store.AppendBatch(batch);
   ASSERT_EQ(result.statuses, (std::vector<IEventHistoryStore::AppendStatus>{
@@ -905,6 +907,24 @@ TEST(EventHistorian, OneTransactionTakesABoundedAmountOfRecordBytes) {
   EXPECT_FALSE(rest.failure);
   EXPECT_EQ(rest.statuses.size(), 19U);
   EXPECT_TRUE(store.Read(40U));
+}
+
+TEST(EventHistorian, CloseLeavesTheLogForTheNextOpenInsteadOfWaitingForTheDisk) {
+  // OD-484: Close() does not checkpoint; the committed events stay in the
+  // write-ahead log and the next open reads them back.
+  TemporaryDirectory directory;
+  const auto path = SqliteEventHistoryStore::DatabasePath(directory.path());
+  const auto wal = std::filesystem::path(path.string() + "-wal");
+  {
+    SqliteEventHistoryStore store(directory.path(), kStart, 8U);
+    ASSERT_EQ(store.Append(Event(1)), IEventHistoryStore::AppendStatus::kStored);
+    ASSERT_EQ(store.Append(Event(2)), IEventHistoryStore::AppendStatus::kStored);
+    store.Close();
+  }
+  ASSERT_TRUE(std::filesystem::exists(wal));
+  EXPECT_GT(std::filesystem::file_size(wal), 0U);
+  SqliteEventHistoryStore reopened(directory.path(), kStart, 8U);
+  EXPECT_EQ(reopened.Query(HistorianQuery{}).events.size(), 2U);
 }
 
 TEST(EventHistorian, PinnedWriteAheadLogStopsWritesAtItsBoundInsteadOfGrowing) {
@@ -1117,7 +1137,7 @@ TEST(EventHistorian, TamperedSummaryCannotReplaceAnOriginalEvenWithARecomputedDi
     }
     const std::string summary = "{}";
     const auto event_digest = content_identity::sha256_digest(
-        content_identity::canonical_json(HistorianPersistenceValue(event)));
+        HistorianPersistenceJson(event));
     const auto digest = content_identity::sha256_digest("manyforge.historian-summary.v1\n1\n" +
                                                         event_digest + "\n" + summary);
     sqlite3* database = nullptr;
@@ -1436,6 +1456,7 @@ TEST(EventHistorian, WriterCommitsWhatArrivesWithinTheGapTogether) {
   ASSERT_TRUE(historian.TryEnqueue(Event(11U)));
   auto conflicting = Event(11U);
   conflicting.payload = CanonicalValue(CanonicalValue::Object{{"index", CanonicalValue("other")}});
+  conflicting.payload_json = content_identity::canonical_json(conflicting.payload);
   EXPECT_THROW(static_cast<void>(historian.TryEnqueue(conflicting)), EventHistorianError);
   ASSERT_TRUE(historian.WaitUntilIdle(2s));
   EXPECT_EQ(store->BatchSizes(), (std::vector<std::size_t>{1U, 10U}));
@@ -2071,10 +2092,13 @@ class ProgramHistory {
   };
   class Sink final : public program_engine::RecordSubmitter {
    public:
-    void SubmitAttempt(CanonicalValue) noexcept override {}
-    void SubmitRunEvent(CanonicalValue) noexcept override {}
-    void SubmitRecord(CanonicalValue record) noexcept override { records.push_back(std::move(record)); }
-    std::vector<CanonicalValue> records;
+    void SubmitAttempt(const program_engine::AttemptRecordFacts &) noexcept override {}
+    void SubmitRunEvent(program_engine::RunEventFacts &&) noexcept override {}
+    // The engine hands each standalone record over as its encoded P4 frame.
+    void SubmitRecord(std::span<const std::uint8_t> frame) noexcept override {
+      records.emplace_back(frame.begin(), frame.end());
+    }
+    std::vector<std::vector<std::uint8_t>> records;
   };
   class Log final : public program_engine::LogSink {
    public:
@@ -2088,11 +2112,13 @@ class ProgramHistory {
     program_engine::AttemptRecordFacts facts;
     facts.attempt = attempt;
     facts.node_id = kind;
-    facts.outcome = outcome;
+    facts.outcome = outcome == "failed" ? link::P4AttemptOutcome::failed : link::P4AttemptOutcome::succeeded;
+    if (outcome == "failed")
+      facts.error = program_engine::TypedError::Plain("program_node_failed", "condition is not true");
     history_.AttemptFinished(std::move(facts), counted);
   }
-  static HistorianEvent EventOf(const CanonicalValue &record) {
-    auto events = ProgramRecordEvents(record, kStart, 1, "2026-11-30T00:00:00Z",
+  static HistorianEvent EventOf(const std::vector<std::uint8_t> &frame) {
+    auto events = ProgramRecordEvents(test::P4RecordOf(frame), kStart, 1, "2026-11-30T00:00:00Z",
                                       [](const std::string &code, const std::string &message) {
                                         throw std::logic_error(code + ": " + message);
                                       });
@@ -2563,6 +2589,168 @@ TEST(EventHistorian, AQueryNeverWaitsForAWriteInProgress) {
   EXPECT_TRUE(read);
   EXPECT_EQ(writing.get(), IEventHistoryStore::AppendStatus::kStored);
   EXPECT_EQ(store.Query(HistorianQuery{}).events.size(), 2U);
+}
+
+// OD-497 (20) M13: the payload is encoded once when the event is made; the
+// identity and the stored text written around those bytes are exactly the
+// value forms they replaced (stored rows stay byte-equal).
+TEST(EventHistorian, OneEncodePerRecordKeepsTheIdentityAndStoredTextByteEqual) {
+  const auto value_form = [](const HistorianEvent &event) {
+    const bool legacy = static_cast<std::uint64_t>(event.occurred_at_ns) <= 9007199254740991ULL;
+    return content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
+        {"component", CanonicalValue(event.component)},
+        {"event_id", CanonicalValue(event.event_id)},
+        {"event_type", CanonicalValue(event.event_type)},
+        {"occurred_at_ns", content_identity::nonnegative_int64_value(event.occurred_at_ns)},
+        {"occurred_at_wall", CanonicalValue(event.occurred_at_wall)},
+        {"payload", event.payload},
+        {"schema_version", CanonicalValue(legacy ? "manyforge.historian_event.v1"
+                                                 : "manyforge.historian_event.v3")},
+        {"severity", CanonicalValue(event.severity)},
+    }));
+  };
+  const auto identity_form = [](const HistorianEvent &event) {
+    return "event-" +
+           content_identity::framed_sha256(
+               "manyforge-historian-event",
+               static_cast<std::uint64_t>(event.occurred_at_ns) <= 9007199254740991ULL ? "v1" : "v2",
+               CanonicalValue(CanonicalValue::Object{
+                   {"component", CanonicalValue(event.component)},
+                   {"event_type", CanonicalValue(event.event_type)},
+                   {"occurred_at_ns", content_identity::nonnegative_int64_value(event.occurred_at_ns)},
+                   {"occurred_at_wall", CanonicalValue(event.occurred_at_wall)},
+                   {"payload", event.payload},
+                   {"severity", CanonicalValue(event.severity)},
+               }))
+               .substr(7U, 32U);
+  };
+  std::vector<HistorianEvent> events{Event(1U), OperationFailureEvent("planning \"failed\" \xC3\xA9")};
+  events.push_back(MakeHistorianEvent(
+      "manyforge.composer", "client_incident_resolved", "WARN", 9007199254740993LL,
+      "2026-09-04T12:00:00.5+02:00",
+      CanonicalValue(CanonicalValue::Object{{"z", CanonicalValue(1.5)},
+                                            {"a", CanonicalValue(CanonicalValue::Array{})},
+                                            {"\xC3\xA9", CanonicalValue(nullptr)}})));
+  for (const auto &event : events) {
+    EXPECT_EQ(event.payload_json, content_identity::canonical_json(event.payload));
+    EXPECT_EQ(HistorianPersistenceJson(event), value_form(event));
+    EXPECT_EQ(event.event_id, identity_form(event));
+  }
+  // A stored row reads back with the same bytes and identity.
+  TemporaryDirectory directory;
+  SqliteEventHistoryStore store(directory.path(), kStart, 100U);
+  for (const auto &event : events)
+    ASSERT_EQ(store.Append(event), IEventHistoryStore::AppendStatus::kStored);
+  for (std::uint64_t sequence = 1U; sequence <= events.size(); ++sequence) {
+    const auto stored = store.Read(sequence);
+    ASSERT_TRUE(stored);
+    EXPECT_EQ(stored->event.payload_json, events[sequence - 1U].payload_json);
+    EXPECT_EQ(HistorianPersistenceJson(stored->event), value_form(events[sequence - 1U]));
+  }
+}
+
+// OD-495 (8 rule 2), C17: a queue full of ordinary records still takes Stop
+// records, up to the Stop share; ordinary records never use the share.
+TEST(EventHistorian, StopRecordsTakeTheStopShareThatOrdinaryRecordsCannotFill) {
+  auto store = std::make_shared<ControllableStore>();
+  store->SetBlocked(true);
+  testing::internal::CaptureStderr();
+  AsyncEventHistorian historian(store, 2U);
+  ASSERT_TRUE(historian.TryEnqueue(Event(1U)));
+  ASSERT_TRUE(store->WaitForAppendCalls(1U, 2s));
+  ASSERT_TRUE(historian.TryEnqueue(Event(2U)));
+  EXPECT_FALSE(historian.TryEnqueue(Event(3U)));
+  const auto stop = [](const std::uint64_t index, const char *type) {
+    return Event(index, "manyforge.runtime", type);
+  };
+  EXPECT_TRUE(IsHistorianStopRecord(stop(1U, "stop_event_accepted")));
+  EXPECT_TRUE(IsHistorianStopRecord(stop(1U, "stop_event_completed")));
+  EXPECT_FALSE(IsHistorianStopRecord(Event(1U)));
+  for (std::uint64_t index = 0U; index < core::kJournalQueueStopReserve; ++index)
+    ASSERT_TRUE(historian.TryEnqueue(stop(100U + index, index % 2U == 0U ? "stop_event_accepted"
+                                                                       : "stop_event_completed")))
+        << index;
+  EXPECT_FALSE(historian.TryEnqueue(stop(1000U, "stop_event_accepted")));
+  EXPECT_FALSE(historian.TryEnqueue(Event(4U)));
+  const auto health = historian.Health();
+  EXPECT_EQ(health.queue_depth, 2U + core::kJournalQueueStopReserve);
+  // OD-499 (49): the reported capacity is the ordinary capacity plus the Stop
+  // share, so queue_depth never exceeds it.
+  EXPECT_EQ(health.queue_capacity, 2U + core::kJournalQueueStopReserve);
+  EXPECT_EQ(health.queue_depth, health.queue_capacity);
+  EXPECT_EQ(health.overflow_count, 3U);
+  store->SetBlocked(false);
+  ASSERT_TRUE(historian.WaitUntilIdle(5s));
+  EXPECT_TRUE(store->Stored(stop(100U, "stop_event_accepted").event_id));
+  historian.Shutdown();
+  static_cast<void>(testing::internal::GetCapturedStderr());
+}
+
+// OD-497 (19): the newest committed sequence, without a database read, and
+// the commit observer called after each storing commit with no lock held.
+TEST(EventHistorian, TheLastCommittedSequenceIsPublishedAfterEachCommit) {
+  TemporaryDirectory directory;
+  std::vector<std::uint64_t> observed;
+  std::shared_ptr<SqliteEventHistoryStore> store;
+  {
+    SqliteEventHistoryStore first(directory.path(), kStart, 100U);
+    EXPECT_EQ(first.LastCommittedSequence(), 0U);
+    ASSERT_EQ(first.Append(Event(1U)), IEventHistoryStore::AppendStatus::kStored);
+    EXPECT_EQ(first.LastCommittedSequence(), 1U);
+  }
+  store = std::make_shared<SqliteEventHistoryStore>(
+      directory.path(), kStart, 100U, HistorianCaptureLimits{}, HistorianWriterClock{},
+      [&](const std::uint64_t sequence) {
+        // No store lock is held: a read from here does not wait.
+        EXPECT_EQ(store->LastCommittedSequence(), sequence);
+        observed.push_back(sequence);
+      });
+  // Reopened: it starts at the newest retained record.
+  EXPECT_EQ(store->LastCommittedSequence(), 1U);
+  const std::vector<HistorianEvent> batch{Event(2U), Event(3U)};
+  ASSERT_FALSE(store->AppendBatch(batch).failure);
+  // A duplicate commits nothing new: no call.
+  ASSERT_EQ(store->Append(Event(3U)), IEventHistoryStore::AppendStatus::kDuplicate);
+  ASSERT_EQ(store->Append(Event(4U)), IEventHistoryStore::AppendStatus::kStored);
+  EXPECT_EQ(observed, (std::vector<std::uint64_t>{3U, 4U}));
+  EXPECT_EQ(store->LastCommittedSequence(), 4U);
+}
+
+// OD-497 (20) M14: a Reader reads on its own connection with the store's
+// answers and refusals; readers do not wait for each other.
+TEST(EventHistorian, ReadersAnswerAsTheStoreOnTheirOwnConnections) {
+  TemporaryDirectory directory;
+  SqliteEventHistoryStore store(directory.path(), kStart, 100U);
+  for (std::uint64_t index = 1U; index <= 5U; ++index)
+    ASSERT_EQ(store.Append(Event(index)), IEventHistoryStore::AppendStatus::kStored);
+  auto first = store.OpenReader();
+  auto second = store.OpenReader();
+  HistorianQuery query;
+  query.limit = 3U;
+  const auto json = [](const CanonicalValue &value) { return content_identity::canonical_json(value); };
+  EXPECT_EQ(json(HistorianPageValue(first->Query(query))), json(HistorianPageValue(store.Query(query))));
+  EXPECT_EQ(json(first->QuerySummaries(query)), json(store.QuerySummaries(query)));
+  EXPECT_EQ(json(HistorianExportPageValue(second->QueryExport(query))),
+            json(HistorianExportPageValue(store.QueryExport(query))));
+  EXPECT_EQ(json(second->Captures(std::nullopt, 4U)), json(store.Captures(std::nullopt, 4U)));
+  EXPECT_EQ(json(first->Discover("component", "", 4U, std::nullopt)),
+            json(store.Discover("component", "", 4U, std::nullopt)));
+  EXPECT_EQ(first->Read(2U)->event.event_id, store.Read(2U)->event.event_id);
+  EXPECT_FALSE(second->Read(9U));
+  ExpectHistorianError([&] { (void)first->Captures(std::nullopt, 0U); }, "historian_query_invalid");
+  // Parallel reads, each on its own connection, see the same committed rows.
+  std::vector<std::future<std::size_t>> reads;
+  std::vector<std::unique_ptr<SqliteEventHistoryStore::Reader>> readers;
+  for (int index = 0; index < 8; ++index) readers.push_back(store.OpenReader());
+  for (auto &reader : readers)
+    reads.push_back(std::async(std::launch::async, [&reader] {
+      HistorianQuery all;
+      all.limit = 100U;
+      return reader->Query(all).events.size();
+    }));
+  for (auto &read : reads) EXPECT_EQ(read.get(), 5U);
+  store.Close();
+  ExpectHistorianError([&] { (void)first->Read(1U); }, "historian_closed");
 }
 
 } // namespace

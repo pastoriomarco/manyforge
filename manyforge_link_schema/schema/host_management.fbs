@@ -1,0 +1,1201 @@
+// The Manager <-> execution host management channel (OD-470 (aa): the
+// Manager's hand-written child-process links move to the schema): the
+// inherited socketpair the host sees as fd 3 (kChildChannelFd,
+// manyforge_component_manager/src/retained_execution_host_unit_adapter.cpp:92;
+// installed :767-820, SOCK_SEQPACKET, buffers at the 256 KiB packet ceiling),
+// kept for the host's lifetime. One request, one reply, in order; at most one
+// outstanding exchange (the adapter's pending kind, kExchangeKinds :567-576);
+// no time limit (OD-270). The host's fd 5 exec-error pipe carries no message
+// and is not part of this schema.
+//
+// Today fd 3 carries, by first bytes (the host's dispatch,
+// manyforge_roboplan/src/ros_managed_runtime_host.cpp:10168-11013):
+// - text `hello` -> `manyforge.execution-host-ready.v2 <runtime_unit_id>
+//   <runtime_epoch> <offer_digest> <product_identity> <configuration_identity>`
+//   (I-316; ros_managed_runtime_host.cpp:7449-7452, 10174-10177; checked
+//   byte-exact by the Manager, retained_execution_host_unit_adapter.cpp:2433-2446
+//   against ExecutionHostUnitAdmission::expected_ready_packet,
+//   execution_host_unit_admission.cpp:188-198);
+// - text `status` -> the 12- or 14-token status line (I-317);
+// - text `shutdown` -> `shutdown-accepted` (I-318), then the shutdown-progress
+//   protocol `manyforge.native-shutdown.request.v1 <epoch>` ->
+//   `manyforge.native-shutdown.response.v3 ...` (I-324; served on this fd by
+//   the host's liveness lane once the main loop returned,
+//   ros_managed_runtime_host.cpp:9512-9569; asked by the adapter's
+//   ReadShutdownProgress, retained_execution_host_unit_adapter.cpp:2203-2232);
+// - binary MFNP (native projection, 11 kinds, I-322), MFNK (Kernel Apply
+//   fence, 5 kinds, I-320), MFCA3 (cell admission, 5 commands here, I-321),
+//   MFNS (selected runtime composition, 2 kinds, I-319).
+// The Manager-liveness text and the MFCA3 readiness/liveness commands go on
+// fd 4 (host_liveness.fbs); the liveness text on fd 3 ends the host today
+// (ros_managed_runtime_host.cpp:10269-10272).
+//
+// In the schema: the Manager's first frame is a Hello; the host answers with
+// HostReady, which carries its Hello and today's ready-line identities
+// (OD-470 (j)). Every later Manager frame is a request; the host answers each
+// with one reply (the result union value names the request it answers) or a
+// refusal. A Hello of another schema version is answered with an ErrorFrame
+// `link_schema_version_mismatch` (OD-470 (v)); the Manager and the host are
+// one build, so it cannot occur in a shipped product, but the code applies.
+include "host_liveness.fbs";
+include "l2.fbs";
+
+namespace manyforge.link;
+
+// =========================================================================
+// Ready, status, shutdown (today's text lines)
+// =========================================================================
+
+/// The host's answer to the Manager's Hello: today's ready line
+/// `manyforge.execution-host-ready.v2 <runtime_unit_id> <runtime_epoch>
+/// <offer_digest> <product_identity> <configuration_identity>`
+/// (ros_managed_runtime_host.cpp:7449-7452). The runtime epoch is the
+/// application start (ApplicationStartIdText(config.application_start_id)),
+/// carried as `hello.application_start_id`. Consumer: the Manager's launch,
+/// which compares every identity with its admission
+/// (retained_execution_host_unit_adapter.cpp:2444-2446).
+table HostReady {
+  hello:Hello (required);
+  runtime_unit_id:string (required);
+  /// SelectedExecutionOfferDigest() (ros_managed_runtime_host.cpp:7448).
+  runtime_contract_offer_digest:string (required);
+  product_identity:string (required);
+  configuration_identity:string (required);
+}
+
+/// Text `status` (ros_managed_runtime_host.cpp:10178).
+table HostStatusQuery {}
+
+/// The two notice-drop counters, written together or not at all (tokens
+/// 12-13 `dropped_host_notice_lines=N dropped_host_notice_bytes=N`,
+/// ros_managed_runtime_host.cpp:10231-10236; parse_status_packet
+/// execution_host_unit_admission.cpp:228-247 accepts 12 or 14 tokens).
+table HostNoticeDrops {
+  dropped_host_notice_lines:ulong;
+  dropped_host_notice_bytes:ulong;
+}
+
+/// The status line `manyforge.execution-host-status.v2 ...`
+/// (ros_managed_runtime_host.cpp:10220-10236). Consumer:
+/// ExecutionHostUnitAdmission::parse_status_packet
+/// (execution_host_unit_admission.cpp:216-262) -> RuntimeUnitSourceReport
+/// (manyforge_component_manager/runtime_observation.hpp:138-152), which
+/// refuses any value other than the expected one (expected_status_packet
+/// :200-214): the constants below are today's only values, checked, not
+/// defaulted.
+table HostStatus {
+  /// Token 1.
+  runtime_unit_id:string (required);
+  /// Token 2, the application start's 16-hex text (process_incarnation).
+  runtime_epoch:string (required);
+  /// Token 3, >= 1.
+  source_report_sequence:ulong;
+  /// Token 4, today always 1.
+  critical_progress_sequence:ulong;
+  /// Token 5, today always serving.
+  local_phase:RuntimeSourcePhase;
+  /// Token 6, today always healthy.
+  source_health:RuntimeSourceHealth;
+  /// Token 7.
+  runtime_contract_offer_digest:string (required);
+  /// Tokens 8-9.
+  product_identity:string (required);
+  configuration_identity:string (required);
+  /// Token 10, SelectedExecutionRuntimeRole() (manyforge_roboplan/src/execution_host_config.hpp:77):
+  /// the one ready runtime role.
+  ready_runtime_role_id:string (required);
+  /// Token 11, today always closed_no_active_effect.
+  command_surface_state:CommandSurfaceState;
+  /// Tokens 12-13 (absent: the 12-token form).
+  notice_drops:HostNoticeDrops (nullable);
+}
+
+/// Text `shutdown` (retained_execution_host_unit_adapter.cpp:2282).
+table HostShutdownRequest {}
+
+/// Text `shutdown-accepted` (ros_managed_runtime_host.cpp:10266-10268;
+/// checked retained_execution_host_unit_adapter.cpp:2216-2218).
+table HostShutdownAccepted {}
+
+/// `manyforge.native-shutdown.request.v1 <epoch>`
+/// (EncodeNativeShutdownRpcRequest manager_liveness_rpc_internal.cpp:379-384);
+/// the host refuses a foreign epoch (ros_managed_runtime_host.cpp:9550-9556).
+table HostShutdownProgressQuery {
+  /// <= 1024 bytes, one token (the codec's check :382-383; the epoch is the
+  /// 16-hex application start).
+  runtime_epoch:string (required);
+}
+
+/// NativeShutdownPhase (manager_liveness_rpc_internal.hpp:35-51), its number
+/// in token 2 of the response today (v3, OD-187 (3)).
+enum HostShutdownPhase : ubyte {
+  running,
+  group_retirement,
+  execution_drain,
+  projection_drain,
+  kernel_destruction,
+  prepared_composition_destruction,
+  retired_composition_destruction,
+  active_composition_destruction,
+  failed_composition_destruction,
+  projection_destruction,
+  liveness_receiver_destruction,
+  scheduler_owner_release,
+  fence_owner_destruction,
+  servicing_lane_drain,
+  planned_halt
+}
+
+/// NativeShutdownProgress (manager_liveness_rpc_internal.hpp:52-64): the
+/// 12-token `manyforge.native-shutdown.response.v3`
+/// (EncodeNativeShutdownRpcResponse manager_liveness_rpc_internal.cpp:394-411;
+/// Decode :412-427). Producer: the host's NativeShutdownProjection
+/// (ros_managed_runtime_host.cpp:9557-9559); consumer: the adapter's stop loop
+/// (retained_execution_host_unit_adapter.cpp:2203-2232). The encoder's
+/// consistency checks (:396-403) stay with it.
+table HostShutdownProgress {
+  runtime_epoch:string (required);
+  phase:HostShutdownPhase;
+  /// <= 3.
+  completed_workers:ulong;
+  total_groups:ulong;
+  pending_groups:ulong;
+  signalled_groups:ulong;
+  escalated_groups:ulong;
+  reaped_groups:ulong;
+  drained_groups:ulong;
+  unknown_groups:ulong;
+  /// Today `-1` when there is none; a positive pid otherwise (:400-402, 418-420).
+  pending_pid:int = null (nullable);
+}
+
+// =========================================================================
+// MFCA3: cell admission on fd 3
+// (kernel_cell_admission_rpc_internal.cpp, I-321). The five commands the
+// Manager sends here (KernelCellAdmissionCall, retained_execution_host_unit_adapter.cpp:1809-1845);
+// `cell_admission_update_readiness` and `cell_admission_publish_liveness` go on
+// fd 4 (host_liveness.fbs). The Program Reset claim (with its cycle status)
+// and the operator-alarm attention are refused on this channel by today's
+// codec (:616-620) and are not in the union. Request keys are the shared
+// 32-hex text form (CellAdmissionClaimIntent.request_key); today's binary
+// writes the two big-endian uint64 halves (:124-139).
+// =========================================================================
+
+/// The Manager Apply's candidate bundle beside a `manager_apply` intent
+/// (ManagerApplyClaimAcquireRequest kernel_cell_admission_rpc_internal.hpp:25-31;
+/// AcquireFacts :287-298: a presence byte, then the id; non-empty; only for
+/// claim kind manager_apply, :643-645).
+table HostAdmissionAcquireRequest {
+  intent:CellAdmissionClaimIntent (required);
+  candidate_retained_bundle_id:string (nullable);
+}
+
+/// ManagerApplyReleaseOutcomeDTO beside a release (ReleaseFacts
+/// kernel_cell_admission_rpc_internal.cpp:299-315; ids non-zero).
+table HostAdmissionApplyOutcome {
+  apply_id:ulong;
+  apply_generation:ulong;
+  succeeded:bool;
+}
+
+/// `cell_admission_release` (CellAdmissionClaimReleaseDTO, Release :268-286,
+/// plus the Manager-Apply outcome, ManagerApplyClaimReleaseRequest
+/// kernel_cell_admission_rpc_internal.hpp:35-41).
+table HostAdmissionReleaseRequest {
+  release:CellAdmissionClaimRelease (required);
+  apply_outcome:HostAdmissionApplyOutcome (nullable);
+}
+
+/// `cell_admission_validate_program_reset_scene` answers nothing but success
+/// (std::monostate, response tag 4, :543-548, 707-708).
+table HostAdmissionResetSceneValidated {}
+
+// --- MFNP: the native projection RPC on fd 3
+//
+// Today: binary "MFNPRPC7" (magic + kind byte + big-endian fields),
+// manyforge_component_manager/src/native_projection_rpc_internal.cpp
+// (NPC below), DTOs in native_projection_rpc_internal.hpp (NPH). Producer of
+// requests: the Manager (retained_execution_host_unit_adapter.cpp, exchange
+// kinds :567-576); consumer: the execution host
+// (ros_managed_runtime_host.cpp:10994-11013, managed_projection_registry.cpp
+// Dispatch). Replies the other way.
+//
+// Failures (today ResponseKind::kFailure, NPC:1253-1255/1305-1306) are not
+// union values: they travel in the reply frame's `error:ExecutionError`
+// (codes `native_projection_request_failed` RMH:11005-11010,
+// managed_projection_registry.cpp:241/274/294; and
+// `native_projection_rpc_bound_exceeded` NPC:1288-1297, RMH:10998-11003,
+// retained_execution_host_unit_adapter.cpp:1723).
+//
+// Two result rows share HostProjectionCommitResult (aliased union values).
+//
+// kMaximumCollectionEntries (NPC:33, 4096 per collection, WriteVector /
+// ReadVector NPC:186-207, error details NPC:209-238, refused
+// `native_projection_rpc_bound_exceeded`) is a codec bound, not a receiver
+// rule: no `capacity` here; kept or dropped by the maintainer (OD-470 (l),
+// policy 2a), listed in the S0b hand-back.
+
+/// The execution host a projection belongs to (ProjectionExecutionHostBindingDTO;
+/// WriteBinding/ReadBinding NPC:290-308). Producer: the Manager's binding
+/// (retained_execution_host_unit_adapter.cpp:84-89); consumer: the host's
+/// projection registry, which refuses a foreign binding.
+table HostProjectionBinding {
+  provider_binding_id:string (required);        // CapabilityProviderBindingId
+  provider_binding_revision:string (required);  // CapabilityProviderBindingRevision
+  runtime_unit_id:string (required);
+  runtime_epoch:string (required);              // the application start's 16-hex text
+}
+
+/// ProjectionLeaseBindingDTO (WriteLeaseBinding/ReadLeaseBinding NPC:310-329).
+table HostProjectionLeaseBinding {
+  projection_revision:ProjectionRevision (required);  // shared.fbs
+  projection_lease_id:string (required);
+}
+
+/// RetainedProductKind (core types/retained_product.hpp:37-43; byte NPC:595,
+/// ReadProductKind NPC:599-614).
+enum HostProjectionProductKind : ubyte {
+  planning_collision_model,
+  viewer_model,
+  control_domain_control,
+  symbol_role_map,
+  runtime_unit_configuration
+}
+
+/// RetainedArtifactRefDTO (core retained_artifact.hpp:23-28; WriteArtifact
+/// NPC:576-583, ReadArtifact NPC:585-589).
+table HostProjectionArtifactRef {
+  artifact_role_id:string (required);
+  media_type:string (required);
+  byte_size:ulong;
+  content_digest:string (required);
+  content_addressed_store_key:string (required);
+}
+
+/// RetainedProductDTO (WriteProduct NPC:591-597, ReadProduct NPC:616-621).
+/// The prepare request requires kind planning_collision_model (NPH:24-33).
+table HostProjectionProduct {
+  product_id:string (required);
+  product_kind:HostProjectionProductKind;
+  product_contract_id:string (required);
+  product_contract_revision:string (required);
+  artifact_refs:[HostProjectionArtifactRef] (required);  // codec bound 4096 (kMaximumCollectionEntries NPC:33): see the hand-back
+}
+
+/// ProjectionHealthState (core projection_common.hpp:155-161; NPC:623-662).
+enum HostProjectionHealthState : ubyte { uninitialized, healthy, desynchronized, rebuilding, unavailable }
+
+/// ProjectionHealthDTO (core projection_common.hpp:193-200; WriteHealth
+/// NPC:664-683, ReadHealth NPC:685-702). Result of projection_health, and
+/// part of every commit/bootstrap result and of the commit preflight.
+/// Consumer: retained_execution_host_unit_adapter.cpp (projection health
+/// reads), managed projection state in the Manager.
+table HostProjectionHealth {
+  execution_host_binding:HostProjectionBinding (required);
+  source_sequence:ulong;
+  state:HostProjectionHealthState;
+  active_projection_revision:ProjectionRevision (nullable);
+  native_projection_generation:ulong = null (nullable);
+  projection_content_digest:string (nullable);
+  /// An error value inside the result (not a refusal).
+  error:ExecutionError (nullable);  // shared.fbs; ErrorDTO {code, message, details}, producer never written
+}
+
+// =========================================================================
+// Requests (Manager -> host)
+// =========================================================================
+
+/// projection_prepare (NativeProjectionPrepareRequest NPH:18-33; WritePrepare
+/// NPC:704-713, ReadPrepare NPC:715-723).
+table HostProjectionPrepareRequest {
+  execution_host_binding:HostProjectionBinding (required);
+  candidate_retained_bundle_id:string (required);
+  candidate_graph_revision:string (required);
+  planning_collision_model:HostProjectionProduct (required);
+}
+
+/// projection_health (NativeProjectionHealthQuery NPH:39-43; NPC:1053-1067
+/// writes the optional revision as a trailing marker byte 1, NPC:1137-1145).
+table HostProjectionHealthQuery {
+  execution_host_binding:HostProjectionBinding (required);
+  selected_projection_revision:ProjectionRevision (nullable);
+}
+
+/// RequestAttributionDTO inside a scene transaction is shared.fbs
+/// RequestAttribution (transport ros|http|internal, assurance, principal_id):
+/// identical (logical_scene_codec_internal.cpp:826-872).
+
+/// ResolvedSceneOperationDTO (logical_scene_codec_internal.cpp:1145-1236):
+/// the operation the scene owner resolved, discriminated by `kind`.
+table HostProjectionResolvedUpsert {
+  object:SceneObject (required);                    // l2.fbs
+  attachment:CarriedObjectAttachment (omittable);   // l2.fbs; written only when present (:1151-1153)
+}
+table HostProjectionResolvedRemove {
+  scene_resource_id:string (required);
+}
+table HostProjectionResolvedAttach {
+  attachment:CarriedObjectAttachment (required);
+  object:SceneObject (required);
+}
+table HostProjectionResolvedDetach {
+  object:SceneObject (required);
+  removed_attachment_id:string (required);
+  removed_attachment_revision:string (required);
+}
+table HostProjectionResolvedCollisionPolicy {
+  configured_policy:CollisionPolicy (required);     // l2.fbs
+  effective_policy:CollisionPolicy (required);
+}
+union HostProjectionResolvedOperation {
+  upsert_object:HostProjectionResolvedUpsert,
+  remove_object:HostProjectionResolvedRemove,
+  attach_carried_object:HostProjectionResolvedAttach,
+  detach_carried_object:HostProjectionResolvedDetach,
+  set_collision_policy:HostProjectionResolvedCollisionPolicy
+}
+
+/// SceneTransactionDTO: today a canonical-JSON string inside the binary
+/// packet (scene::EncodeSceneTransaction, logical_scene_codec_internal.cpp:
+/// 1802-1828; Decode 1832-1880, exactly 8 members). Differs from l2.fbs
+/// SceneTransactionRequest (the request before resolution): this is the
+/// owner's resolved transaction. Producer: the Manager's scene owner;
+/// consumer: the host projection, which applies the resolved delta.
+table HostProjectionSceneTransaction {
+  attribution:RequestAttribution (required);           // shared.fbs
+  original_request_digest:string (required);
+  prior_projection_revision:ProjectionRevision (required);
+  proposed_projection_revision:ProjectionRevision (required);
+  request_key:string (required);                       // 32 lowercase hex (contract 1.4)
+  resolution_evidence_digest:string (nullable);
+  resolved_operation:HostProjectionResolvedOperation (required, json_tag: "kind");
+  transaction_sequence:ulong;                          // != 0 (NPH:50)
+}
+
+/// projection_transaction (NativeProjectionTransactionRequest NPH:45-57;
+/// NPC:1068-1074, 1146-1148).
+table HostProjectionTransactionRequest {
+  execution_host_binding:HostProjectionBinding (required);
+  transaction:HostProjectionSceneTransaction (required);
+}
+
+/// The rebuild's maintenance successor: today `bool` + Apply id u64 + Apply
+/// generation u64 + predecessor revision, present together (WriteRebuild
+/// NPC:733-738, ReadRebuild NPC:748-753; Apply id as a number since v5).
+table HostProjectionMaintenanceSuccessor {
+  apply_id:ulong;
+  apply_generation:ulong;
+  maintenance_predecessor:ProjectionRevision (required);
+}
+
+/// projection_rebuild (core NativeProjectionRebuildDTO; WriteRebuild
+/// NPC:725-739, ReadRebuild NPC:741-758). The logical scene is today a
+/// canonical-JSON string (EncodeLogicalSceneSnapshot) of l2.fbs's
+/// LogicalSceneSnapshot shape (codec Snapshot 1400-1435).
+table HostProjectionRebuildRequest {
+  expected_execution_host_binding:HostProjectionBinding (required);
+  target_projection_revision:ProjectionRevision (required);
+  planning_collision_model:HostProjectionProduct (required);
+  logical_scene:LogicalSceneSnapshot (required);   // l2.fbs
+  maintenance_successor:HostProjectionMaintenanceSuccessor (nullable);
+}
+
+/// projection_bootstrap_rebuild (core NativeProjectionBootstrapRebuildDTO;
+/// NPC:760-788).
+table HostProjectionBootstrapRebuildRequest {
+  bootstrap_id:string (required);
+  bootstrap_generation:ulong;
+  execution_host_binding:HostProjectionBinding (required);
+  canonical_empty_target:ProjectionRevision (required);
+  planning_collision_model:HostProjectionProduct (required);
+  initialized_logical_scene:LogicalSceneSnapshot (required);  // canonical JSON string today
+}
+
+/// projection_bootstrap_status (core NativeProjectionBootstrapStatusQueryDTO;
+/// NPC:790-814).
+table HostProjectionBootstrapStatusQuery {
+  bootstrap_id:string (required);
+  bootstrap_generation:ulong;
+  execution_host_binding:HostProjectionBinding (required);
+  canonical_empty_target:ProjectionRevision (required);
+}
+
+/// projection_retain (NativeProjectionRetainRequest NPH:59-68; NPC:1088-1096,
+/// 1155-1158).
+table HostProjectionRetainRequest {
+  execution_host_binding:HostProjectionBinding (required);
+  projection_revision:ProjectionRevision (required);
+  projection_lease_id:string (required);
+}
+
+/// projection_release (NativeProjectionReleaseRequest NPH:70-77;
+/// NPC:1097-1104, 1159-1161).
+table HostProjectionReleaseRequest {
+  execution_host_binding:HostProjectionBinding (required);
+  projection_lease_id:string (required);
+}
+
+/// The target-carrier selector (core TargetCarrierSceneFrameRefDTO,
+/// scene_frame_resolution.hpp:15-24; NPC:468-478, 492-500).
+table HostProjectionTargetCarrierFrameRef {
+  controllable_component_id:string (required);
+  command_target_id:string (required);
+  frame_role_id:string (required);
+  /// OD-372: absent = the target's own frame.
+  frame_component_id:string (nullable);
+}
+
+/// SceneFrameResolutionSelectorDTO: byte 0 a scene-frame reference
+/// (WriteSceneFrameRef NPC:353-374: cell 0, component 1, passive model 2,
+/// the l2.fbs SceneFrameRef shapes), byte 1 a target carrier
+/// (NPC:461-505).
+union HostProjectionFrameSelector {
+  cell_frame:CellFrameRef,                         // l2.fbs
+  component_frame:ComponentFrameRef,               // l2.fbs
+  passive_model_frame:PassiveModelFrameRef,        // l2.fbs
+  target_carrier:HostProjectionTargetCarrierFrameRef
+}
+
+/// SceneFrameResolutionQueryDTO (WriteSceneFrameQuery NPC:461-481,
+/// ReadSceneFrameQuery NPC:483-512).
+table HostProjectionSceneFrameQuery {
+  selector:HostProjectionFrameSelector (required, json_tag: "kind");
+  projection_binding:HostProjectionLeaseBinding (required);
+}
+
+/// projection_scene_frame (NativeProjectionSceneFrameRequest NPH:79-86;
+/// NPC:1105-1112, 1162-1164).
+table HostProjectionSceneFrameRequest {
+  execution_host_binding:HostProjectionBinding (required);
+  query:HostProjectionSceneFrameQuery (required);
+}
+
+/// projection_effective_policy (NativeProjectionEffectivePolicyRequest
+/// NPH:88-97; NPC:1113-1122, 1165-1168).
+table HostProjectionEffectivePolicyRequest {
+  execution_host_binding:HostProjectionBinding (required);
+  logical_scene:LogicalSceneSnapshot (required);   // canonical JSON string today
+  effective_policy_revision_id:ulong;              // != 0 (NPH:94)
+}
+
+/// projection_commit_preflight (NativeProjectionCommitPreflightRequest
+/// NPH:99-113, OD-376; NPC:1123-1137, 1169-1175).
+table HostProjectionCommitPreflightRequest {
+  execution_host_binding:HostProjectionBinding (required);
+  selected_projection_revision:ProjectionRevision (required);
+  transaction:HostProjectionSceneTransaction (nullable);
+}
+
+// =========================================================================
+// Results (host -> Manager)
+// =========================================================================
+
+/// projection_prepare: the request echoed (NativeProjectionPrepareResult
+/// NPH:35-37; NPC:1256-1258, 1307-1308).
+table HostProjectionPrepareResult {
+  request:HostProjectionPrepareRequest (required);
+}
+
+/// ProjectionCommitResultStateDTO (core scene_transaction.hpp:345-350;
+/// byte NPC:850, ReadProjectionCommitState NPC:852-865). Differs from l2.fbs
+/// SceneProjectionCommitStatus (`accepted` here, `not_attempted` there).
+enum HostProjectionCommitState : ubyte { accepted, committed, rejected_rollback_proven, failed_projection_uncertain }
+
+/// ProjectionCommitResultDTO (core scene_transaction.hpp:353-361;
+/// WriteProjectionCommit NPC:836-850, ReadProjectionCommit NPC:867-884).
+/// Result of projection_transaction (and of projection_rebuild).
+table HostProjectionCommitResult {
+  transaction_sequence:ulong = null (nullable);
+  proposed_projection_revision:ProjectionRevision (required);
+  result:HostProjectionCommitState;
+  acknowledged_projection_revision:ProjectionRevision (nullable);
+  native_projection_generation:ulong = null (nullable);
+  rollback_proven:bool;
+  resulting_health:HostProjectionHealth (required);
+  error:ExecutionError (nullable);
+}
+
+/// NativeProjectionBootstrapRebuildState (core projection_bootstrap.hpp:
+/// 232-236; NPC:907-921).
+enum HostProjectionBootstrapRebuildState : ubyte { rebuilt, already_exact, failed_projection_uncertain }
+
+/// core NativeProjectionBootstrapRebuildResultDTO (WriteBootstrapRebuildResult
+/// NPC:886-905, Read NPC:923-946).
+table HostProjectionBootstrapRebuildResult {
+  bootstrap_id:string (required);
+  bootstrap_generation:ulong;
+  execution_host_binding:HostProjectionBinding (required);
+  canonical_empty_target:ProjectionRevision (required);
+  planning_collision_model:HostProjectionProduct (required);
+  initialized_logical_scene:LogicalSceneSnapshot (required);
+  state:HostProjectionBootstrapRebuildState;
+  acknowledged_target:ProjectionRevision (nullable);
+  native_projection_generation:ulong = null (nullable);
+  projection_content_digest:string (nullable);
+  resulting_health:HostProjectionHealth (required);
+  error:ExecutionError (nullable);
+}
+
+/// NativeProjectionBootstrapStatusState (core projection_bootstrap.hpp:
+/// 287-292; NPC:969-985).
+enum HostProjectionBootstrapStatusState : ubyte { absent, rebuilding, rebuilt, failed_projection_uncertain }
+
+/// core NativeProjectionBootstrapStatusDTO (WriteBootstrapStatus NPC:948-967,
+/// Read NPC:987-1008).
+table HostProjectionBootstrapStatus {
+  bootstrap_id:string (required);
+  bootstrap_generation:ulong;
+  execution_host_binding:HostProjectionBinding (required);
+  canonical_empty_target:ProjectionRevision (required);
+  state:HostProjectionBootstrapStatusState;
+  acknowledged_target:ProjectionRevision (nullable);
+  native_projection_generation:ulong = null (nullable);
+  projection_content_digest:string (nullable);
+  resulting_health:HostProjectionHealth (required);
+  error:ExecutionError (nullable);
+}
+
+/// projection_retain (NativeProjectionRetainResult NPH:121-123;
+/// NPC:1272-1274, 1317-1318).
+table HostProjectionRetainResult {
+  projection_binding:HostProjectionLeaseBinding (required);
+}
+
+/// projection_release (NativeProjectionReleaseResult NPH:125-127;
+/// NPC:1275-1281, 1319-1321; non-empty id).
+table HostProjectionReleaseResult {
+  projection_lease_id:string (required);
+}
+
+/// ResolvedFrameDTO (WriteResolvedFrame NPC:400-436, ReadResolvedFrame
+/// NPC:438-458): byte 0 cell, 1 component model, 2 passive model.
+table HostProjectionResolvedCellFrame {
+  cell_id:string (required);
+  compiled_frame_name:string (required);
+}
+table HostProjectionResolvedComponentModelFrame {
+  controllable_component_id:string (required);
+  model_instance_id:string (required);
+  frame_role_id:string (required);
+  compiled_frame_name:string (required);
+  model_revision:string (required);
+}
+table HostProjectionResolvedPassiveModelFrame {
+  model_instance_id:string (required);
+  frame_role_id:string (required);
+  compiled_frame_name:string (required);
+  model_revision:string (required);
+}
+union HostProjectionResolvedFrame {
+  cell:HostProjectionResolvedCellFrame,
+  component:HostProjectionResolvedComponentModelFrame,
+  passive_model:HostProjectionResolvedPassiveModelFrame
+}
+
+/// projection_scene_frame: SceneFrameResolutionReceiptDTO (core
+/// scene_frame_resolution.hpp:98-104; WriteSceneFrameReceipt NPC:514-532,
+/// ReadSceneFrameReceipt NPC:534-554). Pose: 7 doubles x,y,z,qx,qy,qz,qw
+/// (WritePose NPC:331-345), finite (NPC:74-79): shared.fbs Pose.
+table HostProjectionSceneFrameReceipt {
+  resolved_frame:HostProjectionResolvedFrame (required, json_tag: "kind");
+  frame_pose_in_cell:Pose (required);
+  component_attachment_revisions:[string] (required);  // codec bound 4096 (kMaximumCollectionEntries NPC:33): see the hand-back
+  projection_binding:HostProjectionLeaseBinding (required);
+  predicted_state_digest:string (nullable);
+  resolution_evidence_digest:string (required);
+}
+
+/// The commit preflight's effective policy: today bool + policy | error
+/// (WriteEffectivePolicyResult NPC:1040-1049, Read NPC:1051-1057).
+table HostProjectionEffectivePolicyRefusal {
+  error:ExecutionError (required);
+}
+union HostProjectionEffectivePolicyOutcome {
+  policy:CollisionPolicy,                       // l2.fbs
+  refused:HostProjectionEffectivePolicyRefusal
+}
+
+/// projection_commit_preflight (NativeProjectionCommitPreflightResult
+/// NPH:115-119; NPC:1282-1288, 1324-1331). Absent `effective_policy`: no
+/// transaction, or the projection is not healthy at its predecessor.
+table HostProjectionCommitPreflightResult {
+  health:HostProjectionHealth (required);
+  effective_policy:HostProjectionEffectivePolicyOutcome (nullable, json_tag: "kind");
+}
+
+// ---------------------------------------------------------------------------
+// The MFNK
+// Kernel Apply-fence RPC and the MFNS selected-runtime-composition RPC, both
+// carried on the execution host's fd 3 management channel today
+// (retained_execution_host_unit_adapter.cpp:92, :1771-1794 fence;
+// ros_managed_runtime_host.cpp:10275-10290 composition, :10597-10670 fence).
+// 0.4.1 codecs: manyforge_component_manager/src/kernel_apply_fence_rpc_internal.cpp
+// (KAF below) and selected_runtime_composition_rpc_internal.cpp (SRC below).
+// Both answer exactly one reply per request; a failure (KAF ResponseKind
+// kFailure :897, SRC kFailureTag :24) is the reply frame's `error:ExecutionError`
+// (codes: kernel_apply_fence_request_failed RMH:10600/10661/10664;
+// selected_runtime_composition_request_failed RMH:10288/10569, or the typed
+// error's own code via SelectedRuntimeCompositionRpcError RMH:10547, e.g.
+// scenario_composition_refused, installed_process_inventory_invalid RMH:10541).
+//
+//
+// Today's magics are versions, not data: "MFNKAFR3" (controller-only scopes)
+// and "MFNKAFR6" (the "provider format": a scope with a provider domain,
+// KAF:23-29, :333-340); "MFNSRC7\0" (SRC:21). In the schema the provider
+// format is the presence of a domain's `provider` field; the version is the
+// frame's schema_version (OD-470 (j)).
+// Collections: KAF and SRC refuse more than 4096 entries per vector
+// (kMaximumCollectionEntries KAF:30, SRC:22), a codec bound, not a receiver
+// rule, so no `capacity` here except the inventory rows, whose 4096 IS the
+// receiver's rule (kMaximumComponentProcessInventoryEntries
+// selected_runtime_composition.hpp:159, checked by
+// selected_bundle_transition.cpp:78-79, filled to it by RMH:10504).
+// ---------------------------------------------------------------------------
+
+// =========================================================================
+// MFNK: Kernel Apply fence
+// =========================================================================
+
+/// ApplyFenceBusyDispositionDTO (core configuration_fence.hpp:347), one byte
+/// (KAF:546).
+enum HostFenceBusyDisposition : ubyte { reject_if_affected_busy }
+
+/// ConfigurationFenceState (configuration_fence.hpp:474), one byte (KAF:826).
+enum HostFenceState : ubyte { held, released }
+
+/// ApplyFenceAcquireAttemptReconcileState (configuration_fence.hpp:715), one
+/// byte (KAF:885).
+enum HostFenceAttemptState : ubyte { accepted_exact, not_seen, conflicting, uncertain }
+
+/// ProviderConfigurationFenceOccurrenceDTO (configuration_fence.hpp:~140),
+/// KAF:342-349. Producer: the Manager's Apply scope (fence coordinator);
+/// consumer: the host's fence owner (managed_kernel_apply_fence_owner.cpp).
+table HostFenceProviderOccurrence {
+  controllable_component_id:string (required);
+  provider_instance_id:string (required);
+  signal_configuration_digest:string (required);
+  output_resources:[string] (required);   // ResourceId, KAF:348
+}
+
+/// ProviderConfigurationFenceDomainDTO (configuration_fence.hpp:155): written
+/// only in the provider format, after a `true` kind byte (KAF:374-390). The
+/// DTO requires at least one of the two (configuration_fence.hpp:176).
+table HostFenceProviderDomain {
+  predecessor_provider:HostFenceProviderOccurrence (nullable);
+  candidate_provider:HostFenceProviderOccurrence (nullable);
+}
+
+/// ConfigurationFenceDomainScopeDTO (configuration_fence.hpp:160), KAF:370-391.
+/// `provider` absent = the controller payload (variant alternative 0).
+table HostFenceDomainScope {
+  control_domain_id:string (required);
+  predecessor_control_domain_revision:string (nullable);
+  candidate_control_domain_revision:string (nullable);
+  provider:HostFenceProviderDomain (nullable);
+}
+
+/// ConfigurationFenceBindingScopeDTO (configuration_fence.hpp:~205),
+/// KAF:392-403.
+table HostFenceBindingScope {
+  control_binding_id:string (required);
+  predecessor_control_binding_revision:string (nullable);
+  candidate_control_binding_revision:string (nullable);
+}
+
+/// ConfigurationFenceScopeDTO (configuration_fence.hpp:237), KAF:362-407.
+/// Also the standalone scope record (EncodeConfigurationFenceScopeRecord
+/// KAF:976-991) that the Manager's Apply journal persists for provider scopes
+/// (manager_apply_journal.cpp:935, :1022, prefix
+/// "MF-PROVIDER-FENCE-DOMAINS-V1:").
+table HostFenceScope {
+  controllable_component_ids:[string] (required);  // sorted, unique
+  domains:[HostFenceDomainScope] (required);       // sorted by control_domain_id
+  bindings:[HostFenceBindingScope] (required);     // sorted by control_binding_id
+  resources:[string] (required);                   // ResourceId, sorted
+}
+
+/// DomainActiveControlConfigurationDTO, KAF:450-472.
+table HostFenceActiveConfiguration {
+  control_domain_id:string (required);
+  active_control_configuration_id:string (required);
+  active_control_configuration_generation:ulong;
+}
+
+/// ApplyFenceOwnerDTO, KAF:474-490: the Apply that owns the fence.
+/// Same members as shared.fbs NamedApplyTransaction (apply_generation,
+/// apply_id), so that table is reused for it.
+
+/// ExecutionHostEpochDTO, KAF:595-617. Producer: the host's fence owner.
+table HostFenceExecutionHostEpoch {
+  runtime_unit_id:string (required);
+  runtime_epoch:string (required);
+  durable_stop_fence_ledger_digest:string (required);
+  publication_generation:ulong;
+}
+
+/// ConfigurationFenceAdmissionQueryDTO, KAF:619-634.
+table HostFenceAdmissionQuery {
+  affected_scope:HostFenceScope (required);
+}
+
+/// ApplyConfigurationFenceIntentDTO (configuration_fence.hpp:404), KAF:508-541.
+/// Producer: manager_apply_fence_coordinator.cpp; consumer: the host's fence
+/// owner, which also keeps its record bytes in the in-memory ledger and
+/// derives the fence id from them (managed_kernel_apply_fence_owner.cpp:178,
+/// :521).
+table HostFenceIntent {
+  /// PublicRequestContextDTO: the request key (two big-endian uint64 halves
+  /// on today's wire, KAF:296-299) and the source label; the typed form is
+  /// the shared request-key text (ApplyRequest, shared.fbs).
+  owner_request_context:ApplyRequest (required);
+  owner_transaction:NamedApplyTransaction (required);
+  scope:HostFenceScope (required);
+  busy_disposition:HostFenceBusyDisposition;
+  expected_retained_bundle_id:string (required);
+  expected_graph_revision:string (required);
+  expected_operation_resource_generation:ulong;
+  expected_fence_generation:ulong;
+  expected_active_control_configurations:[HostFenceActiveConfiguration] (required);
+  reason:string (required);
+}
+
+/// ConfigurationFenceAcceptedDTO without its scope: the members today's wire
+/// writes once the scope is shared with the echoed intent (KAF:557-572,
+/// shared_scope != nullptr from the attempt result KAF:886-891).
+table HostFenceAcceptance {
+  configuration_fence_id:string (required);
+  configuration_fence_generation:ulong;
+  accepted_at_ns:long;
+  replay_status:RequestReplayStatus;   // shared.fbs:152; one byte KAF:492-505
+}
+
+/// ConfigurationFenceAcceptedDTO, the fence_acquire result (KAF:551-572).
+table HostFenceAccepted {
+  acceptance:HostFenceAcceptance (required);
+  captured_scope:HostFenceScope (required);
+}
+
+/// ConfigurationFenceAdmissionSnapshotDTO, the fence_observe_admission result
+/// (KAF:636-673). `result_digest` is sha256 over today's MFNK response bytes
+/// (managed_kernel_apply_fence_owner.cpp:509; see hand-back).
+table HostFenceAdmissionSnapshot {
+  echoed_query:HostFenceAdmissionQuery (required);
+  execution_host_epoch:HostFenceExecutionHostEpoch (required);
+  active_projection_revision:ProjectionRevision (required);   // shared.fbs:1436
+  active_public_pointer_digest:string (required);
+  operation_resource_generation:ulong;
+  configuration_fence_generation:ulong;
+  active_control_configurations:[HostFenceActiveConfiguration] (required);
+  affected_queued_operation_count:ulong;
+  affected_active_operation_count:ulong;
+  result_digest:string (required);
+}
+
+/// ConfigurationFenceReconciliationEvidenceDTO without its scope (KAF:675-701;
+/// the status reply writes it so, its scope being the query's expected_scope,
+/// KAF:824-825).
+table HostFenceEvidence {
+  execution_host_epoch:HostFenceExecutionHostEpoch (required);
+  owner_transaction:NamedApplyTransaction (required);
+  configuration_fence_id:string (required);
+  configuration_fence_generation:ulong;
+  operation_resource_generation:ulong;
+  active_graph_revision:string (required);
+  active_projection_revision:ProjectionRevision (required);
+  active_publication_generation:ulong;
+  active_public_pointer_digest:string (required);
+  active_control_configurations:[HostFenceActiveConfiguration] (required);
+  affected_queued_operation_count:ulong;
+  affected_active_operation_count:ulong;
+  evidence_digest:string (required);
+}
+
+/// ConfigurationFenceReconciliationEvidenceDTO (KAF:675-701).
+table HostFenceReconciliationEvidence {
+  evidence:HostFenceEvidence (required);
+  reconciled_scope:HostFenceScope (required);
+}
+
+/// ConfigurationFenceReleaseDTO, the fence_release request (KAF:731-746).
+/// Carries no active publication (KAF:1176-1178). Producer:
+/// manager_apply_fence_coordinator.cpp; consumer: the host's fence owner.
+table HostFenceRelease {
+  reconciliation_evidence:HostFenceReconciliationEvidence (required);
+}
+
+/// The receipt members of ConfigurationFenceReleasedDTO that today's wire
+/// writes once the evidence is shared (KAF:772-797).
+table HostFenceReleaseReceipt {
+  released_at_ns:long;
+  replay_status:RequestReplayStatus;
+  release_receipt_digest:string (required);
+}
+
+/// ConfigurationFenceReleasedDTO, the fence_release result (KAF:748-770).
+table HostFenceReleased {
+  request:HostFenceRelease (required);
+  execution_host_epoch:HostFenceExecutionHostEpoch (required);
+  receipt:HostFenceReleaseReceipt (required);
+}
+
+/// ConfigurationFenceStatusQueryDTO (KAF:796-817).
+table HostFenceStatusQuery {
+  owner_transaction:NamedApplyTransaction (required);
+  configuration_fence_id:string (required);
+  configuration_fence_generation:ulong;
+  expected_scope:HostFenceScope (required);
+}
+
+/// ConfigurationFenceStatusDTO, the fence_query_status result (KAF:819-861).
+/// The evidence's scope is the query's expected_scope and the release
+/// receipt's evidence and epoch are `reconciliation_evidence`'s (KAF:824,
+/// :831; the DTO's validity relation proves both).
+table HostFenceStatus {
+  echoed_query:HostFenceStatusQuery (required);
+  reconciliation_evidence:HostFenceEvidence (required);
+  state:HostFenceState;
+  admission_fenced:bool;
+  release_receipt:HostFenceReleaseReceipt (nullable);
+  required_compensation_or_operator_direction:string (required);
+  result_digest:string (required);
+  /// The fence's recorded failure (ErrorDTO, KAF:258-290; no producer on
+  /// today's wire).
+  error:ExecutionError (nullable);
+}
+
+/// ApplyFenceAcquireAttemptQueryDTO (KAF:863-880).
+table HostFenceAttemptQuery {
+  persisted_intent:HostFenceIntent (required);
+  persisted_attempt_digest:string (required);
+}
+
+/// ApplyFenceAcquireAttemptReconcileResultDTO, the fence_reconcile_attempt
+/// result (KAF:882-922). The accepted fence's scope is the persisted
+/// intent's (KAF:888-891).
+table HostFenceAttemptResult {
+  execution_host_epoch:HostFenceExecutionHostEpoch (required);
+  echoed_query:HostFenceAttemptQuery (required);
+  state:HostFenceAttemptState;
+  accepted_fence:HostFenceAcceptance (nullable);
+  admission_fenced:bool;
+  required_compensation_or_operator_direction:string (required);
+  result_digest:string (required);
+  error:ExecutionError (nullable);
+}
+
+// The channel packet (KernelApplyFenceRpcPacket, kernel_apply_fence_rpc_internal.hpp:48-57):
+// the request record plus the Manager's current publication on every kind
+// but Release (KAF:1164-1173, :1176-1178). The host stores it before acting
+// (RMH:10606-10610). Producer: retained_execution_host_unit_adapter.cpp:1771.
+// The publication fields are exactly HostActivePublicationReceipt's
+// (KAF:1104-1126: transaction kind byte 1 apply / 2 bootstrap, projection
+// revision, optional expected previous generation, private materialization
+// digest, publication generation, durable public pointer digest).
+
+/// fence_observe_admission (RequestKind 1, KAF:915).
+table HostFenceObserveAdmissionRequest {
+  query:HostFenceAdmissionQuery (required);
+  active_publication:HostActivePublicationReceipt (required);
+}
+
+/// fence_acquire (RequestKind 2).
+table HostFenceAcquireRequest {
+  intent:HostFenceIntent (required);
+  active_publication:HostActivePublicationReceipt (required);
+}
+
+/// fence_reconcile_attempt (RequestKind 3).
+table HostFenceReconcileAttemptRequest {
+  query:HostFenceAttemptQuery (required);
+  active_publication:HostActivePublicationReceipt (required);
+}
+
+/// fence_query_status (RequestKind 5).
+table HostFenceQueryStatusRequest {
+  query:HostFenceStatusQuery (required);
+  active_publication:HostActivePublicationReceipt (required);
+}
+
+// fence_release (RequestKind 6) is HostFenceRelease itself.
+
+// =========================================================================
+// MFNS: selected runtime composition
+// =========================================================================
+
+/// HostApplyOutcome (selected_runtime_composition.hpp:68), one byte (SRC:504, decoded :580-583).
+enum HostCompositionApplyOutcome : ubyte { succeeded, failed }
+
+/// ProcessPresenceState (runtime_observation.hpp:30), one byte (SRC:327).
+/// Same set as shared.fbs ProcessPresence, which is reused instead.
+
+/// ControllerLaunchCleanupState (core controller_launch_group_drain.hpp:14),
+/// one byte (SRC:328).
+enum HostCompositionCleanupState : ubyte { not_requested, pending, unknown, drained }
+
+/// ManagerComponentProcessOwnerKindDTO (selected_runtime_composition.hpp:114);
+/// today written only for local rows in the "None owners" tail (SRC:375-391).
+enum HostCompositionProcessOwnerKind : ubyte { controller_launch, pneumatic_none_local }
+
+/// ComponentLifecycleStateDTO (core component_lifecycle.hpp:42), one byte
+/// (SRC:529). Not shared.fbs ComponentLifecycle (a different, public set).
+enum HostCompositionLifecycleState : ubyte {
+  undeclared, declared, prepared, active, degraded, faulted, disabling, disabled
+}
+
+/// HostApplyProgramSelection (selected_runtime_composition.hpp:31), SRC:270-273.
+table HostCompositionProgramSelection {
+  program_revision:string (required);
+  program_binding_id:string (required);
+}
+
+/// HostApplyRequest (selected_runtime_composition.hpp:46), SRC:260-290.
+/// Producer: MakeHostApplyRequest (the Manager's Apply, under its fence);
+/// consumer: the host's Apply (RMH:10275-10290 dispatch).
+table HostCompositionApplyRequest {
+  apply:NamedApplyTransaction (required);         // shared.fbs
+  candidate_retained_bundle_id:string (required);
+  candidate_graph_revision:string (required);
+  components:[string] (required);                 // sorted
+  retained_components:[string] (required);        // sorted
+  removed_components:[string] (required);         // sorted
+  removed_domains:[string] (required);            // ControlDomainId, sorted
+  program:HostCompositionProgramSelection (nullable);
+}
+
+/// HostApplyResult (selected_runtime_composition.hpp:73), SRC:500-508.
+/// `error` present exactly when failed (valid(), hpp:78-80); it is the
+/// Apply's outcome, not an RPC failure.
+table HostCompositionApplyResult {
+  outcome:HostCompositionApplyOutcome;
+  error:ExecutionError (nullable);
+}
+
+/// ManagerComponentProcessInventoryRequestDTO (selected_runtime_composition.hpp:96),
+/// SRC:292-320. `include_component_lifecycles` is today's lifecycle request
+/// tail (SRC:298-301, magic "MFNSRC4-INSTALLED-LIFECYCLE-V1").
+table HostCompositionInventoryRequest {
+  predecessor_projection_revision:ProjectionRevision (required);
+  expected_predecessor_publication_generation:ulong;
+  expected_predecessor_public_pointer_digest:string (required);
+  runtime_unit_id:string (required);
+  runtime_epoch:string (required);
+  include_component_lifecycles:bool;
+}
+
+/// ControllerLaunchGroupDrainReceipt (core controller_launch_group_drain.hpp:23),
+/// SRC:329-334.
+table HostCompositionDrainReceipt {
+  leader_pid:int;        // uint32 on today's wire, refused above INT32_MAX (SRC:352)
+  controllable_component_id:string (required);
+  launch_identity:string (required);
+  observed_utc:string (required);
+}
+
+/// ManagerPneumaticNoneProcessOwnerDTO (selected_runtime_composition.hpp:119),
+/// SRC:362-373.
+table HostCompositionPneumaticNoneOwner {
+  command_target_id:string (required);
+  control_binding_id:string (required);
+  control_binding_revision:string (required);
+}
+
+/// ManagerComponentProcessOccurrenceDTO (selected_runtime_composition.hpp:131),
+/// SRC:322-360 plus the row's part of the "None owners" tail (SRC:375-420:
+/// owner kind + owner by row index, magic "MFNSRC4-INSTALLED-PNEUMATIC-NONE-V1").
+table HostCompositionProcessOccurrence {
+  controllable_component_id:string (required);
+  launch_identity:string (required);
+  leader_pid:int;        // uint32 on today's wire, refused above INT32_MAX (SRC:344)
+  process_presence:ProcessPresence;                 // shared.fbs
+  cleanup_state:HostCompositionCleanupState;
+  receipt:HostCompositionDrainReceipt (nullable);
+  installed_runtime_identity:string (nullable);     // ContentDigest
+  process_owner_kind:HostCompositionProcessOwnerKind;
+  /// Present exactly for pneumatic_none_local (the DTO's validity).
+  pneumatic_none_owner:HostCompositionPneumaticNoneOwner (nullable);
+}
+
+/// ManagerComponentLifecycleObservationDTO (selected_runtime_composition.hpp:222),
+/// SRC:522-530.
+table HostCompositionLifecycleObservation {
+  controllable_component_id:string (required);
+  generation:ulong;      // ComponentLifecycleGeneration
+  state:HostCompositionLifecycleState;
+}
+
+/// ManagerComponentProcessInventoryResultDTO (selected_runtime_composition.hpp:230),
+/// SRC:509-531, decoded :552-578. Producer: the host's inventory (RMH:10380-10545); consumer:
+/// the Manager's Apply and Close (selected_bundle_transition.cpp:78).
+/// `error`: the rows are kept but completeness is unknown (hpp:233).
+/// `component_lifecycles` empty = today's absent lifecycle tail (SRC:574
+/// refuses an empty tail, so empty and absent are one value).
+table HostCompositionInventoryResult {
+  request:HostCompositionInventoryRequest (required);
+  /// No capacity (OD-470 (be) 108): the 0.4.1 bound 4096
+  /// (kMaximumComponentProcessInventoryEntries selected_runtime_composition.hpp:159,
+  /// checked selected_bundle_transition.cpp:78-79) was a codec bound; the root
+  /// byte bound bounds memory and no receiver keeps the rows in a fixed table.
+  process_occurrences:[HostCompositionProcessOccurrence] (required);
+  error:ExecutionError (nullable);
+  component_lifecycles:[HostCompositionLifecycleObservation] (required);   // as process_occurrences
+}
+
+// =========================================================================
+// The channel
+// =========================================================================
+
+/// Manager -> host. Union values named as the adapter's exchange kinds
+/// (retained_execution_host_unit_adapter.cpp:567-576) and today's text
+/// commands.
+union HostManagementRequest (reply_union: "HostManagementResult") {
+  status:HostStatusQuery,
+  shutdown:HostShutdownRequest,
+  shutdown_progress:HostShutdownProgressQuery,
+  projection_prepare:HostProjectionPrepareRequest,
+  projection_health:HostProjectionHealthQuery,
+  projection_transaction:HostProjectionTransactionRequest,
+  projection_rebuild:HostProjectionRebuildRequest,
+  projection_bootstrap_rebuild:HostProjectionBootstrapRebuildRequest,
+  projection_bootstrap_status:HostProjectionBootstrapStatusQuery,
+  projection_retain:HostProjectionRetainRequest,
+  projection_release:HostProjectionReleaseRequest,
+  projection_scene_frame:HostProjectionSceneFrameRequest,
+  projection_effective_policy:HostProjectionEffectivePolicyRequest,
+  projection_commit_preflight:HostProjectionCommitPreflightRequest,
+  fence_observe_admission:HostFenceObserveAdmissionRequest,
+  fence_acquire:HostFenceAcquireRequest,
+  fence_reconcile_attempt:HostFenceReconcileAttemptRequest,
+  fence_query_status:HostFenceQueryStatusRequest,
+  fence_release:HostFenceRelease,
+  cell_admission_get:CellAdmissionGetCommand,
+  cell_admission_acquire:HostAdmissionAcquireRequest,
+  cell_admission_release:HostAdmissionReleaseRequest,
+  cell_admission_recovery_receipt:CellAdmissionRecoveryReceiptQuery,
+  cell_admission_validate_program_reset_scene:ProgramResetSceneAuthorization,
+  host_apply:HostCompositionApplyRequest,
+  component_process_inspection:HostCompositionInventoryRequest
+}
+
+/// Host -> Manager: the answered request's result; the union value names the
+/// request it answers (today MFCA3 echoes its command,
+/// kernel_cell_admission_rpc_internal.cpp:703, and the Manager refuses a
+/// foreign one, retained_execution_host_unit_adapter.cpp:1841-1842, 2113-2115).
+union HostManagementResult {
+  status:HostStatus,
+  shutdown:HostShutdownAccepted,
+  shutdown_progress:HostShutdownProgress,
+  projection_prepare:HostProjectionPrepareResult,
+  projection_health:HostProjectionHealth,
+  projection_transaction:HostProjectionCommitResult,
+  projection_rebuild:HostProjectionCommitResult,
+  projection_bootstrap_rebuild:HostProjectionBootstrapRebuildResult,
+  projection_bootstrap_status:HostProjectionBootstrapStatus,
+  projection_retain:HostProjectionRetainResult,
+  projection_release:HostProjectionReleaseResult,
+  projection_scene_frame:HostProjectionSceneFrameReceipt,
+  projection_effective_policy:CollisionPolicy,
+  projection_commit_preflight:HostProjectionCommitPreflightResult,
+  fence_observe_admission:HostFenceAdmissionSnapshot,
+  fence_acquire:HostFenceAccepted,
+  fence_reconcile_attempt:HostFenceAttemptResult,
+  fence_query_status:HostFenceStatus,
+  fence_release:HostFenceReleased,
+  /// MFCA3 response tag 0 (kernel_cell_admission_rpc_internal.cpp:709-712).
+  cell_admission_get:AuthoringAdmission,
+  /// Tag 1 (:713-716).
+  cell_admission_acquire:CellAdmissionClaim,
+  /// Tag 0.
+  cell_admission_release:AuthoringAdmission,
+  /// Tag 3 (:717-720).
+  cell_admission_recovery_receipt:CellAdmissionRecoveryReceipt,
+  /// Tag 4.
+  cell_admission_validate_program_reset_scene:HostAdmissionResetSceneValidated,
+  host_apply:HostCompositionApplyResult,
+  component_process_inspection:HostCompositionInventoryResult
+}
+
+/// The request kinds, for a refusal (the same names as the request union).
+enum HostManagementCommand : ubyte {
+  status,
+  shutdown,
+  shutdown_progress,
+  projection_prepare,
+  projection_health,
+  projection_transaction,
+  projection_rebuild,
+  projection_bootstrap_rebuild,
+  projection_bootstrap_status,
+  projection_retain,
+  projection_release,
+  projection_scene_frame,
+  projection_effective_policy,
+  projection_commit_preflight,
+  fence_observe_admission,
+  fence_acquire,
+  fence_reconcile_attempt,
+  fence_query_status,
+  fence_release,
+  cell_admission_get,
+  cell_admission_acquire,
+  cell_admission_release,
+  cell_admission_recovery_receipt,
+  cell_admission_validate_program_reset_scene,
+  host_apply,
+  component_process_inspection
+}
+
+table HostManagementRequestFrame {
+  body:HostManagementRequest (required, json_tag: "");
+}
+
+table HostManagementReplyFrame {
+  body:HostManagementResult (required, json_tag: "");
+}
+
+/// A request the host refused (ErrorDTO {code, message, details}, no
+/// producer on today's wire): MFNP ResponseKind kFailure
+/// (native_projection_rpc_internal.cpp:1030, 1231, 1305; codes
+/// native_projection_request_failed, native_projection_rpc_bound_exceeded),
+/// MFNK kFailure (kernel_apply_fence_rpc_internal.cpp:945, 1212; code
+/// kernel_apply_fence_request_failed or the fence owner's), MFCA3 tag 2
+/// (kernel_cell_admission_rpc_internal.cpp:723-734; the Kernel's code or
+/// cell_admission_request_failed), MFNS kFailureTag
+/// (selected_runtime_composition_rpc_internal.cpp:26; code
+/// selected_runtime_composition_request_failed or the typed error's own).
+/// `command` carries MFCA3's command echo for every kind (today only MFCA3
+/// writes it): see the hand-back.
+table HostManagementRefusal {
+  command:HostManagementCommand;
+  error:ExecutionError (required);
+}
+
+union HostManagementMessage {
+  /// Manager -> host, the first frame (today's text `hello`).
+  hello:Hello,
+  /// Host -> Manager, the answer to the Hello.
+  ready:HostReady,
+  request:HostManagementRequestFrame,
+  reply:HostManagementReplyFrame,
+  refusal:HostManagementRefusal,
+  error:ErrorFrame
+}
+
+/// request_bytes, answer_bytes: one packet each way, kMaximumManagedRuntimeRpcPacketBytes
+/// = kMaximumCellAdmissionPrivateBinaryBytes = 256 KiB
+/// (manyforge_component_manager/include/manyforge_component_manager/kernel_cell_admission_rpc_internal.hpp:9-10,
+/// manyforge_core/include/manyforge_core/types/cell_admission.hpp:20-21;
+/// kMaximumControlPacketBytes retained_execution_host_unit_adapter.cpp:102-109,
+/// which also covers MFNP's, MFNK's and MFNS's own 256 KiB bounds,
+/// native_projection_rpc_internal.hpp:6-7, kernel_apply_fence_rpc_internal.hpp:6-7,
+/// selected_runtime_composition_rpc_internal.hpp:6-7).
+/// path "cold": no Stop, cancel or feedback travels here; it carries Apply,
+/// projection, fence and admission exchanges and the status/shutdown
+/// observation (the time-critical paths are L1 and the execution command
+/// socket).
+table HostManagementFrame (schema_version: "1", json_api_version: "",
+                           request_bytes: "262144", answer_bytes: "262144", path: "cold") {
+  message:HostManagementMessage (required, json_tag: "");
+}
+
+root_type HostManagementFrame;
+file_identifier "MFHM";

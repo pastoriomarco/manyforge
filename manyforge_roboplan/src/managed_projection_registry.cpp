@@ -176,8 +176,8 @@ MakeFilesystemManagedProjectionAssetSource(
 /// the projection. Worker threads acquire no registry lock at all, so joining a
 /// settled worker under mutex_ cannot deadlock, and one provider's pending job
 /// can never delay another provider's submission or an ordinary health/status
-/// read. Drain() is the single documented exception: it runs only after request
-/// ingress has closed, when no worker can still be waiting on the strand.
+/// read. Drain() takes the worker handles under mutex_ and joins them without
+/// it.
 class ManagedProjectionRegistry::Impl final {
 public:
   Impl(ManagedProjectionRegistryConfig config,
@@ -386,18 +386,28 @@ public:
     reclaim(projections_, removed);
   }
 
-  void Drain() {
-    // Request ingress is stopped before this is called. Keep the registry and
-    // every active composition dependency alive until all accepted projection
-    // work has reached a terminal result. Waiting here is allowed only because
-    // ingress is closed: a projection worker acquires no registry lock and
-    // never waits for the request strand, so neither the wait nor the join of
-    // an already accepted worker can deadlock against work owned here. The
-    // Rebuild workers never need registry state.
-    std::lock_guard lock(mutex_);
-    for (auto &[_, pending] : pending_rebuilds_) {
-      pending.result.wait();
-      pending.worker.join();
+  void Drain(const std::function<void()> &joining_for_test) {
+    // Request ingress is stopped before this is called, so no Rebuild is
+    // accepted meanwhile and this is the sole shutdown owner. Keep the registry
+    // and every active composition dependency alive until all accepted
+    // projection work has finished. The exact worker handles are taken under
+    // mutex_ (the retained result records stay for exact replay) and joined
+    // without it: a worker whose result is already set may still be unwinding.
+    std::vector<std::thread> workers;
+    {
+      std::lock_guard lock(mutex_);
+      workers.reserve(pending_rebuilds_.size());
+      for (auto &[_, pending] : pending_rebuilds_) {
+        if (pending.worker.thread.joinable()) {
+          workers.push_back(std::move(pending.worker.thread));
+        }
+      }
+    }
+    if (joining_for_test) {
+      joining_for_test();
+    }
+    for (auto &worker : workers) {
+      worker.join();
     }
   }
 
@@ -1551,7 +1561,9 @@ void ManagedProjectionRegistry::ReclaimRetiredProjections() {
   impl_->ReclaimRetiredProjections();
 }
 
-void ManagedProjectionRegistry::Drain() { impl_->Drain(); }
+void ManagedProjectionRegistry::Drain() {
+  impl_->Drain(drain_joining_for_test_);
+}
 
 std::shared_ptr<RetainedPlannerSceneProjection>
 ManagedProjectionRegistry::FindActiveProjection(

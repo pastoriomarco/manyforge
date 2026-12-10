@@ -2,7 +2,7 @@
   "api_version": "manyforge.program.v5",
   "catalog": {
     "api_version": "manyforge.node_catalog.v4",
-    "content_version": "5.1.0"
+    "content_version": "5.2.0"
   },
   "compatibility": {
     "assistant": "optional",

@@ -32,6 +32,11 @@ option(
   "Build the Program engine's tests"
   ${MANYFORGE_PROGRAM_ENGINE_TESTING_DEFAULT})
 
+# The test view of the link schemas (json_view) is built with the engine's
+# tests. Set before the engine link: its directory adds the link schema
+# package first.
+set(MANYFORGE_LINK_SCHEMA_BUILD_TESTING ${MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING})
+
 # The engine link (S1.4) and, through it, the content-identity codec.
 set(
   MANYFORGE_PRIVATE_STREAM_SOURCE_DIR
@@ -103,15 +108,14 @@ endif()
 
 add_library(manyforge_program_engine_core STATIC
   src/clock.cpp
-  src/engine_inbox.cpp
   src/engine_link_port.cpp
   src/event_loop.cpp
   src/eventfd_waiter.cpp
   src/attempt_inputs.cpp
+  src/bounded_tables.cpp
   src/captured_program.cpp
   src/node_availability.cpp
   src/catalog_rules.cpp
-  src/cycle_journal.cpp
   src/cycle_owner.cpp
   src/json_text.cpp
   src/late_series.cpp
@@ -124,6 +128,7 @@ add_library(manyforge_program_engine_core STATIC
   src/records_writer.cpp
   src/request_keys.cpp
   src/run.cpp
+  src/run_image.cpp
   src/run_owner.cpp
   src/scene_preparation.cpp
   src/stop_outcome.cpp
@@ -135,9 +140,7 @@ add_library(manyforge::program_engine_core ALIAS manyforge_program_engine_core)
 target_include_directories(manyforge_program_engine_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
   $<INSTALL_INTERFACE:include>)
-find_package(SQLite3 3.37 REQUIRED)
 target_link_libraries(manyforge_program_engine_core PUBLIC
-  SQLite::SQLite3
   manyforge::engine_link
   manyforge::content_identity
   manyforge::deployment_verification_core
@@ -146,6 +149,28 @@ target_link_libraries(manyforge_program_engine_core PUBLIC
   Threads::Threads)
 set_target_properties(manyforge_program_engine_core PROPERTIES
   POSITION_INDEPENDENT_CODE ON)
+
+# The link schemas (OD-470 (f), (w)): the P2 status stream's encoders.
+set(
+  MANYFORGE_LINK_SCHEMA_SOURCE_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_link_schema"
+  CACHE PATH
+  "Path to the link schema package")
+if(NOT TARGET manyforge::link_schema)
+  add_subdirectory(
+    "${MANYFORGE_LINK_SCHEMA_SOURCE_DIR}"
+    "${CMAKE_CURRENT_BINARY_DIR}/manyforge_link_schema"
+    EXCLUDE_FROM_ALL)
+endif()
+target_sources(manyforge_program_engine_core PRIVATE src/status_stream.cpp)
+# P1 (OD-470 (aw) N8, (bj) 130) and the typed OperationIntent (OD-470 (bl) 137).
+target_sources(manyforge_program_engine_core PRIVATE
+  src/operation_intent.cpp
+  src/operation_intent_in.cpp
+  src/program_command_port.cpp)
+target_link_libraries(manyforge_program_engine_core PUBLIC manyforge::link_schema
+  manyforge::link_schema_canonical
+  manyforge::link_schema_node_parameters)
 
 # The process: its first connects go through the gateway's PinnedRunRoot.
 if(TARGET manyforge::gateway)
@@ -159,6 +184,9 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
   enable_testing()
   find_package(GTest REQUIRED)
   include(GoogleTest)
+  # Every engine test links the test-only canonical-JSON view of the link
+  # schemas (json_view): its support builds the receiver frames and reads the
+  # sent requests through it (link_frame_support.hpp).
   set(MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS "60" CACHE STRING
       "Per-test timeout for manyforge_program_engine gtest cases")
 
@@ -168,10 +196,13 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
       test_repeat_retry
       test_turns
       test_wake_quiescence
+      test_run_allocations
+      test_instant_arrival
+      test_engine_link_port
       test_loop_pacing
       test_late_series
-      test_engine_inbox
       test_value_store
+      test_value_rules
       test_value_publication
       test_attempt_inputs
       test_persistent_register
@@ -187,17 +218,24 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
       test_node_e4
       test_halt_waits
       test_stop_outcome
+      # S2b A5: an owner refusal keeps its ExecutionError's details.
+      test_typed_error_owner_refusal
+      test_bounded_failure_details
+      test_e_wave2_bounds
       test_run_owner
+      test_owner_reaction
       test_cycle_owner
       test_frame_bytes
-      test_scene_preparation)
+      test_scene_preparation
+      # 0.4.2 characterization (policy rule 3), ported to the 0.4.2 run API.
+      test_char_nodes_tree)
     # Prefixed: the targets stay unique inside the Headless graph.
     set(_target program_engine_${_engine_test})
     add_executable(${_target} test/${_engine_test}.cpp)
     target_include_directories(${_target} PRIVATE test)
     target_link_libraries(${_target} PRIVATE
       manyforge_program_engine_core
-      GTest::gtest_main)
+      manyforge_link_schema_json_view GTest::gtest_main)
     gtest_discover_tests(${_target}
       PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
   endforeach()
@@ -215,7 +253,6 @@ target_sources(manyforge_program_engine_core PRIVATE
   src/engine_surface.cpp
   src/history_records.cpp
   src/applied_reads.cpp
-  src/retained_model_map.cpp
   src/stored_value_commands.cpp)
 
 if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
@@ -226,14 +263,13 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
       test_history_records
       test_history_flight_recorder
       test_records_delivery
-      test_stored_value_commands
-      test_retained_model_map)
+      test_stored_value_commands)
     set(_target program_engine_${_engine_test})
     add_executable(${_target} test/${_engine_test}.cpp)
     target_include_directories(${_target} PRIVATE test)
     target_link_libraries(${_target} PRIVATE
       manyforge_program_engine_core
-      GTest::gtest_main)
+      manyforge_link_schema_json_view GTest::gtest_main)
     gtest_discover_tests(${_target}
       PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
   endforeach()
@@ -246,7 +282,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
   target_include_directories(program_engine_test_model_requests PRIVATE test)
   target_link_libraries(program_engine_test_model_requests PRIVATE
     manyforge_program_engine_core
-    GTest::gtest_main)
+    manyforge_link_schema_json_view GTest::gtest_main)
   gtest_discover_tests(program_engine_test_model_requests
     PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
 endif()
@@ -258,7 +294,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
   target_include_directories(program_engine_test_model_link PRIVATE test)
   target_link_libraries(program_engine_test_model_link PRIVATE
     manyforge_program_engine_core
-    GTest::gtest_main)
+    manyforge_link_schema_json_view GTest::gtest_main)
   gtest_discover_tests(program_engine_test_model_link
     PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
 endif()
@@ -269,8 +305,36 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
   target_include_directories(program_engine_test_reference_ports PRIVATE test)
   target_link_libraries(program_engine_test_reference_ports PRIVATE
     manyforge_program_engine_core
-    GTest::gtest_main)
+    manyforge_link_schema_json_view GTest::gtest_main)
   gtest_discover_tests(program_engine_test_reference_ports
+    PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+endif()
+
+# OD-470 (w): the P2 snapshot and deltas against today's frame.
+if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
+  add_executable(program_engine_test_status_stream test/test_status_stream.cpp)
+  target_include_directories(program_engine_test_status_stream PRIVATE test)
+  target_link_libraries(program_engine_test_status_stream PRIVATE
+    manyforge_program_engine_core manyforge_link_schema_json_view GTest::gtest_main)
+  gtest_discover_tests(program_engine_test_status_stream
+    PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+  # P1 on the loop (OD-470 (aw) N8, (bd) 95, (bj) 130, (bl) 137); the
+  # test-only canonical-JSON view builds the requests and reads the answers.
+  add_executable(program_engine_test_program_command_port
+    test/test_program_command_port.cpp)
+  target_include_directories(program_engine_test_program_command_port PRIVATE test)
+  target_compile_definitions(program_engine_test_program_command_port PRIVATE
+    REAL_PRODUCER_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/real_producers")
+  target_link_libraries(program_engine_test_program_command_port PRIVATE
+    manyforge_program_engine_core manyforge_link_schema_json_view GTest::gtest_main)
+  gtest_discover_tests(program_engine_test_program_command_port
+    PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+  # C2 (policy rule 9): no allocation at a publication point.
+  add_executable(program_engine_test_status_stream_allocations test/test_status_stream_allocations.cpp)
+  target_include_directories(program_engine_test_status_stream_allocations PRIVATE test)
+  target_link_libraries(program_engine_test_status_stream_allocations PRIVATE
+    manyforge_program_engine_core manyforge_link_schema_json_view GTest::gtest_main)
+  gtest_discover_tests(program_engine_test_status_stream_allocations
     PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
 endif()
 
@@ -281,8 +345,6 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
       test_ref_test_program_run_owner
       test_ref_test_nodes
       test_ref_test_runtime
-      test_ref_test_cycle_journal
-      test_ref_test_cycle_journal_writer
       test_ref_test_node_attempt_history
       test_ref_test_failure_release_revision
       test_ref_test_reset_persistent_keys
@@ -293,7 +355,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     target_include_directories(${_target} PRIVATE test)
     target_link_libraries(${_target} PRIVATE
       manyforge_program_engine_core
-      GTest::gtest_main)
+      manyforge_link_schema_json_view GTest::gtest_main)
     gtest_discover_tests(${_target}
       PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
   endforeach()
@@ -307,7 +369,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
   target_include_directories(program_engine_test_run_starter PRIVATE test)
   target_link_libraries(program_engine_test_run_starter PRIVATE
     manyforge_program_engine_core
-    GTest::gtest_main)
+    manyforge_link_schema_json_view GTest::gtest_main)
   gtest_discover_tests(program_engine_test_run_starter
     PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
   # S2.7: P1 node_availability end to end with the run starter's join.
@@ -315,9 +377,59 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
   target_include_directories(program_engine_test_node_availability_p1 PRIVATE test)
   target_link_libraries(program_engine_test_node_availability_p1 PRIVATE
     manyforge_program_engine_core
-    GTest::gtest_main)
+    manyforge_link_schema_json_view GTest::gtest_main)
   gtest_discover_tests(program_engine_test_node_availability_p1
     PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+  # OD-499: one regression test per engine defect fixed at its cause.
+  foreach(_engine_test
+      test_od499_b1
+      test_od499_b3
+      test_od499_b4
+      test_od499_b7
+      test_od499_b8
+      test_od499_bb_lost
+      test_od499_p1
+      test_od499_p2
+      test_od499_p3
+      test_od499_p5
+      test_od499_p8
+      test_od499_scene_commit)
+    set(_target program_engine_${_engine_test})
+    add_executable(${_target} test/${_engine_test}.cpp)
+    target_include_directories(${_target} PRIVATE test)
+    target_link_libraries(${_target} PRIVATE
+      manyforge_program_engine_core
+      manyforge_link_schema_json_view GTest::gtest_main)
+    gtest_discover_tests(${_target}
+      PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+  endforeach()
+  # OD-502: one regression test per item (E-fix round 2).
+  foreach(_engine_test
+      test_od502_pause_join
+      test_od502_result_errors)
+    set(_target program_engine_${_engine_test})
+    add_executable(${_target} test/${_engine_test}.cpp)
+    target_include_directories(${_target} PRIVATE test)
+    target_link_libraries(${_target} PRIVATE
+      manyforge_program_engine_core
+      manyforge_link_schema_json_view GTest::gtest_main)
+    gtest_discover_tests(${_target}
+      PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+  endforeach()
+  # OD-505: one regression test per row (E-fix round 3).
+  foreach(_engine_test
+      test_od505_latch
+      test_od505_history_f4
+      test_od505_catalog_sim)
+    set(_target program_engine_${_engine_test})
+    add_executable(${_target} test/${_engine_test}.cpp)
+    target_include_directories(${_target} PRIVATE test)
+    target_link_libraries(${_target} PRIVATE
+      manyforge_program_engine_core
+      manyforge_link_schema_json_view GTest::gtest_main)
+    gtest_discover_tests(${_target}
+      PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+  endforeach()
 endif()
 
 # S2.8 step 2: reference tests per source file, areas "Interrupts and host
@@ -329,6 +441,8 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
       test_ref_test_bbkey_publication
       test_ref_test_interrupt_state_mirror
       test_ref_test_run_sender
+      # OD-470 (bg) 111: a subject declared after the host's push.
+      test_declared_subjects
       test_ref_test_program_stop_never_waits
       test_ref_test_owner_calls_leave_the_tick
       test_ref_test_request_keys
@@ -356,7 +470,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     target_include_directories(${_target} PRIVATE test)
     target_link_libraries(${_target} PRIVATE
       manyforge_program_engine_core
-      GTest::gtest_main)
+      manyforge_link_schema_json_view GTest::gtest_main)
     gtest_discover_tests(${_target}
       PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
   endforeach()
@@ -376,7 +490,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     target_include_directories(${_target} PRIVATE test)
     target_link_libraries(${_target} PRIVATE
       manyforge_program_engine_core
-      GTest::gtest_main)
+      manyforge_link_schema_json_view GTest::gtest_main)
     gtest_discover_tests(${_target}
       PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
   endforeach()
@@ -399,7 +513,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     target_include_directories(${_target} PRIVATE test)
     target_link_libraries(${_target} PRIVATE
       manyforge_program_engine_core
-      GTest::gtest_main)
+      manyforge_link_schema_json_view GTest::gtest_main)
     gtest_discover_tests(${_target}
       PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
   endforeach()
@@ -419,9 +533,17 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     target_include_directories(${_target} PRIVATE test)
     target_link_libraries(${_target} PRIVATE
       manyforge_program_engine_core
-      GTest::gtest_main)
+      manyforge_link_schema_json_view GTest::gtest_main)
     gtest_discover_tests(${_target}
       PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+  endforeach()
+  # OD-470 (bl) 137: the producers' operations against the production
+  # canonical writer, read in by the test-only view (operation_oracle_support.hpp).
+  foreach(_engine_test
+      test_ref2_test_production_ports
+      test_ref2_test_production_ports_b
+      test_ref2_test_production_ports_d)
+    target_link_libraries(program_engine_${_engine_test} PRIVATE manyforge_link_schema_json_view)
   endforeach()
 endif()
 
@@ -435,7 +557,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     target_include_directories(${_target} PRIVATE test)
     target_link_libraries(${_target} PRIVATE
       manyforge_program_engine_core
-      GTest::gtest_main)
+      manyforge_link_schema_json_view GTest::gtest_main)
     gtest_discover_tests(${_target}
       PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
   endforeach()
@@ -451,7 +573,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     target_include_directories(${_target} PRIVATE test)
     target_link_libraries(${_target} PRIVATE
       manyforge_program_engine_core
-      GTest::gtest_main)
+      manyforge_link_schema_json_view GTest::gtest_main)
     gtest_discover_tests(${_target}
       PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
   endforeach()
@@ -476,8 +598,6 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
       test_ref6_test_persistent_values
       test_ref6_test_bbkey_publication
       test_ref6_edge_wait_run_starter
-      test_ref6_test_cycle_journal
-      test_ref6_test_cycle_journal_writer
       test_ref6_test_runtime_b2
       test_ref6_test_runtime_b2_owner)
     set(_target program_engine_${_engine_test})
@@ -485,7 +605,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     target_include_directories(${_target} PRIVATE test)
     target_link_libraries(${_target} PRIVATE
       manyforge_program_engine_core
-      GTest::gtest_main)
+      manyforge_link_schema_json_view GTest::gtest_main)
     gtest_discover_tests(${_target}
       PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
   endforeach()
@@ -520,7 +640,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     target_include_directories(${_target} PRIVATE test)
     target_link_libraries(${_target} PRIVATE
       manyforge_program_engine_core
-      GTest::gtest_main)
+      manyforge_link_schema_json_view GTest::gtest_main)
     gtest_discover_tests(${_target}
       PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
   endforeach()
@@ -554,7 +674,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     target_include_directories(${_target} PRIVATE test)
     target_link_libraries(${_target} PRIVATE
       manyforge_program_engine_core
-      GTest::gtest_main)
+      manyforge_link_schema_json_view GTest::gtest_main)
     gtest_discover_tests(${_target}
       PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
   endforeach()
@@ -568,9 +688,11 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
   target_include_directories(program_engine_test_real_producer_conformance PRIVATE test)
   target_compile_definitions(program_engine_test_real_producer_conformance PRIVATE
     REAL_PRODUCER_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/real_producers")
+  # OD-470 (bj) 130: the fixtures' JSON becomes P1 requests through the
+  # test-only canonical-JSON view (never linked into production).
   target_link_libraries(program_engine_test_real_producer_conformance PRIVATE
-    manyforge_program_engine_core
-    GTest::gtest_main)
+    manyforge_program_engine_core manyforge_link_schema_json_view
+    manyforge_link_schema_json_view GTest::gtest_main)
   gtest_discover_tests(program_engine_test_real_producer_conformance
     PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
 
@@ -581,7 +703,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     REAL_PRODUCER_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/real_producers")
   target_link_libraries(program_engine_test_real_producer_l3_conformance PRIVATE
     manyforge_program_engine_core
-    GTest::gtest_main)
+    manyforge_link_schema_json_view GTest::gtest_main)
   gtest_discover_tests(program_engine_test_real_producer_l3_conformance
     PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
 
@@ -589,7 +711,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     test/test_real_producer_l1_conformance.cpp
     test/test_l1_stop_class.cpp)
   target_link_libraries(program_engine_test_real_producer_l1_conformance PRIVATE
-    manyforge_program_engine_core GTest::gtest_main)
+    manyforge_program_engine_core manyforge_link_schema_json_view GTest::gtest_main)
   gtest_discover_tests(program_engine_test_real_producer_l1_conformance
     PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
 
@@ -601,7 +723,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     REAL_PRODUCER_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/real_producers"
     MANYFORGE_EXAMPLES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/../examples")
   target_link_libraries(program_engine_test_seeded_harness PRIVATE
-    manyforge_program_engine_core GTest::gtest_main)
+    manyforge_program_engine_core manyforge_link_schema_json_view GTest::gtest_main)
   gtest_discover_tests(program_engine_test_seeded_harness
     PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
 
@@ -623,21 +745,8 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     COMMAND "${_MANYFORGE_TEST_PYTHON}"
             "${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/generate_l1_producer_fixtures.py"
             --manifest-only)
-  # OD-433: the Composer's `program_cycle` snapshot fixtures, written by the
-  # cycle owner and its P2 publication (backend_snapshot_fixtures.py).
-  add_executable(program_engine_generate_program_cycle_fixtures
-    test/generate_program_cycle_fixtures.cpp)
-  target_include_directories(program_engine_generate_program_cycle_fixtures PRIVATE test)
-  target_compile_definitions(program_engine_generate_program_cycle_fixtures PRIVATE
-    REAL_PRODUCER_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/real_producers")
-  target_link_libraries(program_engine_generate_program_cycle_fixtures PRIVATE
-    manyforge_program_engine_core GTest::gtest)
-  add_test(NAME ProgramCycleSnapshotFixturesFresh
-    COMMAND "${_MANYFORGE_TEST_PYTHON}"
-            "${_MANYFORGE_REPO_ROOT}/manyforge_composer/tests/backend_snapshot_fixtures.py"
-            --program-cycle-only
-            --engine-producer "$<TARGET_FILE:program_engine_generate_program_cycle_fixtures>")
-  set_tests_properties(ProgramCycleSnapshotFixturesFresh PROPERTIES TIMEOUT 30)
+  # OD-499 (62) B9: the Composer's `program_cycle` fixtures are written by
+  # Headless's generate_program_cycle_fixtures (the Manager makes them).
   add_test(
     NAME NoInventedWireShapesLint
     COMMAND "${_MANYFORGE_TEST_PYTHON}"
@@ -655,7 +764,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
   target_include_directories(program_engine_test_wide_parallel_capacity PRIVATE
     test "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_roboplan/src")
   target_link_libraries(program_engine_test_wide_parallel_capacity PRIVATE
-    manyforge_program_engine_core GTest::gtest_main)
+    manyforge_program_engine_core manyforge_link_schema_json_view GTest::gtest_main)
   gtest_discover_tests(program_engine_test_wide_parallel_capacity
     PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
 endif()
@@ -668,7 +777,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
   add_executable(program_engine_perf_reaction test/perf_reaction.cpp)
   target_include_directories(program_engine_perf_reaction PRIVATE test)
   target_link_libraries(program_engine_perf_reaction PRIVATE
-    manyforge_program_engine_core GTest::gtest)
+    manyforge_program_engine_core manyforge_link_schema_json_view GTest::gtest)
 endif()
 
 # E12: the Stop outcome table on the run-owner rig (Stop kind x node state x
@@ -680,7 +789,7 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
   target_compile_definitions(program_engine_test_e12_stop_outcome_table PRIVATE
     REAL_PRODUCER_FIXTURES_DIR="${CMAKE_CURRENT_SOURCE_DIR}/test/fixtures/real_producers")
   target_link_libraries(program_engine_test_e12_stop_outcome_table PRIVATE
-    manyforge_program_engine_core GTest::gtest_main)
+    manyforge_program_engine_core manyforge_link_schema_json_view GTest::gtest_main)
   gtest_discover_tests(program_engine_test_e12_stop_outcome_table
     PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
 endif()

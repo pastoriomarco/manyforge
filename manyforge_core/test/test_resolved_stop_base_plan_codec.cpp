@@ -9,15 +9,14 @@
 #include <manyforge_core/motion_interrupt/stop_profile_mapper.hpp>
 #include <manyforge_core/prepared_participant_stop_plan_codec.hpp>
 #include <manyforge_core/resolved_stop_base_plan_codec.hpp>
+#include "resolved_stop_base_plan_fixture.hpp"
 #include <string>
 #include <utility>
 
 namespace manyforge::core {
 namespace {
 
-[[nodiscard]] std::string Digest(const char digit) {
-  return "sha256:" + std::string(64U, digit);
-}
+using namespace stop_base_plan_fixture;
 
 [[nodiscard]] RuntimeResourceBindingDTO Resource(std::string joint, std::string resource_id) {
   return {ResourceRoleId("role." + joint), ResourceId(std::move(resource_id)), std::move(joint),
@@ -61,63 +60,10 @@ namespace {
           MotionInterruptNodeCategory::kGeneric};
 }
 
-[[nodiscard]] RetainedArtifactRefDTO Artifact(std::string role, std::string media_type,
-                                              const char digest_digit) {
-  const std::string digest = Digest(digest_digit);
-  return {ArtifactRoleId(std::move(role)), std::move(media_type), 17U, ContentDigest(digest),
-          ContentAddressedStoreKey("sha256/" + digest.substr(7U))};
-}
-
-[[nodiscard]] ProviderContractRefDTO Contract() {
-  return {ProviderContractRoleId("stop.command"),
-          SchemaId("manyforge.value_schema.stop.command.v1"), SchemaRevision(Digest('1'))};
-}
-
 [[nodiscard]] ProviderContractRefDTO MotionContract() {
   return {ProviderContractRoleId("stop.command"),
           SchemaId(std::string(kMotionControlledStopContractSchemaId)),
           SchemaRevision(std::string(kMotionControlledStopContractSchemaRevision))};
-}
-
-[[nodiscard]] ResolvedStopRuntimeTargetDTO Target(std::string endpoint_role,
-                                                  std::string endpoint_symbol) {
-  return {ProviderInstanceId("provider.instance"),
-          ProviderManifestId("provider.manifest"),
-          ProviderManifestRevision(Digest('2')),
-          RuntimeUnitId("runtime.unit"),
-          ProductId("runtime.product"),
-          ProductContractId("runtime.contract"),
-          ProductContractRevision(Digest('3')),
-          ContentDigest(Digest('4')),
-          RuntimeEpoch("provider.epoch"),
-          RuntimeEpoch("runtime.epoch"),
-          EndpointRoleId(std::move(endpoint_role)),
-          std::move(endpoint_symbol),
-          std::nullopt,
-          std::nullopt,
-          std::nullopt,
-          std::nullopt,
-          std::nullopt,
-          std::nullopt};
-}
-
-[[nodiscard]] StopEvidenceRequirementDTO MotionRestRequirement(std::string evidence_id) {
-  return {StopEvidenceItemId(std::move(evidence_id)),
-          StopEvidenceRequirementKind::kMotionRest,
-          Contract(),
-          std::nullopt,
-          {StopEvidenceSourceKind::kBindingStateAuthority,
-           250'000'000LL,
-           EndpointRoleId("state.stop"),
-           {StateAuthorityClass::kMeasured}},
-          {StopEvidenceObservationKind::kPostCommandDwell, 100'000'000LL}};
-}
-
-[[nodiscard]] ResolvedStopEvidenceRequirementDTO ResolvedMotionRest(std::string evidence_id) {
-  const auto requirement = MotionRestRequirement(std::move(evidence_id));
-  return {requirement,
-          {StopEvidenceSourceKind::kBindingStateAuthority, Target("state.stop", "state.stop"),
-           StateAuthorityId("state.measured"), StateAuthorityClass::kMeasured, std::nullopt}};
 }
 
 [[nodiscard]] ResolvedStopEvidenceRequirementDTO ResolvedProviderEvidence(std::string evidence_id) {
@@ -134,48 +80,6 @@ namespace {
   return {requirement,
           {StopEvidenceSourceKind::kProviderEvidence, Target("evidence.stop", "evidence.stop"),
            std::nullopt, std::nullopt, Contract()}};
-}
-
-[[nodiscard]] ControlledStopSubstitutionContractDTO Substitution() {
-  return {Contract(),
-          MotionControlledStopMode::kSoftOnPath,
-          {MotionControlledStopMode::kSpringBackHold}};
-}
-
-[[nodiscard]] ResolvedStopEscalationStageDTO NominalStage() {
-  JsonObjectDTO parameters;
-  parameters.emplace("stop_mode", JsonValueDTO{std::string("soft_on_path")});
-  return {0U,
-          StopEscalationStageId("stage.nominal"),
-          StopEscalationStageKind::kNominal,
-          ContainmentGranularity::kResource,
-          {StopContainmentCommandKind::kMotionControlledStop, Contract(), std::nullopt},
-          std::move(parameters),
-          {StopActionClass::kControlled, Substitution(), std::nullopt, std::nullopt, std::nullopt,
-           std::nullopt},
-          Target("command.stop", "command.stop"),
-          ResolvedStopResourceContainmentScopeDTO{ActivationSetId("activation.main"),
-                                                  {ResourceId("joint.1"), ResourceId("joint.2")}},
-          StopEvidenceConjunction::kAllOf,
-          {ResolvedMotionRest("evidence.nominal.rest")}};
-}
-
-[[nodiscard]] ResolvedStopEscalationStageDTO HardStage() {
-  return {1U,
-          StopEscalationStageId("stage.hard"),
-          StopEscalationStageKind::kSoftwareHard,
-          ContainmentGranularity::kControllerSet,
-          {StopContainmentCommandKind::kRegistered,
-           Contract(), RegisteredStopCommandKindId("manyforge.stop.software_hard")},
-          JsonObjectDTO{},
-          {StopActionClass::kSoftwareHard, std::nullopt, std::nullopt, std::nullopt, std::nullopt,
-           std::nullopt},
-          Target("command.stop", "command.stop"),
-          ResolvedStopControllerSetContainmentScopeDTO{
-              ActivationSetId("activation.main"),
-              {{ControllerRoleId("controller.arm"), "controller.arm"}}},
-          StopEvidenceConjunction::kAllOf,
-          {ResolvedMotionRest("evidence.hard.rest")}};
 }
 
 [[nodiscard]] ResolvedStopEscalationStageDTO SafetyStage() {
@@ -198,35 +102,6 @@ namespace {
               {{ControllerRoleId("controller.arm"), "controller.arm"}}},
           StopEvidenceConjunction::kAllOf,
           {ResolvedMotionRest("evidence.safety.rest")}};
-}
-
-[[nodiscard]] ResolvedStopBasePlanDTO Candidate() {
-  return {ResolvedStopBasePlanId("pending"),
-          CellId("cell.main"),
-          RetainedBundleId(Digest('8')),
-          GraphRevision(Digest('9')),
-          {ProductId("control.product"), ProductContractId("control.contract"),
-           ProductContractRevision(Digest('a')),
-           Artifact("resolved_stop_template",
-                    "application/vnd.manyforge.resolved-stop-template.v1+json", 'b'),
-           "stop.main"},
-          ControlDomainId("domain.arm"),
-          ControlDomainRevision(Digest('c')),
-          ControlBindingId("binding.arm"),
-          ControlBindingRevision(Digest('d')),
-          ControllerTopologyId("topology.arm"),
-          TopologyRevision(Digest('e')),
-          ControlRouteId("route.arm"),
-          ActivationSetId("activation.main"),
-          ActiveControlConfigurationId("active.arm"),
-          ActiveControlConfigurationGeneration(7U),
-          RuntimeUnitId("runtime.cclc"),
-          RuntimeEpoch("runtime.cclc.epoch"),
-          11U,
-          StopEvidencePolicyId("policy.arm"),
-          StopEvidencePolicyRevision(Digest('f')),
-          ContainmentGranularity::kControllerSet,
-          {NominalStage(), HardStage()}};
 }
 
 [[nodiscard]] ResolvedStopBasePlanDTO Plan() {
@@ -259,7 +134,8 @@ namespace {
       {"deceleration_time_s", JsonValueDTO{0.5}},
       {"per_resource_limits", JsonValueDTO{std::move(limits)}},
       {"allow_natural_completion_on_short_path", JsonValueDTO{true}},
-      {"recoverable_substitution_mode", JsonValueDTO{std::string("spring_back_hold")}},
+      {"fallback_stop_modes",
+       JsonValueDTO{JsonValueDTO::Array{JsonValueDTO{std::string("spring_back_hold")}}}},
   };
   auto made = MakeResolvedStopBasePlan(std::move(candidate));
   EXPECT_TRUE(made.ok()) << (made.ok() ? "" : made.error().details.at("reason"));
@@ -277,29 +153,6 @@ namespace {
     bytes.pop_back();
   }
   return bytes;
-}
-
-[[nodiscard]] std::string ReplaceOnce(std::string input, const std::string_view before,
-                                      const std::string_view after) {
-  const auto position = input.find(before);
-  EXPECT_NE(position, std::string::npos);
-  if (position != std::string::npos) {
-    input.replace(position, before.size(), after);
-  }
-  return input;
-}
-
-[[nodiscard]] content_identity::CanonicalValue WithCanonicalMember(
-    const content_identity::CanonicalValue& object, const std::string_view name,
-    content_identity::CanonicalValue replacement) {
-  auto fields = object.as_object();
-  const auto found = std::find_if(fields.begin(), fields.end(),
-                                  [&](const auto& row) { return row.first == name; });
-  EXPECT_NE(found, fields.end());
-  if (found != fields.end()) {
-    found->second = std::move(replacement);
-  }
-  return content_identity::CanonicalValue(std::move(fields));
 }
 
 TEST(ResolvedStopBasePlanCodec, EmitsStableCanonicalBytesAndOwnIdentity) {
@@ -341,104 +194,6 @@ TEST(ResolvedStopBasePlanCodec, OwnIdIsOmittedAndEverySemanticJoinRotatesIt) {
   forged.resolved_stop_base_plan_id = ResolvedStopBasePlanId(Digest('0'));
   EXPECT_FALSE(VerifyResolvedStopBasePlan(forged).ok());
   EXPECT_FALSE(EncodeResolvedStopBasePlan(forged).ok());
-}
-
-TEST(ResolvedStopBasePlanCodec, DecodesOnlyTheExactCanonicalClosedWireObject) {
-  const auto plan = Plan();
-  const auto encoded = EncodeResolvedStopBasePlan(plan);
-  ASSERT_TRUE(encoded.ok());
-
-  const auto decoded = DecodeResolvedStopBasePlan(encoded.value());
-  ASSERT_TRUE(decoded.ok()) << (decoded.ok() ? "" : decoded.error().details.at("reason"));
-  EXPECT_EQ(decoded.value(), plan);
-
-  EXPECT_FALSE(DecodeResolvedStopBasePlan(" " + encoded.value()).ok());
-  EXPECT_FALSE(DecodeResolvedStopBasePlan(ReplaceOnce(encoded.value(), "{\"activation_set_id\"",
-                                                      "{\"a_unknown\":0,\"activation_set_id\""))
-                   .ok());
-  EXPECT_FALSE(DecodeResolvedStopBasePlan(
-                   ReplaceOnce(encoded.value(),
-                               "\"default_contract_parameters\":{\"stop_mode\":\"soft_on_path\"}",
-                               "\"default_contract_parameters\":null"))
-                   .ok());
-  EXPECT_FALSE(
-      DecodeResolvedStopBasePlan(ReplaceOnce(encoded.value(), "\"source_sequence\":11,", "")).ok());
-  EXPECT_FALSE(DecodeResolvedStopBasePlan(ReplaceOnce(encoded.value(), "\"source_sequence\":11,",
-                                                      "\"source_sequence\":11.5,"))
-                   .ok());
-  EXPECT_FALSE(DecodeResolvedStopBasePlan(
-                   ReplaceOnce(encoded.value(), "\"resolved_stop_base_plan_id\":\"sha256:7fce",
-                               "\"resolved_stop_base_plan_id\":\"sha256:0925"))
-                   .ok());
-  EXPECT_FALSE(
-      DecodeResolvedStopBasePlan(ReplaceOnce(encoded.value(),
-                                             "\"endpoint_role_id\":\"command.stop\","
-                                             "\"logical_endpoint_symbol\":\"command.stop\"",
-                                             "\"endpoint_role_id\":\"command.stop\","
-                                             "\"logical_endpoint_symbol\":null"))
-          .ok());
-  EXPECT_FALSE(DecodeResolvedStopBasePlan(
-                   ReplaceOnce(encoded.value(), "\"containment_granularity\":\"resource\"",
-                               "\"containment_granularity\":\"controller_set\""))
-                   .ok());
-  EXPECT_FALSE(DecodeResolvedStopBasePlan(ReplaceOnce(encoded.value(),
-                                                      "\"stop_action_class\":\"controlled\"",
-                                                      "\"stop_action_class\":\"software_hard\""))
-                   .ok());
-  EXPECT_FALSE(DecodeResolvedStopBasePlan(ReplaceOnce(encoded.value(),
-                                                      "\"source_kind\":\"binding_state_authority\"",
-                                                      "\"source_kind\":\"provider_evidence\""))
-                   .ok());
-}
-
-TEST(ResolvedStopBasePlanCodec, RejectsOversizedWireArraysBeforeDtoMaterialization) {
-  const auto encoded = EncodeResolvedStopBasePlan(Plan());
-  ASSERT_TRUE(encoded.ok());
-  const auto root = content_identity::parse_canonical_json(encoded.value());
-  const auto* stages_member = root.find_object_member("escalation_stages");
-  ASSERT_NE(stages_member, nullptr);
-
-  auto too_many_stages = stages_member->as_array();
-  while (too_many_stages.size() <= 8U) {
-    too_many_stages.push_back(too_many_stages.front());
-  }
-  auto result = DecodeResolvedStopBasePlan(content_identity::canonical_json(WithCanonicalMember(
-      root, "escalation_stages", content_identity::CanonicalValue(std::move(too_many_stages)))));
-  ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "escalation_stages is outside its array bound");
-
-  auto stages = stages_member->as_array();
-  const auto* evidence_member = stages.front().find_object_member("evidence_requirements");
-  ASSERT_NE(evidence_member, nullptr);
-  auto too_much_evidence = evidence_member->as_array();
-  while (too_much_evidence.size() <= 64U) {
-    too_much_evidence.push_back(too_much_evidence.front());
-  }
-  stages.front() =
-      WithCanonicalMember(stages.front(), "evidence_requirements",
-                          content_identity::CanonicalValue(std::move(too_much_evidence)));
-  result = DecodeResolvedStopBasePlan(content_identity::canonical_json(WithCanonicalMember(
-      root, "escalation_stages", content_identity::CanonicalValue(std::move(stages)))));
-  ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"),
-            "evidence_requirements is outside its array bound");
-
-  stages = stages_member->as_array();
-  const auto* scope_member = stages.front().find_object_member("containment_scope");
-  ASSERT_NE(scope_member, nullptr);
-  content_identity::CanonicalValue::Array too_many_resources;
-  too_many_resources.reserve(4097U);
-  for (std::size_t index = 0U; index < 4097U; ++index) {
-    too_many_resources.emplace_back("resource." + std::to_string(index));
-  }
-  stages.front() = WithCanonicalMember(
-      stages.front(), "containment_scope",
-      WithCanonicalMember(*scope_member, "resource_ids",
-                          content_identity::CanonicalValue(std::move(too_many_resources))));
-  result = DecodeResolvedStopBasePlan(content_identity::canonical_json(WithCanonicalMember(
-      root, "escalation_stages", content_identity::CanonicalValue(std::move(stages)))));
-  ASSERT_FALSE(result.ok());
-  EXPECT_EQ(result.error().details.at("reason"), "resource_ids is outside its array bound");
 }
 
 TEST(ResolvedStopBasePlanCodec, RejectsConditionalEndpointAndOverlayFields) {
@@ -636,7 +391,7 @@ TEST(PreparedParticipantStopPlanCodec, FreezesProfileMappingAndDeploymentDefault
   const auto made = MakePreparedParticipantStopPlan(base, PreparedContext(), resources, defaults);
 
   ASSERT_TRUE(made.ok()) << (made.ok() ? "" : made.error().details.at("reason"));
-  const auto& plan = made.value();
+  const auto& plan = *made.value();
   EXPECT_EQ(plan.resolved_stop_base_plan_id, base.resolved_stop_base_plan_id);
   ASSERT_EQ(plan.stage_commands.size(), base.escalation_stages.size());
   EXPECT_EQ(plan.stage_commands[0].resolved_stage, base.escalation_stages[0]);
@@ -646,19 +401,15 @@ TEST(PreparedParticipantStopPlanCodec, FreezesProfileMappingAndDeploymentDefault
             StopStageParameterSourceDTO::kDeploymentDefault);
   EXPECT_EQ(plan.stage_commands[1].validated_contract_parameters,
             base.escalation_stages[1].default_contract_parameters);
-  ASSERT_TRUE(VerifyPreparedParticipantStopPlan(base, plan, resources, defaults,
-                                                MotionInterruptNodeCategory::kGeneric)
-                  .ok());
-  const auto encoded = EncodePreparedParticipantStopPlan(base, plan, resources, defaults,
-                                                         MotionInterruptNodeCategory::kGeneric);
-  ASSERT_TRUE(encoded.ok());
-  EXPECT_NE(encoded.value().find("\"parameter_source\":\"participant_profile_mapping\""),
+  // Make writes the plan's canonical bytes once; every holder embeds them.
+  const std::string encoded(made.value().canonical_json());
+  EXPECT_NE(encoded.find("\"parameter_source\":\"participant_profile_mapping\""),
             std::string::npos);
-  EXPECT_NE(encoded.value().find("\"parameter_source\":\"deployment_default\""), std::string::npos);
-  EXPECT_EQ(content_identity::sha256_digest(encoded.value()),
-            "sha256:85b3ab489794084a448c1684119afb74842cdefbd1891b26e1181079e29d2c42");
+  EXPECT_NE(encoded.find("\"parameter_source\":\"deployment_default\""), std::string::npos);
+  EXPECT_EQ(content_identity::sha256_digest(encoded),
+            "sha256:40d2c00a572cbddbb6bbb5410ede98ef9509d4d0e09fd85da0c86e777387238f");
   EXPECT_EQ(plan.participant_stop_invocation_plan_digest.value(),
-            "sha256:ef06ff40a33855f11bc5fbe1b20d200f5685a2e3f121edc68f5afd8c50d4f988");
+            "sha256:1b660de536d337d5cdf797972456d5b7abef06cb7b5a804f6577f9cf4d70083d");
 }
 
 TEST(PreparedParticipantStopPlanCodec, AcceptsFastFaultProfileAndPreservesClosedPlan) {
@@ -672,17 +423,15 @@ TEST(PreparedParticipantStopPlanCodec, AcceptsFastFaultProfileAndPreservesClosed
   context.motion_interrupt_scope_id.reset();
   const auto made = MakePreparedParticipantStopPlan(base, context, Resources(), DefaultLimits());
   ASSERT_TRUE(made.ok()) << made.error().message;
-  EXPECT_EQ(made.value().participant_stop_profile, context.participant_stop_profile);
-  EXPECT_EQ(made.value().participant_stop_profile_purpose,
+  EXPECT_EQ(made.value()->participant_stop_profile, context.participant_stop_profile);
+  EXPECT_EQ(made.value()->participant_stop_profile_purpose,
             ParticipantStopProfilePurposeDTO::kFault);
-  const auto& parameters = *made.value().stage_commands.front().validated_contract_parameters;
+  const auto& parameters = *made.value()->stage_commands.front().validated_contract_parameters;
   EXPECT_EQ(parameters.at("stop_mode"), JsonValueDTO{std::string("spring_back_fast")});
-  const auto encoded = EncodePreparedParticipantStopPlan(
-      base, made.value(), Resources(), DefaultLimits(), MotionInterruptNodeCategory::kGeneric);
-  ASSERT_TRUE(encoded.ok()) << encoded.error().message;
+  EXPECT_FALSE(made.value().canonical_json().empty());
 }
 
-TEST(PreparedParticipantStopPlanCodec, KeepsOrdinaryAndScopePlansDistinctAndRejectsForgery) {
+TEST(PreparedParticipantStopPlanCodec, KeepsOrdinaryAndScopePlansDistinct) {
   const auto base = PreparedBasePlan();
   const auto resources = Resources();
   const auto defaults = DefaultLimits();
@@ -696,10 +445,11 @@ TEST(PreparedParticipantStopPlanCodec, KeepsOrdinaryAndScopePlansDistinctAndReje
   auto ordinary =
       MakePreparedParticipantStopPlan(base, std::move(ordinary_context), resources, defaults);
   ASSERT_TRUE(ordinary.ok());
-  EXPECT_NE(ordinary.value().participant_stop_invocation_plan_digest,
-            profiled.value().participant_stop_invocation_plan_digest);
-  EXPECT_TRUE(std::all_of(ordinary.value().stage_commands.begin(),
-                          ordinary.value().stage_commands.end(), [](const auto& stage) {
+  EXPECT_NE(ordinary.value()->participant_stop_invocation_plan_digest,
+            profiled.value()->participant_stop_invocation_plan_digest);
+  EXPECT_FALSE(ordinary.value() == profiled.value());
+  EXPECT_TRUE(std::all_of(ordinary.value()->stage_commands.begin(),
+                          ordinary.value()->stage_commands.end(), [](const auto& stage) {
                             return !stage.parameter_source.has_value() ||
                                    stage.parameter_source ==
                                        StopStageParameterSourceDTO::kDeploymentDefault;
@@ -709,20 +459,15 @@ TEST(PreparedParticipantStopPlanCodec, KeepsOrdinaryAndScopePlansDistinctAndReje
   other_scope.motion_interrupt_scope_id = "scope.other";
   auto other = MakePreparedParticipantStopPlan(base, std::move(other_scope), resources, defaults);
   ASSERT_TRUE(other.ok());
-  EXPECT_NE(other.value().participant_stop_invocation_plan_digest,
-            profiled.value().participant_stop_invocation_plan_digest);
+  EXPECT_NE(other.value()->participant_stop_invocation_plan_digest,
+            profiled.value()->participant_stop_invocation_plan_digest);
 
-  auto forged = profiled.value();
-  forged.stage_commands.front().validated_contract_parameters->at("deceleration_time_s") =
-      JsonValueDTO{0.5};
-  EXPECT_FALSE(VerifyPreparedParticipantStopPlan(base, forged, resources, defaults,
-                                                 MotionInterruptNodeCategory::kGeneric)
-                   .ok());
-  forged = profiled.value();
-  forged.participant_stop_invocation_plan_digest = ContentDigest(Digest('0'));
-  EXPECT_FALSE(VerifyPreparedParticipantStopPlan(base, forged, resources, defaults,
-                                                 MotionInterruptNodeCategory::kGeneric)
-                   .ok());
+  // The same referents make an equal plan.
+  auto again = MakePreparedParticipantStopPlan(base, PreparedContext(), resources, defaults);
+  ASSERT_TRUE(again.ok());
+  EXPECT_TRUE(again.value() == profiled.value());
+  EXPECT_TRUE(profiled.value().matches(again.value().shared()));
+  EXPECT_EQ(again.value().canonical_json(), profiled.value().canonical_json());
 }
 
 TEST(PreparedParticipantStopPlanCodec, FreezesJerkPolicyInProfileContractAndIdentity) {
@@ -734,16 +479,13 @@ TEST(PreparedParticipantStopPlanCodec, FreezesJerkPolicyInProfileContractAndIden
   const auto on = MakePreparedParticipantStopPlan(base, context, resources, defaults);
   ASSERT_TRUE(on.ok()) << on.error().message;
   // Only authored jerk is frozen; the default is derived per Stop phase.
-  EXPECT_TRUE(on.value().participant_stop_profile->per_joint_max_jerk.empty());
-  const auto encoded = EncodePreparedParticipantStopPlan(base, on.value(), resources, defaults,
-                                                         MotionInterruptNodeCategory::kGeneric);
-  ASSERT_TRUE(encoded.ok());
+  EXPECT_TRUE(on.value()->participant_stop_profile->per_joint_max_jerk.empty());
   context.participant_stop_profile->jerk_limits_enabled = false;
   const auto off = MakePreparedParticipantStopPlan(base, context, resources, defaults);
   ASSERT_TRUE(off.ok());
-  EXPECT_TRUE(off.value().participant_stop_profile->per_joint_max_jerk.empty());
-  EXPECT_NE(on.value().participant_stop_invocation_plan_digest,
-            off.value().participant_stop_invocation_plan_digest);
+  EXPECT_TRUE(off.value()->participant_stop_profile->per_joint_max_jerk.empty());
+  EXPECT_NE(on.value()->participant_stop_invocation_plan_digest,
+            off.value()->participant_stop_invocation_plan_digest);
 }
 
 TEST(PreparedParticipantStopPlanCodec, DeploymentDefaultFreezesTheJerkChoiceButNoDefaultJerk) {
@@ -759,7 +501,7 @@ TEST(PreparedParticipantStopPlanCodec, DeploymentDefaultFreezesTheJerkChoiceButN
   const auto prepared =
       MakePreparedParticipantStopPlan(base.value(), context, Resources(), DefaultLimits());
   ASSERT_TRUE(prepared.ok()) << prepared.error().message;
-  const auto& stage = prepared.value().stage_commands.front();
+  const auto& stage = prepared.value()->stage_commands.front();
   EXPECT_EQ(stage.parameter_source, StopStageParameterSourceDTO::kDeploymentDefault);
   const auto decoded = map_motion_controlled_stop_contract_parameters_to_profile(
       *stage.validated_contract_parameters, Resources(), "default.profile");
@@ -822,9 +564,6 @@ TEST(ResolvedStopBasePlanCodec, PneumaticFactSealsZeroFloorWithoutChangingAbsent
   const auto encoded = EncodeResolvedStopBasePlan(made.value());
   ASSERT_TRUE(encoded.ok());
   EXPECT_NE(encoded.value().find("\"gripper_actuation_kind\":\"pneumatic\""), std::string::npos);
-  const auto decoded = DecodeResolvedStopBasePlan(encoded.value());
-  ASSERT_TRUE(decoded.ok()) << decoded.error().message;
-  EXPECT_EQ(decoded.value(), made.value());
   EXPECT_NE(made.value().resolved_stop_base_plan_id, ordinary.resolved_stop_base_plan_id);
   auto absent = candidate;
   absent.gripper_actuation_kind.reset();
@@ -848,11 +587,9 @@ TEST(ResolvedStopBasePlanCodec, PneumaticFactSealsZeroFloorWithoutChangingAbsent
   auto forged = made.value();
   forged.resolved_stop_base_plan_id = ordinary.resolved_stop_base_plan_id;
   EXPECT_FALSE(VerifyResolvedStopBasePlan(forged).ok());
-  EXPECT_FALSE(DecodeResolvedStopBasePlan(ReplaceOnce(encoded.value(),
-      "\"gripper_actuation_kind\":\"pneumatic\",", "")).ok());
 }
 
-TEST(ResolvedStopBasePlanCodec, ActuationKindWireIsClosedAndPositionKeepsHardFloor) {
+TEST(ResolvedStopBasePlanCodec, ActuationKindIsSealedAndPositionKeepsHardFloor) {
   auto position = Candidate();
   position.gripper_actuation_kind = GripperActuationKind::kPositionCommanded;
   const auto made = MakeResolvedStopBasePlan(position);
@@ -860,85 +597,14 @@ TEST(ResolvedStopBasePlanCodec, ActuationKindWireIsClosedAndPositionKeepsHardFlo
   EXPECT_NE(made.value().resolved_stop_base_plan_id, Plan().resolved_stop_base_plan_id);
   const auto bytes = EncodeResolvedStopBasePlan(made.value());
   ASSERT_TRUE(bytes.ok());
-  const auto decoded = DecodeResolvedStopBasePlan(bytes.value());
-  ASSERT_TRUE(decoded.ok());
-  EXPECT_EQ(decoded.value(), made.value());
-  for (const auto replacement : {"null", "0", "\"unknown\""}) {
-    EXPECT_FALSE(DecodeResolvedStopBasePlan(ReplaceOnce(bytes.value(),
-        "\"gripper_actuation_kind\":\"position_commanded\"",
-        std::string("\"gripper_actuation_kind\":") + replacement)).ok());
-  }
-  EXPECT_FALSE(DecodeResolvedStopBasePlan(ReplaceOnce(bytes.value(),
-      "\"gripper_actuation_kind\":\"position_commanded\"",
-      "\"gripper_actuation_kind\":\"position_commanded\",\"gripper_actuation_kind\":\"position_commanded\"")).ok());
+  EXPECT_NE(bytes.value().find("\"gripper_actuation_kind\":\"position_commanded\""),
+            std::string::npos);
+  auto forged = made.value();
+  forged.gripper_actuation_kind = GripperActuationKind::kPneumatic;
+  EXPECT_FALSE(VerifyResolvedStopBasePlan(forged).ok());
   auto pneumatic_with_floor = Candidate();
   pneumatic_with_floor.gripper_actuation_kind = GripperActuationKind::kPneumatic;
   EXPECT_FALSE(MakeResolvedStopBasePlan(pneumatic_with_floor).ok());
-}
-
-TEST(ResolvedStopBasePlanCodec, ReadsExactLegacyIdentityAndWritesNewAuthoredListIdentity) {
-  const auto path = std::filesystem::path(MANYFORGE_CORE_TEST_GOLDEN_DIR) /
-                    "resolved_stop_base_plan.legacy.v1.json";
-  std::ifstream input(path, std::ios::binary);
-  ASSERT_TRUE(input.is_open());
-  std::string old{std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
-  if (old.ends_with('\n')) old.pop_back();
-  const auto decoded = DecodeResolvedStopBasePlan(old);
-  ASSERT_TRUE(decoded.ok()) << decoded.error().message;
-  const auto& qualification = decoded.value()
-                                  .escalation_stages.front()
-                                  .command_qualification.controlled_substitution_contract;
-  ASSERT_TRUE(qualification);
-  EXPECT_EQ(qualification->fallback_stop_modes,
-            (std::vector{MotionControlledStopMode::kSpringBackHold}));
-  EXPECT_EQ(EncodeResolvedStopBasePlan(decoded.value()).value(), old);
-  EXPECT_TRUE(DecodeResolvedStopBasePlan(EncodeResolvedStopBasePlan(decoded.value()).value()).ok());
-  const auto authored = MakeResolvedStopBasePlan(decoded.value());
-  ASSERT_TRUE(authored.ok());
-  EXPECT_NE(authored.value().resolved_stop_base_plan_id,
-            decoded.value().resolved_stop_base_plan_id);
-  const auto encoded = EncodeResolvedStopBasePlan(authored.value());
-  ASSERT_TRUE(encoded.ok());
-  EXPECT_NE(encoded.value().find("fallback_stop_modes"), std::string::npos);
-  EXPECT_EQ(encoded.value().find("executed_stop_mode"), std::string::npos);
-  EXPECT_EQ(DecodeResolvedStopBasePlan(encoded.value()).value(), authored.value());
-  auto forged = old;
-  const auto position = forged.find("spring_back_hold");
-  ASSERT_NE(position, std::string::npos);
-  forged.replace(position, std::string("spring_back_hold").size(), "spring_back_fast");
-  EXPECT_FALSE(DecodeResolvedStopBasePlan(forged).ok());
-}
-
-TEST(PreparedParticipantStopPlanCodec,
-     OrderedProfileReadsLegacyAndRejectsAmbiguousOrUnorderedFields) {
-  const auto profile = [](std::string extra) {
-    auto fields =
-        content_identity::parse_canonical_json(
-            R"({"allow_natural_completion_on_short_path":false,"deceleration_time_s":0.5,"jerk_limits_enabled":false,"per_joint_max_deceleration":{"joint_1":{"coordinate_kind":"angular_rad_s2","value_rad_s2":2}},"profile_id":"read.profile","require_backend_confirmation":true,"stop_mode":"soft_on_path"})")
-            .as_object();
-    extra.pop_back();
-    const auto additional = content_identity::parse_canonical_json("{" + extra + "}");
-    for (const auto& row : additional.as_object()) fields.push_back(row);
-    return content_identity::canonical_json(content_identity::CanonicalValue(std::move(fields)));
-  };
-  const auto canonical = [](const std::string& source) { return source; };
-  const auto legacy = DecodeMotionInterruptStopProfile(
-      canonical(profile("\"recoverable_substitution_mode\":\"spring_back_hold\",")));
-  ASSERT_TRUE(legacy.ok());
-  EXPECT_EQ(legacy.value().fallback_stop_modes,
-            (std::vector{MotionInterruptStopMode::kSpringBackHold}));
-  const auto current = DecodeMotionInterruptStopProfile(
-      canonical(profile("\"fallback_stop_modes\":[\"spring_back_hold\",\"spring_back_fast\"],")));
-  ASSERT_TRUE(current.ok());
-  EXPECT_EQ(current.value().fallback_stop_modes.size(), 2U);
-  for (const auto* invalid :
-       {"\"fallback_stop_modes\":[],\"recoverable_substitution_mode\":\"spring_back_hold\",",
-        "\"fallback_stop_modes\":[\"spring_back_fast\",\"spring_back_hold\"],",
-        "\"fallback_stop_modes\":[\"spring_back_hold\",\"spring_back_hold\"],",
-        "\"fallback_stop_modes\":[\"hard_deceleration\"],",
-        "\"fallback_stop_modes\":[\"unknown\"],",
-        "\"recoverable_substitution_mode\":\"spring_back_fast\","})
-    EXPECT_FALSE(DecodeMotionInterruptStopProfile(canonical(profile(invalid))).ok()) << invalid;
 }
 
 TEST(PreparedParticipantStopPlanCodec, OrderedFallbacksKeepNewBaseAndInvocationReferencesExact) {
@@ -954,12 +620,9 @@ TEST(PreparedParticipantStopPlanCodec, OrderedFallbacksKeepNewBaseAndInvocationR
   const auto plan =
       MakePreparedParticipantStopPlan(base.value(), context, Resources(), DefaultLimits());
   ASSERT_TRUE(plan.ok()) << plan.error().message;
-  EXPECT_EQ(plan.value().resolved_stop_base_plan_id, base.value().resolved_stop_base_plan_id);
-  const auto encoded =
-      EncodePreparedParticipantStopPlan(base.value(), plan.value(), Resources(), DefaultLimits(),
-                                        MotionInterruptNodeCategory::kGeneric);
-  ASSERT_TRUE(encoded.ok());
-  EXPECT_EQ(encoded.value().find("recoverable_substitution_mode"), std::string::npos);
+  EXPECT_EQ(plan.value()->resolved_stop_base_plan_id, base.value().resolved_stop_base_plan_id);
+  EXPECT_NE(plan.value().canonical_json().find("\"fallback_stop_modes\":[\"spring_back_hold\",\"spring_back_fast\"]"),
+            std::string::npos);
   auto unqualified = context;
   auto limited_base = base.value();
   limited_base.escalation_stages.front()
@@ -970,112 +633,6 @@ TEST(PreparedParticipantStopPlanCodec, OrderedFallbacksKeepNewBaseAndInvocationR
   EXPECT_FALSE(
       MakePreparedParticipantStopPlan(limited.value(), unqualified, Resources(), DefaultLimits())
           .ok());
-}
-
-TEST(PreparedParticipantStopPlanCodec,
-     PreservesVerifiedHistoricalHashesAndNewWritesKeepExactReferences) {
-  using V = content_identity::CanonicalValue;
-  const auto set = [](const V& object, std::string key, V value) {
-    auto fields = object.as_object();
-    fields.erase(std::remove_if(fields.begin(), fields.end(),
-                                [&](const auto& row) { return row.first == key; }),
-                 fields.end());
-    fields.emplace_back(std::move(key), std::move(value));
-    return V(std::move(fields));
-  };
-  const auto legacy_field = [](const V& object, const char* old_key) {
-    auto fields = object.as_object();
-    const auto found = std::find_if(fields.begin(), fields.end(), [](const auto& row) {
-      return row.first == "fallback_stop_modes";
-    });
-    if (found == fields.end()) return object;
-    EXPECT_EQ(found->second, V(V::Array{V("spring_back_hold")}));
-    fields.erase(found);
-    fields.emplace_back(old_key, V("spring_back_hold"));
-    return V(std::move(fields));
-  };
-  const auto legacy_stage = [&](V stage) {
-    auto qualification = *stage.find_object_member("command_qualification");
-    if (const auto* contract = qualification.find_object_member("controlled_substitution_contract"))
-      qualification = set(qualification, "controlled_substitution_contract",
-                          legacy_field(*contract, "executed_stop_mode"));
-    stage = set(stage, "command_qualification", std::move(qualification));
-    if (const auto* parameters = stage.find_object_member("default_contract_parameters");
-        parameters && parameters->is_object())
-      stage = set(stage, "default_contract_parameters",
-                  legacy_field(*parameters, "recoverable_substitution_mode"));
-    return stage;
-  };
-  const auto identify = [&](V object, const char* key, std::string_view domain,
-                            std::string_view api) {
-    auto fields = object.as_object();
-    fields.erase(std::remove_if(fields.begin(), fields.end(),
-                                [&](const auto& row) { return row.first == key; }),
-                 fields.end());
-    const auto digest = content_identity::framed_sha256(domain, api, V(fields));
-    fields.emplace_back(key, V(digest));
-    return V(std::move(fields));
-  };
-  auto bytes = EncodeResolvedStopBasePlan(PreparedBasePlan()).value();
-  const std::string current(kMotionControlledStopContractSchemaRevision);
-  const std::string previous =
-      "sha256:f6ac4acc7a4aa33a30eb3180c917b3b60d1469fa6ed4820c5fe2d68c0c2a8f84";
-  for (std::size_t at = 0U; (at = bytes.find(current, at)) != std::string::npos;
-       at += previous.size())
-    bytes.replace(at, current.size(), previous);
-  auto base_wire = content_identity::parse_canonical_json(bytes);
-  auto base_stages = base_wire.find_object_member("escalation_stages")->as_array();
-  for (auto& stage : base_stages) stage = legacy_stage(std::move(stage));
-  base_wire = identify(set(base_wire, "escalation_stages", V(std::move(base_stages))),
-                       "resolved_stop_base_plan_id", kResolvedStopBasePlanIdentityDomain,
-                       kResolvedStopBasePlanApiVersion);
-  const auto historical_base_bytes = content_identity::canonical_json(base_wire);
-  const auto base = DecodeResolvedStopBasePlan(historical_base_bytes);
-  ASSERT_TRUE(base.ok()) << base.error().message;
-  EXPECT_EQ(EncodeResolvedStopBasePlan(base.value()).value(), historical_base_bytes);
-  const auto fresh = MakePreparedParticipantStopPlan(base.value(), PreparedContext(), Resources(),
-                                                     DefaultLimits());
-  ASSERT_TRUE(fresh.ok()) << fresh.error().message;
-  const auto fresh_bytes =
-      EncodePreparedParticipantStopPlan(base.value(), fresh.value(), Resources(), DefaultLimits(),
-                                        MotionInterruptNodeCategory::kGeneric);
-  ASSERT_TRUE(fresh_bytes.ok());
-  auto wire = content_identity::parse_canonical_json(fresh_bytes.value());
-  wire = set(wire, "participant_stop_profile",
-             legacy_field(*wire.find_object_member("participant_stop_profile"),
-                          "recoverable_substitution_mode"));
-  auto stages = wire.find_object_member("stage_commands")->as_array();
-  for (auto& stage : stages) {
-    stage = set(stage, "resolved_stage", legacy_stage(*stage.find_object_member("resolved_stage")));
-    if (const auto* parameters = stage.find_object_member("validated_contract_parameters"))
-      stage = set(stage, "validated_contract_parameters",
-                  legacy_field(*parameters, "recoverable_substitution_mode"));
-  }
-  wire = identify(
-      set(wire, "stage_commands", V(std::move(stages))), "participant_stop_invocation_plan_digest",
-      kParticipantStopInvocationPlanIdentityDomain, kPreparedParticipantStopPlanApiVersion);
-  const auto old = content_identity::canonical_json(wire);
-  // The same plan carrying its historical digest verifies and re-encodes to
-  // the historical wire bytes.
-  auto historical = fresh.value();
-  historical.participant_stop_invocation_plan_digest = ContentDigest(
-      wire.find_object_member("participant_stop_invocation_plan_digest")->as_string());
-  EXPECT_TRUE(VerifyPreparedParticipantStopPlan(base.value(), historical, Resources(),
-                                                DefaultLimits(),
-                                                MotionInterruptNodeCategory::kGeneric)
-                  .ok());
-  EXPECT_EQ(
-      EncodePreparedParticipantStopPlan(base.value(), historical, Resources(), DefaultLimits(),
-                                        MotionInterruptNodeCategory::kGeneric)
-          .value(),
-      old);
-  EXPECT_NE(fresh.value().participant_stop_invocation_plan_digest,
-            historical.participant_stop_invocation_plan_digest);
-  auto forged = historical;
-  forged.participant_stop_invocation_plan_digest = ContentDigest(Digest('f'));
-  EXPECT_FALSE(VerifyPreparedParticipantStopPlan(base.value(), forged, Resources(), DefaultLimits(),
-                                                 MotionInterruptNodeCategory::kGeneric)
-                   .ok());
 }
 
 }  // namespace manyforge::core

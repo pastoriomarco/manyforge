@@ -12,6 +12,11 @@
 #include "manyforge_program_engine/value_store.hpp"
 
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_link_schema/encoder.hpp>
+#include <manyforge_link_schema/l1_encode.generated.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+
+#include <flatbuffers/flatbuffers.h>
 
 #include <cstdlib>
 #include <map>
@@ -67,7 +72,7 @@ inline std::shared_ptr<const ProgramValues> Program(
   input.value_expressions = std::move(expressions);
   auto compiled = ProgramValues::Compile(std::move(input));
   if (auto *refused = std::get_if<TypedError>(&compiled)) {
-    ADD_FAILURE() << "the Program values were refused: " << refused->message;
+    ADD_FAILURE() << "the Program values were refused: " << refused->message();
     std::abort();
   }
   return std::get<std::shared_ptr<const ProgramValues>>(std::move(compiled));
@@ -144,7 +149,7 @@ inline std::unique_ptr<ValueStore> OpenStore(
   auto opened = ValueStore::Open(std::move(program), run, persistent, restored,
                                  events, frames);
   if (auto *refused = std::get_if<TypedError>(&opened)) {
-    ADD_FAILURE() << "the store was refused: " << refused->message;
+    ADD_FAILURE() << "the store was refused: " << refused->message();
     std::abort();
   }
   return std::get<std::unique_ptr<ValueStore>>(std::move(opened));
@@ -178,28 +183,58 @@ inline PublicationScope RunScope(const std::optional<RunId> run = RunId{7}) {
   return scope;
 }
 
-inline el::Result Accepted(const std::string &epoch = "epoch-1",
-                           const std::string &status = "accepted") {
-  el::Result result;
-  // The host names the accepted frame's sequence, none when superseded
-  // (execution_host_surface.cpp `accepted_sequence`).
-  result.outcome = CanonicalValue::Object{
-      {"accepted_sequence", status == "accepted" ? CanonicalValue(std::string("1")) : CanonicalValue()},
-      {"source_epoch", CanonicalValue(epoch)},
-      {"status", CanonicalValue(status)}};
-  return result;
+/// An encoded L1 result frame (tests): owns its bytes and reads as the
+/// verified frame the publisher is given.
+class ResultBytes {
+ public:
+  explicit ResultBytes(const link::L1ResultFrameIn &in) {
+    link::Encoder encoder(link::catalog::kL1FrameRequestBytes, 64U, false);
+    encoder.Begin();
+    const auto bytes = encoder.Finish(link::Encode(encoder, in), nullptr);
+    EXPECT_FALSE(bytes.empty()) << "the test's L1 result did not encode";
+    bytes_.assign(bytes.begin(), bytes.end());
+  }
+  [[nodiscard]] const link::L1ResultFrame &frame() const {
+    return *flatbuffers::GetRoot<link::L1ResultFrame>(bytes_.data());
+  }
+  operator const link::L1ResultFrame &() const { return frame(); }  // NOLINT(google-explicit-constructor)
+
+ private:
+  std::vector<std::uint8_t> bytes_;
+};
+
+/// The host's publication reply. `status` "accepted" names the frame's
+/// sequence, "superseded" none; any other text is a result without a reply
+/// (an invalid answer).
+inline ResultBytes Accepted(const std::string &epoch = "epoch-1",
+                            const std::string &status = "accepted") {
+  link::PublishProgramBbkeysReplyIn reply;
+  reply.status = status == "superseded" ? link::BlackboardAckStatus::superseded
+                                        : link::BlackboardAckStatus::accepted;
+  reply.program_binding_id = "binding-1";
+  reply.source_epoch = epoch;
+  if (status == "accepted")
+    reply.accepted_sequence = std::string_view("1");
+  link::L1ResultFrameIn result;
+  if (status == "accepted" || status == "superseded")
+    result.value = {link::L1Result::values_publish_program_bbkeys, &reply};
+  return ResultBytes(result);
 }
 
-inline el::Result Refused(std::string code, std::string reason = {}) {
-  el::Result result;
-  el::LinkError error;
-  error.code = std::move(code);
-  error.message = "refused";
+/// The host's refusal: `code`, and `reason` as a fallback detail member.
+inline ResultBytes Refused(const std::string &code, const std::string &reason = {}) {
+  const link::ExecutionErrorDetailEntryIn member{"reason", reason};
+  link::HistErrorDetailsFallbackIn details;
   if (!reason.empty())
-    error.details = {{"reason", CanonicalValue(std::move(reason))}};
+    details.rest_members = link::Seq<link::ExecutionErrorDetailEntryIn>{&member, 1U};
+  link::LinkErrorIn error;
+  error.code = code;
+  error.message = "refused";
   error.producer = "kernel";
-  result.outcome = std::move(error);
-  return result;
+  error.details = {link::HistErrorDetails::fallback, &details};
+  link::L1ResultFrameIn result;
+  result.error = &error;
+  return ResultBytes(result);
 }
 
 inline const CanonicalValue &Member(const CanonicalValue::Object &object,
@@ -214,15 +249,26 @@ inline const CanonicalValue &Member(const CanonicalValue::Object &object,
 
 /// The rows of a frame: name → wire value.
 inline std::map<std::string, CanonicalValue> Rows(const PublicationFrame &frame) {
+  // The frame's typed rows as the tests compare them (int64: decimal text).
   std::map<std::string, CanonicalValue> rows;
-  for (const auto &row : Member(frame.request.members, "values").as_array())
-    rows[Member(row.as_object(), "name").as_string()] =
-        Member(row.as_object(), "value");
+  for (const PublicationRow &row : frame.rows)
+    switch (row.kind) {
+      case link::ValueKind::Bool:
+        rows[row.name] = CanonicalValue(row.boolean);
+        break;
+      case link::ValueKind::Number:
+        rows[row.name] = CanonicalValue(row.number);
+        break;
+      case link::ValueKind::Text:
+        rows[row.name] = CanonicalValue(row.text);
+        break;
+      default:
+        rows[row.name] = CanonicalValue();
+        break;
+    }
   return rows;
 }
 
-inline std::string Sequence(const PublicationFrame &frame) {
-  return Member(frame.request.members, "message_sequence").as_string();
-}
+inline std::string Sequence(const PublicationFrame &frame) { return std::to_string(frame.sequence); }
 
 }  // namespace manyforge::program_engine::test

@@ -14,6 +14,7 @@ from fastapi import FastAPI, HTTPException, Request, Response, WebSocket
 from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
 from starlette.exceptions import HTTPException as StarletteHTTPException
@@ -714,9 +715,12 @@ def create_app(
 
     resolved_static = _find_static_dir(static_dir)
     if resolved_static is not None:
+        # The static bundle is sent gzip-compressed to a browser that accepts
+        # it (workflow item, OD-470 (z)): the GUI also runs over the LAN.
+        # Only this mount; the API and WebSocket routes are unchanged.
         app.mount(
             "/",
-            StaticFiles(directory=str(resolved_static), html=True),
+            GZipMiddleware(StaticFiles(directory=str(resolved_static), html=True)),
             name="static",
         )
     elif static_dir is not None:

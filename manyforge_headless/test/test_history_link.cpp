@@ -144,6 +144,70 @@ TEST(HistoryLink, HeadlessWritesAreStoredByTheManagerAndReadBack) {
   remote.Close();
 }
 
+int ConnectRaw(const std::filesystem::path &root) {
+  const auto path = (root / std::string(kManagerHistorySocketName)).string();
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  std::memcpy(address.sun_path, path.c_str(), path.size() + 1U);
+  const int fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  if (fd < 0 ||
+      ::connect(fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0)
+    throw std::runtime_error("cannot connect");
+  return fd;
+}
+
+std::size_t ThreadCount() {
+  std::size_t count = 0U;
+  for ([[maybe_unused]] const auto &entry :
+       std::filesystem::directory_iterator("/proc/self/task"))
+    ++count;
+  return count;
+}
+
+// Characterization (0.4.1): with kMaximumHistoryConnections connections held,
+// one more is answered `historian_owner_busy` at once and closed; a freed
+// place serves again.
+TEST(HistoryLink, OneConnectionPastTheWorkersIsRefusedBusy) {
+  const TemporaryRoot root;
+  Manager manager(root.path());
+  std::vector<int> held;
+  for (std::size_t index = 0U; index < kMaximumHistoryConnections; ++index)
+    held.push_back(ConnectRaw(root.path()));
+  const int extra = ConnectRaw(root.path());
+  std::string received(65536U, '\0');
+  const auto size = ::recv(extra, received.data(), received.size(), 0);
+  ASSERT_GT(size, 0);
+  received.resize(static_cast<std::size_t>(size));
+  EXPECT_NE(received.find("historian_owner_busy"), std::string::npos) << received;
+  ::close(extra);
+  for (const int fd : held) ::close(fd);
+  RemoteEventHistoryStore remote(root.path());
+  bool served = false;
+  for (int attempt = 0; attempt < 200 && !served; ++attempt) {
+    try {
+      static_cast<void>(remote.Query(HistorianQuery{}));
+      served = true;
+    } catch (const EventHistorianError &) {
+      std::this_thread::sleep_for(10ms);
+    }
+  }
+  EXPECT_TRUE(served);
+  remote.Close();
+}
+
+// OD-470 (z) W11: the History workers are fixed at Start; serving requests
+// starts no thread.
+TEST(HistoryLink, ServingStartsNoThread) {
+  const TemporaryRoot root;
+  Manager manager(root.path());
+  RemoteEventHistoryStore remote(root.path());
+  const auto before = ThreadCount();
+  for (int index = 0; index < 50; ++index)
+    static_cast<void>(remote.Query(HistorianQuery{}));
+  EXPECT_EQ(ThreadCount(), before);
+  remote.Close();
+}
+
 TEST(HistoryLink, AnAbsentManagerIsUnavailable) {
   const TemporaryRoot root;
   RemoteEventHistoryStore remote(root.path());

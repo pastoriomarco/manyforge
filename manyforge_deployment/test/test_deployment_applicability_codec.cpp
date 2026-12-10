@@ -8,6 +8,7 @@
 #include <manyforge_deployment/deployment_applicability_codec.hpp>
 #include <manyforge_deployment/scene_pose_source_policy_codec.hpp>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -998,6 +999,68 @@ TEST(DeploymentApplicabilityCodec, PerBindingStopTimingIsNoLongerAPolicyField) {
                         "\"settling_allowance_ns\":750000000,"
                         "\"operational_timeout_ns\":3000000000}}]}"),
       "unknown field");
+}
+
+TEST(DeploymentApplicabilityCodec,
+     DeletedRecoverableSubstitutionModeIsRefusedAtLoad) {
+  // OD-497 (24): the legacy stop-plan field `recoverable_substitution_mode`
+  // is deleted without migration; a Deployment whose controlled-Stop
+  // parameters still carry it is refused, not read as a fallback list.
+  const auto document_for = [](std::string_view extra_parameter) {
+    const std::string parameters =
+        "{\"stop_mode\":\"soft_on_path\",\"jerk_limits_enabled\":false,"
+        "\"deceleration_time_s\":1.0,"
+        "\"allow_natural_completion_on_short_path\":true,"
+        "\"per_resource_limits\":[{\"resource_id\":\"arm_joint_1\","
+        "\"max_deceleration\":{\"coordinate_kind\":\"angular_rad_s2\","
+        "\"value_rad_s2\":10.0},"
+        "\"settle_velocity_threshold\":{\"coordinate_kind\":\"angular_rad_s\","
+        "\"value_rad_s\":0.01}}]" +
+        std::string(extra_parameter) + "}";
+    const std::string row =
+        "{\"control_domain_id\":\"arm_domain\",\"control_domain_revision\":\"" +
+        std::string(kZeroDigest) +
+        "\",\"control_binding_id\":\"arm_binding\","
+        "\"control_binding_revision\":\"" +
+        std::string(kZeroDigest) +
+        "\",\"controller_topology_id\":\"standard_topology\","
+        "\"topology_revision\":\"" +
+        std::string(kZeroDigest) +
+        "\",\"control_route_id\":\"arm_position\","
+        "\"stop_evidence_policy_id\":\"arm_stop_evidence\","
+        "\"stop_evidence_policy_revision\":\"" +
+        std::string(kZeroDigest) +
+        "\",\"stop_escalation_stage_id\":\"motion_controlled_stop\","
+        "\"provider_contract_ref\":{\"provider_contract_role_id\":"
+        "\"motion_controlled_stop\",\"contract_schema_id\":"
+        "\"manyforge.value_schema.provider_contract.motion_controlled_stop.v1\","
+        "\"contract_schema_revision\":\"sha256:"
+        "3091f21c31529cb1b386684fa603b6586b176b762bc24615e1fafc1b9df59e44\"},"
+        "\"default_contract_parameters\":" +
+        parameters + "}";
+    return with_policies(minimal_document(),
+                         "{\"retained_policy_records\":[],"
+                         "\"stop_stage_parameters\":[" +
+                             row +
+                             "],\"commissioned_stop_interfaces\":[]}");
+  };
+  // The same row without the deleted field loads.
+  const auto current = decode(document_for(""));
+  ASSERT_EQ(current.value().stop_stage_parameters.size(), 1U);
+  for (const auto *legacy :
+       {",\"recoverable_substitution_mode\":\"spring_back_hold\"",
+        ",\"recoverable_substitution_mode\":\"spring_back_hold\","
+        "\"fallback_stop_modes\":[\"spring_back_hold\"]"}) {
+    try {
+      (void)decode(document_for(legacy));
+      FAIL() << "a Deployment carrying recoverable_substitution_mode loaded";
+    } catch (const std::invalid_argument &error) {
+      EXPECT_NE(std::string_view(error.what())
+                    .find("unknown field recoverable_substitution_mode"),
+                std::string_view::npos)
+          << error.what();
+    }
+  }
 }
 
 TEST(DeploymentApplicabilityCodec,

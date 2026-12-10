@@ -1,0 +1,99 @@
+// Headless `/ws/execution/observations` (C7, OD-470 (p), (aa)): the execution
+// host's render observation, relayed by Headless to Composer's viewer
+// (BEHAVIOUR-INVENTORY-042-interfaces.md I-678, I-679). Internal: Composer is
+// the only client (manyforge_headless_api/client.py:256
+// open_execution_observation_stream; consumer manyforge_composer/backend/
+// execution_observation_stream.py:797-856).
+//
+// Transport today (0.4.1, worktrees/e2e-fix-1203): one WebSocket per Composer
+// reader; JSON text both ways; credited long-poll. Each credit becomes one
+// `observation` command on the execution command socket (the cursor as
+// `after_*` members, execution.py:515-526) and Headless relays the reply
+// object it read (execution.py:547-556; app.py:1876-1886). Under OD-470 (j)
+// each side's first message is a Hello. Every other failure closes 1002
+// "invalid execution observation stream", unchanged (app.py:1903-1908).
+//
+// Line numbers: 0.4.1 tree, read 2026-12-04. Paths relative to
+// worktrees/e2e-fix-1203.
+include "execution_reply.fbs";
+include "error_details.fbs";
+
+namespace manyforge.link;
+
+// ===========================================================================
+// Composer -> Headless
+// ===========================================================================
+
+/// The credit's `schema_version` member (app.py:172, checked at :198-200;
+/// producer client.py:158-169).
+enum ExecutionObservationCreditSchema : ubyte { v2 (json: "manyforge.execution_observation_credit.v2") }
+
+/// The last observation Composer applied. Producer: observation_cursor,
+/// manyforge_composer/backend/execution_observation_stream.py:379-388.
+/// Consumer: _execution_observation_cursor, manyforge_headless_api/app.py:201-218
+/// (exact keys; each text non-empty and at most 2048 bytes; sequence
+/// 0..2^53-1), then ExecutionObservationSession.next (execution.py:500-526),
+/// which sends it as ObservationCommand's `after_*` members
+/// (execution_command.fbs ObservationCommand).
+table ExecutionObservationCursor {
+  /// 16 hex (the execution host's application start).
+  application_start_id:string (required);
+  source_epoch:string (required);
+  source_sequence:ulong;
+}
+
+/// The credit (I-678). One may be outstanding at a time; a second while one
+/// is outstanding or being served closes the stream (app.py:1856-1859).
+table ExecutionObservationCredit {
+  /// Null: the current observation (the first read of a demand interval,
+  /// execution_observation_stream.py:826 with no last identity).
+  last_applied:ExecutionObservationCursor (nullable);
+  schema_version:ExecutionObservationCreditSchema;
+}
+
+// ===========================================================================
+// Headless -> Composer
+// ===========================================================================
+
+/// Headless -> Composer after its Hello: `answer`, one per credit (I-679), the
+/// execution host's reply to the `observation` command carried whole
+/// (execution_reply.fbs ExecutionReply; its JSON is today's reply object,
+/// `{api_version, command: "observation", ok: true, observation}` or
+/// `{api_version, error, ok: false}`). Producer: the execution host's
+/// ObservationResponse / ObservationResponseAfter
+/// (execution_reply.fbs ObservationReply: S:2699, S:2704) and its
+/// refusals; Headless checks it (execution.py:398-430 version and `ok`;
+/// :547-556 an ok reply is the `observation` arm) and relays it
+/// (app.py:1876-1886). Consumer: project_execution_observation,
+/// manyforge_composer/backend/execution_observation_stream.py:94-186 (an ok
+/// reply must be the `observation` arm; a refusal exactly {api_version, error,
+/// ok}).
+/// Composer -> Headless after its Hello: `credit`.
+union ExecutionObservationMessage {
+  hello:Hello,
+  credit:ExecutionObservationCredit,
+  answer:ExecutionReply,
+  error:ErrorFrame
+}
+
+/// request_bytes: Composer's credit, _MAXIMUM_OBSERVATION_CREDIT_BYTES = 4096
+/// (manyforge_headless_api/app.py:186, checked at :190).
+/// answer_bytes: Composer's receive bound, _MAXIMUM_OBSERVATION_FRAME_BYTES =
+/// 4 MiB (manyforge_headless_api/client.py:59, :133); the relayed reply is
+/// itself read under MAX_EXECUTION_RESPONSE_BYTES = 4 MiB (execution.py:91).
+/// path "cold": display data only. The observation is "render-only"
+/// (execution_observation_stream.py:1, :138-139); its one consumer is the
+/// browser viewer (viewer_live.fbs); no Stop, cancel, feedback or run status
+/// transition travels here (Stops: `/ws/control` and the HTTP stop routes);
+/// reads are demand-driven, one per credit, paced by the browser at 5..60 Hz
+/// (manyforge_composer/backend/routes_viewer.py:38-40, :134-138).
+/// json_api_version "": the stream's own JSON has no envelope version (the
+/// credit's `schema_version` is a member of the credit).
+table ExecutionObservationFrame (schema_version: "1", json_api_version: "",
+                                 request_bytes: "4096", answer_bytes: "4194304",
+                                 path: "cold") {
+  message:ExecutionObservationMessage (required, json_tag: "");
+}
+
+root_type ExecutionObservationFrame;
+file_identifier "MFEO";

@@ -2,6 +2,7 @@
 #include <manyforge_content_identity/content_identity.hpp>
 #include "execution_host_surface.hpp"
 #include <manyforge_core/process_diagnostics.hpp>
+#include <manyforge_core/types/typed_error.hpp>
 #include "direct_control_manual_runs.hpp"
 #if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
 #include <manyforge_ros2_control_execution/volatile_motion_trace.hpp>
@@ -11,11 +12,17 @@
 #include "cell_admission_command_codec.hpp"
 #include "sealed_program_execution_capture.hpp"
 #include "host_io_signal_runtime.hpp"
+#include "host_rule_capacities.hpp"
+#include <manyforge_roboplan/host_component_stream_health.hpp>
+#include <manyforge_core/io_condition_evaluator.hpp>
+#include <manyforge_scene/logical_scene_owner.hpp>
 #include "bound_io_changed_outside.hpp"
 #include <manyforge_roboplan/io_output_writer.hpp>
+#include <manyforge_link_schema/schema_json.hpp>
 #include <manyforge_core/tcp_selector_codec.hpp>
 #include <manyforge_deployment/program_binding.hpp>
 #include <manyforge_deployment/program_binding_compiler.hpp>
+#include <manyforge_deployment/program_io_condition_compiler.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
 #include <manyforge_deployment/runtime_program_binding.hpp>
 #include <fcntl.h>
@@ -38,11 +45,119 @@
 #include <iostream>
 #include <sstream>
 #include <set>
+#include <span>
 #include <thread>
 
 namespace manyforge::roboplan_backend::host_detail {
 
 namespace {
+
+/// OD-510 (6), C16: what WriteTargets counts of the host's capacities
+/// (HostCapacities) while it writes the rows (frames, joints and planning
+/// capabilities of a motion target, the I/O and system signal rows, the
+/// bindings); the rest comes from the cell graph (HostCapacitiesOf).
+struct HostCapacityCounts final {
+  std::size_t io_signals{};
+  std::size_t system_signals{};
+  std::size_t program_bindings{};
+  std::size_t rules{};
+  /// OD-511 (a): global and node rules (host_rule_capacities.hpp).
+  HostRuleCapacities rule_capacities{};
+  std::size_t stop_participants{};
+  std::size_t component_streams{};
+  std::size_t target_frames{};
+  std::size_t target_joints{};
+  std::size_t planning_capabilities{};
+};
+
+/// The carried-object attachments a Scene holds at most (`scene_resources`:
+/// one SceneRevision attachment each, engine_link.cpp:354-404): the Scene's
+/// byte ceiling (a Commit past it is refused `scene_too_large`) over the
+/// smallest attachment its canonical encoding can write
+/// (logical_scene_codec_internal.cpp `Attachment`): one-byte ids, a cell
+/// carrier frame, a zero pose, no touch roles, and its separating comma:
+/// 341 bytes. The attachment's carried object row is not counted, so the
+/// bound is safe (393216 / 341 = 1153).
+inline constexpr std::size_t kSmallestEncodedSceneAttachmentBytes = 341U;
+inline constexpr std::size_t kMaximumSceneAttachments =
+    scene::kMaximumLogicalSceneSnapshotBytes / kSmallestEncodedSceneAttachmentBytes;
+
+/// The host's capacities of `graph` with the counts WriteTargets made.
+[[nodiscard]] HostCapacities HostCapacitiesOf(const std::uint64_t publication_generation,
+                                              const core::CellGraphDTO &graph, const HostCapacityCounts &counts) {
+  std::size_t participant_resources = 0U;
+  std::size_t component_targets = 0U;
+  std::set<std::string> resources;
+  for (const auto &component : graph.controllable_components) {
+    std::set<std::string> own_resources;
+    std::set<std::string> own_targets;
+    for (const auto &binding : graph.control_bindings) {
+      if (binding.controllable_component_id != component.controllable_component_id)
+        continue;
+      own_targets.insert(binding.command_target_id.value());
+      for (const auto &resource : binding.resource_bindings) {
+        own_resources.insert(resource.resource_id.value());
+        resources.insert(resource.resource_id.value());
+      }
+    }
+    participant_resources = std::max(participant_resources, own_resources.size());
+    component_targets = std::max(component_targets, own_targets.size());
+  }
+  HostCapacities c;
+  c.publication_generation = publication_generation;
+  c.components = graph.controllable_components.size();
+  c.participants = graph.controllable_components.size();
+  c.participant_resources = participant_resources;
+  c.resources = resources.size();
+  c.io_signals = counts.io_signals;
+  c.rules = counts.rules;
+  c.rule_read_keys = counts.rule_capacities.rule_read_keys;
+  c.rule_inputs = counts.rule_capacities.rule_inputs;
+  c.stop_participants = counts.stop_participants;
+  c.component_streams = counts.component_streams;
+  c.scene_resources = kMaximumSceneAttachments;
+  c.component_targets = component_targets;
+  c.program_bindings = counts.program_bindings;
+  c.system_signals = counts.system_signals;
+  c.target_frames = counts.target_frames;
+  c.target_joints = counts.target_joints;
+  c.planning_capabilities = counts.planning_capabilities;
+  c.control_domains = graph.control_domains.size();
+  return c;
+}
+
+[[nodiscard]] flatbuffers::Offset<link::HostRuntimeCapacities> WriteHostRuntimeCapacities(
+    flatbuffers::FlatBufferBuilder &fbb, const HostCapacities &c) {
+  link::HostRuntimeCapacitiesBuilder capacities(fbb);
+  capacities.add_components(c.components);
+  capacities.add_participants(c.participants);
+  capacities.add_participant_resources(c.participant_resources);
+  capacities.add_resources(c.resources);
+  capacities.add_io_signals(c.io_signals);
+  capacities.add_rules(c.rules);
+  capacities.add_rule_read_keys(c.rule_read_keys);
+  capacities.add_rule_inputs(c.rule_inputs);
+  capacities.add_stop_participants(c.stop_participants);
+  capacities.add_component_streams(c.component_streams);
+  capacities.add_scene_resources(c.scene_resources);
+  capacities.add_component_targets(c.component_targets);
+  capacities.add_program_bindings(c.program_bindings);
+  capacities.add_system_signals(c.system_signals);
+  capacities.add_target_frames(c.target_frames);
+  capacities.add_target_joints(c.target_joints);
+  capacities.add_planning_capabilities(c.planning_capabilities);
+  capacities.add_control_domains(c.control_domains);
+  return capacities.Finish();
+}
+
+/// OD-470 (ax): the answering thread's one reply encoder (a socket thread or
+/// a deferred lane), cleared for each reply; its storage is kept between
+/// replies. Each use finishes its reply before the next begins.
+[[nodiscard]] flatbuffers::FlatBufferBuilder &ReplyBuilder() noexcept {
+  thread_local flatbuffers::FlatBufferBuilder fbb;
+  fbb.Clear();
+  return fbb;
+}
 
 [[nodiscard]] bool IsQualifiedProviderOnlyView(const Composition &owner) {
   // An adapter-only component (e.g. a sensor) has no physical
@@ -79,8 +194,8 @@ private:
 
 /// Manager publication of one gripper's grasp-lost level:
 /// recorded in the host store, then delivered to the composed source.
-CanonicalValue
-CarriedObjectLostResponse(const CarriedObjectLostSetRequest &request) {
+ReplyOutcome
+CarriedObjectLostResponse(const CarriedObjectLostSetRequest &request, flatbuffers::FlatBufferBuilder &fbb) {
   std::optional<HostCarriedObjectLostSignals::Loss> loss;
   if (request.level)
     loss = HostCarriedObjectLostSignals::Loss{
@@ -90,51 +205,52 @@ CarriedObjectLostResponse(const CarriedObjectLostSetRequest &request) {
   const auto refused = host_carried_object_lost_signals().Publish(
       request.controllable_component_id, request.command_target_id,
       std::move(loss));
-  return CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"command", CanonicalValue("set_carried_object_lost")},
-      {"level", CanonicalValue(request.level)},
-      {"ok", CanonicalValue(true)},
-      // The level is recorded either way; a refused delivery is reported.
-      {"publication_error",
-       refused ? ErrorValue(*refused) : CanonicalValue(nullptr)},
-  });
+  // The level is recorded either way; a refused delivery is reported.
+  const auto publication_error = refused ? typed_values::WriteExecutionError(fbb, *refused)
+                                         : flatbuffers::Offset<link::ExecutionError>();
+  return Ok(link::Reply::set_carried_object_lost,
+            link::CreateSetCarriedObjectLostReply(fbb, request.level, publication_error));
 }
 
-/// The last loss per gripper and key (coalescing).
-CanonicalValue CarriedObjectLastLossesValue() {
-  CanonicalValue::Array rows;
-  for (const auto &last : host_carried_object_lost_signals().LastLosses())
-    rows.emplace_back(CanonicalValue::Object{
-        {"command_target_id", CanonicalValue(last.command_target_id.value())},
-        {"controllable_component_id",
-         CanonicalValue(last.controllable_component_id.value())},
-        {"loss_event_id", CanonicalValue(last.loss_event_id)},
-        {"set_key", CanonicalValue(last.set_key)},
-    });
-  return CanonicalValue(std::move(rows));
+/// The host's carried-object losses, read once (memory only).
+struct CarriedObjectLossFacts {
+  /// The last loss per gripper and key (coalescing).
+  std::vector<HostCarriedObjectLostSignals::LastLoss> last_losses =
+      host_carried_object_lost_signals().LastLosses();
+  /// Every lost attachment of this host.
+  std::vector<HostCarriedObjectLostSignals::Loss> losses = host_carried_object_lost_signals().Losses();
+};
+
+flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::CarriedObjectLastLoss>>>
+WriteCarriedObjectLastLosses(flatbuffers::FlatBufferBuilder &fbb, const CarriedObjectLossFacts &facts) {
+  std::vector<flatbuffers::Offset<link::CarriedObjectLastLoss>> rows;
+  rows.reserve(facts.last_losses.size());
+  for (const auto &last : facts.last_losses) {
+    const auto target = fbb.CreateString(last.command_target_id.value());
+    const auto component = fbb.CreateString(last.controllable_component_id.value());
+    const auto event = fbb.CreateString(last.loss_event_id);
+    rows.push_back(link::CreateCarriedObjectLastLoss(fbb, target, component, event, fbb.CreateString(last.set_key)));
+  }
+  return fbb.CreateVector(rows);
 }
 
-/// Every lost attachment of this host.
-CanonicalValue CarriedObjectLostSignalsValue() {
-  CanonicalValue::Array rows;
-  for (const auto &loss : host_carried_object_lost_signals().Losses())
-    rows.emplace_back(CanonicalValue::Object{
-        {"carried_object_attachment_id",
-         CanonicalValue(loss.carried_object_attachment_id)},
-        {"command_target_id", CanonicalValue(loss.command_target_id.value())},
-        {"controllable_component_id",
-         CanonicalValue(loss.controllable_component_id.value())},
-        {"lost", CanonicalValue(true)},
-        {"loss_event_id", CanonicalValue(loss.loss_event_id)},
-        {"scene_resource_id", CanonicalValue(loss.scene_resource_id)},
-        {"set_key", loss.set_key ? CanonicalValue(*loss.set_key)
-                                 : CanonicalValue(nullptr)},
-        {"signal_name",
-         CanonicalValue(deployment::CarriedObjectLostSignalName(
-             loss.command_target_id.value()))},
-    });
-  return CanonicalValue(std::move(rows));
+flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::CarriedObjectLostSignal>>>
+WriteCarriedObjectLostSignals(flatbuffers::FlatBufferBuilder &fbb, const CarriedObjectLossFacts &facts) {
+  std::vector<flatbuffers::Offset<link::CarriedObjectLostSignal>> rows;
+  rows.reserve(facts.losses.size());
+  for (const auto &loss : facts.losses) {
+    const auto attachment = fbb.CreateString(loss.carried_object_attachment_id);
+    const auto target = fbb.CreateString(loss.command_target_id.value());
+    const auto component = fbb.CreateString(loss.controllable_component_id.value());
+    const auto event = fbb.CreateString(loss.loss_event_id);
+    const auto resource = fbb.CreateString(loss.scene_resource_id);
+    const auto set_key = loss.set_key ? fbb.CreateString(*loss.set_key) : flatbuffers::Offset<flatbuffers::String>();
+    const auto signal =
+        fbb.CreateString(deployment::CarriedObjectLostSignalName(loss.command_target_id.value()));
+    rows.push_back(link::CreateCarriedObjectLostSignal(fbb, attachment, target, component, true, event, resource,
+                                                       set_key, signal));
+  }
+  return fbb.CreateVector(rows);
 }
 
 /// The descriptor row of the robot's End-effector TCP (its `default`);
@@ -168,9 +284,11 @@ ExecutionCommandSurface::ExecutionCommandSurface(
       ExecutionCompositionAccess &composition_access,
       component_manager::detail::ManagerLivenessCommandAdmission
           &manager_liveness_admission,
-      core::ApplicationStartId application_start_id)
+      core::ApplicationStartId application_start_id,
+      std::filesystem::path manager_run_root)
       : application_start_id_(application_start_id),
         start_id_text_(core::FormatApplicationStartId(application_start_id).data(), 16U),
+        manager_run_root_(std::move(manager_run_root)),
         composition_access_(composition_access),
         manager_liveness_admission_(manager_liveness_admission),
         host_lock_(run_root), command_socket_(run_root, kSocketFileName),
@@ -180,7 +298,7 @@ ExecutionCommandSurface::ExecutionCommandSurface(
         event_stream_socket_(run_root, kEventStreamSocketFileName),
         engine_link_socket_(run_root, engine_link::kExecutionEngineSocketName),
         engine_link_(engine_link::kExecutionHostReceiver, start_id_text_,
-                     [this](engine_link::Request request) {
+                     [this](engine_link::ReceivedRequest request) {
                        RouteEngineRequest(std::move(request));
                      },
                      // OD-456: the engine's baseline once the link is held.
@@ -188,20 +306,20 @@ ExecutionCommandSurface::ExecutionCommandSurface(
         engine_facts_(
             EngineFactSource(),
             engine_facts::Sink{
-                [this](const std::uint64_t id, CanonicalValue::Object value) {
-                  return engine_link_.SendAccepted(id, std::move(value));
+                [this](std::string frame) { return engine_link_.Send(std::move(frame)); },
+                [this](const std::uint32_t subject, std::string frame) {
+                  return engine_link_.Publish(subject, std::move(frame));
                 },
-                [this](const std::uint64_t id, CanonicalValue::Object value) {
-                  return engine_link_.SendResult(id, std::move(value));
+                [this](const std::uint32_t subject, const std::uint32_t edge_capacity) {
+                  engine_link_.DeclareSubject(subject, edge_capacity);
                 },
-                [this](const std::uint64_t id, engine_link::LinkError error) {
-                  return engine_link_.SendRefusal(id, std::move(error));
-                },
-                [this](std::string fact, CanonicalValue::Object subject,
-                       CanonicalValue::Object value) {
-                  return engine_link_.SendFact(std::move(fact), std::move(subject),
-                                               std::move(value));
-                }}),
+                [this](const std::uint32_t subject) { return engine_link_.SubjectPending(subject); },
+                [this](const std::size_t frames) { engine_link_.AddFrameSlots(frames); },
+                [this](const std::size_t frames) { engine_link_.RemoveFrameSlots(frames); }},
+            // F5's frames: the Kernel's Stop-ring records `R`, the stable
+            // Kernel's `request_replay_capacity` (ros_managed_runtime_host.cpp,
+            // bootstrap_kernel_config: 1024, the config's documented R).
+            engine_facts::Capacities{1024U}),
         engine_elements_(
             engine_host_,
             engine_elements::FactHooks{
@@ -217,23 +335,28 @@ ExecutionCommandSurface::ExecutionCommandSurface(
                 [this](const std::uint64_t run, engine_facts::ReadyProbe probe) {
                   engine_facts_.NoteValueSourcePending(run, std::move(probe));
                 },
-                [this](const std::uint64_t run) { engine_facts_.CloseRun(run); }},
+                [this](const std::uint64_t run, const std::uint32_t nodes) { engine_facts_.OpenRun(run, nodes); },
+                [this](const std::uint64_t run) { engine_facts_.CloseRun(run); },
+                // R4: an open run's routes' frame slots (the elements count them).
+                [this](const std::size_t frames) { engine_link_.AddFrameSlots(frames); },
+                // Released after `close_run`'s result, in the publisher's order.
+                [this](const std::size_t frames) { engine_facts_.ReleaseFrameSlots(frames); },
+                // OD-470 (bg) 111: answered on the publisher thread, after the
+                // subjects' kinds' facts (R1).
+                [this](engine_routing::RoutedRequest request, engine_routing::Reply reply) {
+                  auto answer = std::make_shared<engine_routing::Reply>(std::move(reply));
+                  engine_facts_.CurrentFacts(request.request.request_id(),
+                                             *request.frame().body_as_run_current_facts(),
+                                             [answer](std::string frame) { return answer->Result(std::move(frame)); });
+                }},
             core::execution_event_change_signal()),
         engine_router_(
             engine_routing::EngineRequestRouter::Sink{
-                // S1.6: every answer goes through the facts' one FIFO, so a
-                // request's facts precede its result (ordering R1, R2).
-                [this](const std::uint64_t id, CanonicalValue::Object value) {
-                  engine_facts_.Accepted(id, std::move(value));
-                  return true;
-                },
-                [this](const std::uint64_t id, CanonicalValue::Object value) {
-                  engine_facts_.Result(id, std::move(value));
-                  return true;
-                },
-                [this](const std::uint64_t id, engine_link::LinkError error) {
-                  engine_facts_.Refusal(id, std::move(error));
-                  return true;
+                // `accepted` to the link at once; results and refusals are
+                // sequenced with the facts by the publisher (R1, R3, R4).
+                [this](std::string frame) { return engine_facts_.Answer(std::move(frame)); },
+                [this](const std::uint64_t id, const engine_link::LinkErrorIn &error) {
+                  return engine_facts_.Refuse(id, error);
                 },
                 // O10: the device's component fault, published by the host
                 // tick (the reconciliation lane's Refresh).
@@ -249,6 +372,10 @@ ExecutionCommandSurface::ExecutionCommandSurface(
     if (!lane_wake_) {
       FailErrno("create execution lane wake");
     }
+    if (!held_stop_reads_.wake) {
+      FailErrno("create held Stop read wake");
+    }
+    held_stop_reads_.handed.reserve(kStopLaneClientCapacity);
   }
 
 int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
@@ -261,6 +388,16 @@ int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
     std::jthread runtime_scale_thread([this](std::stop_token stop_token) {
       ::pthread_setname_np(::pthread_self(), "mf_scale_lane");
       RunDeferredLane(runtime_scale_lane_, stop_token);
+    });
+    // Held Stop reads (OD-499 (48)): answered on the Kernel's change, off
+    // the Stop lane.
+    std::jthread held_stop_read_thread([this](std::stop_token stop_token) {
+      ::pthread_setname_np(::pthread_self(), "mf_stop_reads");
+      RunHeldStopReads(stop_token);
+    });
+    std::jthread stop_change_thread([this](std::stop_token stop_token) {
+      ::pthread_setname_np(::pthread_self(), "mf_stop_change");
+      RunStopChangeWaiter(stop_token);
     });
     std::jthread observation_thread([this](std::stop_token stop_token) {
       ::pthread_setname_np(::pthread_self(), "mf_observe_lane");
@@ -311,12 +448,12 @@ int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
     engine_facts_.Start();
     // The ends of the engine's opened requests (S1.7): same signal.
     engine_elements_.Start();
-    LaneConnections connections;
+    LaneConnections connections(CommandLane::kOrdinary);
     while (g_stop_requested == 0 && !stop_token.stop_requested() &&
            !reconciliation_lane_failed_.load(std::memory_order_acquire)) {
       int ready = -1;
       do {
-        ready = WaitForLane(command_socket_.get(), connections);
+        ready = WaitForLane(command_socket_.get(), CommandLane::kOrdinary, connections);
       } while (ready < 0 && errno == EINTR && g_stop_requested == 0 &&
                !stop_token.stop_requested() &&
                !reconciliation_lane_failed_.load(std::memory_order_acquire));
@@ -635,13 +772,13 @@ int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
     }
   }
 
-[[nodiscard]] CanonicalValue
+[[nodiscard]] ReplyOutcome
   ExecutionCommandSurface::FrameTransformResponse(const TargetObservationQuery &query,
-                         Composition &composition) const {
+                         Composition &composition, flatbuffers::FlatBufferBuilder &fbb) const {
     const auto &transform = *query.frame_transform;
     if (composition.scene_frame_resolver == nullptr)
-      return ErrorResponse("execution_frame_transform_unavailable",
-                           "cell has no installed frame resolver");
+      return RefuseKernel("execution_frame_transform_unavailable",
+                          "cell has no installed frame resolver");
     std::optional<core::CollisionWorldLeaseInventory> inventory;
     if (composition.planner_scene_projection != nullptr) {
       inventory = composition.planner_scene_projection
@@ -652,8 +789,8 @@ int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
                       ->current_scene_snapshot_lease_inventory();
     }
     if (!inventory.has_value() || !inventory->logical_scene)
-      return ErrorResponse("execution_frame_transform_unavailable",
-                           "cell has no current retained scene projection");
+      return RefuseKernel("execution_frame_transform_unavailable",
+                          "cell has no current retained scene projection");
     const auto now_ns = composition.cell_runtime != nullptr
                             ? composition.cell_runtime->clock()->now()
                         : composition.runtime != nullptr
@@ -665,48 +802,35 @@ int ExecutionCommandSurface::Run(const std::stop_token stop_token) {
                                          inventory->projection_binding},
         inventory->logical_scene, now_ns);
     if (!resolved.ok())
-      return CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"error", ErrorValue(resolved.error())},
-          {"ok", CanonicalValue(false)},
-      });
-    CanonicalValue::Array evidence;
-    for (const auto &digest : resolved.value().resolution_evidence_digests)
-      evidence.emplace_back(digest.value());
-    return CanonicalValue(CanonicalValue::Object{
-        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-        {"command", CanonicalValue("query_target")},
-        {"ok", CanonicalValue(true)},
-        {"target_observation",
-         CanonicalValue(CanonicalValue::Object{
-             {"evaluated_at_ns",
-              content_identity::nonnegative_int64_value(
-                  resolved.value().evaluated_at_ns)},
-             {"kind", CanonicalValue("frame_transform")},
-             {"pose", transform.pose_value},
-             {"program_binding_id",
-              CanonicalValue(query.program_binding_id.value())},
-             {"resolution_evidence_digests", CanonicalValue(std::move(evidence))},
-             {"scene_revision",
-              SceneRevisionValue(resolved.value()
-                                     .projection_binding.projection_revision
-                                     .scene_revision)},
-             {"schema_version",
-              CanonicalValue("manyforge.target_observation.v3")},
-             {"source_frame", transform.source_frame_value},
-             {"target_frame", transform.target_frame_value},
-             {"value", PoseValue(resolved.value().pose_in_target_frame)},
-         })},
-    });
+      return Refuse(resolved.error());
+    const auto &frame = resolved.value();
+    const auto pose = typed_values::WritePose(fbb, transform.pose);
+    const auto binding = fbb.CreateString(query.program_binding_id.value());
+    const auto evidence = fbb.CreateVector<flatbuffers::Offset<flatbuffers::String>>(
+        frame.resolution_evidence_digests.size(), [&](const std::size_t i) {
+          return fbb.CreateString(frame.resolution_evidence_digests[i].value());
+        });
+    const auto scene_revision = typed_values::WriteSceneRevision(
+        fbb, frame.projection_binding.projection_revision.scene_revision);
+    const auto schema = fbb.CreateString(std::string_view("manyforge.target_observation.v3"));
+    const auto source = typed_values::WriteMotionReference(fbb, transform.source_frame);
+    const auto target = typed_values::WriteMotionReference(fbb, transform.target_frame);
+    const auto value = typed_values::WritePose(fbb, frame.pose_in_target_frame);
+    const auto observation = link::CreateFrameTransformTargetObservation(
+        fbb, static_cast<std::uint64_t>(frame.evaluated_at_ns), pose, binding, evidence, scene_revision, schema,
+        source.type, source.value, target.type, target.value, value);
+    return Ok(link::Reply::query_target,
+              link::CreateQueryTargetReply(fbb, link::TargetObservation::frame_transform, observation.Union()));
   }
 
-CanonicalValue ExecutionCommandSurface::IoSignalQueryResponse(
-    const TargetObservationQuery &query, Composition &composition) const {
+ReplyOutcome ExecutionCommandSurface::IoSignalQueryResponse(
+    const TargetObservationQuery &query, Composition &composition,
+    flatbuffers::FlatBufferBuilder &fbb) const {
   const auto observed = ReadBoundIoSignal(query, composition);
   if (!observed.ok())
-    return ErrorResponse(observed.error().code, observed.error().message,
-                         observed.error().details);
-  return IoSignalResponse(query, observed.value(), "query_target");
+    return RefuseKernel(observed.error().code, observed.error().message,
+                        observed.error().details);
+  return IoSignalResponse(query, observed.value(), fbb);
 }
 
 core::Result<core::IoSignalObservationDTO> ExecutionCommandSurface::ReadBoundIoSignal(
@@ -779,57 +903,63 @@ core::Result<core::IoSignalObservationDTO> ExecutionCommandSurface::ReadBoundIoS
   return observed;
 }
 
-CanonicalValue ExecutionCommandSurface::MockIoInputResponse(
-    const MockIoInputSetRequest &request, Composition &composition) const {
+ReplyOutcome ExecutionCommandSurface::MockIoInputResponse(
+    const MockIoInputSetRequest &request, Composition &composition,
+    flatbuffers::FlatBufferBuilder &fbb) const {
   const auto before = ReadBoundIoSignal(request.query, composition);
   if (!before.ok())
-    return ErrorResponse(before.error().code, before.error().message,
-                         before.error().details);
+    return RefuseKernel(before.error().code, before.error().message,
+                        before.error().details);
   std::shared_ptr<void> transport_admission;
   if (composition_access_.enter_transport_effect) {
     auto acquired = composition_access_.enter_transport_effect(
         before.value().descriptor.signal_id.controllable_component_id.value());
     if (!acquired.ok())
-      return ErrorResponse(acquired.error().code, acquired.error().message,
-                           acquired.error().details);
+      return RefuseKernel(acquired.error().code, acquired.error().message,
+                          acquired.error().details);
     transport_admission = std::move(acquired.value());
   }
   const auto changed =
       SetCompositionMockInput(composition, before.value().descriptor.signal_id,
                               request.expected_source_epoch, request.value);
   if (!changed.ok())
-    return ErrorResponse(changed.error().code, changed.error().message,
-                         changed.error().details);
+    return RefuseKernel(changed.error().code, changed.error().message,
+                        changed.error().details);
   const auto &result = changed.value();
-  auto response =
-      IoSignalResponse(request.query, result.observation, "set_mock_io_input")
-          .as_object();
-  response.emplace_back("model_value", CanonicalValue(result.model_value));
-  response.emplace_back("published_cursor",
-                        result.published_cursor
-                            ? IoSourceCursorValue(*result.published_cursor)
-                            : CanonicalValue(nullptr));
-  if (result.publication_error)
-    response.emplace_back("publication_error",
-                          ErrorValue(*result.publication_error));
-  return CanonicalValue(std::move(response));
+  const auto &signal = *request.query.signal;
+  const auto observation = typed_values::WriteIoSignalTargetObservation(
+      fbb, request.query.program_binding_id.value(), signal.component_id.value(), signal.signal_name,
+      result.observation);
+  const auto cursor = result.published_cursor
+                          ? typed_values::WriteIoSourceCursor(fbb, *result.published_cursor)
+                          : flatbuffers::Offset<link::IoSourceCursor>();
+  const auto publication_error = result.publication_error
+                                     ? typed_values::WriteExecutionError(fbb, *result.publication_error)
+                                     : flatbuffers::Offset<link::ExecutionError>();
+  return Ok(link::Reply::set_mock_io_input,
+            link::CreateSetMockIoInputReply(fbb, link::IoTargetObservation::io_signal, observation.Union(),
+                                            result.model_value, cursor, publication_error));
 }
 
-CanonicalValue ExecutionCommandSurface::IoSignalResponse(
+ReplyOutcome ExecutionCommandSurface::IoSignalResponse(
     const TargetObservationQuery &query,
     const core::IoSignalObservationDTO &observation,
-    std::string_view command) const {
-  return IoSignalResponseValue(query, observation, command);
+    flatbuffers::FlatBufferBuilder &fbb) const {
+  const auto &signal = *query.signal;
+  const auto value = typed_values::WriteIoSignalTargetObservation(
+      fbb, query.program_binding_id.value(), signal.component_id.value(), signal.signal_name, observation);
+  return Ok(link::Reply::query_target,
+            link::CreateQueryTargetReply(fbb, link::TargetObservation::io_signal, value.Union()));
 }
 
-CanonicalValue ExecutionCommandSurface::ProgramBlackboardResponse(
+ReplyOutcome ExecutionCommandSurface::ProgramBlackboardResponse(
     const core::IoProgramBlackboardPublicationDTO &publication,
-    core::ResourceAddressedExecutionKernel &owner) const {
+    core::ResourceAddressedExecutionKernel &owner, flatbuffers::FlatBufferBuilder &fbb) const {
   if (composition_access_.prepare_program_blackboard_context) {
     const auto prepared = composition_access_.prepare_program_blackboard_context(publication.scope);
     if (!prepared.ok())
-      return ErrorResponse(prepared.error().code, prepared.error().message,
-                           prepared.error().details);
+      return RefuseKernel(prepared.error().code, prepared.error().message,
+                          prepared.error().details);
   }
   // Keep the actual publication/service selection pinned through every frame,
   // including cheap steady-state writes. The retained Kernel context alone
@@ -843,12 +973,12 @@ CanonicalValue ExecutionCommandSurface::ProgramBlackboardResponse(
       current->bundle->retained_bundle_id() != context->retained_bundle_id ||
       current->bundle->value().cell_graph.graph_revision != context->graph_revision ||
       current->program_binding->program_binding_id() != context->program_binding_id))
-    return ErrorResponse("stale_generation", "The actual Applied Program source changed",
-                         {{"reason", "program_bb_scope_stale"}});
+    return RefuseKernel("stale_generation", "The actual Applied Program source changed",
+                        {{"reason", "program_bb_scope_stale"}});
   const auto admitted = owner.PublishProgramBlackboard(publication);
   if (!admitted.ok())
-    return ErrorResponse(admitted.error().code, admitted.error().message,
-                         admitted.error().details);
+    return RefuseKernel(admitted.error().code, admitted.error().message,
+                        admitted.error().details);
   if (current && current->io_signal_runtime)
     current->io_signal_runtime->RequestRuleEvidenceProcessing();
   const auto &ack = admitted.value();
@@ -865,55 +995,46 @@ CanonicalValue ExecutionCommandSurface::ProgramBlackboardResponse(
               accepted == ack.accepted_sequence.has_value() &&
               (!ack.accepted_sequence || *ack.accepted_sequence > 0U),
           "Program BB ACK status and admitted sequence are inconsistent");
-  return CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"command", CanonicalValue("publish_program_bbkeys")},
-      {"ok", CanonicalValue(true)},
-      {"status", CanonicalValue(accepted ? "accepted" : "superseded")},
-      {"program_binding_id", CanonicalValue(ack.program_binding_id.value())},
-      {"active_publication_generation",
-       CanonicalValue(
-           static_cast<double>(ack.active_publication_generation.value()))},
-      {"cycle_generation",
-       CanonicalValue(static_cast<double>(ack.cycle_generation))},
-      {"program_run_id", RunValue(ack.program_run_id)},
-      {"source_epoch", CanonicalValue(ack.source_epoch.value())},
-      {"accepted_sequence",
-       ack.accepted_sequence
-           ? CanonicalValue(std::to_string(*ack.accepted_sequence))
-           : CanonicalValue(nullptr)}});
+  const auto binding = fbb.CreateString(ack.program_binding_id.value());
+  const auto source_epoch = fbb.CreateString(ack.source_epoch.value());
+  const auto sequence = ack.accepted_sequence ? fbb.CreateString(std::to_string(*ack.accepted_sequence))
+                                              : flatbuffers::Offset<flatbuffers::String>();
+  return Ok(link::Reply::publish_program_bbkeys,
+            link::CreatePublishProgramBbkeysReply(
+                fbb, accepted ? link::BlackboardAckStatus::accepted : link::BlackboardAckStatus::superseded,
+                binding, ack.active_publication_generation.value(), ack.cycle_generation,
+                ack.program_run_id ? flatbuffers::Optional<std::uint64_t>(ack.program_run_id->value())
+                                   : flatbuffers::nullopt,
+                source_epoch, sequence));
 }
 
-CanonicalValue ExecutionCommandSurface::MockRunPauseResponse(
+ReplyOutcome ExecutionCommandSurface::MockRunPauseResponse(
     const core::ProgramRunMockSimulationPauseRequestDTO& request,
-    core::ResourceAddressedExecutionKernel& owner) const {
+    core::ResourceAddressedExecutionKernel& owner, flatbuffers::FlatBufferBuilder &fbb) const {
   const auto accepted = owner.SetProgramRunMockSimulationPaused(request);
-  if (!accepted.ok()) return ErrorResponse(accepted.error().code, accepted.error().message, accepted.error().details);
+  if (!accepted.ok()) return RefuseKernel(accepted.error().code, accepted.error().message, accepted.error().details);
   const auto& scope = request.scope;
-  CanonicalValue::Array held_nodes;
-  held_nodes.reserve(request.held_node_instance_ids.size());
-  for (const auto& id : request.held_node_instance_ids)
-    held_nodes.emplace_back(id.value());
-  return CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"command", CanonicalValue("set_mock_io_run_paused")}, {"ok", CanonicalValue(true)},
-      {"program_binding_id", CanonicalValue(scope.program_binding_id.value())},
-      {"claim_generation", CanonicalValue(static_cast<double>(scope.claim_generation.value()))},
-      {"program_run_id", CanonicalValue(static_cast<double>(scope.program_run_id.value()))},
-      {"run_revision", CanonicalValue(std::to_string(request.run_revision))},
-      {"paused", CanonicalValue(request.paused)},
-      {"held_node_instance_ids", CanonicalValue(std::move(held_nodes))}});
+  const auto binding = fbb.CreateString(scope.program_binding_id.value());
+  const auto run_revision = fbb.CreateString(std::to_string(request.run_revision));
+  const auto held_nodes = fbb.CreateVector<flatbuffers::Offset<flatbuffers::String>>(
+      request.held_node_instance_ids.size(),
+      [&](const std::size_t i) { return fbb.CreateString(request.held_node_instance_ids[i].value()); });
+  return Ok(link::Reply::set_mock_io_run_paused,
+            link::CreateSetMockIoRunPausedReply(fbb, binding, scope.claim_generation.value(),
+                                                scope.program_run_id.value(), run_revision, request.paused,
+                                                held_nodes));
 }
 
-CanonicalValue ExecutionCommandSurface::MockNodeSimulationResponse(
+ReplyOutcome ExecutionCommandSurface::MockNodeSimulationResponse(
     const core::ProgramNodeMockSimulationScopeDTO& requested_scope,
     const std::vector<core::ProgramMockSimulationSignalDTO>* requested_signals,
-    ExecutionProduct& product, core::ResourceAddressedExecutionKernel& owner) const {
+    ExecutionProduct& product, core::ResourceAddressedExecutionKernel& owner,
+    flatbuffers::FlatBufferBuilder &fbb) const {
   const core::ProgramNodeMockSimulationRequestDTO request{
       requested_scope, requested_signals ? *requested_signals : std::vector<core::ProgramMockSimulationSignalDTO>{}};
   const auto mismatch = [] {
-    return ErrorResponse("invalid_request", "Mock simulation does not match its exact sealed Program node",
-                         {{"reason", "mock_simulation_node_mismatch"}});
+    return RefuseKernel("invalid_request", "Mock simulation does not match its exact sealed Program node",
+                        {{"reason", "mock_simulation_node_mismatch"}});
   };
   // This SAME shared product lease stays held through the Kernel's final
   // current capture/claim join. No public packet can supply this Program root.
@@ -973,87 +1094,78 @@ CanonicalValue ExecutionCommandSurface::MockNodeSimulationResponse(
   }
   if (!requested_signals) {
     const auto ended = owner.EndProgramNodeMockSimulation(request.scope);
-    if (!ended.ok()) return ErrorResponse(ended.error().code, ended.error().message, ended.error().details);
+    if (!ended.ok()) return RefuseKernel(ended.error().code, ended.error().message, ended.error().details);
     const auto& scope = request.scope;
-    return CanonicalValue(CanonicalValue::Object{
-        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-        {"command", CanonicalValue("end_mock_io_node_simulation")}, {"ok", CanonicalValue(true)},
-        {"program_binding_id", CanonicalValue(scope.program_binding_id.value())},
-        {"claim_generation", CanonicalValue(static_cast<double>(scope.claim_generation.value()))},
-        {"program_run_id", CanonicalValue(static_cast<double>(scope.program_run_id.value()))},
-        {"node_instance_id", CanonicalValue(scope.node.node_instance_id.value())},
-        {"node_attempt_id", CanonicalValue(static_cast<double>(scope.node.node_attempt_id.value()))},
-        {"node_start_index", CanonicalValue(std::to_string(scope.node_start_index))}});
+    const auto binding = fbb.CreateString(scope.program_binding_id.value());
+    const auto node = fbb.CreateString(scope.node.node_instance_id.value());
+    const auto start_index = fbb.CreateString(std::to_string(scope.node_start_index));
+    return Ok(link::Reply::end_mock_io_node_simulation,
+              link::CreateEndMockIoNodeSimulationReply(
+                  fbb, binding, scope.claim_generation.value(), scope.program_run_id.value(), node,
+                  scope.node.node_attempt_id.value(), start_index));
   }
   const auto started = owner.StartProgramNodeMockSimulation(request);
-  if (!started.ok()) return ErrorResponse(started.error().code, started.error().message, started.error().details);
+  if (!started.ok()) return RefuseKernel(started.error().code, started.error().message, started.error().details);
   const auto& receipt = started.value();
-  Require(receipt.scope == request.scope && receipt.started_at_ns >= 0 &&
-              receipt.signals.size() == request.signals.size(),
+  Require(receipt.scope == request.scope && receipt.signals.size() == request.signals.size(),
           "Mock simulation acknowledgement differs from its captured request");
-  CanonicalValue::Array signals;
+  std::vector<flatbuffers::Offset<link::MockSimulationSignalAck>> signals;
+  signals.reserve(receipt.signals.size());
   for (std::size_t index = 0; index < receipt.signals.size(); ++index) {
     const auto& row = receipt.signals[index];
     Require(row.signal == request.signals[index].signal &&
                 (row.disposition == core::ProgramMockSimulationSignalDisposition::kApplied ||
                  row.disposition == core::ProgramMockSimulationSignalDisposition::kInactive),
             "Mock simulation acknowledgement has an invalid signal disposition");
-    signals.emplace_back(CanonicalValue::Object{
-        {"signal", CanonicalValue(CanonicalValue::Object{
-            {"component_id", CanonicalValue(row.signal.component_id.value())},
-            {"signal_name", CanonicalValue(row.signal.signal_name)}})},
-        {"status", CanonicalValue(row.disposition == core::ProgramMockSimulationSignalDisposition::kApplied
-                                      ? "applied" : "inactive")}});
+    const auto signal = link::CreateSignalReferenceDirect(fbb, row.signal.component_id.value().c_str(),
+                                                          row.signal.signal_name.c_str());
+    signals.push_back(link::CreateMockSimulationSignalAck(
+        fbb, signal,
+        row.disposition == core::ProgramMockSimulationSignalDisposition::kApplied
+            ? link::MockSimulationSignalStatus::applied
+            : link::MockSimulationSignalStatus::inactive));
   }
+  const auto signal_rows = fbb.CreateVector(signals);
   const auto& scope = receipt.scope;
-  return CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"command", CanonicalValue("start_mock_io_node_simulation")},
-      {"ok", CanonicalValue(true)}, {"status", CanonicalValue("accepted")},
-      {"program_binding_id", CanonicalValue(scope.program_binding_id.value())},
-      {"claim_generation", CanonicalValue(static_cast<double>(scope.claim_generation.value()))},
-      {"program_run_id", CanonicalValue(static_cast<double>(scope.program_run_id.value()))},
-      {"node_instance_id", CanonicalValue(scope.node.node_instance_id.value())},
-      {"node_attempt_id", CanonicalValue(static_cast<double>(scope.node.node_attempt_id.value()))},
-      {"node_start_index", CanonicalValue(std::to_string(scope.node_start_index))},
-      {"started_at_ns", CanonicalValue(std::to_string(receipt.started_at_ns))},
-      {"signals", CanonicalValue(std::move(signals))}});
+  const auto binding = fbb.CreateString(scope.program_binding_id.value());
+  const auto node = fbb.CreateString(scope.node.node_instance_id.value());
+  const auto start_index = fbb.CreateString(std::to_string(scope.node_start_index));
+  const auto started_at = fbb.CreateString(std::to_string(receipt.started_at_ns));
+  return Ok(link::Reply::start_mock_io_node_simulation,
+            link::CreateStartMockIoNodeSimulationReply(
+                fbb, link::MockSimulationStartStatus::accepted, binding, scope.claim_generation.value(),
+                scope.program_run_id.value(), node, scope.node.node_attempt_id.value(), start_index, started_at,
+                signal_rows));
 }
 
-CanonicalValue ExecutionCommandSurface::IoWatchResponse(
+ReplyOutcome ExecutionCommandSurface::IoWatchResponse(
     const Command &command,
-    core::ResourceAddressedExecutionKernel &owner) const {
+    core::ResourceAddressedExecutionKernel &owner, flatbuffers::FlatBufferBuilder &fbb) const {
   if (command.kind == CommandKind::kRegisterIoWatch) {
     if (command.io_watch_condition_unsupported)
-      return ErrorResponse("io_watch_condition_unsupported",
-                           "only boolean level watches are installed");
+      return RefuseKernel("io_watch_condition_unsupported",
+                          "only boolean level watches are installed");
     const auto registered =
         owner.RegisterProgramIoWatch(*command.io_watch_request);
     if (!registered.ok())
-      return ErrorResponse(registered.error().code, registered.error().message,
-                           registered.error().details);
+      return RefuseKernel(registered.error().code, registered.error().message,
+                          registered.error().details);
     const auto observed = owner.ReadProgramIoWatch(registered.value());
     if (!observed.ok())
-      return ErrorResponse(observed.error().code, observed.error().message,
-                           observed.error().details);
-    return CanonicalValue(CanonicalValue::Object{
-        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-        {"command", CanonicalValue("register_io_watch")},
-        {"ok", CanonicalValue(true)},
-        {"registration", IoWatchRegistrationValue(registered.value())},
-        {"result", IoWatchResultValue(observed.value())}});
+      return RefuseKernel(observed.error().code, observed.error().message,
+                          observed.error().details);
+    const auto registration = typed_values::WriteIoWatchRegistration(fbb, registered.value());
+    const auto result = typed_values::WriteIoWatchResult(fbb, observed.value());
+    return Ok(link::Reply::register_io_watch, link::CreateRegisterIoWatchReply(fbb, registration, result));
   }
   if (command.kind == CommandKind::kReadIoWatch) {
     const auto observed =
         owner.ReadProgramIoWatch(*command.io_watch_registration);
     if (!observed.ok())
-      return ErrorResponse(observed.error().code, observed.error().message,
-                           observed.error().details);
-    return CanonicalValue(CanonicalValue::Object{
-        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-        {"command", CanonicalValue("read_io_watch")},
-        {"ok", CanonicalValue(true)},
-        {"result", IoWatchResultValue(observed.value())}});
+      return RefuseKernel(observed.error().code, observed.error().message,
+                          observed.error().details);
+    const auto result = typed_values::WriteIoWatchResult(fbb, observed.value());
+    return Ok(link::Reply::read_io_watch, link::CreateReadIoWatchReply(fbb, result));
   }
   Require(command.kind == CommandKind::kReleaseIoWatch,
           "I/O watch dispatch is inconsistent");
@@ -1062,23 +1174,20 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
           ? owner.ReleaseProgramIoWatchScope(*command.io_watch_scope_release)
           : owner.ReleaseProgramIoWatch(*command.io_watch_registration);
   if (!released.ok())
-    return ErrorResponse(released.error().code, released.error().message,
-                         released.error().details);
-  return CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"command", CanonicalValue("release_io_watch")},
-      {"ok", CanonicalValue(true)}});
+    return RefuseKernel(released.error().code, released.error().message,
+                        released.error().details);
+  return Ok(link::Reply::release_io_watch, link::CreateReleaseIoWatchReply(fbb));
 }
-[[nodiscard]] CanonicalValue
+[[nodiscard]] ReplyOutcome
   ExecutionCommandSurface::QueryTargetResponse(const TargetObservationQuery &query,
-                      Composition &composition) const {
+                      Composition &composition, flatbuffers::FlatBufferBuilder &fbb) const {
     if (query.signal.has_value())
-      return IoSignalQueryResponse(query, composition);
+      return IoSignalQueryResponse(query, composition, fbb);
     if (query.frame_transform.has_value())
-      return FrameTransformResponse(query, composition);
+      return FrameTransformResponse(query, composition, fbb);
     if (!query.target.has_value())
-      return ErrorResponse("execution_target_observation_unavailable",
-                           "target query has no target");
+      return RefuseKernel("execution_target_observation_unavailable",
+                          "target query has no target");
     const bool frame_query = query.frame.has_value();
     const auto capability_id = core::CapabilityId(
         frame_query ? "model.kinematics.fk" : "tool.gripper.feedback");
@@ -1087,9 +1196,9 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
         ResolveObservationOwner(query.program_binding_id, *query.target,
                                 capability_id, frame_query, composition, &failures);
     if (!owner.has_value())
-      return ErrorResponse("execution_target_observation_unavailable",
-                           "target has no unique qualified observation owner",
-                           std::move(failures));
+      return RefuseKernel("execution_target_observation_unavailable",
+                          "target has no unique qualified observation owner",
+                          std::move(failures));
     auto &selected = *owner->composition;
     const auto &channel = owner->channel;
     const auto &observed_binding = owner->physical;
@@ -1104,13 +1213,13 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
             core::GripperActuationKind::kPneumatic;
     if (pneumatic && gripper_backend->gripper_output_mode(binding.command_target_id.value()) ==
                          core::GripperOutputMode::kNone)
-      return ErrorResponse("gripper_status_unavailable",
+      return RefuseKernel("gripper_status_unavailable",
           "The pneumatic gripper's owner has no command state");
     const auto observed = channel->current_state(
         selected.cell_runtime != nullptr ? selected.cell_runtime->clock()->now()
                                          : selected.runtime->clock->now());
     if (!observed.ok())
-      return ErrorResponse(observed.error().code, observed.error().message);
+      return RefuseKernel(observed.error().code, observed.error().message);
     const auto &state = observed.value();
     std::optional<core::ActiveControlConfigurationDTO> current_configuration;
     if (selected.runtime != nullptr) {
@@ -1130,8 +1239,8 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
         !target_observation_source_is_current(observed_binding,
                                               state,
                                               *current_configuration))
-      return ErrorResponse("execution_target_observation_unavailable",
-                           "selected read source is no longer reconciled");
+      return RefuseKernel("execution_target_observation_unavailable",
+                          "selected read source is no longer reconciled");
     Require(state.complete &&
                 state.controllable_component_id ==
                     binding.controllable_component_id &&
@@ -1159,25 +1268,28 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
       Require(std::isfinite(value), "target query observation is not finite");
       positions.push_back(value);
     }
-    CanonicalValue value;
+    const auto frame_reference = [&fbb](const core::ProgramFrameReferenceDTO &frame) {
+      return link::CreateFrameReferenceDirect(fbb, frame.component_id.value().c_str(),
+                                              frame.frame_id.value().c_str());
+    };
     if (frame_query) {
       if (selected.runtime == nullptr ||
           selected.runtime->kinematic_model == nullptr)
-        return ErrorResponse(
+        return RefuseKernel(
             "execution_target_frame_unavailable",
             "target has no native kinematics owner for frame observation");
       const auto frame = composition.target_resolver->ResolveObservationFrame(*query.frame);
-      if (!frame.ok()) return ErrorResponse(frame.error().code, frame.error().message, frame.error().details);
+      if (!frame.ok()) return RefuseKernel(frame.error().code, frame.error().message, frame.error().details);
       if (!composition.target_resolver->FrameObservationCovered(frame.value(), observed_binding))
-        return ErrorResponse("execution_target_frame_state_unavailable",
-                             "frame depends on coordinates outside the qualified observation");
+        return RefuseKernel("execution_target_frame_state_unavailable",
+                            "frame depends on coordinates outside the qualified observation");
       std::string base_frame;
       if (query.relative_to_frame.has_value()) {
         const auto base = composition.target_resolver->ResolveObservationFrame(*query.relative_to_frame);
-        if (!base.ok()) return ErrorResponse(base.error().code, base.error().message, base.error().details);
+        if (!base.ok()) return RefuseKernel(base.error().code, base.error().message, base.error().details);
         if (!composition.target_resolver->FrameObservationCovered(base.value(), observed_binding))
-          return ErrorResponse("execution_target_frame_state_unavailable",
-                               "relative frame depends on coordinates outside the qualified observation");
+          return RefuseKernel("execution_target_frame_state_unavailable",
+                              "relative frame depends on coordinates outside the qualified observation");
         base_frame = base.value().compiled_frame_name;
       }
       // Empty base retains the existing logical-cell-frame query semantics.
@@ -1186,149 +1298,124 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
               core::RobotStateDTO{state.joint_names, std::move(positions), {}},
               frame.value().compiled_frame_name, std::move(base_frame)});
       if (!pose.ok())
-        return ErrorResponse(pose.error().code, pose.error().message);
-      value = PoseValue(pose.value());
-    } else {
-      if (selected.gripper_runtime == nullptr)
-        return ErrorResponse("gripper_feedback_unavailable",
-                             "target has no qualified gripper feedback");
-      if (binding.resources.size() != 1U)
-        return ErrorResponse("gripper_feedback_unavailable",
-                             "target has no qualified gripper feedback");
-      const auto current = ReadCurrentGripperStatus(
-          selected, observed_binding);
-      if (!current.ok())
-        return ErrorResponse(current.error().code, current.error().message);
-      const auto &status = current.value();
-      const auto &source = *observed_binding.value().control_path;
-      value = CanonicalValue(CanonicalValue::Object{
-          {"source_id", CanonicalValue(source.control_binding_id.value())},
-          {"source_revision",
-           CanonicalValue(source.control_binding_revision.value())},
-          {"source_epoch",
-           CanonicalValue(source.provider_runtime_epoch.value())},
-          {"active_control_configuration_id",
-           CanonicalValue(source.active_control_configuration_id.value())},
-          {"active_control_configuration_generation",
-           CanonicalValue(static_cast<double>(
-               source.active_control_configuration_generation.value()))},
-          {"command_id",
-           CanonicalValue(static_cast<double>(status.command_id))},
-          {"generation",
-           CanonicalValue(static_cast<double>(status.generation))},
-          // No command echo or unqualified evidence label proves a grasp;
-          // only the opt-in stall-window evidence of this command does.
-          {"grasp_confirmed",
-           status.grasp_evidence
-               ? CanonicalValue(status.grasp_evidence->observation.confirmed)
-               : CanonicalValue(nullptr)},
-          {"observed_position",
-           pneumatic ? CanonicalValue(nullptr)
-                     : CoordinatePositionValue(state.positions.front())},
-          {"revision", CanonicalValue(static_cast<double>(status.revision))},
-          {"state",
-           CanonicalValue(core::gripper_command_state_name(status.state))},
-      });
+        return RefuseKernel(pose.error().code, pose.error().message);
+      const auto frame_value = frame_reference(*query.frame);
+      const auto binding_id = fbb.CreateString(query.program_binding_id.value());
+      const auto relative = query.relative_to_frame ? frame_reference(*query.relative_to_frame)
+                                                    : flatbuffers::Offset<link::FrameReference>();
+      const auto schema = fbb.CreateString(std::string_view("manyforge.target_observation.v3"));
+      const auto source_epoch = fbb.CreateString(state.source_epoch.value());
+      const auto target = link::CreateTargetReferenceDirect(fbb, query.target->component_id.value().c_str(),
+                                                            query.target->command_target_id.value().c_str());
+      const auto value = typed_values::WritePose(fbb, pose.value());
+      const auto observation = link::CreateFramePoseTargetObservation(
+          fbb, frame_value, binding_id, relative, schema, source_epoch, state.sequence, target, value);
+      return Ok(link::Reply::query_target,
+                link::CreateQueryTargetReply(fbb, link::TargetObservation::frame_pose, observation.Union()));
     }
-    CanonicalValue::Object result{
-        {"kind", CanonicalValue(frame_query ? "frame_pose" : "gripper_status")},
-        {"program_binding_id",
-         CanonicalValue(query.program_binding_id.value())},
-        {"schema_version", CanonicalValue("manyforge.target_observation.v3")},
-        {"source_epoch", CanonicalValue(state.source_epoch.value())},
-        {"source_sequence",
-         CanonicalValue(static_cast<double>(state.sequence))},
-        {"target", CanonicalValue(CanonicalValue::Object{
-            {"component_id", CanonicalValue(query.target->component_id.value())},
-            {"command_target_id", CanonicalValue(query.target->command_target_id.value())}})},
-        {"value", std::move(value)},
-    };
-    if (frame_query)
-      result.emplace_back("frame", CanonicalValue(CanonicalValue::Object{
-          {"component_id", CanonicalValue(query.frame->component_id.value())},
-          {"frame_id", CanonicalValue(query.frame->frame_id.value())}}));
-    if (query.relative_to_frame.has_value())
-      result.emplace_back(
-          "relative_to_frame", CanonicalValue(CanonicalValue::Object{
-          {"component_id", CanonicalValue(query.relative_to_frame->component_id.value())},
-          {"frame_id", CanonicalValue(query.relative_to_frame->frame_id.value())}}));
-    return CanonicalValue(CanonicalValue::Object{
-        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-        {"command", CanonicalValue("query_target")},
-        {"ok", CanonicalValue(true)},
-        {"target_observation", CanonicalValue(std::move(result))},
-    });
+    if (selected.gripper_runtime == nullptr)
+      return RefuseKernel("gripper_feedback_unavailable",
+                          "target has no qualified gripper feedback");
+    if (binding.resources.size() != 1U)
+      return RefuseKernel("gripper_feedback_unavailable",
+                          "target has no qualified gripper feedback");
+    const auto current = ReadCurrentGripperStatus(
+        selected, observed_binding);
+    if (!current.ok())
+      return RefuseKernel(current.error().code, current.error().message);
+    const auto &status = current.value();
+    const auto &source = *observed_binding.value().control_path;
+    const auto configuration_id = fbb.CreateString(source.active_control_configuration_id.value());
+    link::CoordinatePosition position_type = link::CoordinatePosition::NONE;
+    flatbuffers::Offset<void> position;
+    if (!pneumatic) {
+      const auto &coordinate = state.positions.front();
+      if (const auto *angular = std::get_if<core::AngularPositionDTO>(&coordinate)) {
+        position_type = link::CoordinatePosition::angular_rad;
+        position = link::CreateAngularPosition(fbb, angular->value_rad).Union();
+      } else {
+        position_type = link::CoordinatePosition::linear_m;
+        position = link::CreateLinearPosition(fbb, std::get<core::LinearPositionDTO>(coordinate).value_m).Union();
+      }
+    }
+    const auto report_epoch = fbb.CreateString(source.provider_runtime_epoch.value());
+    const auto report_source = fbb.CreateString(source.control_binding_id.value());
+    const auto report_revision = fbb.CreateString(source.control_binding_revision.value());
+    // No command echo or unqualified evidence label proves a grasp; only the
+    // opt-in stall-window evidence of this command does.
+    const auto report = link::CreateGripperStatusReport(
+        fbb, source.active_control_configuration_generation.value(), configuration_id, status.command_id,
+        status.generation,
+        status.grasp_evidence ? flatbuffers::Optional<bool>(status.grasp_evidence->observation.confirmed)
+                              : flatbuffers::nullopt,
+        position_type, position, status.revision, report_epoch, report_source, report_revision,
+        typed_values::EnumOf<link::GripperCommandState>("GripperCommandState",
+                                                        core::gripper_command_state_name(status.state)));
+    const auto binding_id = fbb.CreateString(query.program_binding_id.value());
+    const auto schema = fbb.CreateString(std::string_view("manyforge.target_observation.v3"));
+    const auto source_epoch = fbb.CreateString(state.source_epoch.value());
+    const auto target = link::CreateTargetReferenceDirect(fbb, query.target->component_id.value().c_str(),
+                                                          query.target->command_target_id.value().c_str());
+    const auto observation = link::CreateGripperStatusTargetObservation(
+        fbb, binding_id, schema, source_epoch, state.sequence, target, report);
+    return Ok(link::Reply::query_target,
+              link::CreateQueryTargetReply(fbb, link::TargetObservation::gripper_status, observation.Union()));
   }
 
-[[nodiscard]] CanonicalValue
+ReplyOutcome ResidentOperationReply(const ProgramOperationQuery &query,
+                                    const core::ResourceAddressedExecutionKernel &kernel,
+                                    flatbuffers::FlatBufferBuilder &fbb) {
+  const auto operations = kernel.get_resident_operations(query.program_run_id);
+  const core::OperationStateDTO *selected = nullptr;
+  for (const auto &operation : operations) {
+    if (operation.program_binding_id != query.program_binding_id) continue;
+    const bool matches = std::any_of(
+        operation.participants.begin(), operation.participants.end(), [&](const auto &participant) {
+          return participant.controllable_component_id == query.target.component_id &&
+                 participant.command_target_id == query.target.command_target_id;
+        });
+    if (!matches) continue;
+    if (selected != nullptr || operation.participants.size() != 1U)
+      return RefuseKernel("execution_operation_context_ambiguous",
+                          "target does not select one exact operation scope");
+    selected = &operation;
+  }
+  if (selected == nullptr)
+    return RefuseKernel("execution_operation_context_unavailable",
+                        "target has no resident operation in the exact Program run");
+  flatbuffers::Offset<link::OperationRuntimeScale> scale_value;
+  if (selected->runtime_scale_generation.has_value()) {
+    const auto scale = kernel.get_runtime_scale(selected->operation_id);
+    if (!scale.ok()) return RefuseKernel(scale.error().code, scale.error().message);
+    if (scale.value().operation_revision != selected->operation_revision ||
+        scale.value().runtime_scale_generation != *selected->runtime_scale_generation)
+      return RefuseKernel("execution_operation_observation_changed",
+                          "operation changed during scale observation");
+    scale_value = link::CreateOperationRuntimeScale(
+        fbb, scale.value().runtime_scale_generation.value(),
+        typed_values::EnumOf<link::RuntimeScaleApplicationState>("RuntimeScaleApplicationState",
+                                                                 core::to_string(scale.value().state)),
+        scale.value().requested_scale, scale.value().effective_scale);
+  }
+  NoteRuntimeCollisionStatus(*selected);
+  const auto operation = typed_values::WriteOperationState(fbb, *selected);
+  const auto component = fbb.CreateString(query.target.component_id.value());
+  const auto command_target = fbb.CreateString(query.target.command_target_id.value());
+  const auto target = link::CreateTargetReference(fbb, component, command_target);
+  return Ok(link::Reply::query_operation, link::CreateQueryOperationReply(fbb, operation, scale_value, target));
+}
+
+[[nodiscard]] ReplyOutcome
   ExecutionCommandSurface::QueryOperationResponse(const ProgramOperationQuery &query,
-                         Composition &composition) const {
+                         Composition &composition, flatbuffers::FlatBufferBuilder &fbb) const {
     // OD-234: a query of the held run resolves from that run's capture.
     const auto target = composition.target_resolver->ResolveOperationTarget(
         query.program_binding_id, query.target,
         composition.active_addressed_kernel()->program_run_resolution_context(
             query.program_run_id));
     if (!target.ok())
-      return ErrorResponse(target.error().code, target.error().message);
-    // This is one bounded immutable owner capture, not a new operation index.
-    const auto operations =
-        composition.active_addressed_kernel()->get_resident_operations(
-            query.program_run_id);
-    const core::OperationStateDTO *selected = nullptr;
-    for (const auto &operation : operations) {
-      if (operation.program_binding_id != query.program_binding_id)
-        continue;
-      const auto matches = std::count_if(
-          operation.participants.begin(), operation.participants.end(),
-          [&](const auto &participant) {
-            return participant.controllable_component_id ==
-                       target.value().target.component_id &&
-                   participant.command_target_id ==
-                       target.value().target.command_target_id;
-          });
-      if (matches == 0)
-        continue;
-      if (selected || operation.participants.size() != 1U)
-        return ErrorResponse(
-            "execution_operation_context_ambiguous",
-            "target does not select one exact operation scope");
-      selected = &operation;
-    }
-    if (!selected)
-      return ErrorResponse(
-          "execution_operation_context_unavailable",
-          "target has no resident operation in the exact Program run");
-    CanonicalValue scale_value;
-    if (selected->runtime_scale_generation.has_value()) {
-      const auto scale =
-          composition.active_addressed_kernel()->get_runtime_scale(
-              selected->operation_id);
-      if (!scale.ok())
-        return ErrorResponse(scale.error().code, scale.error().message);
-      if (scale.value().operation_revision != selected->operation_revision ||
-          scale.value().runtime_scale_generation !=
-              *selected->runtime_scale_generation)
-        return ErrorResponse("execution_operation_observation_changed",
-                             "operation changed during scale observation");
-      scale_value = CanonicalValue(CanonicalValue::Object{
-          {"generation", CanonicalValue(static_cast<double>(
-                             scale.value().runtime_scale_generation.value()))},
-          {"state",
-           CanonicalValue(std::string(core::to_string(scale.value().state)))},
-          {"requested_scale", CanonicalValue(scale.value().requested_scale)},
-          {"effective_scale", CanonicalValue(scale.value().effective_scale)},
-      });
-    }
-    return CanonicalValue(CanonicalValue::Object{
-        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-        {"command", CanonicalValue("query_operation")},
-        {"ok", CanonicalValue(true)},
-        {"operation", OperationStateValue(*selected)},
-        {"runtime_scale", std::move(scale_value)},
-        {"target", CanonicalValue(CanonicalValue::Object{
-            {"component_id", CanonicalValue(query.target.component_id.value())},
-            {"command_target_id", CanonicalValue(query.target.command_target_id.value())}})},
-    });
+      return RefuseKernel(target.error().code, target.error().message);
+    return ResidentOperationReply(query, *composition.active_addressed_kernel(), fbb);
   }
 
 [[nodiscard]] CanonicalValue ExecutionCommandSurface::DirectControlObservedValue(
@@ -1656,64 +1743,239 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
     return CanonicalValue(std::move(fields));
   }
 
-[[nodiscard]] CanonicalValue
+flatbuffers::Offset<link::ExecutionIdentity> ExecutionCommandSurface::WriteIdentity(
+    ExecutionProduct &composition, const core::ProjectionRevisionDTO &projection,
+    flatbuffers::FlatBufferBuilder &fbb) const {
+  Require(projection.retained_bundle_id == composition.projection_revision.retained_bundle_id &&
+              projection.graph_revision == composition.projection_revision.graph_revision,
+          "selected execution identity crosses its active product");
+  return typed_values::WriteExecutionIdentity(
+      fbb, composition.publication_generation.value(), start_id_text_,
+      composition.bundle->value().cell_graph.cell_id.value(), projection.graph_revision.value(),
+      projection.retained_bundle_id.value());
+}
+
+[[nodiscard]] ReplyOutcome
   ExecutionCommandSurface::StatusResponse(Composition &composition,
-                 const core::ProjectionRevisionDTO &projection) const {
+                 const core::ProjectionRevisionDTO &projection,
+                 flatbuffers::FlatBufferBuilder &fbb) const {
     // Diagnostics are a cold-path view of the same three owner projections,
     // not another status contract with primary motion/gripper aliases.
-    const auto targets = TargetsResponse(composition, projection);
-    const auto control_state = ControlStateResponse(composition, projection);
+    const auto targets = WriteTargets(composition, projection, fbb);
+    const auto control_state = WriteControlState(composition, fbb);
     // OD-217: one row per robot engine, ordered by component id. Each row
     // copies that engine's check-monitor atomics (relaxed loads): no lock,
-    // nothing asked of a check thread or a motion worker.
-    std::map<std::string, CanonicalValue> check_rows;
-    const auto add_check_row = [&check_rows](const Composition &view) {
+    // nothing asked of a check thread or a motion worker. A late check is one
+    // that ended one or more whole periods after its deadline; the periods it
+    // overran are skipped, never caught up.
+    std::map<std::string, flatbuffers::Offset<link::RuntimeCollisionCheckRow>> check_rows;
+    const auto add_check_row = [&check_rows, &fbb](const Composition &view) {
       if (view.runtime == nullptr || view.runtime->participant_engine == nullptr)
         return;
       const auto &engine = *view.runtime->participant_engine;
       const auto &component_id = view.controllable_component_id.value();
+      const auto timing = engine.runtime_collision_check_timing();
+      const auto period = engine.runtime_collision_check_period_ns();
+      const auto id = fbb.CreateString(component_id);
       check_rows.emplace(component_id,
-                         RuntimeCollisionChecksRowValue(
-                             component_id, engine.runtime_collision_check_timing(),
-                             engine.runtime_collision_check_period_ns()));
+                         link::CreateRuntimeCollisionCheckRow(
+                             fbb, static_cast<std::uint64_t>(period), timing.late_periods,
+                             timing.callbacks_started, id, timing.missed_periods));
     };
     add_check_row(composition);
     for (const auto &participant : composition.participant_compositions)
       add_check_row(*participant);
-    CanonicalValue::Array runtime_collision_checks;
-    runtime_collision_checks.reserve(check_rows.size());
-    for (auto &entry : check_rows)
-      runtime_collision_checks.push_back(std::move(entry.second));
-    return CanonicalValue(CanonicalValue::Object{
-        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-        {"command", CanonicalValue("status")},
-        {"ok", CanonicalValue(true)},
-        {"status", CanonicalValue(CanonicalValue::Object{
-                       {"schema_version",
-                        CanonicalValue("manyforge.execution_status.v4")},
-                       {"identity", IdentityValue(composition, projection)},
-                       {"targets", Member(targets, "targets")},
-                       {"control_state", Member(control_state, "control_state")},
-                       {"runtime_collision_checks",
-                        CanonicalValue(std::move(runtime_collision_checks))},
-                   })},
-    });
+    std::vector<flatbuffers::Offset<link::RuntimeCollisionCheckRow>> rows;
+    rows.reserve(check_rows.size());
+    for (const auto &entry : check_rows) rows.push_back(entry.second);
+    const auto checks = fbb.CreateVector(rows);
+    const auto identity = WriteIdentity(composition, projection, fbb);
+    const auto schema = fbb.CreateString(std::string_view("manyforge.execution_status.v4"));
+    const auto status = link::CreateExecutionStatus(fbb, schema, identity, targets, control_state, checks);
+    return Ok(link::Reply::status, link::CreateStatusReply(fbb, status));
   }
 
-[[nodiscard]] CanonicalValue
+[[nodiscard]] ReplyOutcome
   ExecutionCommandSurface::IdentityResponse(ExecutionProduct &composition,
-                   const core::ProjectionRevisionDTO &projection) const {
-    return CanonicalValue(CanonicalValue::Object{
-        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-        {"command", CanonicalValue("identity")},
-        {"identity", IdentityValue(composition, projection)},
-        {"ok", CanonicalValue(true)},
-    });
+                   const core::ProjectionRevisionDTO &projection,
+                   flatbuffers::FlatBufferBuilder &fbb) const {
+    const auto identity = WriteIdentity(composition, projection, fbb);
+    return Ok(link::Reply::identity, link::CreateIdentityReply(fbb, identity));
   }
 
-[[nodiscard]] CanonicalValue
+[[nodiscard]] ReplyOutcome
   ExecutionCommandSurface::TargetsResponse(Composition &composition,
-                  const core::ProjectionRevisionDTO &projection) const {
+                  const core::ProjectionRevisionDTO &projection,
+                  flatbuffers::FlatBufferBuilder &fbb) const {
+    const auto targets = WriteTargets(composition, projection, fbb);
+    const auto identity = WriteIdentity(composition, projection, fbb);
+    return Ok(link::Reply::targets, link::CreateTargetsReply(fbb, identity, targets));
+  }
+
+flatbuffers::Offset<link::TargetCommandDescriptor> ExecutionCommandSurface::WriteMotionTargetCommand(
+    Composition &composition, Composition &owner, flatbuffers::FlatBufferBuilder &fbb) const {
+  const auto &binding = composition.direct_control_motion_binding->value();
+  const auto &limits = *composition.direct_control_joint_limits;
+  Require(limits.joint_names.size() == binding.resources.size() &&
+              limits.position_lower_rad.size() == binding.resources.size() &&
+              limits.position_upper_rad.size() == binding.resources.size() &&
+              limits.velocity_max_rad_s.size() == binding.resources.size() &&
+              (limits.acceleration_max_rad_s2.empty() ||
+               limits.acceleration_max_rad_s2.size() == binding.resources.size()),
+          "direct-control joint limits cross their retained target");
+  const auto frame_reference = [&fbb](const core::ProgramFrameReferenceDTO &frame) {
+    return link::CreateFrameReferenceDirect(fbb, frame.component_id.value().c_str(), frame.frame_id.value().c_str());
+  };
+  const auto base_frame = std::find_if(binding.frame_bindings.begin(), binding.frame_bindings.end(),
+                                       [](const auto &frame) {
+                                         return frame.reference.frame_id.value() ==
+                                                deployment::kDirectControlBaseFrameRoleId;
+                                       });
+  Require(base_frame != binding.frame_bindings.end(), "direct-control status has no exact base frame binding");
+  const auto base = frame_reference(base_frame->reference);
+  std::vector<flatbuffers::Offset<link::FrameReference>> frame_rows;
+  frame_rows.reserve(binding.frame_bindings.size());
+  for (const auto &frame : binding.frame_bindings) frame_rows.push_back(frame_reference(frame.reference));
+  const auto frames = fbb.CreateVector(frame_rows);
+  std::vector<flatbuffers::Offset<link::JointLimitRow>> joint_rows;
+  joint_rows.reserve(binding.resources.size());
+  for (std::size_t index = 0U; index < binding.resources.size(); ++index) {
+    const auto &resource = binding.resources[index];
+    Require(resource.source_joint_name.has_value() && resource.coordinate_kind == core::CoordinateKind::kAngular &&
+                limits.joint_names[index] == resource.compiled_resource_name,
+            "direct-control joint limits cross their source-local binding");
+    joint_rows.push_back(link::CreateJointLimitRowDirect(
+        fbb,
+        limits.acceleration_max_rad_s2.empty() ? flatbuffers::nullopt
+                                               : flatbuffers::Optional<double>(limits.acceleration_max_rad_s2[index]),
+        limits.position_upper_rad[index], limits.velocity_max_rad_s[index], limits.position_lower_rad[index],
+        resource.source_joint_name->c_str()));
+  }
+  const auto joints = fbb.CreateVector(joint_rows);
+  std::vector<flatbuffers::Offset<flatbuffers::String>> capability_rows;
+  for (const auto &path : binding.supporting_capability_provider_paths)
+    capability_rows.push_back(fbb.CreateString(path.capability_id.value()));
+  const auto planning_capabilities = fbb.CreateVector(capability_rows);
+  // The starting TCP is the End-effector TCP, null without one. The retained
+  // descriptor artifact is its source (a schema `Value`).
+  const auto *default_tcp = DefaultTcpRow(composition.direct_control_motion_descriptor);
+  CanonicalValue default_tcp_frame(nullptr);
+  if (default_tcp != nullptr) {
+    const auto *entry = default_tcp->find_object_member("entry");
+    Require(entry != nullptr && entry->is_object() && entry->find_object_member("frame") != nullptr,
+            "direct-control default TCP has no exact entry");
+    default_tcp_frame = *entry->find_object_member("frame");
+  }
+  const auto tcp_frame = typed_values::WriteValue(fbb, default_tcp_frame);
+  // Route rebinds change the control path (route, activation set, active
+  // configuration generation) after composition, so the Stop source is the
+  // runtime's current binding, never the composition's construction-time
+  // copy. Motion targets require owner.runtime.
+  const auto current_physical = owner.runtime != nullptr ? owner.runtime->CurrentPhysicalBindings()
+                                                         : std::vector<core::RuntimeParticipantBinding>{};
+  const auto *const current_motion = current_physical.empty() ? nullptr : &current_physical.front();
+  const auto stop =
+      owner.target_resolver && owner.direct_control_motion_binding && current_motion != nullptr &&
+              current_motion->value().command_target_id == binding.command_target_id &&
+              current_motion->value().capability_id == binding.capability_id
+          ? owner.target_resolver->ReadQualifiedStopResponse(*current_motion, current_physical)
+          : core::Result<CanonicalValue>::Err(
+                {"stop_metadata_unavailable", "The target has no exact product-backed Stop metadata source", {}});
+  const auto stop_response = typed_values::WriteValue(fbb, stop.ok() ? stop.value() : CanonicalValue(nullptr));
+  const auto stop_error = stop.ok() ? flatbuffers::Offset<link::ExecutionError>()
+                                    : typed_values::WriteExecutionError(fbb, stop.error());
+  const auto manual = link::CreateManualControlDirect(fbb, binding.program_binding_id.value().c_str(),
+                                                      binding.program_revision.value().c_str());
+  const auto descriptor = typed_values::WriteValue(fbb, composition.direct_control_motion_descriptor);
+  const auto target = link::CreateTargetReferenceDirect(fbb, binding.controllable_component_id.value().c_str(),
+                                                        binding.command_target_id.value().c_str());
+  link::TargetCommandDescriptorBuilder builder(fbb);
+  builder.add_base_frame(base);
+  builder.add_frames(frames);
+  builder.add_joints(joints);
+  builder.add_planning_capability_ids(planning_capabilities);
+  builder.add_tcp_frame(tcp_frame);
+  builder.add_stop_response(stop_response);
+  if (!stop_error.IsNull()) builder.add_stop_response_error(stop_error);
+  builder.add_manual_control(manual);
+  builder.add_target_descriptor(descriptor);
+  builder.add_target(target);
+  return builder.Finish();
+}
+
+flatbuffers::Offset<link::TargetCommandDescriptor> ExecutionCommandSurface::WriteGripperTargetCommand(
+    Composition &composition, flatbuffers::FlatBufferBuilder &fbb) const {
+  const auto &binding = composition.direct_control_gripper_binding->value();
+  Require(binding.resources.size() == 1U, "direct-control gripper status has no exact scalar resource");
+  const auto &resource = binding.resources.front();
+  const bool model_backed = resource.source_joint_name.has_value();
+  const auto limits = composition.gripper_runtime->position_limits();
+  Require(binding.command_schema.has_value() && model_backed == limits.has_value(),
+          "direct-control gripper status crosses its retained binding");
+  Require(!limits.has_value() ||
+              (limits->coordinate_kind == resource.coordinate_kind && std::isfinite(limits->lower_position) &&
+               std::isfinite(limits->upper_position) && limits->lower_position <= limits->upper_position),
+          "direct-control gripper status has inconsistent units or limits");
+  // The target descriptor: the retained gripper descriptor artifact plus the
+  // pneumatic outputs of its Program Binding (a schema `Value`).
+  auto descriptor = composition.direct_control_gripper_descriptor.as_object();
+  if (composition.direct_control_gripper_program_binding) {
+    const auto &product = composition.direct_control_gripper_program_binding->value();
+    Require(product.program_binding_id == binding.program_binding_id,
+            "manual gripper descriptor differs from its Program Binding");
+    const auto target = std::find_if(product.target_bindings.begin(), product.target_bindings.end(),
+                                     [&](const auto &row) {
+                                       return row.target.component_id == binding.controllable_component_id &&
+                                              row.target.command_target_id == binding.command_target_id;
+                                     });
+    Require(target != product.target_bindings.end(), "manual gripper target is absent from its Program Binding");
+    if (target->pneumatic_io) {
+      CanonicalValue::Array outputs;
+      for (const auto &output : target->pneumatic_io->outputs) {
+        const auto signal = std::find_if(product.signal_bindings.begin(), product.signal_bindings.end(),
+                                         [&](const auto &row) { return row.reference == output.signal; });
+        Require(signal != product.signal_bindings.end() && signal->direction == core::IoSignalDirection::kOutput,
+                "manual pneumatic output has no bound output signal");
+        outputs.emplace_back(CanonicalValue::Object{
+            {"controllable_component_id", CanonicalValue(signal->reference.component_id.value())},
+            {"signal_name", CanonicalValue(signal->reference.signal_name)},
+            {"open_value", CanonicalValue(output.open_value)},
+            {"close_value", CanonicalValue(output.close_value)}});
+      }
+      Require(!outputs.empty() && outputs.size() <= 2U, "manual pneumatic output count is invalid");
+      descriptor.emplace_back("pneumatic_outputs", CanonicalValue(std::move(outputs)));
+    }
+  }
+  const auto descriptor_value = typed_values::WriteValue(fbb, CanonicalValue(std::move(descriptor)));
+  const auto schema_id = fbb.CreateString(binding.command_schema->command_schema_id.value());
+  const auto schema_revision = fbb.CreateString(binding.command_schema->command_schema_revision.value());
+  const auto source_name = fbb.CreateString(model_backed ? *resource.source_joint_name
+                                                         : resource.compiled_resource_name);
+  const auto gripper_resource = link::CreateGripperResource(
+      fbb,
+      resource.coordinate_kind == core::CoordinateKind::kAngular ? link::CoordinateUnitKind::angular_rad
+                                                                 : link::CoordinateUnitKind::linear_m,
+      limits ? flatbuffers::Optional<double>(limits->upper_position) : flatbuffers::nullopt,
+      limits ? flatbuffers::Optional<double>(limits->lower_position) : flatbuffers::nullopt, source_name,
+      model_backed ? link::GripperResourceSourceKind::model_role : link::GripperResourceSourceKind::component_local);
+  const auto manual = link::CreateManualControlDirect(fbb, binding.program_binding_id.value().c_str(),
+                                                      binding.program_revision.value().c_str());
+  const auto target = link::CreateTargetReferenceDirect(fbb, binding.controllable_component_id.value().c_str(),
+                                                        binding.command_target_id.value().c_str());
+  link::TargetCommandDescriptorBuilder builder(fbb);
+  builder.add_command_schema_id(schema_id);
+  builder.add_command_schema_revision(schema_revision);
+  builder.add_resource(gripper_resource);
+  builder.add_manual_control(manual);
+  builder.add_target_descriptor(descriptor_value);
+  builder.add_target(target);
+  return builder.Finish();
+}
+
+[[nodiscard]] flatbuffers::Offset<link::ExecutionTargets>
+  ExecutionCommandSurface::WriteTargets(Composition &composition,
+                  const core::ProjectionRevisionDTO &projection,
+                  flatbuffers::FlatBufferBuilder &fbb, HostCapacities *capacities) const {
     Require(composition.bundle != nullptr &&
                 composition.bundle->retained_bundle_id() ==
                     projection.retained_bundle_id &&
@@ -1723,7 +1985,7 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
     struct TargetProjection final {
       std::string command_target_id;
       std::string operation_capability_id;
-      CanonicalValue value;
+      flatbuffers::Offset<link::ExecutionTarget> value;
     };
     struct ComponentProjection final {
       Composition *owner;
@@ -1778,10 +2040,11 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
 
     std::set<TargetKey> supported_target_keys;
 
-    const auto append_target = [&](const CanonicalValue &source,
-                                   const std::string_view presentation) {
-      const auto component_id = core::ControllableComponentId(
-          Text(source, "controllable_component_id"));
+    // One supported target row of `candidate` (its motion or gripper binding).
+    const auto append_target = [&](Composition &candidate, const core::RuntimeParticipantBindingDTO &binding,
+                                   const CanonicalValue &target_descriptor,
+                                   const link::TargetPresentation presentation) {
+      const auto &component_id = binding.controllable_component_id;
       const auto runtime_owner = runtime_component_owners.find(component_id);
       Require(runtime_owner != runtime_component_owners.end(),
               "execution target has no component in the runtime registry");
@@ -1790,95 +2053,24 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
                   component->second.owner == runtime_owner->second,
               "supported execution target has no matching active runtime owner");
 
-      const auto command_target_id = Text(source, "command_target_id");
-      const auto operation_capability_id =
-          Text(source, "operation_capability_id");
+      const auto &command_target_id = binding.command_target_id.value();
+      const auto &operation_capability_id = binding.capability_id.value();
       Require(supported_target_keys
                   .insert({component_id.value(), command_target_id,
                            operation_capability_id})
                   .second,
               "native execution component has a duplicate supported target key");
-      const auto field = [&](const std::string_view name) {
-        return Member(source, name);
-      };
-      CanonicalValue::Object manual_control{
-          {"program_binding_id", field("program_binding_id")},
-          {"program_revision", field("program_revision")},
-      };
-      CanonicalValue::Object command;
-      if (presentation == "motion") {
-        command = {
-            {"base_frame", field("base_frame")},
-            {"frames", field("frames")},
-            {"joints", field("joints")},
-            {"manual_control", CanonicalValue(std::move(manual_control))},
-            {"planning_capability_ids", field("planning_capability_ids")},
-            {"target_descriptor", field("target_descriptor")},
-            {"target", field("target")},
-            {"tcp_frame", field("tcp_frame")},
-        };
-        const auto *owner = runtime_owner->second;
-        // Route rebinds change the control path (route, activation set,
-        // active configuration generation) after composition, so the Stop
-        // source is the runtime's current binding, never the composition's
-        // construction-time copy. Motion targets require owner->runtime.
-        const auto current_physical =
-            owner->runtime != nullptr
-                ? owner->runtime->CurrentPhysicalBindings()
-                : std::vector<core::RuntimeParticipantBinding>{};
-        const auto *const current_motion =
-            current_physical.empty() ? nullptr : &current_physical.front();
-        const auto stop =
-            owner->target_resolver && owner->direct_control_motion_binding &&
-                    current_motion != nullptr &&
-                    current_motion->value().command_target_id.value() ==
-                        command_target_id &&
-                    current_motion->value().capability_id.value() ==
-                        operation_capability_id
-                ? owner->target_resolver->ReadQualifiedStopResponse(
-                      *current_motion, current_physical)
-                : core::Result<CanonicalValue>::Err(
-                      {"stop_metadata_unavailable",
-                       "The target has no exact product-backed Stop metadata "
-                       "source",
-                       {}});
-        command.emplace_back("stop_response", stop.ok()
-                                                  ? stop.value()
-                                                  : CanonicalValue(nullptr));
-        if (!stop.ok())
-          command.emplace_back("stop_response_error", ErrorValue(stop.error()));
-      } else {
-        Require(presentation == "gripper",
-                "native execution target has an unsupported presentation");
-        command = {
-            {"command_schema_id", field("command_schema_id")},
-            {"command_schema_revision", field("command_schema_revision")},
-            {"manual_control", CanonicalValue(std::move(manual_control))},
-            {"resource", field("resource")},
-            {"target_descriptor", field("target_descriptor")},
-            {"target", field("target")},
-        };
-      }
-      CanonicalValue target(CanonicalValue::Object{
-          {"command", CanonicalValue(std::move(command))},
-          {"command_target_id", CanonicalValue(command_target_id)},
-          {"operation_capability_id",
-           CanonicalValue(operation_capability_id)},
-          {"presentation", CanonicalValue(std::string(presentation))},
-      });
-      const auto *descriptor = target.find_object_member("command");
-      Require(descriptor != nullptr,
-              "native execution target has no command projection");
-      const auto *target_descriptor =
-          descriptor->find_object_member("target_descriptor");
-      Require(target_descriptor != nullptr &&
-                  Text(*target_descriptor, "controllable_component_id") ==
-                      component_id.value() &&
-                  Text(*target_descriptor, "command_target_id") ==
-                      command_target_id,
+      Require(Text(target_descriptor, "controllable_component_id") == component_id.value() &&
+                  Text(target_descriptor, "command_target_id") == command_target_id,
               "execution target descriptor identity crosses its row key");
+      const auto command = presentation == link::TargetPresentation::motion
+                               ? WriteMotionTargetCommand(candidate, *runtime_owner->second, fbb)
+                               : WriteGripperTargetCommand(candidate, fbb);
+      const auto target_id = fbb.CreateString(command_target_id);
+      const auto capability_id = fbb.CreateString(operation_capability_id);
       component->second.targets.push_back(TargetProjection{
-          command_target_id, operation_capability_id, std::move(target)});
+          command_target_id, operation_capability_id,
+          link::CreateExecutionTarget(fbb, command, target_id, capability_id, presentation)});
     };
 
     const auto append_component_targets = [&](Composition &candidate) {
@@ -1886,12 +2078,14 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
         Require(candidate.runtime != nullptr &&
                     candidate.direct_control_joint_limits.has_value(),
                 "native motion target has no installed motion owner or limits");
-        append_target(DirectControlTargetValue(candidate), "motion");
+        append_target(candidate, candidate.direct_control_motion_binding->value(),
+                      candidate.direct_control_motion_descriptor, link::TargetPresentation::motion);
       }
       if (candidate.direct_control_gripper_binding.has_value()) {
         Require(candidate.gripper_runtime != nullptr,
                 "native gripper target has no installed controller owner");
-        append_target(DirectControlGripperTargetValue(candidate), "gripper");
+        append_target(candidate, candidate.direct_control_gripper_binding->value(),
+                      candidate.direct_control_gripper_descriptor, link::TargetPresentation::gripper);
       }
     };
     append_component_targets(composition);
@@ -1912,23 +2106,19 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
       if (supported_target_keys.contains(key)) {
         continue;
       }
+      const auto target_id = fbb.CreateString(binding.command_target_id.value());
+      const auto capability_id = fbb.CreateString(binding.capability_id.value());
       component_targets.at(component_id).targets.push_back(TargetProjection{
           binding.command_target_id.value(), binding.capability_id.value(),
-          CanonicalValue(CanonicalValue::Object{
-              {"command", CanonicalValue(nullptr)},
-              {"command_target_id",
-               CanonicalValue(binding.command_target_id.value())},
-              {"operation_capability_id",
-               CanonicalValue(binding.capability_id.value())},
-              {"presentation", CanonicalValue("unsupported")},
-          })});
+          link::CreateExecutionTarget(fbb, 0, target_id, capability_id,
+                                      link::TargetPresentation::unsupported)});
     }
     for (const auto &key : supported_target_keys) {
       Require(active_binding_keys.contains(key),
               "native manual target is absent from the verified active bundle");
     }
 
-    CanonicalValue::Array components;
+    std::vector<flatbuffers::Offset<link::TargetComponent>> components;
     components.reserve(component_targets.size());
     for (auto &[component_id, component] : component_targets) {
       std::sort(component.targets.begin(), component.targets.end(),
@@ -1949,35 +2139,33 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
 
       // A component takes commands exactly while `enabled`.
       bool command_eligible = false;
-      CanonicalValue reason("component_not_enabled");
       if (composition_access_.component_runtime) {
         for (const auto &state : composition_access_.component_runtime->Read().states)
           if (state.component_id == component_id.value() &&
-              state.lifecycle == core::ComponentLifecycle::kEnabled) {
+              state.lifecycle == core::ComponentLifecycle::kEnabled)
             command_eligible = true;
-            reason = CanonicalValue(nullptr);
-          }
       }
 
-      CanonicalValue::Array targets;
       Require(component.targets.size() <= 128U,
               "native execution component target list exceeds its bound");
-      targets.reserve(component.targets.size());
-      for (auto &target : component.targets) {
-        targets.emplace_back(std::move(target.value));
-      }
-      components.emplace_back(CanonicalValue::Object{
-          {"availability",
-           CanonicalValue(CanonicalValue::Object{
-               {"command_eligible", CanonicalValue(command_eligible)},
-               {"reason", std::move(reason)},
-           })},
-          {"controllable_component_id", CanonicalValue(component_id.value())},
-          {"targets", CanonicalValue(std::move(targets))},
-      });
+      std::vector<flatbuffers::Offset<link::ExecutionTarget>> target_rows;
+      target_rows.reserve(component.targets.size());
+      for (const auto &target : component.targets) target_rows.push_back(target.value);
+      const auto targets = fbb.CreateVector(target_rows);
+      const auto availability = link::CreateTargetAvailability(
+          fbb, command_eligible,
+          command_eligible ? flatbuffers::nullopt
+                           : flatbuffers::Optional<link::TargetUnavailableReason>(
+                                 link::TargetUnavailableReason::component_not_enabled));
+      const auto id = fbb.CreateString(component_id.value());
+      components.push_back(link::CreateTargetComponent(fbb, availability, id, targets));
     }
 
-    CanonicalValue::Array io_bindings;
+    struct IoBindingRow final {
+      std::tuple<std::string, std::string, std::string> key;
+      flatbuffers::Offset<link::IoSignalBindingRow> value;
+    };
+    std::vector<IoBindingRow> io_bindings;
     std::vector<deployment::RetainedIoSignalConfiguration> io_catalog;
     if (!composition.direct_control_io_program_bindings.empty()) {
       auto catalog = deployment::ResolveCompiledIoSignalCatalog(
@@ -1991,82 +2179,265 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
                       projection.retained_bundle_id &&
                   binding->value().graph_revision == projection.graph_revision,
               "logical input binding differs from the active retained product");
-      for (const auto &target : Array(binding->normalized_root(), "target_bindings")) {
-        const auto &target_ref = Member(target, "target");
-        CanonicalValue::Array signals;
-        CanonicalValue::Array sources;
-        for (const auto &signal : Array(binding->normalized_root(), "signal_bindings")) {
-          if (Member(signal, "target") != target_ref) continue;
-          const auto &ref = Member(signal, "reference");
+      const auto &product = binding->value();
+      const auto target_reference = [&fbb](const core::ProgramTargetReferenceDTO &target) {
+        return link::CreateTargetReferenceDirect(fbb, target.component_id.value().c_str(),
+                                                 target.command_target_id.value().c_str());
+      };
+      const auto signal_reference = [&fbb](const core::ProgramSignalReferenceDTO &signal) {
+        return link::CreateSignalReferenceDirect(fbb, signal.component_id.value().c_str(),
+                                                 signal.signal_name.c_str());
+      };
+      for (const auto &target : product.target_bindings) {
+        const auto &target_ref = target.target;
+        std::vector<flatbuffers::Offset<link::ProgramBindingSignal>> signals;
+        std::vector<flatbuffers::Offset<link::IoSignalSource>> sources;
+        for (const auto &signal : product.signal_bindings) {
+          if (signal.target != target_ref) continue;
+          const auto &ref = signal.reference;
           const auto source = std::find_if(io_catalog.begin(), io_catalog.end(), [&](const auto &row) {
-            return row.descriptor.signal_id.controllable_component_id.value() == Text(ref, "component_id") &&
-                   row.descriptor.signal_id.name == Text(ref, "signal_name") &&
-                   row.command_target_id.value() == Text(target_ref, "command_target_id");
+            return row.descriptor.signal_id.controllable_component_id == ref.component_id &&
+                   row.descriptor.signal_id.name == ref.signal_name &&
+                   row.command_target_id == target_ref.command_target_id;
           });
           Require(source != io_catalog.end(), "input binding has no exact applied source profile");
-          signals.push_back(signal);
-          sources.emplace_back(CanonicalValue::Object{
-              {"signal", ref}, {"source_kind", CanonicalValue(source->provider.profile)}});
+          const auto reference = signal_reference(ref);
+          const auto signal_target = target_reference(signal.target);
+          const auto unit = fbb.CreateString(signal.runtime_unit_id.value());
+          const auto digest = fbb.CreateString(signal.signal_descriptor_digest.value());
+          const auto value_type = fbb.CreateString(std::string_view("bool"));
+          signals.push_back(link::CreateProgramBindingSignal(
+              fbb,
+              signal.direction == core::IoSignalDirection::kInput ? link::IoSignalDirection::input
+                                                                  : link::IoSignalDirection::output,
+              reference, unit, digest, signal_target,
+              signal.transition_capability == core::IoTransitionCapability::kSampledOnly
+                  ? link::IoTransitionCapability::sampled_only
+                  : link::IoTransitionCapability::captured,
+              value_type));
+          const auto source_signal = signal_reference(ref);
+          const auto source_kind = fbb.CreateString(source->provider.profile);
+          sources.push_back(link::CreateIoSignalSource(fbb, source_signal, source_kind));
         }
         if (signals.empty()) continue;
-        io_bindings.emplace_back(CanonicalValue::Object{
-            {"program_binding_id", CanonicalValue(binding->program_binding_id().value())},
-            {"target", target_ref}, {"signals", CanonicalValue(std::move(signals))},
-            {"signal_sources", CanonicalValue(std::move(sources))}});
+        const auto binding_id = fbb.CreateString(binding->program_binding_id().value());
+        const auto source_rows = fbb.CreateVector(sources);
+        const auto signal_rows = fbb.CreateVector(signals);
+        const auto row_target = target_reference(target_ref);
+        io_bindings.push_back(IoBindingRow{
+            {target_ref.component_id.value(), target_ref.command_target_id.value(),
+             binding->program_binding_id().value()},
+            link::CreateIoSignalBindingRow(fbb, binding_id, source_rows, signal_rows, row_target)});
       }
     }
-    std::sort(io_bindings.begin(), io_bindings.end(), [](const auto &left, const auto &right) {
-      const auto key = [](const auto &row) {
-        const auto &target = Member(row, "target");
-        return std::tuple{Text(target, "component_id"), Text(target, "command_target_id"),
-                          Text(row, "program_binding_id")};
-      };
-      return key(left) < key(right);
-    });
-    CanonicalValue::Object target_fields{
-        {"components", CanonicalValue(std::move(components))},
-        {"schema_version", CanonicalValue("manyforge.execution_targets.v5")}};
-    if (!io_bindings.empty())
-      target_fields.emplace_back("io_signal_bindings",
-                                 CanonicalValue(std::move(io_bindings)));
+    std::sort(io_bindings.begin(), io_bindings.end(),
+              [](const auto &left, const auto &right) { return left.key < right.key; });
+    const auto component_rows = fbb.CreateVector(components);
+    flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::IoSignalBindingRow>>> io_rows;
+    if (!io_bindings.empty()) {
+      std::vector<flatbuffers::Offset<link::IoSignalBindingRow>> rows;
+      rows.reserve(io_bindings.size());
+      for (const auto &row : io_bindings) rows.push_back(row.value);
+      io_rows = fbb.CreateVector(rows);
+    }
     // Read-only compiled system signals; present when any.
-    CanonicalValue::Array system_signals;
+    std::vector<flatbuffers::Offset<link::SystemSignalRow>> system_signals;
     const auto compiled = deployment::ResolveCompiledIoSignalCatalog(
         composition.bundle->value().cell_graph);
     Require(compiled.ok(), "applied I/O signal catalog is invalid");
     for (const auto &row : compiled.value()) {
       if (row.provider.profile != deployment::kSystemCarriedObjectProfile)
         continue;
-      system_signals.emplace_back(CanonicalValue::Object{
-          {"command_target_id", CanonicalValue(row.command_target_id.value())},
-          {"controllable_component_id",
-           CanonicalValue(
-               row.descriptor.signal_id.controllable_component_id.value())},
-          {"direction", CanonicalValue("input")},
-          {"level", CanonicalValue(host_carried_object_lost_signals().Level(
-                        row.descriptor.signal_id))},
-          {"signal_name", CanonicalValue(row.descriptor.signal_id.name)},
-          {"source_kind", CanonicalValue(row.provider.profile)},
-          {"value_type", CanonicalValue("bool")},
-      });
+      system_signals.push_back(link::CreateSystemSignalRowDirect(
+          fbb, row.command_target_id.value().c_str(),
+          row.descriptor.signal_id.controllable_component_id.value().c_str(), link::IoSignalDirection::input,
+          host_carried_object_lost_signals().Level(row.descriptor.signal_id),
+          row.descriptor.signal_id.name.c_str(), row.provider.profile.c_str(), "bool"));
     }
-    if (!system_signals.empty())
-      target_fields.emplace_back("system_signals",
-                                 CanonicalValue(std::move(system_signals)));
-    return CanonicalValue(CanonicalValue::Object{
-        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-        {"command", CanonicalValue("targets")},
-        {"identity", IdentityValue(composition, projection)},
-        {"ok", CanonicalValue(true)},
-        {"targets", CanonicalValue(std::move(target_fields))},
-    });
+    const auto system_rows = system_signals.empty()
+                                 ? flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::SystemSignalRow>>>()
+                                 : fbb.CreateVector(system_signals);
+    const auto schema = fbb.CreateString(std::string_view("manyforge.execution_targets.v5"));
+    HostCapacityCounts counts;
+    counts.io_signals = compiled.value().size();
+    counts.system_signals = system_signals.size();
+    counts.program_bindings = io_bindings.size();
+    if (composition.compiled_global_io_rules != nullptr) {
+      counts.rules = composition.compiled_global_io_rules->rules.size();
+      for (const auto &rule : composition.compiled_global_io_rules->rules)
+        CountRule(rule.condition.get(), rule.waiting_for_program_keys, counts.rule_capacities);
+    }
+    // OD-511 (a): the applied Program's node interrupt rules arm the F4 rule
+    // rows; their inputs and keys bound the rows' evidence as well.
+    if (composition.program != nullptr && composition.program_binding != nullptr) {
+      const auto conditions = deployment::compile_program_io_conditions(
+          *composition.program, *composition.program_binding, *composition.bundle);
+      if (conditions.ok())
+        for (const auto &node : conditions.value().program_node_conditions)
+          CountRule(node.condition.get(), {}, counts.rule_capacities);
+    }
+    if (const auto *kernel = composition.active_addressed_kernel(); kernel != nullptr)
+      counts.stop_participants = kernel->max_live_stop_participants();
+    for (const auto &component : composition.bundle->value().cell_graph.controllable_components)
+      counts.component_streams = std::max(
+          counts.component_streams, host_component_stream_health()->Read(component.controllable_component_id).size());
+    for (const auto &[component_id, owner] : runtime_component_owners) {
+      static_cast<void>(component_id);
+      if (!owner->direct_control_motion_binding.has_value())
+        continue;
+      const auto &motion = owner->direct_control_motion_binding->value();
+      counts.target_frames = std::max(counts.target_frames, motion.frame_bindings.size());
+      counts.target_joints = std::max(counts.target_joints, motion.resources.size());
+      counts.planning_capabilities =
+          std::max(counts.planning_capabilities, motion.supporting_capability_provider_paths.size());
+    }
+    if (capacities != nullptr)
+      *capacities = HostCapacitiesOf(composition.publication_generation.value(),
+                                     composition.bundle->value().cell_graph, counts);
+    return link::CreateExecutionTargets(fbb, component_rows, io_rows, schema, system_rows);
 }
 
-[[nodiscard]] CanonicalValue ExecutionCommandSurface::ControlStateResponse(
-    Composition &composition,
-    const core::ProjectionRevisionDTO &projection) const {
+namespace {
+/// A descriptor `tcps` row's `entry` (the retained artifact's form).
+core::TcpEntryReferenceDTO TcpEntryOf(const CanonicalValue &entry) {
+  const auto &target = Member(entry, "target");
+  const auto &frame = Member(entry, "frame");
+  return core::TcpEntryReferenceDTO{
+      core::ProgramTargetReferenceDTO{core::ControllableComponentId(Text(target, "component_id")),
+                                      core::CommandTargetId(Text(target, "command_target_id"))},
+      core::ProgramFrameReferenceDTO{core::ControllableComponentId(Text(frame, "component_id")),
+                                     core::FrameRoleId(Text(frame, "frame_id"))}};
+}
+} // namespace
+
+flatbuffers::Offset<link::JointPositionsObserved> ExecutionCommandSurface::WriteMotionObserved(
+    Composition &composition, const core::ObservedStateSnapshotDTO &observed_state,
+    flatbuffers::FlatBufferBuilder &fbb) const {
+  const auto &binding = composition.direct_control_motion_binding->value();
+  Require(observed_state.complete && observed_state.resources.size() == binding.resources.size() &&
+              observed_state.joint_names.size() == binding.resources.size() &&
+              observed_state.positions.size() == binding.resources.size(),
+          "direct-control observation crosses its retained target");
+  std::vector<flatbuffers::Offset<flatbuffers::String>> source_joint_names;
+  std::vector<double> positions_rad;
+  source_joint_names.reserve(binding.resources.size());
+  positions_rad.reserve(binding.resources.size());
+  for (std::size_t index = 0U; index < binding.resources.size(); ++index) {
+    const auto &resource = binding.resources[index];
+    const auto *position = std::get_if<core::AngularPositionDTO>(&observed_state.positions[index]);
+    Require(resource.source_joint_name.has_value() && resource.coordinate_kind == core::CoordinateKind::kAngular &&
+                observed_state.resources[index] == resource.resource_id &&
+                observed_state.joint_names[index] == resource.compiled_resource_name && position != nullptr &&
+                std::isfinite(position->value_rad),
+            "direct-control observation crosses its source-local binding");
+    source_joint_names.push_back(fbb.CreateString(*resource.source_joint_name));
+    positions_rad.push_back(position->value_rad);
+  }
+  const auto base_frame = std::find_if(binding.frame_bindings.begin(), binding.frame_bindings.end(),
+                                       [](const auto &frame) {
+                                         return frame.reference.frame_id.value() ==
+                                                deployment::kDirectControlBaseFrameRoleId;
+                                       });
+  Require(base_frame != binding.frame_bindings.end(), "direct-control observation has no exact base frame binding");
+  // FK in `base` only for TCPs this robot carries. The full list also
+  // contains unmounted tools, whose pose is not available in this robot's
+  // retained kinematic model. `current_tcp_pose` is the End-effector TCP's
+  // pose, null when the robot has none.
+  const core::RobotStateDTO robot_state{observed_state.joint_names, positions_rad, {}};
+  const auto *tcps = composition.direct_control_motion_descriptor.find_object_member("tcps");
+  Require(tcps != nullptr && tcps->is_array(), "direct-control descriptor has no TCP list");
+  std::vector<flatbuffers::Offset<link::TcpPoseRow>> tcp_poses;
+  flatbuffers::Offset<link::Pose> current_tcp_pose;
+  for (const auto &tcp : tcps->as_array()) {
+    const auto *entry = tcp.find_object_member("entry");
+    const auto *frame = tcp.find_object_member("frame");
+    const auto *display = tcp.find_object_member("display");
+    const auto *mounted_here = tcp.find_object_member("mounted_here");
+    Require(entry != nullptr && frame != nullptr && display != nullptr && mounted_here != nullptr &&
+                mounted_here->is_bool(),
+            "direct-control TCP row has no exact entry/frame/display");
+    if (!mounted_here->as_bool()) continue;
+    const auto pose = composition.runtime->kinematic_model->forward_kinematics(core::FkRequestDTO{
+        robot_state, frame->find_object_member("compiled_frame_name")->as_string(),
+        base_frame->compiled_frame_name});
+    if (!pose.ok())
+      Fail("direct-control TCP pose of " + display->as_string() + " is unavailable: " + pose.error().message);
+    if (tcp.find_object_member("default")->as_bool())
+      current_tcp_pose = typed_values::WritePose(fbb, pose.value());
+    const auto entry_value = typed_values::WriteTcpEntryReference(fbb, TcpEntryOf(*entry));
+    const auto pose_value = typed_values::WritePose(fbb, pose.value());
+    tcp_poses.push_back(link::CreateTcpPoseRow(fbb, entry_value, pose_value));
+  }
+  const auto positions = fbb.CreateVector(positions_rad);
+  const auto epoch = fbb.CreateString(observed_state.source_epoch.value());
+  const auto names = fbb.CreateVector(source_joint_names);
+  const auto poses = fbb.CreateVector(tcp_poses);
+  return link::CreateJointPositionsObserved(fbb, true, current_tcp_pose, positions, observed_state.sequence, epoch,
+                                            names, poses);
+}
+
+flatbuffers::Offset<link::CoordinateObserved> ExecutionCommandSurface::WriteGripperObserved(
+    Composition &composition, const core::ObservedStateSnapshotDTO *observed_state,
+    flatbuffers::FlatBufferBuilder &fbb) const {
+  const auto &binding = composition.direct_control_gripper_binding->value();
+  Require(binding.resources.size() == 1U, "direct-control gripper observation has no exact scalar resource");
+  const auto &resource = binding.resources.front();
+  const bool model_backed = resource.source_joint_name.has_value();
+  if (observed_state == nullptr) {
+    Require(!model_backed, "model-backed gripper observation is unavailable");
+    return {};
+  }
+  Require(observed_state->complete && observed_state->resources.size() == 1U &&
+              observed_state->joint_names.size() == 1U && observed_state->positions.size() == 1U &&
+              observed_state->resources.front() == resource.resource_id &&
+              observed_state->joint_names.front() == resource.compiled_resource_name &&
+              core::coordinate_kind(observed_state->positions.front()) == resource.coordinate_kind,
+          "direct-control gripper observation crosses its retained target");
+  const auto position = typed_values::WriteCoordinatePosition(fbb, observed_state->positions.front());
+  const auto name = fbb.CreateString(model_backed ? *resource.source_joint_name : resource.compiled_resource_name);
+  const auto epoch = fbb.CreateString(observed_state->source_epoch.value());
+  return link::CreateCoordinateObserved(fbb, true, position.type, position.value, observed_state->sequence, name,
+                                        epoch);
+}
+
+flatbuffers::Offset<link::ActiveTcpStatus> ExecutionCommandSurface::WriteActiveTcpStatus(
+    Composition &composition, flatbuffers::FlatBufferBuilder &fbb) const {
+  if (!composition.ros2_control_runtime_handle) return {};
+  const auto reading = composition.ros2_control_runtime_handle->ReadActiveTcp();
+  if (!reading.value)
+    return link::CreateActiveTcpStatus(fbb, 0, 0, reading.registration_generation, reading.sequence);
+  Require(reading.reference.has_value(), "Active TCP row has no direct reference");
+  // Rebase point: the descriptor row's display name for this entry.
+  const auto &tcp = reading.value->entry;
+  std::string display = tcp.target.component_id.value() + " \xc2\xb7 " + tcp.target.command_target_id.value() +
+                        " \xc2\xb7 " + tcp.frame.frame_id.value();
+  if (const auto *rows = composition.direct_control_motion_descriptor.find_object_member("tcps");
+      rows != nullptr && rows->is_array()) {
+    for (const auto &row : rows->as_array()) {
+      const auto *row_entry = row.find_object_member("entry");
+      const auto *row_display = row.find_object_member("display");
+      if (row_entry != nullptr && row_entry->is_object() && TcpEntryOf(*row_entry) == *reading.reference &&
+          row_display != nullptr && row_display->is_string())
+        display = row_display->as_string();
+    }
+  }
+  const auto display_value = fbb.CreateString(display);
+  const auto entry = typed_values::WriteTcpEntryReference(fbb, *reading.reference);
+  return link::CreateActiveTcpStatus(fbb, display_value, entry, reading.registration_generation, reading.sequence);
+}
+
+[[nodiscard]] ReplyOutcome ExecutionCommandSurface::ControlStateResponse(
+    Composition &composition, const core::ProjectionRevisionDTO &projection,
+    flatbuffers::FlatBufferBuilder &fbb) const {
+  const auto control_state = WriteControlState(composition, fbb);
+  const auto identity = WriteIdentity(composition, projection, fbb);
+  return Ok(link::Reply::control_state, link::CreateControlStateReply(fbb, control_state, identity));
+}
+
+[[nodiscard]] flatbuffers::Offset<link::ExecutionControlState> ExecutionCommandSurface::WriteControlState(
+    Composition &composition, flatbuffers::FlatBufferBuilder &fbb) const {
   const auto current = ReadCurrentControlState(composition);
-  CanonicalValue runtime_scale_control_value(nullptr);
+  flatbuffers::Offset<link::RuntimeScaleControlStatus> runtime_scale_control_value;
   if (composition.direct_control_motion_binding.has_value()) {
     const auto &motion_binding = composition.direct_control_motion_binding->value();
     const core::RuntimeScaleControlSelectorDTO runtime_scale_selector{
@@ -2082,73 +2453,61 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
            runtime_scale_control.error().message);
     }
     runtime_scale_control_value =
-        RuntimeScaleControlStatusValue(runtime_scale_control.value());
+        typed_values::WriteRuntimeScaleControlStatus(fbb, runtime_scale_control.value());
   }
   const auto manual_operations =
       CurrentDirectControlManualOperations<core::ProgramTargetReferenceDTO>(
           composition, *composition.active_addressed_kernel());
-  CanonicalValue::Array manual_operation_values;
-  manual_operation_values.reserve(manual_operations.size());
-  for (const auto &projection : manual_operations) {
-    manual_operation_values.emplace_back(CanonicalValue::Object{
-        {"operation", OperationStateValue(projection.operation)},
-        {"resident", CanonicalValue(projection.resident)}});
+  std::vector<flatbuffers::Offset<link::ManualOperationRow>> manual_operation_rows;
+  manual_operation_rows.reserve(manual_operations.size());
+  for (const auto &manual : manual_operations) {
+    NoteRuntimeCollisionStatus(manual.operation);
+    const auto operation = typed_values::WriteOperationState(fbb, manual.operation);
+    manual_operation_rows.push_back(link::CreateManualOperationRow(fbb, operation, manual.resident));
   }
-  struct ObservedTargetRow final {
+  struct ObservedRow final {
     std::tuple<std::string, std::string, std::string> key;
-    CanonicalValue value;
+    flatbuffers::Offset<link::ObservedTargetRow> value;
   };
-  std::vector<ObservedTargetRow> observed_rows;
+  std::vector<ObservedRow> observed_rows;
   observed_rows.reserve(2U *
                         (1U + composition.participant_compositions.size()));
   const auto append_observed_target_state = [&](Composition &candidate,
                                                 const CurrentControlState
                                                     &state) {
+    // BATCH-050-ROWS-2 B2: a motion row always carries `active_tcp` (null
+    // without a ROS runtime handle); a gripper row has none (its own arm).
+    const auto row = [&fbb](const core::RuntimeParticipantBindingDTO &binding,
+                            const link::ObservedTargetKind kind_type, const flatbuffers::Offset<void> kind,
+                            const link::ObservedState observed_type, const flatbuffers::Offset<void> observed) {
+      const auto component = fbb.CreateString(binding.controllable_component_id.value());
+      const auto target = fbb.CreateString(binding.command_target_id.value());
+      const auto capability = fbb.CreateString(binding.capability_id.value());
+      return ObservedRow{{binding.controllable_component_id.value(), binding.command_target_id.value(),
+                          binding.capability_id.value()},
+                         link::CreateObservedTargetRow(fbb, component, target, capability, kind_type, kind,
+                                                       observed_type, observed)};
+    };
     if (candidate.direct_control_motion_binding.has_value()) {
       const auto &motion = candidate.direct_control_motion_binding->value();
-      CanonicalValue motion_observed(nullptr);
-      if (state.motion.has_value()) {
-        auto observed =
-            DirectControlObservedValue(candidate, *state.motion).as_object();
-        observed.emplace_back("kind", CanonicalValue("joint_positions"));
-        motion_observed = CanonicalValue(std::move(observed));
-      }
-      observed_rows.push_back(ObservedTargetRow{
-          {motion.controllable_component_id.value(),
-           motion.command_target_id.value(), motion.capability_id.value()},
-          CanonicalValue(CanonicalValue::Object{
-              {"controllable_component_id",
-               CanonicalValue(motion.controllable_component_id.value())},
-              {"command_target_id",
-               CanonicalValue(motion.command_target_id.value())},
-              {"operation_capability_id",
-               CanonicalValue(motion.capability_id.value())},
-              {"active_tcp", ActiveTcpStatusValue(candidate)},
-              {"observed", std::move(motion_observed)},
-          })});
+      const auto observed = state.motion.has_value() ? WriteMotionObserved(candidate, *state.motion, fbb)
+                                                     : flatbuffers::Offset<link::JointPositionsObserved>();
+      const auto active_tcp = WriteActiveTcpStatus(candidate, fbb);
+      const auto members = link::CreateMotionTargetRowMembers(fbb, active_tcp);
+      observed_rows.push_back(row(motion, link::ObservedTargetKind::motion, members.Union(),
+                                  observed.IsNull() ? link::ObservedState::NONE
+                                                    : link::ObservedState::joint_positions,
+                                  observed.Union()));
     }
     if (candidate.direct_control_gripper_binding.has_value()) {
       const auto &gripper = candidate.direct_control_gripper_binding->value();
-      CanonicalValue observed(nullptr);
-      if (state.gripper.has_value()) {
-        auto gripper_observed =
-            DirectControlGripperObservedValue(candidate, &*state.gripper)
-                .as_object();
-        gripper_observed.emplace_back("kind", CanonicalValue("coordinate"));
-        observed = CanonicalValue(std::move(gripper_observed));
-      }
-      observed_rows.push_back(ObservedTargetRow{
-          {gripper.controllable_component_id.value(),
-           gripper.command_target_id.value(), gripper.capability_id.value()},
-          CanonicalValue(CanonicalValue::Object{
-              {"controllable_component_id",
-               CanonicalValue(gripper.controllable_component_id.value())},
-              {"command_target_id",
-               CanonicalValue(gripper.command_target_id.value())},
-              {"operation_capability_id",
-               CanonicalValue(gripper.capability_id.value())},
-              {"observed", std::move(observed)},
-          })});
+      const auto observed = state.gripper.has_value() ? WriteGripperObserved(candidate, &*state.gripper, fbb)
+                                                      : flatbuffers::Offset<link::CoordinateObserved>();
+      const auto members = link::CreateGripperTargetRowMembers(fbb);
+      observed_rows.push_back(row(gripper, link::ObservedTargetKind::gripper, members.Union(),
+                                  observed.IsNull() ? link::ObservedState::NONE
+                                                    : link::ObservedState::coordinate,
+                                  observed.Union()));
     }
   };
   append_observed_target_state(composition, current);
@@ -2164,29 +2523,16 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
                                return left.key == right.key;
                              }) == observed_rows.end(),
           "control-state projection has duplicate observed target identities");
-  CanonicalValue::Array observed_target_states;
-  observed_target_states.reserve(observed_rows.size());
-  for (auto &row : observed_rows)
-    observed_target_states.emplace_back(std::move(row.value));
-  return CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"command", CanonicalValue("control_state")},
-      {"control_state",
-       CanonicalValue(CanonicalValue::Object{
-           {"cell_stop_action",
-            CellStopActionValue(composition.active_addressed_kernel()
-                                    ->cell_stop_action_projection())},
-           {"manual_operations",
-            CanonicalValue(std::move(manual_operation_values))},
-           {"observed_targets",
-            CanonicalValue(std::move(observed_target_states))},
-           {"runtime_scale_control", std::move(runtime_scale_control_value)},
-           {"schema_version",
-            CanonicalValue("manyforge.execution_control_state.v8")},
-       })},
-      {"identity", IdentityValue(composition, projection)},
-      {"ok", CanonicalValue(true)},
-  });
+  std::vector<flatbuffers::Offset<link::ObservedTargetRow>> observed_target_rows;
+  observed_target_rows.reserve(observed_rows.size());
+  for (const auto &row : observed_rows) observed_target_rows.push_back(row.value);
+  const auto cell_stop_action =
+      typed_values::WriteCellStopAction(fbb, composition.active_addressed_kernel()->cell_stop_action_projection());
+  const auto manual_rows = fbb.CreateVector(manual_operation_rows);
+  const auto observed_targets = fbb.CreateVector(observed_target_rows);
+  const auto schema = fbb.CreateString(std::string_view("manyforge.execution_control_state.v8"));
+  return link::CreateExecutionControlState(fbb, cell_stop_action, manual_rows, observed_targets,
+                                           runtime_scale_control_value, schema);
 }
 
 [[nodiscard]] ExecutionCommandSurface::ObservationProjection
@@ -2210,9 +2556,9 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
       }
     };
 
-    struct ObservationRow final {
-      std::tuple<std::string, std::string, std::string> key;
-      CanonicalValue value;
+    using ObservationRow = ObservationRowValue;
+    const auto kind_of = [](const bool angular) {
+      return angular ? link::ObservedCoordinateKind::angular : link::ObservedCoordinateKind::linear;
     };
     // Apply publishes routes on the live product without the composition
     // fence. The channel is therefore the sole source of each target's route
@@ -2257,7 +2603,10 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
               state.joint_names.size() != resources.size() ||
               state.positions.size() != resources.size())
             return;
-          CanonicalValue::Array source_names, compiled_names, kinds, positions;
+          const auto &value = binding.value();
+          ObservationRow row{{value.controllable_component_id.value(), value.command_target_id.value(),
+                              value.capability_id.value()},
+                             {}, {}, {}, {}, state.source_epoch.value(), state.sequence};
           for (std::size_t index = 0U; index < resources.size(); ++index) {
             const auto &resource = resources[index];
             const auto *angular =
@@ -2272,33 +2621,14 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
                   (linear && resource.coordinate_kind ==
                                  core::CoordinateKind::kLinear)))
               return;
-            const double value = angular ? angular->value_rad : linear->value_m;
-            if (!std::isfinite(value)) return;
-            source_names.emplace_back(*resource.source_joint_name);
-            compiled_names.emplace_back(resource.compiled_resource_name);
-            kinds.emplace_back(angular ? "angular" : "linear");
-            positions.emplace_back(value);
+            const double position = angular ? angular->value_rad : linear->value_m;
+            if (!std::isfinite(position)) return;
+            row.source_joint_names.push_back(*resource.source_joint_name);
+            row.compiled_joint_names.push_back(resource.compiled_resource_name);
+            row.coordinate_kinds.push_back(kind_of(angular != nullptr));
+            row.positions_si.push_back(position);
           }
-          const auto &value = binding.value();
-          measured_rows.push_back(ObservationRow{
-              {value.controllable_component_id.value(),
-               value.command_target_id.value(), value.capability_id.value()},
-              CanonicalValue(CanonicalValue::Object{
-                  {"command_target_id",
-                   CanonicalValue(value.command_target_id.value())},
-                  {"compiled_joint_names",
-                   CanonicalValue(std::move(compiled_names))},
-                  {"controllable_component_id",
-                   CanonicalValue(value.controllable_component_id.value())},
-                  {"operation_capability_id",
-                   CanonicalValue(value.capability_id.value())},
-                  {"coordinate_kinds", CanonicalValue(std::move(kinds))},
-                  {"positions_si", CanonicalValue(std::move(positions))},
-                  {"source_epoch", CanonicalValue(state.source_epoch.value())},
-                  {"source_joint_names", CanonicalValue(std::move(source_names))},
-                  {"source_sequence",
-                   CanonicalValue(static_cast<double>(state.sequence))},
-              })});
+          measured_rows.push_back(std::move(row));
         };
     const auto project_target = [&](const ObservationSource &source) {
       if (source.pneumatic_display) {
@@ -2309,30 +2639,21 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
                     binding.control_path && binding.resources.size() == render.value().positions_si.size() &&
                     binding.resources.size() == render.value().compiled_joint_names.size(),
                 "pneumatic display crosses its exact retained binding");
-        CanonicalValue::Array names, compiled, kinds, positions;
+        ObservationRow row{
+            {binding.controllable_component_id.value(), binding.command_target_id.value(), binding.capability_id.value()},
+            {}, {}, {}, {}, "render." + std::to_string(render.value().render_incarnation),
+            render.value().render_generation};
         for (std::size_t i = 0; i < binding.resources.size(); ++i) {
           const auto& resource = binding.resources[i];
           Require(resource.source_joint_name && resource.compiled_resource_name ==
                       render.value().compiled_joint_names[i] && std::isfinite(render.value().positions_si[i]),
                   "pneumatic display has invalid retained coordinates");
-          names.emplace_back(*resource.source_joint_name);
-          compiled.emplace_back(resource.compiled_resource_name);
-          kinds.emplace_back(resource.coordinate_kind == core::CoordinateKind::kAngular ? "angular" : "linear");
-          positions.emplace_back(render.value().positions_si[i]);
+          row.source_joint_names.push_back(*resource.source_joint_name);
+          row.compiled_joint_names.push_back(resource.compiled_resource_name);
+          row.coordinate_kinds.push_back(kind_of(resource.coordinate_kind == core::CoordinateKind::kAngular));
+          row.positions_si.push_back(render.value().positions_si[i]);
         }
-        rows.push_back(ObservationRow{
-            {binding.controllable_component_id.value(), binding.command_target_id.value(), binding.capability_id.value()},
-            CanonicalValue(CanonicalValue::Object{
-                {"command_target_id", CanonicalValue(binding.command_target_id.value())},
-                {"compiled_joint_names", CanonicalValue(std::move(compiled))},
-                {"controllable_component_id", CanonicalValue(binding.controllable_component_id.value())},
-                {"operation_capability_id", CanonicalValue(binding.capability_id.value())},
-                {"coordinate_kinds", CanonicalValue(std::move(kinds))},
-                {"positions_si", CanonicalValue(std::move(positions))},
-                {"source_epoch", CanonicalValue("render." + std::to_string(render.value().render_incarnation))},
-                {"source_joint_names", CanonicalValue(std::move(names))},
-                {"source_sequence", CanonicalValue(static_cast<double>(render.value().render_generation))},
-            })});
+        rows.push_back(std::move(row));
         return;
       }
       const auto now = composition.cell_runtime != nullptr
@@ -2438,11 +2759,13 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
             path.active_control_configuration_generation.value()));
         Fail(std::move(message));
       }
-      CanonicalValue::Array source_names, compiled_names, kinds, positions;
-      source_names.reserve(binding.resources.size());
-      compiled_names.reserve(binding.resources.size());
-      kinds.reserve(binding.resources.size());
-      positions.reserve(binding.resources.size());
+      ObservationRow row{{binding.controllable_component_id.value(), binding.command_target_id.value(),
+                          binding.capability_id.value()},
+                         {}, {}, {}, {}, state.source_epoch.value(), state.sequence};
+      row.source_joint_names.reserve(binding.resources.size());
+      row.compiled_joint_names.reserve(binding.resources.size());
+      row.coordinate_kinds.reserve(binding.resources.size());
+      row.positions_si.reserve(binding.resources.size());
       for (std::size_t index = 0U; index < binding.resources.size(); ++index) {
         const auto &resource = binding.resources[index];
         const auto *angular =
@@ -2461,16 +2784,14 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
         const double value = angular ? angular->value_rad : linear->value_m;
         Require(std::isfinite(value),
                 "selected observation position is not finite");
-        source_names.emplace_back(*resource.source_joint_name);
-        compiled_names.emplace_back(resource.compiled_resource_name);
-        kinds.emplace_back(angular ? "angular" : "linear");
-        positions.emplace_back(value);
+        row.source_joint_names.push_back(*resource.source_joint_name);
+        row.compiled_joint_names.push_back(resource.compiled_resource_name);
+        row.coordinate_kinds.push_back(kind_of(angular != nullptr));
+        row.positions_si.push_back(value);
       }
       // A measured Real arm with a vendor joint topic shows its vendor
       // display coordinates (once one valid sample arrived). Presentation
       // only; the addressed state is unchanged.
-      std::string row_epoch = state.source_epoch.value();
-      double row_sequence = static_cast<double>(state.sequence);
       if (const auto render = source.channel->current_bound_render_state();
           render.ok() && render.value().display_only &&
           render.value().binding.value() == binding &&
@@ -2482,30 +2803,12 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
                         binding.resources[index].compiled_resource_name &&
                     std::isfinite(render.value().positions_si[index]);
         if (aligned) {
-          positions.clear();
-          for (const double value : render.value().positions_si) positions.emplace_back(value);
-          row_epoch = "render." + std::to_string(render.value().render_incarnation);
-          row_sequence = static_cast<double>(render.value().render_generation);
+          row.positions_si = render.value().positions_si;
+          row.source_epoch = "render." + std::to_string(render.value().render_incarnation);
+          row.source_sequence = render.value().render_generation;
         }
       }
-      rows.push_back(ObservationRow{
-          {binding.controllable_component_id.value(),
-           binding.command_target_id.value(), binding.capability_id.value()},
-          CanonicalValue(CanonicalValue::Object{
-              {"command_target_id",
-               CanonicalValue(binding.command_target_id.value())},
-              {"compiled_joint_names",
-               CanonicalValue(std::move(compiled_names))},
-              {"controllable_component_id",
-               CanonicalValue(binding.controllable_component_id.value())},
-              {"operation_capability_id",
-               CanonicalValue(binding.capability_id.value())},
-              {"coordinate_kinds", CanonicalValue(std::move(kinds))},
-              {"positions_si", CanonicalValue(std::move(positions))},
-              {"source_epoch", CanonicalValue(std::move(row_epoch))},
-              {"source_joint_names", CanonicalValue(std::move(source_names))},
-              {"source_sequence", CanonicalValue(row_sequence)},
-          })});
+      rows.push_back(std::move(row));
       if (source.measured.has_value())
         project_measured(*source.measured, observed.value().binding, now);
     };
@@ -2568,18 +2871,10 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
                                  return left.key == right.key;
                                }) == rows.end(),
             "native cell observation repeats a target identity");
-    CanonicalValue::Array targets;
-    targets.reserve(rows.size());
-    for (auto &row : rows)
-      targets.emplace_back(std::move(row.value));
     std::sort(measured_rows.begin(), measured_rows.end(),
               [](const auto &left, const auto &right) {
                 return left.key < right.key;
               });
-    CanonicalValue::Array measured_targets;
-    measured_targets.reserve(measured_rows.size());
-    for (auto &row : measured_rows)
-      measured_targets.emplace_back(std::move(row.value));
     // Absent when no spring pair is compressed. Bounded like the targets.
     std::sort(springs.begin(), springs.end(), [](const auto &left, const auto &right) {
       return std::tie(left.rule_id, left.a_component_id, left.a_link,
@@ -2589,67 +2884,87 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
     });
     if (springs.size() > kMaximumObservedSpringCompressions)
       springs.resize(kMaximumObservedSpringCompressions);
-    CanonicalValue::Array spring_compressions;
-    spring_compressions.reserve(springs.size());
-    for (auto &spring : springs) {
-      CanonicalValue::Object side =
-          spring.a_kind == core::SpringCompressionDTO::SideKind::kComponentLink
-              ? CanonicalValue::Object{
-                    {"component_id", CanonicalValue(std::move(spring.a_component_id))},
-                    {"kind", CanonicalValue("component_link")},
-                    {"link", CanonicalValue(std::move(spring.a_link))}}
-              : CanonicalValue::Object{
-                    {"kind", CanonicalValue("scene_object")},
-                    {"scene_resource_id",
-                     CanonicalValue(std::move(spring.a_scene_resource_id))}};
-      CanonicalValue::Array direction;
-      for (const double value : spring.push_direction) direction.emplace_back(value);
-      spring_compressions.emplace_back(CanonicalValue(CanonicalValue::Object{
-          {"a", CanonicalValue(std::move(side))},
-          {"depth_m", CanonicalValue(spring.depth_m)},
-          {"push_direction", CanonicalValue(std::move(direction))},
-          {"rule_id", CanonicalValue(std::move(spring.rule_id))},
-      }));
-    }
     const auto &bundle = *composition.bundle;
-    CanonicalValue::Object observation{
-        {"application_start_id", CanonicalValue(start_id_text_)},
-        {"cell_id", CanonicalValue(bundle.value().cell_graph.cell_id.value())},
-        {"graph_revision",
-         CanonicalValue(bundle.value().cell_graph.graph_revision.value())},
-        {"measured_targets", CanonicalValue(std::move(measured_targets))},
-        {"retained_bundle_id",
-         CanonicalValue(bundle.retained_bundle_id().value())},
-        {"schema_version", CanonicalValue("manyforge.execution_observation.v5")},
-        {"source_epoch", CanonicalValue(stream_epoch)},
-        {"source_sequence",
-         CanonicalValue(static_cast<double>(change_generation))},
-        {"targets", CanonicalValue(std::move(targets))},
-    };
-    if (!spring_compressions.empty()) // keys stay sorted: before "targets"
-      observation.insert(observation.end() - 1,
-                         std::pair<std::string, CanonicalValue>(
-                             "spring_compressions",
-                             CanonicalValue(std::move(spring_compressions))));
-    auto response = CanonicalValue(CanonicalValue::Object{
-        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-        {"command", CanonicalValue("observation")},
-        {"observation", CanonicalValue(std::move(observation))},
-        {"ok", CanonicalValue(true)},
-    });
-    return ObservationProjection{std::move(response), std::move(wake_channel),
+    ObservationValue observation{bundle.value().cell_graph.cell_id.value(),
+                                 bundle.value().cell_graph.graph_revision.value(),
+                                 bundle.retained_bundle_id().value(),
+                                 std::move(rows),
+                                 std::move(measured_rows),
+                                 std::move(springs)};
+    return ObservationProjection{std::move(observation), std::move(wake_channel),
                                  stream_epoch, change_generation,
                                  change_generation};
   }
 
-[[nodiscard]] CanonicalValue
-  ExecutionCommandSurface::ObservationResponse(Composition &composition) const {
-    return BuildObservationProjection(composition).response;
+ReplyOutcome ExecutionCommandSurface::WriteObservation(const ObservationProjection &projection,
+                                                       flatbuffers::FlatBufferBuilder &fbb) const {
+  const auto &value = projection.observation;
+  const auto write_rows = [&fbb](const std::vector<ObservationRowValue> &rows) {
+    std::vector<flatbuffers::Offset<link::ObservationTargetRow>> offsets;
+    offsets.reserve(rows.size());
+    for (const auto &row : rows) {
+      const auto &[component_id, command_target_id, capability_id] = row.key;
+      const auto target = fbb.CreateString(command_target_id);
+      const auto compiled = fbb.CreateVectorOfStrings(row.compiled_joint_names);
+      const auto component = fbb.CreateString(component_id);
+      const auto capability = fbb.CreateString(capability_id);
+      const auto kinds = fbb.CreateVector(reinterpret_cast<const std::uint8_t *>(row.coordinate_kinds.data()),
+                                          row.coordinate_kinds.size());
+      const auto positions = fbb.CreateVector(row.positions_si);
+      const auto epoch = fbb.CreateString(row.source_epoch);
+      const auto names = fbb.CreateVectorOfStrings(row.source_joint_names);
+      offsets.push_back(link::CreateObservationTargetRow(
+          fbb, target, compiled, component, capability,
+          flatbuffers::Offset<flatbuffers::Vector<link::ObservedCoordinateKind>>(kinds.o), positions, epoch, names,
+          row.source_sequence));
+    }
+    return fbb.CreateVector(offsets);
+  };
+  const auto targets = write_rows(value.targets);
+  const auto measured = write_rows(value.measured_targets);
+  flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::SpringCompression>>> springs;
+  if (!value.spring_compressions.empty()) {
+    std::vector<flatbuffers::Offset<link::SpringCompression>> rows;
+    rows.reserve(value.spring_compressions.size());
+    for (const auto &spring : value.spring_compressions) {
+      link::SpringSide side_type;
+      flatbuffers::Offset<void> side;
+      if (spring.a_kind == core::SpringCompressionDTO::SideKind::kComponentLink) {
+        side_type = link::SpringSide::component_link;
+        side = link::CreateSpringComponentLinkSideDirect(fbb, spring.a_component_id.c_str(), spring.a_link.c_str())
+                   .Union();
+      } else {
+        side_type = link::SpringSide::scene_object;
+        side = link::CreateSpringSceneObjectSideDirect(fbb, spring.a_scene_resource_id.c_str()).Union();
+      }
+      const auto direction = fbb.CreateVector(spring.push_direction.data(), spring.push_direction.size());
+      const auto rule_id = fbb.CreateString(spring.rule_id);
+      rows.push_back(link::CreateSpringCompression(fbb, side_type, side, spring.depth_m, direction, rule_id));
+    }
+    springs = fbb.CreateVector(rows);
+  }
+  const auto start_id = fbb.CreateString(start_id_text_);
+  const auto cell_id = fbb.CreateString(value.cell_id);
+  const auto graph_revision = fbb.CreateString(value.graph_revision);
+  const auto bundle_id = fbb.CreateString(value.retained_bundle_id);
+  const auto schema = fbb.CreateString(std::string_view("manyforge.execution_observation.v5"));
+  const auto epoch = fbb.CreateString(projection.source_epoch);
+  const auto observation =
+      link::CreateExecutionObservation(fbb, start_id, cell_id, graph_revision, measured, bundle_id, schema, epoch,
+                                       projection.source_sequence, springs, targets);
+  return Ok(link::Reply::observation, link::CreateObservationReply(fbb, observation));
+}
+
+[[nodiscard]] ReplyOutcome
+  ExecutionCommandSurface::ObservationResponse(Composition &composition,
+                                               flatbuffers::FlatBufferBuilder &fbb) const {
+    return WriteObservation(BuildObservationProjection(composition), fbb);
   }
 
-[[nodiscard]] CanonicalValue
+[[nodiscard]] ReplyOutcome
   ExecutionCommandSurface::ObservationResponseAfter(const Command &command, const int client_fd,
-                           const std::stop_token stop_token) const {
+                           const std::stop_token stop_token,
+                           flatbuffers::FlatBufferBuilder &fbb) const {
     while (!stop_token.stop_requested()) {
       std::optional<ObservationProjection> projection;
       {
@@ -2657,7 +2972,7 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
         // projection. Waiting never holds the Manager reconfiguration fence.
         std::shared_lock composition_lock(composition_access_.mutex);
         if (composition_access_.current == nullptr) {
-          return ErrorResponse(
+          return RefuseKernel(
               "execution_owner_not_ready",
               "the managed execution owner has no active physical product",
               {{"application_start_id", start_id_text_}});
@@ -2671,11 +2986,11 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
           *command.observation_after_source_epoch != current.source_epoch ||
           *command.observation_after_source_sequence <
               current.source_sequence) {
-        return std::move(current.response);
+        return WriteObservation(current, fbb);
       }
       if (*command.observation_after_source_sequence >
           current.source_sequence) {
-        return ErrorResponse(
+        return RefuseKernel(
             "execution_observation_cursor_invalid",
             "the observation cursor is ahead of the current owner source");
       }
@@ -2709,9 +3024,9 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
     Fail("execution observation source stopped");
   }
 
-[[nodiscard]] CanonicalValue
+[[nodiscard]] ReplyOutcome
   ExecutionCommandSurface::ExecuteStop(const Command &command,
-              core::ResourceAddressedExecutionKernel &addressed_kernel) {
+              core::ResourceAddressedExecutionKernel &addressed_kernel, flatbuffers::FlatBufferBuilder &fbb) {
     // A Stop is never refused (stop state model §3.1 G2): every form returns
     // its accepted event; an invalid request is widened and says so.
     if (command.kind == CommandKind::kStopProgramSelection) {
@@ -2719,81 +3034,169 @@ CanonicalValue ExecutionCommandSurface::IoWatchResponse(
               "execution Stop control lane accepts one complete Stop command");
       const auto accepted =
           addressed_kernel.stop_program_selection(*command.program_selection);
-      return CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command", CanonicalValue("stop_program_selection")},
-          {"ok", CanonicalValue(true)},
-          {"accepted",
-           ProgramSelectionAcceptedValue(
-               accepted, command.program_selection->group_ids)}});
+      return Ok(link::Reply::stop_program_selection,
+                link::CreateStopProgramSelectionReply(
+                    fbb, typed_values::WriteProgramSelectionAccepted(fbb, accepted,
+                                                                     command.program_selection->group_ids)));
     }
-    const auto accepted_response = [](const std::string_view name,
-                                      const core::StopAcceptedDTO &accepted) {
-      return CanonicalValue(CanonicalValue::Object{
-          {"accepted", StopAcceptedValue(accepted)},
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command", CanonicalValue(std::string(name))},
-          {"ok", CanonicalValue(true)},
-      });
+    const auto stop = [&fbb](const core::StopAcceptedDTO &accepted) {
+      return typed_values::WriteStopAccepted(fbb, accepted);
     };
     switch (command.kind) {
     case CommandKind::kStop:
       Require(command.stop.has_value(),
               "execution Stop control lane accepts one complete Stop command");
-      return accepted_response("stop", addressed_kernel.stop(*command.stop));
+      return Ok(link::Reply::stop, link::CreateStopReply(fbb, stop(addressed_kernel.stop(*command.stop))));
     case CommandKind::kStopProgramRun:
       Require(command.program_run_end.has_value(),
               "execution Stop control lane accepts one complete Stop command");
-      return accepted_response("stop_program_run",
-                               addressed_kernel.end_program_run(*command.program_run_end));
+      return Ok(link::Reply::stop_program_run,
+                link::CreateStopProgramRunReply(
+                    fbb, stop(addressed_kernel.end_program_run(*command.program_run_end))));
     case CommandKind::kStopAll:
     case CommandKind::kHalt:
     case CommandKind::kCellStop: {
       Require(command.cell_wide_stop.has_value(),
               "execution Stop control lane accepts one complete Stop command");
       if (command.kind == CommandKind::kStopAll)
-        return accepted_response("stop_all", addressed_kernel.stop_all(*command.cell_wide_stop));
+        return Ok(link::Reply::stop_all,
+                  link::CreateStopAllReply(fbb, stop(addressed_kernel.stop_all(*command.cell_wide_stop))));
       if (command.kind == CommandKind::kHalt)
-        return accepted_response("halt", addressed_kernel.halt(*command.cell_wide_stop));
-      return accepted_response("cell_stop", addressed_kernel.cell_stop(*command.cell_wide_stop));
+        return Ok(link::Reply::halt,
+                  link::CreateHaltReply(fbb, stop(addressed_kernel.halt(*command.cell_wide_stop))));
+      return Ok(link::Reply::cell_stop,
+                link::CreateCellStopReply(fbb, stop(addressed_kernel.cell_stop(*command.cell_wide_stop))));
     }
     case CommandKind::kRecognizedStop:
       Require(command.recognized_stop.has_value(),
               "execution Stop control lane accepts one complete Stop command");
-      return accepted_response(
-          "recognized_stop",
-          addressed_kernel.recognized_stop(core::RecognizedStopIngressDTO{
-              command.recognized_stop->request_key, command.recognized_stop->attribution,
-              command.recognized_stop->recognized_route, command.recognized_stop->reason,
-              command.recognized_stop->source_label}));
+      return Ok(link::Reply::recognized_stop,
+                link::CreateRecognizedStopReply(
+                    fbb, stop(addressed_kernel.recognized_stop(core::RecognizedStopIngressDTO{
+                             command.recognized_stop->request_key, command.recognized_stop->attribution,
+                             command.recognized_stop->recognized_route, command.recognized_stop->reason,
+                             command.recognized_stop->source_label}))));
     default:
       Fail("execution Stop control lane accepts one complete Stop command");
     }
   }
 
-[[nodiscard]] CanonicalValue
+[[nodiscard]] ReplyOutcome
   ExecutionCommandSurface::ReadStop(const Command &command,
-           core::ResourceAddressedExecutionKernel &addressed_kernel) const {
+           core::ResourceAddressedExecutionKernel &addressed_kernel, flatbuffers::FlatBufferBuilder &fbb,
+           bool &hold) const {
     const auto status = addressed_kernel.read_stop(*command.stop_event_id);
-    if (!status.ok()) {
-      return CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"error", ErrorValue(status.error())},
-          {"ok", CanonicalValue(false)},
-      });
-    }
-    return CanonicalValue(CanonicalValue::Object{
-        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-        {"command", CanonicalValue("read_stop")},
-        {"ok", CanonicalValue(true)},
-        {"stop_status", StopEventStatusValue(status.value())},
-    });
+    if (!status.ok())
+      return Refuse(status.error());
+    // OD-499 (48): a held read whose Stop is still in the known state waits
+    // for its change; any other is answered now.
+    hold = command.stop_known_complete.has_value() && *command.stop_known_complete == status.value().complete;
+    if (hold) return {};
+    return Ok(link::Reply::read_stop,
+              link::CreateReadStopReply(fbb, typed_values::WriteStopEventStatus(fbb, status.value())));
   }
 
-CanonicalValue::Object ExecutionCommandSurface::ComponentModelFields(
+bool ExecutionCommandSurface::HoldStopRead(FileDescriptor &client, const core::StopEventId event_id,
+                                           const bool known_complete) {
+    {
+      std::lock_guard lock(held_stop_reads_.mutex);
+      if (held_stop_reads_.count.load(std::memory_order_relaxed) >= kStopLaneClientCapacity) return false;
+      // Reserved to the capacity at construction: no growth (C3).
+      held_stop_reads_.handed.push_back(HeldStopRead{std::move(client), event_id, known_complete});
+      held_stop_reads_.count.fetch_add(1U, std::memory_order_relaxed);
+    }
+    WakeHeldStopReads();
+    return true;
+  }
+
+void ExecutionCommandSurface::WakeHeldStopReads() noexcept {
+    const std::uint64_t one = 1U;
+    // A full counter (EAGAIN) is already a pending wake.
+    [[maybe_unused]] const auto written = ::write(held_stop_reads_.wake.get(), &one, sizeof(one));
+  }
+
+void ExecutionCommandSurface::RunStopChangeWaiter(const std::stop_token stop_token) noexcept {
+    try {
+      auto &signal = core::execution_event_change_signal();
+      auto seen = signal.Generation();
+      while (!stop_token.stop_requested()) {
+        seen = signal.WaitAfter(seen, stop_token);
+        if (held_stop_reads_.count.load(std::memory_order_relaxed) != 0U) WakeHeldStopReads();
+      }
+    } catch (...) {
+      // Only the signal's own mutex can throw (std::system_error); the held
+      // reads' thread then still ends each read with its connection.
+    }
+  }
+
+void ExecutionCommandSurface::RunHeldStopReads(const std::stop_token stop_token) noexcept {
+    const std::stop_callback wake_on_stop(stop_token, [this] { WakeHeldStopReads(); });
+    // Owned by this thread only; sized once (C3).
+    std::vector<HeldStopRead> held;
+    held.reserve(kStopLaneClientCapacity);
+    std::vector<pollfd> descriptors;
+    descriptors.reserve(kStopLaneClientCapacity + 1U);
+    const auto drop = [&](const std::size_t index) {
+      held[index] = std::move(held.back());
+      held.pop_back();
+      held_stop_reads_.count.fetch_sub(1U, std::memory_order_relaxed);
+    };
+    while (!stop_token.stop_requested()) {
+      {
+        std::lock_guard lock(held_stop_reads_.mutex);
+        for (auto &read : held_stop_reads_.handed) held.push_back(std::move(read));
+        held_stop_reads_.handed.clear();
+      }
+      // Each wake reads every held Stop again (at most the capacity's short
+      // Kernel reads, memory only): a hand-over, a change or a closed client.
+      for (std::size_t index = held.size(); index-- > 0U;) {
+        auto &read = held[index];
+        auto &fbb = ReplyBuilder();
+        ReplyOutcome response;
+        try {
+          const auto status = StableKernel().read_stop(read.event_id);
+          if (status.ok() && status.value().complete == read.known_complete) continue;
+          response = status.ok()
+                         ? Ok(link::Reply::read_stop,
+                              link::CreateReadStopReply(fbb, typed_values::WriteStopEventStatus(fbb, status.value())))
+                         : Refuse(status.error());
+        } catch (const std::exception &error) {
+          fbb.Clear();
+          const auto failure = ExecutionCommandExceptionError(error);
+          response = RefuseKernel(failure.code, failure.message, failure.details);
+        }
+        static_cast<void>(SendResponse(read.client.get(), fbb, response, std::nullopt));
+        drop(index);
+      }
+      descriptors.clear();
+      descriptors.push_back({held_stop_reads_.wake.get(), POLLIN, 0});
+      for (const auto &read : held) descriptors.push_back({read.client.get(), POLLIN, 0});
+      int ready = -1;
+      do {
+        ready = ::poll(descriptors.data(), static_cast<nfds_t>(descriptors.size()), -1);
+      } while (ready < 0 && errno == EINTR && !stop_token.stop_requested());
+      if (ready < 0) break;
+      std::uint64_t ignored{};
+      // Clears the wake counter; nothing pending (EAGAIN) is the same.
+      [[maybe_unused]] const auto drained = ::read(held_stop_reads_.wake.get(), &ignored, sizeof(ignored));
+      // A held connection carries one request: anything it sends after it,
+      // or its close, ends the read unanswered.
+      for (std::size_t index = held.size(); index-- > 0U;)
+        if (descriptors[1U + index].revents != 0) drop(index);
+    }
+    // The host stops: every held read ends with its connection.
+    std::lock_guard lock(held_stop_reads_.mutex);
+    held_stop_reads_.handed.clear();
+    held.clear();
+    held_stop_reads_.count.store(0U, std::memory_order_relaxed);
+  }
+
+typed_values::ComponentModelFacts ExecutionCommandSurface::ReadComponentModel(
     core::ResourceAddressedExecutionKernel &addressed_kernel, const ComponentModelRead read) const {
   const bool control = read == ComponentModelRead::kControl;
-  CanonicalValue::Array components;
+  typed_values::ComponentModelFacts facts;
+  facts.control = control;
+  auto &components = facts.component_states;
   if (composition_access_.component_runtime) {
     // F2: a component whose last Stop ended uncontained is published with
     // activity unknown and the `stop_unconfirmed` reason until its controller
@@ -2809,18 +3212,18 @@ CanonicalValue::Object ExecutionCommandSurface::ComponentModelFields(
             "Its last Stop ended uncontained; activity is unknown until its "
             "controller reports idle."};
       }
-      components.emplace_back(ComponentStateValue(state));
+      components.push_back(std::move(state));
     }
   }
   // Signals need the selected product. The control read is served on the
   // component socket, so it never waits for an Apply holding the
   // composition: while one does, no sample is reported (an Apply refuses a
   // running cell). The state read waits, as its callers already do.
-  CanonicalValue::Array samples;
-  CanonicalValue::Array required;
+  auto &samples = facts.signal_samples;
+  auto &required = facts.required_signal_ids;
   // The Program's motion components: a rule hold blocks Execute/Resume only
   // when its scope meets them.
-  CanonicalValue::Array program_motion;
+  auto &program_motion = facts.program_motion_component_ids;
   std::shared_lock composition_lock(composition_access_.mutex, std::defer_lock);
   if (control)
     static_cast<void>(composition_lock.try_lock());
@@ -2836,8 +3239,10 @@ CanonicalValue::Object ExecutionCommandSurface::ComponentModelFields(
       const auto add_sample = [&](const core::IoSignalId &signal_id) {
         const auto observed = product->io_signal_service->ReadSignal(signal_id);
         if (!observed.ok()) return;  // withdrawn: the sample is missing
-        samples.emplace_back(SignalSampleValue(core::ToSignalSample(observed.value()),
-                                               observed.value().descriptor, control));
+        const auto &descriptor = observed.value().descriptor;
+        samples.push_back(typed_values::SignalSampleRow{core::ToSignalSample(observed.value()),
+                                                        descriptor.direction == core::IoSignalDirection::kOutput,
+                                                        descriptor.controller_owned});
       };
       for (const auto &row : catalog.value()) {
         add_sample(row.descriptor.signal_id);
@@ -2857,28 +3262,27 @@ CanonicalValue::Object ExecutionCommandSurface::ComponentModelFields(
       }
     }
   }
-  CanonicalValue::Object fields{
-      {"cell_latch", CellLatchValue(addressed_kernel.get_cell_latch())},
-      {"component_states", CanonicalValue(std::move(components))},
-      {"rule_holds", RuleHoldsValue(addressed_kernel.ReadRuleHolds())},
-      // Kernel blocks of no component (internal fault, lost Manager).
-      {"execution_blocks", RuleHoldsValue(addressed_kernel.ReadExecutionBlocks())}};
-  if (control) {
-    fields.emplace_back("required_signal_ids", CanonicalValue(std::move(required)));
-    fields.emplace_back("program_motion_component_ids",
-                        CanonicalValue(std::move(program_motion)));
-  }
-  fields.emplace_back("signal_samples", CanonicalValue(std::move(samples)));
-  return fields;
+  facts.cell_latch = addressed_kernel.get_cell_latch();
+  facts.rule_holds = addressed_kernel.ReadRuleHolds();
+  // Kernel blocks of no component (internal fault, lost Manager).
+  facts.execution_blocks = addressed_kernel.ReadExecutionBlocks();
+  return facts;
 }
 
-CanonicalValue ExecutionCommandSurface::ReadComponentModelResponse(
-    core::ResourceAddressedExecutionKernel &addressed_kernel) const {
-  auto fields = ComponentModelFields(addressed_kernel, ComponentModelRead::kControl);
-  fields.emplace_back("api_version", CanonicalValue(std::string(kResponseApiVersion)));
-  fields.emplace_back("command", CanonicalValue("read_component_model"));
-  fields.emplace_back("ok", CanonicalValue(true));
-  return CanonicalValue(std::move(fields));
+typed_values::RuntimeFaultFacts ExecutionCommandSurface::ReadRuntimeFaults(
+    const core::ResourceAddressedExecutionKernel &owner) {
+  return {owner.get_operation_journal_write_fault(), owner.get_program_runner_loss(), owner.get_internal_fault(),
+          owner.application_start_id()};
+}
+
+ReplyOutcome ExecutionCommandSurface::ReadComponentModelResponse(
+    core::ResourceAddressedExecutionKernel &addressed_kernel, flatbuffers::FlatBufferBuilder &fbb) const {
+  const auto model =
+      typed_values::WriteComponentModel(fbb, ReadComponentModel(addressed_kernel, ComponentModelRead::kControl));
+  return Ok(link::Reply::read_component_model,
+            link::CreateReadComponentModelReply(fbb, model.cell_latch, model.component_states, model.rule_holds,
+                                                model.execution_blocks, model.required_signal_ids,
+                                                model.program_motion_component_ids, model.signal_samples));
 }
 
 namespace {
@@ -2910,64 +3314,73 @@ std::string RecoverySnapshotId(const ExecutionProduct &product,
 }
 } // namespace
 
-CanonicalValue ExecutionCommandSurface::ComponentRecoveryPreflightResponse(const Command &command) const {
+ReplyOutcome ExecutionCommandSurface::ComponentRecoveryPreflightResponse(
+    const Command &command, flatbuffers::FlatBufferBuilder &fbb) const {
   Require(command.component_id.has_value(), "component recovery preflight has no component");
   if (!composition_access_.component_runtime)
-    return ErrorResponse("component_not_found", "The component is not in the cell");
+    return RefuseKernel("component_not_found", "The component is not in the cell");
   std::shared_lock composition_lock(composition_access_.mutex, std::try_to_lock);
   if (!composition_lock.owns_lock())
-    return ErrorResponse("component_action_in_progress", "The active composition is changing");
+    return RefuseKernel("component_action_in_progress", "The active composition is changing");
   const auto *product = composition_access_.product();
   if (!product || !product->bundle)
-    return ErrorResponse("component_action_in_progress", "The active composition is unavailable");
+    return RefuseKernel("component_action_in_progress", "The active composition is unavailable");
   const auto raw = composition_access_.component_runtime->RecoveryPreflight(*command.component_id);
-  if (!raw.ok()) return ErrorResponse(raw.error().code, raw.error().message, raw.error().details);
-  const auto component = [](const core::ComponentState &state) {
-    CanonicalValue::Object row{{"component_id", CanonicalValue(state.component_id)}};
-    if (state.owner_id) row.emplace_back("owner_id", CanonicalValue(*state.owner_id));
-    if (state.stop) row.emplace_back("stop", ComponentStopValue(*state.stop));
-    row.emplace_back("eligibility", CanonicalValue(core::RecoveryFact(state).eligibility));
+  if (!raw.ok()) return RefuseKernel(raw.error().code, raw.error().message, raw.error().details);
+  using typed_values::EnumOf;
+  const auto optional_text = [&fbb](const std::optional<std::string> &text) {
+    return text ? fbb.CreateString(*text) : flatbuffers::Offset<flatbuffers::String>();
+  };
+  const auto component = [&](const core::ComponentState &state) {
+    const auto component_id = fbb.CreateString(state.component_id);
+    const auto owner_id = optional_text(state.owner_id);
+    const auto stop = state.stop ? typed_values::WriteComponentStop(fbb, *state.stop)
+                                 : flatbuffers::Offset<link::ComponentStop>();
+    flatbuffers::Offset<link::RecoveryCause> cause;
     if (state.fault) {
       const auto &fault = *state.fault;
-      CanonicalValue::Array concerns;
-      for (const auto &id : fault.concerns) concerns.emplace_back(id);
-      CanonicalValue::Object cause{{"code", CanonicalValue(std::string(core::to_string(fault.code)))},
-          {"message", CanonicalValue(fault.message)}, {"clearable", CanonicalValue(fault.clearable)},
-          {"operator_action", CanonicalValue(std::string(core::to_string(fault.operator_action)))},
-          {"concerns", CanonicalValue(std::move(concerns))}};
-      if (fault.vendor_code) cause.emplace_back("vendor_code", CanonicalValue(*fault.vendor_code));
-      if (fault.vendor_text) cause.emplace_back("vendor_text", CanonicalValue(*fault.vendor_text));
-      row.emplace_back("cause", CanonicalValue(std::move(cause)));
+      const auto message = fbb.CreateString(fault.message);
+      const auto concerns = fbb.CreateVectorOfStrings(fault.concerns);
+      const auto vendor_code = optional_text(fault.vendor_code);
+      const auto vendor_text = optional_text(fault.vendor_text);
+      cause = link::CreateRecoveryCause(
+          fbb, EnumOf<link::RecoveryCauseCode>("RecoveryCauseCode", core::to_string(fault.code)), message,
+          fault.clearable,
+          EnumOf<link::FaultOperatorAction>("FaultOperatorAction", core::to_string(fault.operator_action)),
+          concerns, vendor_code, vendor_text);
     } else if (state.stop) {
-      const auto &stop = *state.stop;
-      CanonicalValue::Object cause{{"code", CanonicalValue(std::string(core::to_string(stop.code)))},
-          {"message", CanonicalValue(stop.message)}, {"clearable", CanonicalValue(true)},
-          {"operator_action", CanonicalValue("recover")}, {"concerns", CanonicalValue(CanonicalValue::Array{})}};
-      if (stop.vendor_code) cause.emplace_back("vendor_code", CanonicalValue(*stop.vendor_code));
-      if (stop.vendor_text) cause.emplace_back("vendor_text", CanonicalValue(*stop.vendor_text));
-      row.emplace_back("cause", CanonicalValue(std::move(cause)));
-    } else row.emplace_back("cause", CanonicalValue(nullptr));
-    return CanonicalValue(std::move(row));
+      const auto &stop_state = *state.stop;
+      const auto message = fbb.CreateString(stop_state.message);
+      const auto concerns = fbb.CreateVectorOfStrings(std::vector<std::string>{});
+      const auto vendor_code = optional_text(stop_state.vendor_code);
+      const auto vendor_text = optional_text(stop_state.vendor_text);
+      cause = link::CreateRecoveryCause(
+          fbb, EnumOf<link::RecoveryCauseCode>("RecoveryCauseCode", core::to_string(stop_state.code)), message,
+          true, link::FaultOperatorAction::recover, concerns, vendor_code, vendor_text);
+    }
+    return link::CreateRecoveryComponent(
+        fbb, component_id, owner_id, stop,
+        EnumOf<link::RecoveryEligibility>("RecoveryEligibility", core::RecoveryFact(state).eligibility), cause);
   };
-  CanonicalValue::Array components;
-  if (raw.value().owner) components.push_back(component(*raw.value().owner));
-  components.push_back(component(raw.value().member));
-  const auto snapshot_id = RecoverySnapshotId(*product, start_id_text_, *command.component_id,
-                                               composition_access_.current);
-  return CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"command", CanonicalValue("component_recovery_preflight")}, {"ok", CanonicalValue(true)},
-      {"preflight", CanonicalValue(CanonicalValue::Object{
-          {"snapshot_id", CanonicalValue(snapshot_id)},
-          {"components", CanonicalValue(std::move(components))}})}});
+  std::array<flatbuffers::Offset<link::RecoveryComponent>, 2U> rows{};
+  std::size_t count = 0U;
+  if (raw.value().owner) rows[count++] = component(*raw.value().owner);
+  rows[count++] = component(raw.value().member);
+  const auto components = fbb.CreateVector(rows.data(), count);
+  const auto snapshot_id = fbb.CreateString(RecoverySnapshotId(*product, start_id_text_, *command.component_id,
+                                                               composition_access_.current));
+  const auto preflight = link::CreateRecoveryPreflight(fbb, snapshot_id, components);
+  return Ok(link::Reply::component_recovery_preflight,
+            link::CreateComponentRecoveryPreflightReply(fbb, preflight));
 }
 
-CanonicalValue ExecutionCommandSurface::ComponentActionResponse(const Command &command) const {
+ReplyOutcome ExecutionCommandSurface::ComponentActionResponse(const Command &command,
+                                                              flatbuffers::FlatBufferBuilder &fbb) const {
   Require(command.component_id.has_value() && command.component_action.has_value(),
           "component action command has no component or action");
   if (!composition_access_.component_runtime)
-    return ErrorResponse("component_not_found", "The component is not in the cell",
-                         {{"component_id", *command.component_id}});
+    return RefuseKernel("component_not_found", "The component is not in the cell",
+                        {{"component_id", *command.component_id}});
   const auto accepted = [&]() -> core::Result<core::ComponentActionInProgress> {
     if (command.recovery_preflight) {
       const auto component_id = *command.component_id;
@@ -3015,85 +3428,74 @@ CanonicalValue ExecutionCommandSurface::ComponentActionResponse(const Command &c
     return composition_access_.component_runtime->Submit(*command.component_id, *command.component_action);
   }();
   if (!accepted.ok())
-    return ErrorResponse(accepted.error().code, accepted.error().message,
-                         accepted.error().details);
-  return CanonicalValue(CanonicalValue::Object{
-      {"accepted", CanonicalValue(CanonicalValue::Object{
-                       {"action", CanonicalValue(std::string(
-                                      core::to_string(accepted.value().action)))},
-                       {"component_id", CanonicalValue(*command.component_id)},
-                       {"started_at_ns", content_identity::nonnegative_int64_value(
-                                             accepted.value().started_at_ns)}})},
-      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"command", CanonicalValue("component_action")},
-      {"ok", CanonicalValue(true)}});
+    return RefuseKernel(accepted.error().code, accepted.error().message,
+                        accepted.error().details);
+  const auto component_id = fbb.CreateString(*command.component_id);
+  const auto action = link::CreateComponentActionAccepted(
+      fbb, typed_values::EnumOf<link::ComponentAction>("ComponentAction", core::to_string(accepted.value().action)),
+      component_id, static_cast<std::uint64_t>(accepted.value().started_at_ns));
+  return Ok(link::Reply::component_action, link::CreateComponentActionReply(fbb, action));
 }
 
-CanonicalValue ExecutionCommandSurface::SetRuntimeScaleControlResponse(
-    const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel) const {
+ReplyOutcome ExecutionCommandSurface::SetRuntimeScaleControlResponse(
+    const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel,
+    flatbuffers::FlatBufferBuilder &fbb) const {
   Require(command.runtime_scale_control.has_value(), "speed change command has no request");
   // OD-414: no motion runs during an Apply; the change is refused at once,
   // never queued behind the composition lock the Apply holds.
   if (composition_access_.apply_in_progress.load(std::memory_order_acquire))
-    return ErrorResponse("apply_in_progress",
-                         "a speed change is not accepted while an Apply is in progress");
+    return RefuseKernel("apply_in_progress",
+                        "a speed change is not accepted while an Apply is in progress");
   if (!composition_access_.physical_cell.load(std::memory_order_acquire))
     return OwnerNotReadyResponse(command);
   if (!manager_liveness_admission_.Allows(
           component_manager::detail::ManagerLivenessCommandClass::kEffectful))
-    return ErrorResponse("manager_liveness_not_current",
-                         "ordinary execution command requires an exact current unfenced "
-                         "Manager lease");
+    return RefuseKernel("manager_liveness_not_current",
+                        "ordinary execution command requires an exact current unfenced "
+                        "Manager lease");
   // The Kernel records the setting (latest value wins, OD-72) and applies it
   // to the current participants; a motion started later is seeded with it.
   const auto result = addressed_kernel.set_runtime_scale_control(*command.runtime_scale_control);
   if (!result.ok())
-    return CanonicalValue(CanonicalValue::Object{
-        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-        {"error", ErrorValue(result.error())},
-        {"ok", CanonicalValue(false)},
-    });
-  return CanonicalValue(CanonicalValue::Object{
-      {"accepted", RuntimeScaleControlAcceptedValue(result.value())},
-      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"command", CanonicalValue("set_runtime_scale_control")},
-      {"ok", CanonicalValue(true)},
-  });
+    return Refuse(result.error());
+  const auto accepted = typed_values::WriteRuntimeScaleControlAccepted(fbb, result.value());
+  return Ok(link::Reply::set_runtime_scale_control, link::CreateSetRuntimeScaleControlReply(fbb, accepted));
 }
 
-CanonicalValue ExecutionCommandSurface::WriteOutputs(
+ReplyOutcome ExecutionCommandSurface::WriteOutputs(
     const std::vector<core::IoSignalId> &signals, const bool manual,
     core::ResourceAddressedExecutionKernel &addressed_kernel,
-    const std::function<SetOutputResult(IIoOutputWriter &)> &write) const {
+    const std::function<SetOutputResult(IIoOutputWriter &, std::stop_token)> &write, const link::Reply type,
+    flatbuffers::FlatBufferBuilder &fbb) const {
   const auto &component_id = signals.front().controllable_component_id.value();
   const auto target = composition_access_.component_runtime
                           ? composition_access_.component_runtime->AdapterForEffect(component_id)
                           : HostComponentRuntime::EffectAdapter{};
   const auto &adapter = target.adapter;
   if (!adapter)
-    return ErrorResponse("component_not_found", "The component is not in the cell",
-                         {{"component_id", component_id}});
+    return RefuseKernel("component_not_found", "The component is not in the cell",
+                        {{"component_id", component_id}});
   std::optional<ExecutionCompositionAccess::TransportAdmission> transport_admission;
   if (target.uses_shared_transport) {
     auto acquired = composition_access_.TryTransportEffect();
     if (!acquired)
-      return ErrorResponse("component_action_in_progress", "A shared transport recovery is in progress",
-                           {{"component_id", component_id}, {"effect", "none"}});
+      return RefuseKernel("component_action_in_progress", "A shared transport recovery is in progress",
+                          {{"component_id", component_id}, {"effect", "none"}});
     transport_admission.emplace(std::move(*acquired));
   }
 #if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
   if (target.uses_adapter_transport && composition_access_.adapter_output_fault) {
     if (const auto fault = composition_access_.adapter_output_fault(component_id))
-      return ErrorResponse(fault->code, fault->message, fault->details);
+      return RefuseKernel(fault->code, fault->message, fault->details);
   }
   if (const auto *driver = dynamic_cast<const IoProviderDriverRecord *>(adapter.get())) {
     const auto owner = driver->RosOwner();
     if (owner && owner->executor_failure_started())
-      return ErrorResponse("ros_transport_executor_failed", "The I/O transport executor has failed",
-                           {{"component_id", component_id}, {"effect", "none"}});
+      return RefuseKernel("ros_transport_executor_failed", "The I/O transport executor has failed",
+                          {{"component_id", component_id}, {"effect", "none"}});
     if (composition_access_.transport_output_fault) {
       if (const auto fault = composition_access_.transport_output_fault(component_id, owner))
-        return ErrorResponse(fault->code, fault->message, fault->details);
+        return RefuseKernel(fault->code, fault->message, fault->details);
     }
   }
 #endif
@@ -3101,32 +3503,43 @@ CanonicalValue ExecutionCommandSurface::WriteOutputs(
   for (const auto &signal : signals) {
     const auto admitted = addressed_kernel.admit_output_write(signal, manual);
     if (!admitted.ok())
-      return ErrorResponse(admitted.error().code, admitted.error().message,
-                           admitted.error().details);
+      return RefuseKernel(admitted.error().code, admitted.error().message,
+                          admitted.error().details);
   }
   const auto capabilities = adapter->capabilities();
   auto *const writer = dynamic_cast<IIoOutputWriter *>(adapter.get());
   if (writer == nullptr ||
       std::find(capabilities.begin(), capabilities.end(), core::Capability::kIoManualWrite) ==
           capabilities.end())
-    return ErrorResponse("component_action_unsupported",
-                         "This component doesn't support writing its outputs",
-                         {{"component_id", component_id}, {"signal_name", signals.front().name}});
-  return IoOutputWriteResponseValue(write(*writer));
+    return RefuseKernel("component_action_unsupported",
+                        "This component doesn't support writing its outputs",
+                        {{"component_id", component_id}, {"signal_name", signals.front().name}});
+  // OD-330 (a): the write carries the token of the component's Stop epoch
+  // taken with its adapter (`AdapterForEffect`); a write already sent
+  // completes with its real result.
+  const auto written = write(*writer, target.stop);
+  const auto result = typed_values::WriteIoOutputWriteResult(fbb, written.outcome, written.error);
+  if (type == link::Reply::set_io_outputs)
+    return Ok(type, link::CreateSetIoOutputsReply(fbb, result));
+  return Ok(type, link::CreateSetIoOutputReply(fbb, result));
 }
 
-CanonicalValue ExecutionCommandSurface::SetIoOutputResponse(
-    const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel) const {
+ReplyOutcome ExecutionCommandSurface::SetIoOutputResponse(
+    const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel,
+    flatbuffers::FlatBufferBuilder &fbb) const {
   Require(command.io_output_signal.has_value(), "set I/O output command has no signal");
   const auto &signal = *command.io_output_signal;
-  return WriteOutputs({signal}, command.io_output_manual, addressed_kernel, [&](IIoOutputWriter &writer) {
-    return writer.SetOutput(signal.name, command.io_output_value, {});
-  });
+  return WriteOutputs({signal}, command.io_output_manual, addressed_kernel,
+                      [&](IIoOutputWriter &writer, const std::stop_token stop) {
+                        return writer.SetOutput(signal.name, command.io_output_value, stop);
+                      },
+                      link::Reply::set_io_output, fbb);
 }
 
 // OD-432: several outputs of one component in one device command.
-CanonicalValue ExecutionCommandSurface::SetIoOutputsResponse(
-    const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel) const {
+ReplyOutcome ExecutionCommandSurface::SetIoOutputsResponse(
+    const Command &command, core::ResourceAddressedExecutionKernel &addressed_kernel,
+    flatbuffers::FlatBufferBuilder &fbb) const {
   Require(!command.io_outputs.empty(), "set I/O outputs command has no output");
   std::vector<core::IoSignalId> signals;
   std::vector<OutputWrite> writes;
@@ -3137,50 +3550,79 @@ CanonicalValue ExecutionCommandSurface::SetIoOutputsResponse(
     writes.push_back(OutputWrite{signal.name, value});
   }
   return WriteOutputs(signals, command.io_output_manual, addressed_kernel,
-                      [&](IIoOutputWriter &writer) { return writer.SetOutputs(writes, {}); });
+                      [&](IIoOutputWriter &writer, const std::stop_token stop) {
+                        return writer.SetOutputs(writes, stop);
+                      },
+                      link::Reply::set_io_outputs, fbb);
 }
 
-[[nodiscard]] CanonicalValue
+[[nodiscard]] ReplyOutcome
 ExecutionCommandSurface::ResetRobotPositionCapabilityResponse(
-    Composition &composition, const core::ProjectionRevisionDTO &projection) const {
+    Composition &composition, const core::ProjectionRevisionDTO &projection,
+    flatbuffers::FlatBufferBuilder &fbb) const {
   auto capability = composition_access_.reset_robot_position_capability
       ? composition_access_.reset_robot_position_capability(composition)
       : core::Result<ProgramResetPositionCapability>::Ok(ProgramResetPositionCapability{
             false, "The active Deployment has no qualified simulator position-reset capability"});
   if (!capability.ok())
-    return ErrorResponse(capability.error().code, capability.error().message,
-                         capability.error().details);
+    return RefuseKernel(capability.error().code, capability.error().message,
+                        capability.error().details);
   const auto &value = capability.value();
   Require(value.available == !value.reason.has_value(),
           "Reset position capability has an inconsistent reason");
-  return CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"command", CanonicalValue("reset_robot_position_capability")},
-      {"ok", CanonicalValue(true)},
-      {"identity", IdentityValue(composition, projection)},
-      {"reset_robot_position", CanonicalValue(CanonicalValue::Object{
-          {"available", CanonicalValue(value.available)},
-          {"reason", value.reason ? CanonicalValue(*value.reason) : CanonicalValue(nullptr)}})}});
+  const auto identity = WriteIdentity(composition, projection, fbb);
+  const auto reason = value.reason ? fbb.CreateString(*value.reason) : flatbuffers::Offset<flatbuffers::String>();
+  const auto reset = link::CreateResetRobotPositionCapability(fbb, value.available, reason);
+  return Ok(link::Reply::reset_robot_position_capability,
+            link::CreateResetRobotPositionCapabilityReply(fbb, identity, reset));
 }
 
-[[nodiscard]] CanonicalValue
-ExecutionCommandSurface::ResetRobotPositionResponse(
-    Composition &composition, const ProgramResetPositionRequest &request,
-    const std::stop_token stop_token) const {
-  if (!composition_access_.reset_robot_position)
-    return ErrorResponse("program_cycle_reset_position_unavailable",
-                         "The active Deployment has no qualified simulator position-reset capability",
-                         {{"effect_disposition", "known_no_effect"}});
-  const auto result = composition_access_.reset_robot_position(composition, request, stop_token);
-  if (!result.ok())
-    return ErrorResponse(result.error().code, result.error().message, result.error().details);
-  return CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"command", CanonicalValue("reset_robot_position")}, {"ok", CanonicalValue(true)}});
+ReplyOutcome ExecutionCommandSurface::ResetEffectResponse(const Command &command,
+                                                          std::shared_lock<CompositionMutex> &composition_lock,
+                                                          const std::stop_token stop_token,
+                                                          flatbuffers::FlatBufferBuilder &fbb) {
+  auto &composition = *composition_access_.current;
+  const auto generation = composition.publication_generation;
+  const bool position = command.kind == CommandKind::kResetRobotPosition;
+  std::function<core::Result<void>()> effect;
+  if (position) {
+    if (!composition_access_.reset_robot_position)
+      return RefuseKernel("program_cycle_reset_position_unavailable",
+                          "The active Deployment has no qualified simulator position-reset capability",
+                          {{"effect_disposition", "known_no_effect"}});
+    auto admitted = composition_access_.reset_robot_position(composition, *command.reset_robot_position);
+    if (!admitted.ok())
+      return RefuseKernel(admitted.error().code, admitted.error().message, admitted.error().details);
+    effect = [&, run = std::move(admitted.value())] { return run(stop_token); };
+  } else {
+    if (!manager_liveness_admission_.Allows(component_manager::detail::ManagerLivenessCommandClass::kEffectful))
+      return RefuseKernel("manager_liveness_not_current",
+                          "ordinary execution command requires an exact current unfenced Manager lease");
+    auto admitted = AdmittedActiveTcpReset::Admit(composition, composition_access_);
+    if (!admitted.ok())
+      return RefuseKernel(admitted.error().code, admitted.error().message, admitted.error().details);
+    effect = [reset = std::move(admitted.value())] { return reset.Run(); };
+  }
+  // The effect waits on ROS: an Apply never waits behind it (OD-523).
+  composition_lock.unlock();
+  const auto result = effect();
+  composition_lock.lock();
+  if (!result.ok()) return RefuseKernel(result.error().code, result.error().message, result.error().details);
+  if (composition_access_.current == nullptr || composition_access_.current->publication_generation != generation) {
+    if (position)
+      return RefuseKernel("program_reset_position_unavailable",
+                          "The selected Deployment changed while the position was reset.",
+                          {{"reason", "reset_position_deployment_changed"}, {"effect_disposition", "unknown"}});
+    return RefuseKernel("active_bundle_publication_not_current",
+                        "The Deployment changed while the Active TCP was reset.",
+                        {{"effect_disposition", "unknown"}});
+  }
+  if (position) return Ok(link::Reply::reset_robot_position, link::CreateResetRobotPositionReply(fbb));
+  return ActiveTcpResponse(composition_access_.current, link::Reply::reset_active_tcp, fbb);
 }
 
-[[nodiscard]] CanonicalValue
-ExecutionCommandSurface::EventsResponse(const Command &command) const {
+ReplyOutcome ExecutionCommandSurface::EventsResponse(const Command &command,
+                                                    flatbuffers::FlatBufferBuilder &fbb) const {
   bool execution_owner_ready;
   {
     // Reuse the existing composition-selection authority, only long enough
@@ -3191,19 +3633,36 @@ ExecutionCommandSurface::EventsResponse(const Command &command) const {
   auto &owner = StableKernel();
   // Copy owner facts before any journal I/O. The stable owner and journal
   // outlive product composition; a failed page cannot erase these facts.
-  CanonicalValue::Object metadata{
-      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"command", CanonicalValue("events")},
-      {"execution_owner_ready", CanonicalValue(execution_owner_ready)},
-      {"carried_object_last_losses", CarriedObjectLastLossesValue()},
-      {"carried_object_lost_signals", CarriedObjectLostSignalsValue()},
-      {"runtime_faults", RuntimeFaultsValue(owner)},
-  };
+  const CarriedObjectLossFacts losses;
+  const auto faults = ReadRuntimeFaults(owner);
   // Kernel memory Stop facts (K18), the same members as the stream state.
-  AppendStopStreamFacts(metadata, owner.get_stop_stream_facts());
-  for (auto &field : ComponentModelFields(owner, ComponentModelRead::kState))
-    metadata.push_back(std::move(field));
-  const auto failure = [&](const core::ErrorDTO &error) {
+  const auto stop_facts = owner.get_stop_stream_facts();
+  const auto model = ReadComponentModel(owner, ComponentModelRead::kState);
+  // Read inside the page's try; a failure keeps what was read.
+  std::optional<std::optional<core::IoRuleStateProjectionDTO>> rules;
+  bool active_tcp_read = false;
+  struct Facts {
+    flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::CarriedObjectLastLoss>>> last_losses;
+    flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::CarriedObjectLostSignal>>> lost_signals;
+    flatbuffers::Offset<link::RuntimeFaults> runtime_faults;
+    flatbuffers::Offset<link::ProgramRunHold> program_run_hold;
+    typed_values::ComponentModelOffsets model;
+  };
+  const auto write_facts = [&] {
+    Facts facts;
+    facts.last_losses = WriteCarriedObjectLastLosses(fbb, losses);
+    facts.lost_signals = WriteCarriedObjectLostSignals(fbb, losses);
+    facts.runtime_faults = typed_values::WriteRuntimeFaults(fbb, faults);
+    if (stop_facts.program_run_hold)
+      facts.program_run_hold = typed_values::WriteProgramRunHold(fbb, *stop_facts.program_run_hold);
+    facts.model = typed_values::WriteComponentModel(fbb, model);
+    return facts;
+  };
+  const auto write_active_tcp = [&] {
+    std::shared_lock composition_lock(composition_access_.mutex);
+    return WriteActiveTcpRobots(composition_access_.current, fbb);
+  };
+  const auto failure = [&](const core::ErrorDTO &error) -> ReplyOutcome {
     // Page diagnostics can contain arbitrary backend/exception text. Use the
     // same bounded canonical projection as the retained Kernel write fault.
     core::ErrorDTO diagnostic{
@@ -3217,19 +3676,51 @@ ExecutionCommandSurface::EventsResponse(const Command &command) const {
           core::bounded_operation_journal_diagnostic_text(key, 64U),
           core::bounded_operation_journal_diagnostic_text(value, 256U));
     }
-    auto response = metadata;
-    response.emplace_back("error", ErrorValue(diagnostic));
-    response.emplace_back("ok", CanonicalValue(false));
-    return CanonicalValue(std::move(response));
+    // The facts read before the failure, written anew: a failed write may
+    // have left the builder mid-table.
+    fbb.Clear();
+    const auto facts = write_facts();
+    typed_values::InterruptRuleOffsets rule_offsets;
+    if (rules)
+      rule_offsets = typed_values::WriteInterruptRuleFields(fbb, *rules);
+    const auto active_tcp = active_tcp_read ? write_active_tcp()
+                                            : decltype(write_active_tcp())();
+    link::EventsRefusalFactsBuilder builder(fbb);
+    if (!active_tcp.IsNull())
+      builder.add_active_tcp_baseline(active_tcp);
+    builder.add_carried_object_last_losses(facts.last_losses);
+    builder.add_carried_object_lost_signals(facts.lost_signals);
+    builder.add_cell_latch(facts.model.cell_latch);
+    builder.add_component_states(facts.model.component_states);
+    builder.add_execution_blocks(facts.model.execution_blocks);
+    builder.add_execution_owner_ready(execution_owner_ready);
+    if (!rule_offsets.catalog.IsNull())
+      builder.add_interrupt_rule_catalog(rule_offsets.catalog);
+    if (!rule_offsets.baseline.IsNull())
+      builder.add_interrupt_rule_state_baseline(rule_offsets.baseline);
+    if (stop_facts.last_stop_event_id)
+      builder.add_last_stop_event_id(stop_facts.last_stop_event_id->value());
+    if (!facts.program_run_hold.IsNull())
+      builder.add_program_run_hold(facts.program_run_hold);
+    builder.add_rule_holds(facts.model.rule_holds);
+    builder.add_runtime_faults(facts.runtime_faults);
+    builder.add_signal_samples(facts.model.signal_samples);
+    builder.add_stop_progress_sequence(stop_facts.stop_progress_sequence);
+    ReplyRefusal refusal;
+    refusal.error = std::move(diagnostic);
+    refusal.events_facts = builder.Finish();
+    return refusal;
   };
   try {
     // One same-lock owner read supplies catalog identity AND pending/ready
     // baseline. Keep both independent of page I/O and projection progress.
-    auto global_fields =
-        InterruptRuleEventMetadataFields(owner.ReadInterruptRuleStateBaseline());
-    for (auto &field : global_fields) metadata.push_back(std::move(field));
+    // Its checks run before it writes: a refused projection is not kept.
+    auto projection = owner.ReadInterruptRuleStateBaseline();
+    const auto rule_offsets = typed_values::WriteInterruptRuleFields(fbb, projection);
+    rules = std::move(projection);
     // Active TCP: read before the page, so no row of it is newer.
-    metadata.emplace_back("active_tcp_baseline", ActiveTcpBaselineValue());
+    const auto active_tcp = write_active_tcp();
+    active_tcp_read = true;
     auto *const journal = composition_access_.operation_journal.load();
     Require(journal != nullptr,
             "operational events have no stable cell journal owner");
@@ -3237,14 +3728,35 @@ ExecutionCommandSurface::EventsResponse(const Command &command) const {
         journal->ReadOperationalEvents(command.after_sequence, command.event_limit);
     if (!page.ok()) return failure(page.error());
     const auto admission = owner.GetAuthoringAdmission();
+    const auto event_page = typed_values::WriteOperationEventPage(fbb, page.value());
     // Progress remains presentation-only on this same existing read.
-    metadata.emplace_back("admission_generation", CanonicalValue(
-        static_cast<double>(admission.admission_generation.value())));
-    metadata.emplace_back("event_page", OperationEventPageValue(page.value()));
-    metadata.emplace_back("operation_progress",
-                          OperationProgressValue(owner));
-    metadata.emplace_back("ok", CanonicalValue(true));
-    return CanonicalValue(std::move(metadata));
+    const auto progress_rows = OperationProgressRows(owner);
+    const auto progress = typed_values::WriteOperationProgress(fbb, progress_rows);
+    const auto facts = write_facts();
+    link::EventsReplyBuilder builder(fbb);
+    builder.add_active_tcp_baseline(active_tcp);
+    builder.add_admission_generation(admission.admission_generation.value());
+    builder.add_carried_object_last_losses(facts.last_losses);
+    builder.add_carried_object_lost_signals(facts.lost_signals);
+    builder.add_cell_latch(facts.model.cell_latch);
+    builder.add_component_states(facts.model.component_states);
+    builder.add_event_page(event_page);
+    builder.add_execution_blocks(facts.model.execution_blocks);
+    builder.add_execution_owner_ready(execution_owner_ready);
+    if (!rule_offsets.catalog.IsNull())
+      builder.add_interrupt_rule_catalog(rule_offsets.catalog);
+    if (!rule_offsets.baseline.IsNull())
+      builder.add_interrupt_rule_state_baseline(rule_offsets.baseline);
+    if (stop_facts.last_stop_event_id)
+      builder.add_last_stop_event_id(stop_facts.last_stop_event_id->value());
+    builder.add_operation_progress(progress);
+    if (!facts.program_run_hold.IsNull())
+      builder.add_program_run_hold(facts.program_run_hold);
+    builder.add_rule_holds(facts.model.rule_holds);
+    builder.add_runtime_faults(facts.runtime_faults);
+    builder.add_signal_samples(facts.model.signal_samples);
+    builder.add_stop_progress_sequence(stop_facts.stop_progress_sequence);
+    return Ok(link::Reply::events, builder.Finish());
   } catch (const std::exception &error) {
     // Match the ordinary command error without losing the independent facts.
     return failure(core::ErrorDTO{"execution_command_invalid", error.what(), {}});
@@ -3281,20 +3793,32 @@ CanonicalValue ExecutionCommandSurface::ActiveTcpBaselineValue() const {
   return ActiveTcpBaselineValue(*composition_access_.current);
 }
 
-CanonicalValue ExecutionCommandSurface::ActiveTcpResponse(Composition *composition,
-                                                          const bool reset) const {
-  if (composition != nullptr && reset) {
-    const auto result = ResetCompositionActiveTcps(*composition, composition_access_);
-    if (!result.ok())
-      return ErrorResponse(result.error().code, result.error().message, result.error().details);
+flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::ActiveTcpRobot>>>
+ExecutionCommandSurface::WriteActiveTcpRobots(const Composition *composition,
+                                              flatbuffers::FlatBufferBuilder &fbb) {
+  std::vector<flatbuffers::Offset<link::ActiveTcpRobot>> robots;
+  const auto add = [&](const Composition &view) {
+    if (!view.ros2_control_runtime_handle) return;
+    const auto reading = view.ros2_control_runtime_handle->ReadActiveTcp();
+    if (!reading.robot) return;
+    robots.push_back(typed_values::WriteActiveTcpRobot(fbb, reading.robot->value(), reading.reference,
+                                                       reading.registration_generation, reading.sequence));
+  };
+  if (composition != nullptr) {
+    robots.reserve(1U + composition->participant_compositions.size());
+    add(*composition);
+    for (const auto &participant : composition->participant_compositions)
+      add(*participant);
   }
-  return CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"command", CanonicalValue(reset ? "reset_active_tcp" : "read_active_tcp")},
-      {"ok", CanonicalValue(true)},
-      {"robots", composition == nullptr
-                     ? CanonicalValue(CanonicalValue::Array{})
-                     : ActiveTcpBaselineValue(*composition)}});
+  return fbb.CreateVector(robots);
+}
+
+ReplyOutcome ExecutionCommandSurface::ActiveTcpResponse(const Composition *composition, const link::Reply type,
+                                                        flatbuffers::FlatBufferBuilder &fbb) const {
+  const auto robots = WriteActiveTcpRobots(composition, fbb);
+  if (type == link::Reply::reset_active_tcp)
+    return Ok(type, link::CreateResetActiveTcpReply(fbb, robots));
+  return Ok(type, link::CreateReadActiveTcpReply(fbb, robots));
 }
 
 CanonicalValue ExecutionCommandSurface::ActiveTcpStatusValue(Composition &composition) const {
@@ -3327,11 +3851,12 @@ CanonicalValue ExecutionCommandSurface::ActiveTcpStatusValue(Composition &compos
                                                {"sequence", CanonicalValue(static_cast<double>(reading.sequence))}});
 }
 
-void ExecutionCommandSurface::RouteEngineRequest(engine_link::Request request) {
+void ExecutionCommandSurface::RouteEngineRequest(engine_link::ReceivedRequest request) {
   engine_router_.Route(std::move(request));
 }
 
-CanonicalValue ExecutionCommandSurface::EventStreamState() const {
+flatbuffers::Offset<link::ExecutionEventState>
+ExecutionCommandSurface::WriteEventStreamState(flatbuffers::FlatBufferBuilder &fbb) const {
   bool execution_owner_ready;
   {
     std::shared_lock composition_lock(composition_access_.mutex);
@@ -3354,32 +3879,58 @@ CanonicalValue ExecutionCommandSurface::EventStreamState() const {
       static_cast<void>(owner.get_operation_recovery_assessment(operation_id));
     table = owner.get_operation_table();
   }
-  auto operations = OperationTableValue(table);
+  const auto operations = typed_values::WriteOperationTable(fbb, table);
   // The same owner facts as the `events` reply, read the same way.
-  auto state = InterruptRuleEventMetadataFields(owner.ReadInterruptRuleStateBaseline());
-  state.emplace_back("active_tcp_baseline", ActiveTcpBaselineValue());
-  state.emplace_back("admission_generation",
-                     CanonicalValue(static_cast<double>(
-                         owner.GetAuthoringAdmission()
-                             .admission_generation.value())));
-  state.emplace_back("carried_object_last_losses",
-                     CarriedObjectLastLossesValue());
-  state.emplace_back("carried_object_lost_signals",
-                     CarriedObjectLostSignalsValue());
-  state.emplace_back("execution_owner_ready",
-                     CanonicalValue(execution_owner_ready));
+  const auto rules = typed_values::WriteInterruptRuleFields(fbb, owner.ReadInterruptRuleStateBaseline());
+  flatbuffers::Offset<flatbuffers::Vector<flatbuffers::Offset<link::ActiveTcpRobot>>> active_tcp;
+  {
+    std::shared_lock composition_lock(composition_access_.mutex);
+    active_tcp = WriteActiveTcpRobots(composition_access_.current, fbb);
+  }
+  const auto admission_generation = owner.GetAuthoringAdmission().admission_generation.value();
+  const CarriedObjectLossFacts losses;
+  const auto last_losses = WriteCarriedObjectLastLosses(fbb, losses);
+  const auto lost_signals = WriteCarriedObjectLostSignals(fbb, losses);
   // Kernel memory only, raised on the change signal after every change of
   // these facts (K18); the runner reconciles its run from them (§6.3.2).
-  AppendStopStreamFacts(state, owner.get_stop_stream_facts());
-  state.emplace_back("operations", std::move(operations));
+  const auto stop_facts = owner.get_stop_stream_facts();
+  const auto program_run_hold = stop_facts.program_run_hold
+                                    ? typed_values::WriteProgramRunHold(fbb, *stop_facts.program_run_hold)
+                                    : flatbuffers::Offset<link::ProgramRunHold>();
   // OD-213 (1): the planning jobs' states (never their results), so a
   // RUNNING planning node reads its job from the stream, not every tick.
-  state.emplace_back("planning_jobs",
-                     PlanningJobsStreamValue(planning_jobs_.StreamRows()));
-  state.emplace_back("runtime_faults", RuntimeFaultsValue(owner));
-  for (auto &field : ComponentModelFields(owner, ComponentModelRead::kState))
-    state.push_back(std::move(field));
-  return CanonicalValue(std::move(state));
+  const auto planning_jobs = typed_values::WritePlanningJobStreamRows(fbb, planning_jobs_.StreamRows());
+  const auto runtime_faults = typed_values::WriteRuntimeFaults(fbb, ReadRuntimeFaults(owner));
+  // OD-470 (bh): up by one at every change of a native projection
+  // participant's health (raised on the change signal); the Manager reads
+  // staging readiness on this change instead of asking `status`.
+  const auto staging_projection = link::CreateStagingProjection(fbb, HostProjectionHealthRevision());
+  const auto model = typed_values::WriteComponentModel(fbb, ReadComponentModel(owner, ComponentModelRead::kState));
+  link::ExecutionEventStateBuilder state(fbb);
+  state.add_active_tcp_baseline(active_tcp);
+  state.add_admission_generation(admission_generation);
+  state.add_carried_object_last_losses(last_losses);
+  state.add_carried_object_lost_signals(lost_signals);
+  state.add_cell_latch(model.cell_latch);
+  state.add_component_states(model.component_states);
+  state.add_execution_blocks(model.execution_blocks);
+  state.add_execution_owner_ready(execution_owner_ready);
+  if (!rules.catalog.IsNull())
+    state.add_interrupt_rule_catalog(rules.catalog);
+  if (!rules.baseline.IsNull())
+    state.add_interrupt_rule_state_baseline(rules.baseline);
+  if (stop_facts.last_stop_event_id)
+    state.add_last_stop_event_id(stop_facts.last_stop_event_id->value());
+  state.add_operations(operations);
+  state.add_planning_jobs(planning_jobs);
+  if (!program_run_hold.IsNull())
+    state.add_program_run_hold(program_run_hold);
+  state.add_rule_holds(model.rule_holds);
+  state.add_runtime_faults(runtime_faults);
+  state.add_signal_samples(model.signal_samples);
+  state.add_staging_projection(staging_projection);
+  state.add_stop_progress_sequence(stop_facts.stop_progress_sequence);
+  return state.Finish();
 }
 
 // --- The engine's pushed facts (contract §4, S1.6) --------------------------
@@ -3389,7 +3940,7 @@ CanonicalValue ExecutionCommandSurface::EventStreamState() const {
 
 engine_facts::Source ExecutionCommandSurface::EngineFactSource() {
   return engine_facts::Source{
-      [this] { return EngineFactCell(); },
+      [this](flatbuffers::FlatBufferBuilder &fbb) { return EngineFactCell(fbb); },
       [this] { return EngineFactRunScope(); },
       [this](const std::uint64_t event_id) { return EngineFactStop(event_id); },
       [this](const std::vector<std::uint64_t> &ids) { return EngineFactOperations(ids); },
@@ -3400,7 +3951,8 @@ engine_facts::Source ExecutionCommandSurface::EngineFactSource() {
       [this] { return EngineFactResetPositionCapability(); }};
 }
 
-std::optional<CanonicalValue::Object> ExecutionCommandSurface::EngineFactResetPositionCapability() const {
+std::optional<engine_facts::ResetCapabilityRead>
+ExecutionCommandSurface::EngineFactResetPositionCapability() const {
   // F19 (OD-415 NM-6): what `reset_robot_position_capability` answers, as
   // the runner read it (runtime.py 1985-1990 for the status, 6768-6784 for
   // the Reset): the availability with its reason, and the deployment
@@ -3412,7 +3964,7 @@ std::optional<CanonicalValue::Object> ExecutionCommandSurface::EngineFactResetPo
   if (!composition_lock.owns_lock()) return std::nullopt;
   auto *const current = composition_access_.current;
   const auto unavailable = [](std::string reason) {
-    return EngineResetPositionCapabilityValue(false, reason, CanonicalValue(nullptr));
+    return engine_facts::ResetCapabilityRead{false, std::move(reason), std::nullopt};
   };
   if (current == nullptr) return unavailable("The execution host has no active composition");
   auto capability = composition_access_.reset_robot_position_capability
@@ -3421,35 +3973,62 @@ std::optional<CanonicalValue::Object> ExecutionCommandSurface::EngineFactResetPo
             false, "The active Deployment has no qualified simulator position-reset capability"});
   if (!capability.ok())
     return unavailable("Position-reset capability is unavailable (" + capability.error().code + ")");
-  const auto fields = IdentityFields(*current, current->projection_revision);
-  CanonicalValue::Object identity;
-  for (const auto &[name, value] : fields)
-    if (name == "application_start_id" || name == "active_publication_generation" ||
-        name == "retained_bundle_id" || name == "graph_revision")
-      identity.emplace_back(name, value);
+  // The identity IdentityFields names (its projection check included).
+  const auto &projection = current->projection_revision;
+  static_cast<void>(IdentityFields(*current, projection));
   const auto &value = capability.value();
-  return EngineResetPositionCapabilityValue(value.available, value.reason, CanonicalValue(std::move(identity)));
+  return engine_facts::ResetCapabilityRead{
+      value.available, value.reason,
+      engine_facts::DeploymentIdentityRead{current->publication_generation.value(), start_id_text_,
+                                           projection.graph_revision.value(),
+                                           projection.retained_bundle_id.value()}};
 }
 
-std::optional<CanonicalValue::Object> ExecutionCommandSurface::EngineFactCell() const {
+std::optional<flatbuffers::Offset<link::CellValue>>
+ExecutionCommandSurface::EngineFactCell(flatbuffers::FlatBufferBuilder &fbb) const {
   auto *const owner = composition_access_.addressed_kernel.load();
   if (owner == nullptr) return std::nullopt;
   // F8: the latch with its causes, the component states and faults, the
   // Kernel's blocks, the runtime faults and the admission generation. The
   // control read takes the composition lock with try_lock only; its signal
-  // samples are not part of the fact (they change at the sample rate, E6).
+  // samples are not part of the fact (they change at the sample rate, E6),
+  // nor are the control read's two id lists.
+  auto model_facts = ReadComponentModel(*owner, ComponentModelRead::kControl);
+  model_facts.signal_samples.clear();
+  model_facts.control = false;
   const auto authoring = owner->GetAuthoringAdmission();
-  auto faults = RuntimeFaultsValue(*owner);
-  return EngineCellFactValue(authoring, std::move(faults), ComponentModelFields(*owner, ComponentModelRead::kControl));
+  const auto runtime_faults = typed_values::WriteRuntimeFaults(fbb, ReadRuntimeFaults(*owner));
+  const auto model = typed_values::WriteComponentModel(fbb, model_facts);
+  {
+    // OD-510 (6), C16: the active publication's capacities, derived once
+    // per publication. While an Apply holds the composition, the previous
+    // publication stays with its own capacities (never a mixed pair); the
+    // hold's release marks every fact kind (CompositionMutex::unlock), so
+    // the next cut carries the new publication.
+    std::shared_lock composition_lock(composition_access_.mutex, std::try_to_lock);
+    if (composition_lock.owns_lock()) {
+      const auto *product = composition_access_.product();
+      const std::uint64_t publication = product != nullptr ? product->publication_generation.value() : 0U;
+      if (publication != published_capacities_.publication_generation) {
+        published_capacities_ = HostCapacities{};
+        if (auto *const current = composition_access_.current; current != nullptr) {
+          flatbuffers::FlatBufferBuilder rows;  // the counts only (WriteTargets)
+          static_cast<void>(WriteTargets(*current, current->projection_revision, rows, &published_capacities_));
+        }
+        published_capacities_.publication_generation = publication;
+      }
+    }
+  }
+  const auto capacities = WriteHostRuntimeCapacities(fbb, published_capacities_);
+  return link::CreateCellValue(fbb, authoring.admission_generation.value(), authoring.authoring_allowed,
+                               runtime_faults, model.cell_latch, model.component_states, model.rule_holds,
+                               model.execution_blocks, published_capacities_.publication_generation, capacities);
 }
 
 engine_facts::RunScopeRead ExecutionCommandSurface::EngineFactRunScope() {
   auto read = ReadRunScope();
   // OD-429: a run's F3 follows its `open_run` answer, never precedes it.
-  if (read.program_run_id && !engine_host_.RunFactsOpen(*read.program_run_id)) {
-    read.program_run_id.reset();
-    read.value.clear();
-  }
+  if (read.program_run_id && !engine_host_.RunFactsOpen(*read.program_run_id)) read.program_run_id.reset();
   return read;
 }
 
@@ -3457,33 +4036,30 @@ engine_facts::RunScopeRead ExecutionCommandSurface::ReadRunScope() const {
   engine_facts::RunScopeRead read;
   auto *const owner = composition_access_.addressed_kernel.load();
   if (owner == nullptr) return read;
-  const auto facts = owner->get_stop_stream_facts();
-  if (facts.last_stop_event_id) read.last_stop_event_id = facts.last_stop_event_id->value();
-  if (!facts.program_run_hold) return read;
-  const auto run = facts.program_run_hold->program_run_id;
+  read.stop_facts = owner->get_stop_stream_facts();
+  if (!read.stop_facts.program_run_hold) return read;
+  const auto run = read.stop_facts.program_run_hold->program_run_id;
   // F3: the scope (claim generation, hold revision, the ready, held,
   // stopping and faulted node indices, D17's node mask) and the hold facts.
-  const auto scope = owner->get_program_execution_scope(run);
+  auto scope = owner->get_program_execution_scope(run);
   if (!scope.ok()) return read;  // The claim ended between the two reads.
   read.program_run_id = run.value();
-  read.value = EngineRunScopeValue(scope.value(), facts);
+  read.scope = std::move(scope.value());
   return read;
 }
 
-std::optional<CanonicalValue::Object>
+std::optional<core::StopEventStatusDTO>
 ExecutionCommandSurface::EngineFactStop(const std::uint64_t event_id) const {
   auto *const owner = composition_access_.addressed_kernel.load();
   if (owner == nullptr || event_id == 0U) return std::nullopt;
-  const auto record = owner->read_stop(core::StopEventId(event_id));
+  auto record = owner->read_stop(core::StopEventId(event_id));
   if (!record.ok()) return std::nullopt;  // Left the ring.
-  auto value = StopEventStatusValue(record.value());
-  if (!value.is_object()) return std::nullopt;
-  return value.as_object();
+  return std::move(record.value());
 }
 
-std::vector<std::pair<std::uint64_t, CanonicalValue::Object>>
+std::vector<engine_facts::OperationRead>
 ExecutionCommandSurface::EngineFactOperations(const std::vector<std::uint64_t> &operation_ids) {
-  std::vector<std::pair<std::uint64_t, CanonicalValue::Object>> rows;
+  std::vector<engine_facts::OperationRead> rows;
   auto *const owner = composition_access_.addressed_kernel.load();
   if (owner == nullptr) return rows;
   const auto table = owner->get_operation_table();
@@ -3510,8 +4086,8 @@ ExecutionCommandSurface::EngineFactOperations(const std::vector<std::uint64_t> &
         cached != engine_fact_recovery_.end() && published != table.resident.end() &&
         published->projection.operation.operation_id == operation_id &&
         published->recovery_assessment &&
-        Member(cached->second.recovery_assessment, "assessment_revision").as_number() <
-            static_cast<double>(published->recovery_assessment->assessment_revision);
+        cached->second.recovery.assessment.assessment_revision <
+            published->recovery_assessment->assessment_revision;
     const bool stale = cached == engine_fact_recovery_.end() ||
                        cached->second.operation_revision != state.operation_revision.value() ||
                        cached->second.stop_event_id != stop || newer_assessment ||
@@ -3520,142 +4096,134 @@ ExecutionCommandSurface::EngineFactOperations(const std::vector<std::uint64_t> &
       // The full assessment (D17), published by this read when it changed.
       // Refused while a Stop's effect is in flight: read again at a later
       // cut (the Stop's end raises the change signal).
-      const auto recovery = owner->get_operation_recovery_assessment(operation_id);
+      auto recovery = owner->get_operation_recovery_assessment(operation_id);
       if (recovery.ok()) {
         cached = engine_fact_recovery_
-                     .insert_or_assign(
-                         id, EngineFactRecovery{
-                                 state.operation_revision.value(), stop,
-                                 RecoveryAssessmentValue(recovery.value().assessment),
-                                 RecoveryParticipantsValue(recovery.value().participants)})
+                     .insert_or_assign(id, EngineFactRecovery{state.operation_revision.value(), stop,
+                                                              std::move(recovery.value())})
                      .first;
       } else if (cached != engine_fact_recovery_.end()) {
         engine_fact_recovery_.erase(cached);
         cached = engine_fact_recovery_.end();
       }
     }
-    const auto *recovery = cached != engine_fact_recovery_.end() ? &cached->second : nullptr;
-    rows.emplace_back(id, EngineOperationAssessmentValue(
-                              state, resident, recovery != nullptr ? &recovery->recovery_assessment : nullptr,
-                              recovery != nullptr ? &recovery->participants : nullptr));
+    engine_facts::OperationRead row{id, state, resident, std::nullopt};
+    if (cached != engine_fact_recovery_.end()) row.recovery = cached->second.recovery;
+    rows.push_back(std::move(row));
     if (!resident)
       engine_fact_recovery_.erase(id);
   }
   return rows;
 }
 
-std::vector<std::pair<std::string, CanonicalValue::Object>>
-ExecutionCommandSurface::EngineFactRuleStates() const {
-  std::vector<std::pair<std::string, CanonicalValue::Object>> rows;
+std::vector<core::IoRuleStateFactDTO> ExecutionCommandSurface::EngineFactRuleStates() const {
   auto *const owner = composition_access_.addressed_kernel.load();
-  if (owner == nullptr) return rows;
+  if (owner == nullptr) return {};
   // F6: state, sequence (every change), at_ns; evaluated at the source, a
   // wait on the rule is kept there (D8). `read_keys`: the installed rule's
   // condition keys (contract F6 "the rule catalog at install").
-  for (const auto &fact : owner->read_rule_state_facts())
-    rows.emplace_back(fact.rule_id.value(), EngineRuleStateValue(fact));
-  return rows;
+  return owner->read_rule_state_facts();
 }
 
-std::optional<std::vector<engine_facts::SubjectValue>>
-ExecutionCommandSurface::EngineFactSystemValues() const {
-  std::vector<engine_facts::SubjectValue> rows;
+std::optional<engine_facts::SystemValuesRead> ExecutionCommandSurface::EngineFactSystemValues() const {
+  engine_facts::SystemValuesRead read;
   {
     // F7 `active_tcp`, per robot: try_lock, never behind an Apply.
     std::shared_lock composition_lock(composition_access_.mutex, std::try_to_lock);
     if (!composition_lock.owns_lock()) return std::nullopt;
-    const auto robots = composition_access_.current != nullptr
-                            ? ActiveTcpBaselineValue(*composition_access_.current)
-                            : CanonicalValue(CanonicalValue::Array{});
-    for (const auto &robot : robots.as_array()) {
-      const auto *component = robot.find_object_member("component_id");
-      const auto *entry = robot.find_object_member("entry");
-      const auto *sequence = robot.find_object_member("sequence");
-      const auto *generation = robot.find_object_member("registration_generation");
-      if (component == nullptr || entry == nullptr || sequence == nullptr ||
-          generation == nullptr)
-        continue;
-      rows.push_back(EngineActiveTcpFact(*component, *entry, *generation, *sequence));
+    const auto add = [&](const Composition &view) {
+      if (!view.ros2_control_runtime_handle) return;
+      const auto reading = view.ros2_control_runtime_handle->ReadActiveTcp();
+      if (!reading.robot) return;
+      read.active_tcp.push_back(engine_facts::ActiveTcpRead{reading.robot->value(), reading.reference,
+                                                            reading.registration_generation, reading.sequence});
+    };
+    if (auto *const current = composition_access_.current) {
+      add(*current);
+      for (const auto &participant : current->participant_compositions) add(*participant);
     }
   }
   // F7 `grasp_lost`, per carrier target: the newest loss.
-  std::map<std::pair<std::string, std::string>, engine_facts::SubjectValue> losses;
-  const auto lost = CarriedObjectLostSignalsValue();
-  for (const auto &row : lost.as_array()) {
-    const auto *component = row.find_object_member("controllable_component_id");
-    const auto *target = row.find_object_member("command_target_id");
-    const auto *object = row.find_object_member("scene_resource_id");
-    const auto *sequence = row.find_object_member("loss_event_id");
-    if (component == nullptr || target == nullptr || object == nullptr || sequence == nullptr ||
-        !component->is_string() || !target->is_string())
-      continue;
-    losses.insert_or_assign({component->as_string(), target->as_string()},
-                            EngineGraspLostFact(*component, *target, *object, *sequence));
+  std::map<std::pair<std::string, std::string>, engine_facts::GraspLostRead> losses;
+  for (const auto &loss : host_carried_object_lost_signals().Losses()) {
+    auto component = loss.controllable_component_id.value();
+    auto target = loss.command_target_id.value();
+    losses.insert_or_assign({component, target},
+                            engine_facts::GraspLostRead{component, target, loss.scene_resource_id,
+                                                        loss.loss_event_id});
   }
-  for (auto &[target, fact] : losses) {
+  for (auto &[target, loss] : losses) {
     static_cast<void>(target);
-    rows.push_back(std::move(fact));
+    read.grasp_lost.push_back(std::move(loss));
+  }
+  return read;
+}
+
+std::vector<engine_facts::JobRead> ExecutionCommandSurface::EngineFactJobs() const {
+  // F9 reads states from the job table, never the results.
+  std::vector<engine_facts::JobRead> rows;
+  for (auto &job : planning_jobs_.StreamRows()) {
+    link::PlanningJobState state = link::PlanningJobState::accepted;
+    switch (job.state) {
+      case PlanningJobState::kAccepted: state = link::PlanningJobState::accepted; break;
+      case PlanningJobState::kPlanning: state = link::PlanningJobState::planning; break;
+      case PlanningJobState::kDone: state = link::PlanningJobState::done; break;
+      case PlanningJobState::kFailed: state = link::PlanningJobState::failed; break;
+      case PlanningJobState::kCancelled: state = link::PlanningJobState::cancelled; break;
+    }
+    rows.push_back(engine_facts::JobRead{std::move(job.job_id), state});
   }
   return rows;
 }
 
-std::vector<std::pair<std::string, CanonicalValue::Object>>
-ExecutionCommandSurface::EngineFactJobs() const {
-  // F9 reads states from the job table, never the results.
-  const auto jobs = PlanningJobsStreamValue(planning_jobs_.StreamRows());
-  return EnginePlanningJobFactValues(jobs.as_array());
-}
-
-CanonicalValue ExecutionCommandSurface::OperationProgressValue(
+std::vector<typed_values::OperationProgressRow> ExecutionCommandSurface::OperationProgressRows(
     core::ResourceAddressedExecutionKernel &owner) const {
-  CanonicalValue::Array operation_progress;
+  std::vector<typed_values::OperationProgressRow> rows;
   // Resident manual operations (no run).
   for (const auto &operation : owner.get_resident_operations(std::nullopt)) {
     if (operation.state != core::OperationStateKind::kExecuting ||
         operation.participants.size() != 1U)
       continue;
-    operation_progress.emplace_back(CanonicalValue::Object{
-        {"operation_id", CanonicalValue(static_cast<double>(operation.operation_id.value()))},
-        {"operation_revision", CanonicalValue(static_cast<double>(
-                                   operation.operation_revision.value()))},
-        {"progress", CanonicalValue(operation.participants.front().progress)},
-    });
+    rows.push_back({operation.operation_id.value(), operation.operation_revision.value(),
+                    operation.participants.front().progress});
   }
-  return CanonicalValue(std::move(operation_progress));
+  return rows;
 }
 
-CanonicalValue ExecutionCommandSurface::EventStreamProgress() const {
+ExecutionEventProgressRows
+ExecutionCommandSurface::WriteEventStreamProgress(flatbuffers::FlatBufferBuilder &fbb) const {
   auto &owner = StableKernel();
-  return OperationProgressValue(owner);
+  const auto rows = OperationProgressRows(owner);
+  return {typed_values::WriteOperationProgress(fbb, rows), rows.size()};
 }
 
-CanonicalValue
+core::OperationJournalEventPageDTO
 ExecutionCommandSurface::EventStreamPage(const std::uint64_t after) const {
   auto *const journal = composition_access_.operation_journal.load();
   Require(journal != nullptr,
           "operational events have no stable cell journal owner");
-  const auto page = journal->ReadOperationalEvents(after, kMaximumEventPage);
+  auto page = journal->ReadOperationalEvents(after, kMaximumEventPage);
   if (!page.ok())
     Fail(page.error().code + ": " + page.error().message);
-  return OperationEventPageValue(page.value());
+  return std::move(page.value());
 }
 
-std::optional<CanonicalValue> ExecutionCommandSurface::ExecuteProgramCommand(
+std::optional<ReplyOutcome> ExecutionCommandSurface::ExecuteProgramCommand(
     const Command &command, ExecutionProduct &product,
-    core::ResourceAddressedExecutionKernel *owner) {
+    core::ResourceAddressedExecutionKernel *owner, flatbuffers::FlatBufferBuilder &fbb) {
     if (command.kind == CommandKind::kSetMockIoRunPaused) {
       Require(owner != nullptr && command.mock_run_simulation_pause.has_value(),
               "Run Mock simulation clock has no stable Kernel or request");
-      return MockRunPauseResponse(*command.mock_run_simulation_pause, *owner);
+      return MockRunPauseResponse(*command.mock_run_simulation_pause, *owner, fbb);
     }
     if (command.kind == CommandKind::kEndMockIoNodeSimulation) {
       Require(owner != nullptr && command.mock_node_simulation_end.has_value(), "Mock simulation end has no stable Kernel or scope");
-      return MockNodeSimulationResponse(*command.mock_node_simulation_end, nullptr, product, *owner);
+      return MockNodeSimulationResponse(*command.mock_node_simulation_end, nullptr, product, *owner, fbb);
     }
     if (command.kind == CommandKind::kStartMockIoNodeSimulation) {
       Require(owner != nullptr, "Mock simulation has no stable Kernel owner");
       return MockNodeSimulationResponse(command.mock_node_simulation->scope,
-                                        &command.mock_node_simulation->signals, product, *owner);
+                                        &command.mock_node_simulation->signals, product, *owner, fbb);
     }
     if (command.kind == CommandKind::kReadProgramExecutionScope) {
       const auto result =
@@ -3663,13 +4231,10 @@ std::optional<CanonicalValue> ExecutionCommandSurface::ExecuteProgramCommand(
               ->get_program_execution_scope(
               *command.program_run_id);
       if (!result.ok())
-        return ErrorResponse(result.error().code, result.error().message,
-                             result.error().details);
-      return CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command", CanonicalValue("read_program_execution_scope")},
-          {"ok", CanonicalValue(true)},
-          {"scope", ProgramExecutionScopeValue(result.value())}});
+        return RefuseKernel(result.error().code, result.error().message,
+                            result.error().details);
+      const auto scope = typed_values::WriteProgramExecutionScope(fbb, result.value());
+      return Ok(link::Reply::read_program_execution_scope, link::CreateReadProgramExecutionScopeReply(fbb, scope));
     }
     if (command.kind == CommandKind::kRegisterProgramCapture) {
       const auto capture = product.target_resolver
@@ -3680,22 +4245,11 @@ std::optional<CanonicalValue> ExecutionCommandSurface::ExecuteProgramCommand(
           capture.ok() ? owner
                              ->register_program_run_capture(capture.value())
                        : core::Result<void>::Err(capture.error());
-      if (!result.ok()) {
-        return CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-            {"error", ErrorValue(result.error())},
-            {"ok", CanonicalValue(false)},
-        });
-      }
-      return CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command", CanonicalValue("register_program_run_capture")},
-          {"ok", CanonicalValue(true)},
-          {"program_run_id",
-           CanonicalValue(static_cast<double>(capture.value().program_run_id.value()))},
-          {"claim_generation", CanonicalValue(static_cast<double>(
-                                   capture.value().claim_generation.value()))},
-      });
+      if (!result.ok())
+        return Refuse(result.error());
+      return Ok(link::Reply::register_program_run_capture,
+                link::CreateRegisterProgramRunCaptureReply(fbb, capture.value().program_run_id.value(),
+                                                           capture.value().claim_generation.value()));
     }
     if (command.kind == CommandKind::kStartProgramSelection ||
         command.kind == CommandKind::kReleaseProgramSelection) {
@@ -3708,16 +4262,12 @@ std::optional<CanonicalValue> ExecutionCommandSurface::ExecuteProgramCommand(
                     ->release_program_selection(
                     *command.program_selection, command.expected_hold_revision);
       if (!result.ok())
-        return ErrorResponse(result.error().code, result.error().message,
-                             result.error().details);
-      return CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command", CanonicalValue(
-                          command.kind == CommandKind::kStartProgramSelection
-                              ? "start_program_selection"
-                              : "release_program_selection")},
-          {"ok", CanonicalValue(true)},
-          {"scope", ProgramExecutionScopeValue(result.value())}});
+        return RefuseKernel(result.error().code, result.error().message,
+                            result.error().details);
+      const auto scope = typed_values::WriteProgramExecutionScope(fbb, result.value());
+      if (command.kind == CommandKind::kStartProgramSelection)
+        return Ok(link::Reply::start_program_selection, link::CreateStartProgramSelectionReply(fbb, scope));
+      return Ok(link::Reply::release_program_selection, link::CreateReleaseProgramSelectionReply(fbb, scope));
     }
     if (command.kind == CommandKind::kCheckProgramNodeMotionAttention) {
       const auto result =
@@ -3725,117 +4275,101 @@ std::optional<CanonicalValue> ExecutionCommandSurface::ExecuteProgramCommand(
               ->check_program_node_motion_attention(
                   *command.program_node_attention);
       if (!result.ok())
-        return ErrorResponse(result.error().code, result.error().message,
-                             result.error().details);
-      return CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command",
-           CanonicalValue("check_program_node_motion_attention")},
-          {"ok", CanonicalValue(true)}});
+        return RefuseKernel(result.error().code, result.error().message,
+                            result.error().details);
+      return Ok(link::Reply::check_program_node_motion_attention,
+                link::CreateCheckProgramNodeMotionAttentionReply(fbb));
     }
     if (command.kind == CommandKind::kReleaseHalt) {
       const auto result =
           owner->release_halt(*command.program_run_id, command.expected_hold_revision);
-      if (!result.ok()) {
-        return CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-            {"error", ErrorValue(result.error())},
-            {"ok", CanonicalValue(false)},
-        });
-      }
-      return CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command", CanonicalValue("release_halt")},
-          {"ok", CanonicalValue(true)},
-          // null: the run is not the current claim (no effect).
-          {"scope", result.value() ? ProgramExecutionScopeValue(*result.value())
-                                   : CanonicalValue(nullptr)},
-      });
+      if (!result.ok())
+        return Refuse(result.error());
+      // null: the run is not the current claim (no effect).
+      const auto scope = result.value() ? typed_values::WriteProgramExecutionScope(fbb, *result.value())
+                                        : flatbuffers::Offset<link::ProgramExecutionScope>();
+      return Ok(link::Reply::release_halt, link::CreateReleaseHaltReply(fbb, scope));
     }
     return std::nullopt;
 }
 
-CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
-    const Command &command, ExecutionProduct &product) {
+ReplyOutcome ExecutionCommandSurface::ExecuteLogicalProduct(
+    const Command &command, ExecutionProduct &product, flatbuffers::FlatBufferBuilder &fbb) {
   Require(product.bundle &&
               product.bundle->value().cell_graph.controllable_components.empty(),
           "logical command selected a physical component product");
-  if (auto result = ExecuteProgramCommand(command, product, &StableKernel()))
+  if (auto result = ExecuteProgramCommand(command, product, &StableKernel(), fbb))
     return std::move(*result);
   const auto &projection = product.projection_revision;
   if (command.kind == CommandKind::kReadActiveTcp ||
-      command.kind == CommandKind::kReadActiveTcpOrdered ||
-      command.kind == CommandKind::kResetActiveTcp)
-    return ActiveTcpResponse(nullptr, command.kind == CommandKind::kResetActiveTcp);
+      command.kind == CommandKind::kReadActiveTcpOrdered)
+    return ActiveTcpResponse(nullptr, link::Reply::read_active_tcp, fbb);
+  if (command.kind == CommandKind::kResetActiveTcp)
+    return ActiveTcpResponse(nullptr, link::Reply::reset_active_tcp, fbb);
   if (command.kind == CommandKind::kIdentity)
-    return IdentityResponse(product, projection);
-  const auto identity = IdentityValue(product, projection);
-  const auto targets = CanonicalValue(CanonicalValue::Object{
-      {"components", CanonicalValue(CanonicalValue::Array{})},
-      {"schema_version", CanonicalValue("manyforge.execution_targets.v5")}});
+    return IdentityResponse(product, projection, fbb);
+  if (command.kind != CommandKind::kTargets && command.kind != CommandKind::kControlState &&
+      command.kind != CommandKind::kStatus)
+    // Effect dispatch continues to require an actual physical Composition.
+    return OwnerNotReadyResponse(command);
+  const auto identity = WriteIdentity(product, projection, fbb);
+  const auto targets = [&] {
+    const auto components = fbb.CreateVector(std::vector<flatbuffers::Offset<link::TargetComponent>>{});
+    const auto schema = fbb.CreateString(std::string_view("manyforge.execution_targets.v5"));
+    return link::CreateExecutionTargets(fbb, components, 0, schema);
+  };
   // No direct-control target exists here, so no manual operation is this
   // cell's: a result retained from the previous physical cell is not published.
-  const auto control = CanonicalValue(CanonicalValue::Object{
-      {"cell_stop_action", CellStopActionValue(StableKernel().cell_stop_action_projection())},
-      {"manual_operations", CanonicalValue(CanonicalValue::Array{})},
-      {"observed_targets", CanonicalValue(CanonicalValue::Array{})},
-      {"runtime_scale_control", CanonicalValue(nullptr)},
-      {"schema_version", CanonicalValue("manyforge.execution_control_state.v8")}});
+  const auto control = [&] {
+    const auto cell_stop_action =
+        typed_values::WriteCellStopAction(fbb, StableKernel().cell_stop_action_projection());
+    const auto manual = fbb.CreateVector(std::vector<flatbuffers::Offset<link::ManualOperationRow>>{});
+    const auto observed = fbb.CreateVector(std::vector<flatbuffers::Offset<link::ObservedTargetRow>>{});
+    const auto schema = fbb.CreateString(std::string_view("manyforge.execution_control_state.v8"));
+    return link::CreateExecutionControlState(fbb, cell_stop_action, manual, observed, 0, schema);
+  };
   if (command.kind == CommandKind::kTargets)
-    return CanonicalValue(CanonicalValue::Object{
-        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-        {"command", CanonicalValue("targets")}, {"identity", identity},
-        {"ok", CanonicalValue(true)}, {"targets", targets}});
+    return Ok(link::Reply::targets, link::CreateTargetsReply(fbb, identity, targets()));
   if (command.kind == CommandKind::kControlState)
-    return CanonicalValue(CanonicalValue::Object{
-        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-        {"command", CanonicalValue("control_state")}, {"identity", identity},
-        {"ok", CanonicalValue(true)}, {"control_state", control}});
-  if (command.kind == CommandKind::kStatus)
-    return CanonicalValue(CanonicalValue::Object{
-        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-        {"command", CanonicalValue("status")}, {"ok", CanonicalValue(true)},
-        {"status", CanonicalValue(CanonicalValue::Object{
-            {"schema_version", CanonicalValue("manyforge.execution_status.v4")},
-            {"identity", identity}, {"targets", targets}, {"control_state", control},
-            // No physical component, so no robot engine and no check rows.
-            {"runtime_collision_checks", CanonicalValue(CanonicalValue::Array{})}})}});
-  // Effect dispatch continues to require an actual physical Composition.
-  return OwnerNotReadyResponse(command);
+    return Ok(link::Reply::control_state, link::CreateControlStateReply(fbb, control(), identity));
+  const auto schema = fbb.CreateString(std::string_view("manyforge.execution_status.v4"));
+  const auto target_value = targets();
+  const auto control_value = control();
+  // No physical component, so no robot engine and no check rows.
+  const auto checks = fbb.CreateVector(std::vector<flatbuffers::Offset<link::RuntimeCollisionCheckRow>>{});
+  const auto status = link::CreateExecutionStatus(fbb, schema, identity, target_value, control_value, checks);
+  return Ok(link::Reply::status, link::CreateStatusReply(fbb, status));
 }
 
-[[nodiscard]] CanonicalValue
+[[nodiscard]] ReplyOutcome
   ExecutionCommandSurface::Execute(const Command &command, Composition &composition,
           const core::ProjectionRevisionDTO &projection,
-          const std::stop_token planning_stop_token,
+          const std::stop_token planning_stop_token, flatbuffers::FlatBufferBuilder &fbb,
           const std::optional<core::ProjectionRevisionDTO> &latched_scene) {
     if (auto result = ExecuteProgramCommand(command, composition,
-                                             composition.active_addressed_kernel()))
+                                             composition.active_addressed_kernel(), fbb))
       return std::move(*result);
     if (command.kind == CommandKind::kStatus) {
-      return StatusResponse(composition, projection);
+      return StatusResponse(composition, projection, fbb);
     }
     if (command.kind == CommandKind::kIdentity) {
-      return IdentityResponse(composition, projection);
+      return IdentityResponse(composition, projection, fbb);
     }
     if (command.kind == CommandKind::kResetRobotPositionCapability) {
-      return ResetRobotPositionCapabilityResponse(composition, projection);
-    }
-    if (command.kind == CommandKind::kResetRobotPosition) {
-      return ResetRobotPositionResponse(composition, *command.reset_robot_position, planning_stop_token);
+      return ResetRobotPositionCapabilityResponse(composition, projection, fbb);
     }
     if (command.kind == CommandKind::kTargets) {
-      return TargetsResponse(composition, projection);
+      return TargetsResponse(composition, projection, fbb);
     }
     if (command.kind == CommandKind::kControlState) {
-      return ControlStateResponse(composition, projection);
+      return ControlStateResponse(composition, projection, fbb);
     }
     if (command.kind == CommandKind::kObservation) {
-      return ObservationResponse(composition);
+      return ObservationResponse(composition, fbb);
     }
     if (command.kind == CommandKind::kResolveAttachActiveTcp) {
       if (!composition.target_resolver)
-        return ErrorResponse("attach_holder_unavailable", "Applied holder resolver is unavailable");
+        return RefuseKernel("attach_holder_unavailable", "Applied holder resolver is unavailable");
       const auto read = [&](const core::ControllableComponentId &robot) -> std::optional<ActiveTcp> {
         if (composition.controllable_component_id == robot && composition.ros2_control_runtime_handle)
           return composition.ros2_control_runtime_handle->ReadRobotTcps();
@@ -3851,17 +4385,14 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
           kernel != nullptr ? kernel->held_program_run_resolution_context()
                             : core::ProgramRunResolutionContext{});
       if (!frame.ok())
-        return ErrorResponse(frame.error().code, frame.error().message, frame.error().details);
-      return CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command", CanonicalValue("resolve_attach_active_tcp")},
-          {"ok", CanonicalValue(true)}, {"frame", CanonicalValue(CanonicalValue::Object{
-              {"component_id", CanonicalValue(frame.value().component_id.value())},
-              {"frame_id", CanonicalValue(frame.value().frame_id.value())}})}});
+        return RefuseKernel(frame.error().code, frame.error().message, frame.error().details);
+      const auto reference = link::CreateFrameReferenceDirect(fbb, frame.value().component_id.value().c_str(),
+                                                              frame.value().frame_id.value().c_str());
+      return Ok(link::Reply::resolve_attach_active_tcp, link::CreateResolveAttachActiveTcpReply(fbb, reference));
     }
     if (command.kind == CommandKind::kReadActiveTcp ||
         command.kind == CommandKind::kReadActiveTcpOrdered)
-      return ActiveTcpResponse(&composition, false);
+      return ActiveTcpResponse(&composition, link::Reply::read_active_tcp, fbb);
     if (command.kind == CommandKind::kStop ||
         command.kind == CommandKind::kStopProgramRun ||
         command.kind == CommandKind::kStopProgramSelection ||
@@ -3870,10 +4401,10 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
         command.kind == CommandKind::kCellStop ||
         command.kind == CommandKind::kRecognizedStop) {
       return ExecuteStop(command,
-                         *composition.active_addressed_kernel());
+                         *composition.active_addressed_kernel(), fbb);
     }
     if (command.kind == CommandKind::kSetMockIoInput)
-      return MockIoInputResponse(*command.mock_io_input_set, composition);
+      return MockIoInputResponse(*command.mock_io_input_set, composition, fbb);
     const bool read_only = command.kind == CommandKind::kQueryTarget ||
                            command.kind == CommandKind::kQueryOperation ||
                            command.kind == CommandKind::kObservation ||
@@ -3888,129 +4419,89 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
             : component_manager::detail::ManagerLivenessCommandClass::
                   kEffectful;
     if (!manager_liveness_admission_.Allows(liveness_command)) {
-      return ErrorResponse(
+      return RefuseKernel(
           "manager_liveness_not_current",
           "ordinary execution command requires an exact current unfenced "
           "Manager lease");
     }
-    if (command.kind == CommandKind::kResetActiveTcp)
-      return ActiveTcpResponse(&composition, true);
     if (command.kind == CommandKind::kQueryTarget) {
-      return QueryTargetResponse(*command.target_query, composition);
+      return QueryTargetResponse(*command.target_query, composition, fbb);
     }
     if (command.kind == CommandKind::kQueryOperation) {
-      return QueryOperationResponse(*command.operation_query, composition);
+      return QueryOperationResponse(*command.operation_query, composition, fbb);
     }
     if (command.kind == CommandKind::kRead) {
       const auto projection =
           composition.active_addressed_kernel()
               ->get_operation_projection(
               *command.operation_id);
-      if (!projection.ok()) {
-        return CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-            {"error", ErrorValue(projection.error())},
-            {"ok", CanonicalValue(false)},
-        });
-      }
+      if (!projection.ok())
+        return Refuse(projection.error());
       // Active TCP: a move commits its TCP change before its goal is
       // sent, so once it runs or ends this carries it (a failed move included).
-      return CanonicalValue(CanonicalValue::Object{
-          {"active_tcp",
-           ActiveTcpBaselineValue(composition)},
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command", CanonicalValue("read")},
-          {"ok", CanonicalValue(true)},
-          {"operation", OperationStateValue(projection.value().operation)},
-          {"resident", CanonicalValue(projection.value().resident)},
-          {"last_control",
-           projection.value().last_control.has_value()
-               ? ControlAcceptedValue(*projection.value().last_control)
-               : CanonicalValue(nullptr)},
-          {"control_pending",
-           CanonicalValue(projection.value().control_pending)},
-      });
+      const auto &read = projection.value();
+      NoteRuntimeCollisionStatus(read.operation);
+      const auto active_tcp = WriteActiveTcpRobots(&composition, fbb);
+      const auto operation = typed_values::WriteOperationState(fbb, read.operation);
+      const auto last_control = read.last_control
+                                    ? typed_values::WriteOperationControlAccepted(fbb, *read.last_control)
+                                    : flatbuffers::Offset<link::OperationControlAccepted>();
+      return Ok(link::Reply::read, link::CreateReadReply(fbb, active_tcp, operation, read.resident,
+                                                         last_control, read.control_pending));
     }
     if (command.kind == CommandKind::kGetOperationRecovery) {
       const auto assessment =
           composition.active_addressed_kernel()
               ->get_operation_recovery_assessment(*command.operation_id);
-      if (!assessment.ok()) {
-        return CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-            {"error", ErrorValue(assessment.error())},
-            {"ok", CanonicalValue(false)},
-        });
-      }
-      return CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command", CanonicalValue("get_operation_recovery")},
-          {"ok", CanonicalValue(true)},
-          {"operation_revision",
-           CanonicalValue(static_cast<double>(
-               assessment.value().operation_revision.value()))},
-          {"stop_event_id", StopEventIdValue(assessment.value().stop_event_id)},
-          {"participants",
-           RecoveryParticipantsValue(assessment.value().participants)},
-          {"recovery_assessment",
-           RecoveryAssessmentValue(assessment.value().assessment)},
-      });
+      if (!assessment.ok())
+        return Refuse(assessment.error());
+      const auto &value = assessment.value();
+      const auto participants = typed_values::WriteRecoveryParticipants(fbb, value.participants);
+      const auto recovery = typed_values::WriteRecoveryAssessment(fbb, value.assessment);
+      return Ok(link::Reply::get_operation_recovery,
+                link::CreateGetOperationRecoveryReply(
+                    fbb, value.operation_revision.value(),
+                    value.stop_event_id ? flatbuffers::Optional<std::uint64_t>(value.stop_event_id->value())
+                                        : flatbuffers::nullopt,
+                    participants, recovery));
     }
     const auto reconcile_error = LastReconcileError();
-    if (reconcile_error.has_value()) {
-      return CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"error", ErrorValue(*reconcile_error)},
-          {"ok", CanonicalValue(false)},
-      });
-    }
+    if (reconcile_error.has_value())
+      return Refuse(*reconcile_error);
     if (command.kind == CommandKind::kPreviewCapabilityCommand) {
       auto preview =
           composition.active_addressed_kernel()
               ->preview_capability_command(
               *command.operation);
-      if (!preview.ok()) {
-        return CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-            {"error", ErrorValue(preview.error())},
-            {"ok", CanonicalValue(false)},
-        });
-      }
+      if (!preview.ok())
+        return Refuse(preview.error());
       auto *const target_composition =
           FindBindingComposition(preview.value().binding, composition);
       if (target_composition == nullptr) {
-        return ErrorResponse(
+        return RefuseKernel(
             "execution_target_observation_unavailable",
             "capability preview has no unique qualified target owner");
       }
-      return CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command", CanonicalValue("preview_capability_command")},
-          {"ok", CanonicalValue(true)},
-          {"preview_receipt",
-           CapabilityCommandPreviewReceiptValue(
-               preview.value(), *command.operation, *command.operation_digest,
-               target_composition->gripper_runtime
-                   ? target_composition->gripper_runtime->position_limits()
-                   : std::optional<RetainedGripperPositionLimits>{})},
-      });
+      const auto limits = target_composition->gripper_runtime
+                              ? target_composition->gripper_runtime->position_limits()
+                              : std::optional<RetainedGripperPositionLimits>{};
+      const auto receipt = typed_values::WriteCapabilityCommandPreviewReceipt(
+          fbb, preview.value(), *command.operation, command.operation_digest->value(), limits);
+      return Ok(link::Reply::preview_capability_command, link::CreatePreviewCapabilityCommandReply(fbb, receipt));
     }
     if (command.kind == CommandKind::kReadManualHandover) {
       const auto result =
           composition.active_addressed_kernel()
               ->get_manual_control_availability(*command.operation);
-      if (!result.ok()) {
-        return CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-            {"error", ErrorValue(result.error())},
-            {"ok", CanonicalValue(false)}});
-      }
-      return ManualHandoverResponseValue(result.value(), *command.operation_digest,
-                                         command.operation->request_context.request_key);
+      if (!result.ok())
+        return Refuse(result.error());
+      return Ok(link::Reply::read_manual_handover,
+                typed_values::WriteReadManualHandoverReply(fbb, result.value(), command.operation_digest->value(),
+                                                           command.operation->request_context.request_key));
     }
     if (command.kind == CommandKind::kPreviewMotion) {
       if (composition.runtime == nullptr) {
-        return ErrorResponse(
+        return RefuseKernel(
             "motion_target_unavailable",
             "motion preview requires an installed motion-capable component");
       }
@@ -4026,7 +4517,7 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
           composition.runtime->collision_publisher
               ->retain_scene_snapshot_lease_inventory(preview_lease_id);
       if (!inventory.has_value()) {
-        return ErrorResponse(
+        return RefuseKernel(
             "motion_preview_projection_unavailable",
             "the native owner could not retain an exact collision projection");
       }
@@ -4036,8 +4527,8 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
       const auto &selected = inventory->projection_binding.projection_revision;
       if (minimum.has_value() &&
           !core::ProjectionIsSameOrForwardInLineage(selected, *minimum)) {
-        return ErrorResponse("scene_changed_during_validation",
-                             "motion preview snapshot does not include the capture");
+        return RefuseKernel("scene_changed_during_validation",
+                            "motion preview snapshot does not include the capture");
       }
       // The receipt, frame resolution and collision inputs all name this pin.
       preview_intent.expected_scene_revision = selected.scene_revision;
@@ -4045,21 +4536,11 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
           composition.active_addressed_kernel()
               ->begin_motion_preview_session(
               preview_intent);
-      if (!session.ok()) {
-        return CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-            {"error", ErrorValue(session.error())},
-            {"ok", CanonicalValue(false)},
-        });
-      }
+      if (!session.ok())
+        return Refuse(session.error());
       auto preview_binding = session.value()->resolve_binding(preview_intent);
-      if (!preview_binding.ok()) {
-        return CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-            {"error", ErrorValue(preview_binding.error())},
-            {"ok", CanonicalValue(false)},
-        });
-      }
+      if (!preview_binding.ok())
+        return Refuse(preview_binding.error());
       auto start_state = session.value()->current_state();
       // Poses follow the live controller
       // stream. While a Real arm counts as moved or re-arming, or its
@@ -4071,47 +4552,45 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
                   composition.runtime->clock->now()))
         start_state = core::Result<core::RobotStateDTO>::Ok(
             core::RobotStateDTO{live->compiled_joint_names, live->positions_si, {}});
-      if (!start_state.ok()) {
-        return CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-            {"error", ErrorValue(start_state.error())},
-            {"ok", CanonicalValue(false)},
-        });
-      }
+      if (!start_state.ok())
+        return Refuse(start_state.error());
       std::optional<core::MotionPathPreview> path_preview;
       auto preview = session.value()->preview_motion(
           preview_intent, std::move(*inventory),
           std::move(start_state.value()), 0U, planning_stop_token, &path_preview);
+      // A refusal's diagnostic preview: the 48 KiB bound and the shape
+      // checks of its canonical form (MotionPathPreviewValue).
       constexpr std::size_t kPreviewEnvelopeLimit = 48U * 1024U;
       if (!preview.ok()) {
-        CanonicalValue::Object failure{
-            {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-            {"error", ErrorValue(preview.error())},
-            {"ok", CanonicalValue(false)},
-        };
+        ReplyRefusal refusal;
+        refusal.error = preview.error();
         if (path_preview.has_value()) {
+          bool fits = false;
           try {
-            auto diagnostic = MotionPathPreviewValue(*path_preview, preview_binding.value(),
-                                                     &preview.error().code);
-            auto with_diagnostic = failure;
-            with_diagnostic.emplace_back("diagnostic_preview", std::move(diagnostic));
-            CanonicalValue response(std::move(with_diagnostic));
-            if (content_identity::canonical_json(response).size() <= kPreviewEnvelopeLimit)
-              return response;
+            CanonicalValue response(CanonicalValue::Object{
+                {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
+                {"error", ErrorValue(preview.error())},
+                {"ok", CanonicalValue(false)},
+                {"diagnostic_preview", MotionPathPreviewValue(*path_preview, preview_binding.value(),
+                                                              &preview.error().code)},
+            });
+            fits = content_identity::canonical_json(response).size() <= kPreviewEnvelopeLimit;
           } catch (const std::exception &) {
             // A diagnostic is optional; preserve the original validation error.
           }
+          if (fits)
+            refusal.diagnostic_preview = typed_values::WriteMotionPathPreview(
+                fbb, *path_preview, preview_binding.value(), &preview.error().code);
         }
-        return CanonicalValue(std::move(failure));
+        return refusal;
       }
       const auto unavailable = [] {
-        return ErrorResponse("motion_path_preview_unavailable",
+        return RefuseKernel("motion_path_preview_unavailable",
             "The motion path preview could not be prepared within its size or evidence limits. No motion was sent.");
       };
       if (!path_preview.has_value()) return unavailable();
-      std::optional<CanonicalValue> path;
       try {
-        path = MotionPathPreviewValue(*path_preview, preview_binding.value());
+        CheckMotionPathPreview(*path_preview, preview_binding.value());
       } catch (const std::exception &) {
         return unavailable();
       }
@@ -4121,120 +4600,69 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
           preview.value().resolved_tcp->registration_generation > kMaxExactJsonInteger ||
           preview.value().resolved_tcp->sequence > kMaxExactJsonInteger)
         return unavailable();
-      CanonicalValue response(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command", CanonicalValue("preview_motion")},
-          {"ok", CanonicalValue(true)},
-          {"preview_receipt",
-           MotionPreviewReceiptValue(preview.value(), *command.operation,
-                                     *command.operation_digest,
-                                     preview_binding.value(), *path)},
-      });
-      if (content_identity::canonical_json(response).size() <= kPreviewEnvelopeLimit)
-        return response;
-      return unavailable();
+      // BATCH-050-ROWS-2 C3: the typed receipt, its digest read from it; the
+      // reply's own bound (SendResponse) replaces the JSON envelope check.
+      const auto path_value =
+          typed_values::WriteMotionPathPreview(fbb, *path_preview, preview_binding.value(), nullptr);
+      const auto receipt = typed_values::WriteMotionPreviewReceipt(
+          fbb, preview.value(), *command.operation, command.operation_digest->value(), preview_binding.value(),
+          path_value);
+      return Ok(link::Reply::preview_motion, link::CreatePreviewMotionReply(fbb, receipt));
     }
     if (command.kind == CommandKind::kPlanPick ||
         command.kind == CommandKind::kPlanPlace) {
-      if (!composition.pick_place_planning_owner) {
-        return ErrorResponse(
-            "pick_place_planning_owner_unavailable",
-            "the selected native process has no joined logical-scene "
-            "planning owner");
-      }
-      const auto sequence_id = command.kind == CommandKind::kPlanPick
-                                   ? command.pick_planning->sequence_id
-                                   : command.place_planning->sequence_id;
-      const auto result =
-          command.kind == CommandKind::kPlanPick
-              ? composition.pick_place_planning_owner->PlanPick(
-                    *command.pick_planning, planning_stop_token, latched_scene)
-              : composition.pick_place_planning_owner->PlanPlace(
-                    *command.place_planning, planning_stop_token, latched_scene);
-      if (!result.ok()) {
-        return CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-            {"error", ErrorValue(result.error())},
-            {"ok", CanonicalValue(false)},
-        });
-      }
-      const auto command_name =
-          command.kind == CommandKind::kPlanPick ? "plan_pick" : "plan_place";
-      const auto kind = command.kind == CommandKind::kPlanPick
-                            ? core::PickPlaceExecutionKindDTO::kPick
-                            : core::PickPlaceExecutionKindDTO::kPlace;
-      return CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command", CanonicalValue(command_name)},
-          {"ok", CanonicalValue(true)},
-          {"planning_result",
-           PickPlacePlanningResultValue(sequence_id, kind, result.value())},
-      });
+      auto planned = PlanPickPlace(command, composition, planning_stop_token, latched_scene);
+      if (const auto *failure = std::get_if<PlanningJobFailure>(&planned))
+        return Refuse(failure->error, failure->producer);
+      // The job as planning finished it (its name is the sequence id).
+      const bool pick = command.kind == CommandKind::kPlanPick;
+      const PlanningJobSnapshot finished{
+          pick ? command.pick_planning->sequence_id : command.place_planning->sequence_id, pick,
+          PlanningJobState::kDone, std::make_shared<const PlanningJobOutcome>(std::move(planned))};
+      const auto job = typed_values::WritePlanningJob(fbb, finished);
+      if (pick)
+        return Ok(link::Reply::plan_pick, link::CreatePlanPickReply(fbb, job));
+      return Ok(link::Reply::plan_place, link::CreatePlanPlaceReply(fbb, job));
     }
     if (command.kind == CommandKind::kSubmit) {
       auto origin = composition.target_resolver->ValidateExecutionOrigin(
           *command.operation);
-      if (!origin.ok()) {
-        return CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-            {"error", ErrorValue(origin.error())},
-            {"ok", CanonicalValue(false)},
-        });
-      }
+      if (!origin.ok())
+        return Refuse(origin.error());
       const auto result =
           composition.active_addressed_kernel()->execute(
               *command.operation);
       if (!result.ok()) {
-        CanonicalValue::Object failed{
-            {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-            {"error", ErrorValue(result.error())},
-            {"ok", CanonicalValue(false)},
-        };
+        ReplyRefusal refusal;
+        refusal.error = result.error();
         // Active TCP: an immediate step that failed after admission
         // (`immediate_step: admitted`) carries the confirmed values too.
         if (const auto step = result.error().details.find("immediate_step");
             step != result.error().details.end() && step->second == "admitted")
-          failed.emplace_back(
-              "active_tcp",
-              ActiveTcpBaselineValue(composition));
-        return CanonicalValue(std::move(failed));
+          refusal.active_tcp = WriteActiveTcpRobots(&composition, fbb);
+        return refusal;
       }
       // Active TCP: the result carries every robot's confirmed Active
       // TCP and its sequence (a Set TCP's is committed when this returns).
       // `operations_change` (OD-213 P4): the operations table's counter read
       // after the acceptance; a pushed table with this counter or a later
       // one includes the accepted operation (or its retirement).
-      return CanonicalValue(CanonicalValue::Object{
-          {"accepted", AcceptedValue(result.value())},
-          {"active_tcp",
-           ActiveTcpBaselineValue(composition)},
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command", CanonicalValue("submit")},
-          {"ok", CanonicalValue(true)},
-          {"operations_change",
-           CanonicalValue(static_cast<double>(
-               composition.active_addressed_kernel()->get_operation_change()))},
-      });
+      const auto accepted = typed_values::WriteOperationAccepted(fbb, result.value());
+      const auto active_tcp = WriteActiveTcpRobots(&composition, fbb);
+      return Ok(link::Reply::submit,
+                link::CreateSubmitReply(fbb, accepted, active_tcp,
+                                        composition.active_addressed_kernel()->get_operation_change()));
     }
     if (command.kind == CommandKind::kGetRuntimeScaleControl) {
       const auto status =
           composition.active_addressed_kernel()
               ->get_runtime_scale_control(
               *command.runtime_scale_control_selector);
-      if (!status.ok()) {
-        return CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-            {"error", ErrorValue(status.error())},
-            {"ok", CanonicalValue(false)},
-        });
-      }
-      return CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"command", CanonicalValue("get_runtime_scale_control")},
-          {"ok", CanonicalValue(true)},
-          {"runtime_scale_control",
-           RuntimeScaleControlStatusValue(status.value())},
-      });
+      if (!status.ok())
+        return Refuse(status.error());
+      return Ok(link::Reply::get_runtime_scale_control,
+                link::CreateGetRuntimeScaleControlReply(
+                    fbb, typed_values::WriteRuntimeScaleControlStatus(fbb, status.value())));
     }
     if (command.kind == CommandKind::kApplyOperationRecovery) {
       const auto result =
@@ -4242,14 +4670,11 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
               ->apply_operation_recovery_action(
                   *command.operation_id, *command.expected_operation_revision,
                   *command.operation_recovery);
-      if (!result.ok()) {
-        return CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-            {"error", ErrorValue(result.error())},
-            {"ok", CanonicalValue(false)},
-        });
-      }
-      return ApplyOperationRecoveryResponseValue(result.value());
+      if (!result.ok())
+        return Refuse(result.error());
+      return Ok(link::Reply::apply_operation_recovery,
+                link::CreateApplyOperationRecoveryReply(
+                    fbb, typed_values::WriteRecoveryActionResult(fbb, result.value())));
     }
     const auto control_result =
         [&]() -> core::Result<core::OperationControlAcceptedDTO> {
@@ -4317,19 +4742,18 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
       case CommandKind::kReadPlanningJob:
       case CommandKind::kCancelPlanningJob:
       case CommandKind::kReleasePlanningJob:
+      case CommandKind::kCellAdmission:
         Fail("execution command dispatch is inconsistent");
       }
       Fail("execution command dispatch is unreachable");
     }();
-    if (!control_result.ok()) {
-      return CanonicalValue(CanonicalValue::Object{
-          {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-          {"error", ErrorValue(control_result.error())},
-          {"ok", CanonicalValue(false)},
-      });
-    }
-    return OperationControlResponseValue(control_result.value(),
-                                         composition.active_addressed_kernel()->get_operation_change());
+    if (!control_result.ok())
+      return Refuse(control_result.error());
+    // Only `reset` reaches here (the switch above). `operations_change`
+    // (OD-213 P4): as the `submit` reply's.
+    const auto accepted = typed_values::WriteOperationControlAccepted(fbb, control_result.value());
+    return Ok(link::Reply::reset,
+              link::CreateResetReply(fbb, accepted, composition.active_addressed_kernel()->get_operation_change()));
   }
 
 [[nodiscard]] std::optional<core::ErrorDTO> ExecutionCommandSurface::LastReconcileError() const {
@@ -4337,51 +4761,49 @@ CanonicalValue ExecutionCommandSurface::ExecuteLogicalProduct(
     return last_reconcile_error_;
   }
 
-[[nodiscard]] core::Result<void>
-  ExecutionCommandSurface::ReconcileDirectControlOperations(Composition &composition) const {
-    // One exact Kernel claim identifies manual work, independent of caller
-    // labels. Reuse this owner lane; browsers never trigger terminal release.
-    return composition.active_addressed_kernel()
-        ->reconcile_manual_operation_admission();
-  }
-
 void ExecutionCommandSurface::RunReconciliationLane(std::stop_token stop_token) noexcept {
+    // OD-499 (57) F11: no period. Each pass runs after a Kernel change
+    // signal, a component report or the earliest time-based change it owns
+    // (an adapter's `NextStateChangeAt`, a sampled recovery); the wake's
+    // generation is read before the pass, so a change made during it runs
+    // the next one (E6). A pass that changes nothing raises nothing, so the
+    // lane then sleeps (E7).
+    //
+    // OD-507 P6: the pass holds no composition lock. What it uses is the
+    // stable cell Kernel, which every composition shares (installed once,
+    // `ExecutionCompositionAccess::addressed_kernel`) and which outlives this
+    // lane: Run() joins the lane before the host detaches and destroys the
+    // Kernel. Read lock-free, as the Stop lane does; a composition retired
+    // meanwhile keeps its engines until the Kernel reports them unused
+    // (TryReleaseRetiredComposition). The result is recorded under the leaf
+    // `reconcile_error_mutex_` alone.
+    auto &wake = core::reconcile_wake();
     try {
       while (!stop_token.stop_requested()) {
-        {
-          // This shared lifetime lock prevents Manager reconfiguration from
-          // retiring a composition while its subordinate owners are in use.
-          std::shared_lock lock(composition_access_.mutex);
-          if (composition_access_.current != nullptr) {
-            auto &composition = *composition_access_.current;
-            auto error = [&]() -> std::optional<core::ErrorDTO> {
-              const auto reconciled = composition.active_addressed_kernel()
-                                          ->reconcile_subordinate_state();
-              if (!reconciled.ok()) {
-                return reconciled.error();
-              }
-              const auto manual_settlement =
-                  ReconcileDirectControlOperations(composition);
-              if (!manual_settlement.ok())
-                return manual_settlement.error();
-              return std::nullopt;
-            }();
-            std::lock_guard error_lock(reconcile_error_mutex_);
-            last_reconcile_error_ = std::move(error);
-          }
+        const auto seen = wake.Generation();
+        auto *const kernel =
+            composition_access_.physical_cell.load(std::memory_order_acquire)
+                ? composition_access_.addressed_kernel.load(std::memory_order_acquire)
+                : nullptr;
+        if (kernel != nullptr) {
+          auto error = [&]() -> std::optional<core::ErrorDTO> {
+            const auto reconciled = kernel->reconcile_subordinate_state();
+            if (!reconciled.ok()) return reconciled.error();
+            // One exact Kernel claim identifies manual work, independent of
+            // caller labels; browsers never trigger terminal release.
+            const auto manual_settlement = kernel->reconcile_manual_operation_admission();
+            if (!manual_settlement.ok()) return manual_settlement.error();
+            return std::nullopt;
+          }();
+          std::lock_guard error_lock(reconcile_error_mutex_);
+          last_reconcile_error_ = std::move(error);
         }
-        // The host tick of the component runtime: every adapter is read and a
-        // change goes to the Kernel's cell latch and the publication.
+        // Every adapter is read and a change goes to the Kernel's cell latch
+        // and the publication.
+        std::optional<std::chrono::steady_clock::time_point> next_change;
         if (composition_access_.component_runtime)
-          composition_access_.component_runtime->Refresh();
-        pollfd interruptible_wait{-1, 0, 0};
-        int waited = -1;
-        do {
-          waited = ::poll(&interruptible_wait, 0, kReconcilePeriodMilliseconds);
-        } while (waited < 0 && errno == EINTR && !stop_token.stop_requested());
-        if (waited < 0 && !stop_token.stop_requested()) {
-          return;
-        }
+          next_change = composition_access_.component_runtime->Refresh();
+        wake.WaitAfter(seen, next_change, stop_token);
       }
     } catch (...) {
       const auto failure = std::current_exception();
@@ -4394,19 +4816,18 @@ void ExecutionCommandSurface::RunReconciliationLane(std::stop_token stop_token) 
     }
   }
 
-// Up to a full backlog of waiting connections is kept without allocating.
-ExecutionCommandSurface::LaneConnections::LaneConnections() {
-  waiting.reserve(static_cast<std::size_t>(kSocketBacklog));
-  descriptors.reserve(static_cast<std::size_t>(kSocketBacklog) + 3U);
-}
-
 /// Socket lanes only wait for clients; they need no periodic wakeup.
   /// Every reason to leave a lane (its stop request, a failed lane, a process
   /// stop signal) makes one of these descriptors readable.
   [[nodiscard]] int ExecutionCommandSurface::WaitForLane(const int socket,
+                                                         const CommandLane command_lane,
                                                          LaneConnections &lane) const {
     lane.descriptors.clear();
-    lane.descriptors.push_back({socket, POLLIN, 0});
+    // A lane whose accept failed no longer polls its listening socket
+    // (RecordAcceptFault); a negative descriptor is ignored by poll().
+    const bool accepting =
+        !accept_failed_[static_cast<std::size_t>(command_lane)].load(std::memory_order_acquire);
+    lane.descriptors.push_back({accepting ? socket : -1, POLLIN, 0});
     lane.descriptors.push_back({lane_wake_.get(), POLLIN, 0});
     // A negative descriptor is ignored by poll().
     lane.descriptors.push_back(
@@ -4435,12 +4856,12 @@ ExecutionCommandSurface::LaneConnections::LaneConnections() {
 void ExecutionCommandSurface::RunControlLane(std::stop_token stop_token) noexcept {
     const std::stop_callback wake_on_stop(stop_token,
                                           [this] { WakeLanes(); });
-    LaneConnections connections;
+    LaneConnections connections(CommandLane::kStop);
     while (!stop_token.stop_requested() && g_stop_requested == 0 &&
            !LanesWoken()) {
       int ready = -1;
       do {
-        ready = WaitForLane(control_socket_.get(), connections);
+        ready = WaitForLane(control_socket_.get(), CommandLane::kStop, connections);
       } while (ready < 0 && errno == EINTR && !stop_token.stop_requested());
       if (stop_token.stop_requested()) {
         return;
@@ -4458,12 +4879,12 @@ void ExecutionCommandSurface::RunControlLane(std::stop_token stop_token) noexcep
 void ExecutionCommandSurface::RunObservationLane(std::stop_token stop_token) noexcept {
     const std::stop_callback wake_on_stop(stop_token,
                                           [this] { WakeLanes(); });
-    LaneConnections connections;
+    LaneConnections connections(CommandLane::kObservation);
     while (!stop_token.stop_requested() && g_stop_requested == 0 &&
            !LanesWoken()) {
       int ready = -1;
       do {
-        ready = WaitForLane(observation_socket_.get(), connections);
+        ready = WaitForLane(observation_socket_.get(), CommandLane::kObservation, connections);
       } while (ready < 0 && errno == EINTR && !stop_token.stop_requested());
       if (stop_token.stop_requested() || ready < 0 ||
           (connections.descriptors[0].revents &
@@ -4480,12 +4901,12 @@ void ExecutionCommandSurface::RunObservationLane(std::stop_token stop_token) noe
 void ExecutionCommandSurface::RunComponentLane(std::stop_token stop_token) noexcept {
     const std::stop_callback wake_on_stop(stop_token,
                                           [this] { WakeLanes(); });
-    LaneConnections connections;
+    LaneConnections connections(CommandLane::kComponent);
     while (!stop_token.stop_requested() && g_stop_requested == 0 &&
            !LanesWoken()) {
       int ready = -1;
       do {
-        ready = WaitForLane(component_socket_.get(), connections);
+        ready = WaitForLane(component_socket_.get(), CommandLane::kComponent, connections);
       } while (ready < 0 && errno == EINTR && !stop_token.stop_requested());
       if (stop_token.stop_requested()) {
         return;
@@ -4541,6 +4962,7 @@ void ExecutionCommandSurface::ServeLaneTurn(const CommandSocket &socket,
       AcceptClient(socket, lane, waiting);
   }
 
+
 void ExecutionCommandSurface::AcceptClient(const CommandSocket &socket,
                                            const CommandLane lane,
                                            std::vector<FileDescriptor> &waiting) noexcept {
@@ -4548,24 +4970,12 @@ void ExecutionCommandSurface::AcceptClient(const CommandSocket &socket,
       FileDescriptor client(::accept4(socket.get(), nullptr, nullptr,
                                       SOCK_CLOEXEC | SOCK_NONBLOCK));
       if (!client) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
+        // No client now, or one that gave up before it was accepted.
+        if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR ||
+            errno == ECONNABORTED) {
           return;
         }
-        const int error = errno;
-        const auto index = static_cast<std::size_t>(lane);
-        if (!accept_failure_logged_[index]) {
-          accept_failure_logged_[index] = true;
-          const char *name = ::strerrorname_np(error);
-          const char *lane_name = lane == CommandLane::kOrdinary ? "ordinary" :
-              lane == CommandLane::kStop ? "stop" :
-              lane == CommandLane::kComponent ? "component" : "observation";
-          core::LogLine(core::LogSeverity::kError,
-                        core::LogText("accept execution command client lane=",
-                                      lane_name, " errno=", error, " name=",
-                                      name ? name : "unknown", ": ",
-                                      std::strerror(error)));
-        }
-        std::this_thread::sleep_for(std::chrono::seconds(1));
+        RecordAcceptFault(lane, errno);
         return;
       }
       ucred peer{};
@@ -4574,10 +4984,73 @@ void ExecutionCommandSurface::AcceptClient(const CommandSocket &socket,
                            &peer_size) == 0 &&
                   peer_size == sizeof(peer) && peer.uid == ::geteuid(),
               "execution command client is not the same user");
+      if (waiting.size() >= LaneClientCapacity(lane)) {
+        // OD-470 (bf), C3: a full lane answers the client busy and closes it
+        // (here, by `client` going out of scope); its table never grows.
+        // A one-shot client sends one request packet: take it when it is
+        // here, without waiting, so the close does not reset the connection
+        // (one packet at most; a client's reset still leaves the answer
+        // buffered).
+        static_cast<void>(::recv(client.get(), nullptr, 0U, MSG_DONTWAIT | MSG_TRUNC));
+        auto &fbb = ReplyBuilder();
+        static_cast<void>(SendResponse(
+            client.get(), fbb,
+            RefuseKernel("execution_command_lane_busy",
+                         "the execution owner already holds its fixed number "
+                         "of clients on this lane"),
+            std::nullopt));
+        return;
+      }
       waiting.push_back(std::move(client));
     } catch (...) {
       // A foreign or disappearing private client cannot retire the sole owner.
     }
+  }
+
+// V-H1a (OD-470 (az)): a failed accept (anything but "no client now") is an
+// unexplained internal failure. It never ends the host and never pauses or
+// spins a lane: the lane stops polling its listening socket (it keeps serving
+// the connections it holds) and every component of the cell reports the
+// latched, typed fault through the component runtime's fault hook
+// (ros_managed_runtime_host.cpp, the shared-transport fault hook), so the cell
+// latches and execution is blocked. It is not recovered automatically; the
+// host's restart restores the lane. Cold path: allocates once.
+std::size_t ExecutionCommandSurface::LaneClientCapacity(const CommandLane lane) noexcept {
+    switch (lane) {
+      case CommandLane::kOrdinary: return kOrdinaryLaneClientCapacity;
+      case CommandLane::kStop: return kStopLaneClientCapacity;
+      case CommandLane::kObservation: return kObservationLaneClientCapacity;
+      case CommandLane::kComponent: return kComponentLaneClientCapacity;
+    }
+    return kOrdinaryLaneClientCapacity;
+  }
+
+ExecutionCommandSurface::LaneConnections::LaneConnections(const CommandLane lane) {
+    // Fixed at the lane's start: no growth while it serves (C3).
+    waiting.reserve(LaneClientCapacity(lane));
+    descriptors.reserve(LaneClientCapacity(lane) + 3U);
+  }
+
+void ExecutionCommandSurface::RecordAcceptFault(const CommandLane lane,
+                                                const int error) noexcept {
+    const auto index = static_cast<std::size_t>(lane);
+    if (accept_failed_[index].exchange(true, std::memory_order_acq_rel)) return;
+    const char *name = ::strerrorname_np(error);
+    const char *lane_name = lane == CommandLane::kOrdinary ? "ordinary" :
+        lane == CommandLane::kStop ? "stop" :
+        lane == CommandLane::kComponent ? "component" : "observation";
+    core::Fault fault;
+    fault.code = core::FaultCode::kCommunication;
+    fault.message = std::string("The execution host cannot accept requests on its ") +
+                    lane_name + " lane: " + std::strerror(error);
+    fault.details = {{"reason", "execution_command_accept_failed"},
+                     {"lane", lane_name},
+                     {"errno_name", name != nullptr ? name : "unknown"}};
+    core::LogLine(core::LogSeverity::kError, fault.message, "execution_command_accept_failed");
+    std::shared_ptr<const core::Fault> none;
+    if (composition_access_.command_accept_fault.compare_exchange_strong(
+            none, std::make_shared<const core::Fault>(std::move(fault))))
+      core::NotifyComponentChange();  // every component's fault (OD-499 (57) F11)
   }
 
 bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
@@ -4596,47 +5069,50 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
         do {
           count = ::recvmsg(client.get(), &message, 0);
         } while (count < 0 && errno == EINTR);
-        CanonicalValue response;
-        std::optional<std::string> cell_admission_command;
+        auto &fbb = ReplyBuilder();
+        ReplyOutcome response;
+        // A cell-admission command's name (a schema enum name, static).
+        std::optional<std::string_view> cell_admission_command;
         std::shared_ptr<core::IIoSignalService> actual_retired_service;
         std::optional<std::pair<DeferredLane *, Command>> deferred;
+        // OD-499 (48): a held `read_stop` goes to the held Stop reads.
+        bool hold_stop_read = false;
+        std::optional<std::pair<core::StopEventId, bool>> held_stop_read;
         if (count <= 0 || (message.msg_flags & MSG_TRUNC) != 0) {
           response =
-              ErrorResponse("execution_command_invalid",
-                            "execution command packet is empty or oversized");
+              RefuseKernel("execution_command_invalid",
+                           "execution command packet is empty or oversized");
         } else {
-          try {
-            const auto bytes = std::string_view(
-                buffer.data(), static_cast<std::size_t>(count));
-            for (const auto candidate :
-                 {"cell_admission_get", "cell_admission_update_readiness",
-                  "cell_admission_acquire", "cell_admission_release",
-                  "cell_admission_recovery_receipt",
-                  "cell_admission_publish_operator_alarm_attention"}) {
-              if (bytes.find(std::string("\"command\":\"") + candidate +
-                             "\"") != std::string_view::npos) {
-                cell_admission_command = candidate;
-                break;
-              }
-            }
-            const auto cell_admission =
-                detail::TryDecodeCellAdmissionCommand(bytes);
+          // OD-470 (b), (s): one typed decoder; a frame that does not
+          // verify against the schema is refused before any decode.
+          const auto *frame = VerifiedExecutionCommand(std::string_view(
+              buffer.data(), static_cast<std::size_t>(count)));
+          if (frame == nullptr) {
+            response = RefuseKernel(
+                "execution_command_invalid",
+                "execution command does not match its schema");
+          } else try {
+            const auto type = frame->command_type();
+            if (type >= link::Command::cell_admission_get && type <= link::Command::MAX)
+              cell_admission_command = std::string_view(link::EnumNameCommand(type));
+            auto decoded = DecodeCommand(*frame);
+            const auto &cell_admission = decoded.cell_admission;
             if (cell_admission.has_value()) {
               const bool attention =
                   cell_admission->command ==
                   component_manager::detail::
                       kPublishOperatorAlarmAttentionCommand;
               if (lane == CommandLane::kObservation) {
-                response = detail::CellAdmissionResponseValue(
-                    cell_admission->command,
+                response = detail::CellAdmissionReply(
+                    fbb, cell_admission->command,
                     core::ErrorDTO{
                         "execution_observation_command_unsupported",
                         "the independent observation socket accepts only "
                         "observation",
                         {}});
               } else if (lane == CommandLane::kStop) {
-                response = detail::CellAdmissionResponseValue(
-                    cell_admission->command,
+                response = detail::CellAdmissionReply(
+                    fbb, cell_admission->command,
                     core::ErrorDTO{
                         "execution_control_command_unsupported",
                         "the independent Stop control socket accepts only "
@@ -4646,8 +5122,8 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                         "component socket",
                         {}});
               } else if (lane == CommandLane::kComponent && !attention) {
-                response = detail::CellAdmissionResponseValue(
-                    cell_admission->command,
+                response = detail::CellAdmissionReply(
+                    fbb, cell_admission->command,
                     core::ErrorDTO{
                         "execution_component_command_unsupported",
                         "the independent component socket accepts only "
@@ -4655,8 +5131,8 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                         "operator-alarm attention",
                         {}});
               } else if (lane == CommandLane::kOrdinary && attention) {
-                response = detail::CellAdmissionResponseValue(
-                    cell_admission->command,
+                response = detail::CellAdmissionReply(
+                    fbb, cell_admission->command,
                     core::ErrorDTO{
                         "execution_ordinary_command_unsupported",
                         "operator-alarm attention is published on the "
@@ -4674,11 +5150,11 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                     component_manager::detail::DispatchKernelCellAdmissionRpc(
                         StableKernel(), *cell_admission,
                         &actual_retired_service);
-                response = detail::CellAdmissionResponseValue(
-                    cell_admission->command, result);
+                response = detail::CellAdmissionReply(
+                    fbb, cell_admission->command, result);
               }
             } else {
-              const auto command = DecodeCommand(bytes);
+              const auto &command = decoded;
               if ((lane == CommandLane::kOrdinary ||
                    lane == CommandLane::kStop) &&
                   PreemptsPlanning(command.kind)) {
@@ -4692,7 +5168,7 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                 deferred.emplace(&runtime_scale_lane_, command);
               } else if (lane == CommandLane::kStop &&
                          IsComponentLaneCommand(command.kind)) {
-                response = ErrorResponse(
+                response = RefuseKernel(
                     "execution_control_command_unsupported",
                     "the independent Stop control socket accepts only "
                     "Stop, Stop status, carried-object-lost and speed "
@@ -4709,17 +5185,19 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                 response =
                     command.kind == CommandKind::kSetCarriedObjectLost
                         ? CarriedObjectLostResponse(
-                              *command.carried_object_lost_set)
+                              *command.carried_object_lost_set, fbb)
                     : command.kind == CommandKind::kReadStop
-                        ? ReadStop(command, owner)
+                        ? ReadStop(command, owner, fbb, hold_stop_read)
                     : IsPlanningJobControl(command.kind)
-                        ? PlanningJobResponse(command)
-                        : ExecuteStop(command, owner);
+                        ? PlanningJobResponse(command, fbb)
+                        : ExecuteStop(command, owner, fbb);
                 if (command.kind == CommandKind::kSetCarriedObjectLost)
                   PushCarriedObjectLost(*command.carried_object_lost_set);
+                if (hold_stop_read)
+                  held_stop_read.emplace(*command.stop_event_id, *command.stop_known_complete);
               } else if (lane == CommandLane::kComponent &&
                          !IsComponentLaneCommand(command.kind)) {
-                response = ErrorResponse(
+                response = RefuseKernel(
                     "execution_component_command_unsupported",
                     "the independent component socket accepts only "
                     "component actions, the component model and "
@@ -4730,41 +5208,41 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                 auto &owner = StableKernel();
                 response =
                     command.kind == CommandKind::kReadComponentModel
-                        ? ReadComponentModelResponse(owner)
+                        ? ReadComponentModelResponse(owner, fbb)
                     : command.kind == CommandKind::kComponentRecoveryPreflight
-                        ? ComponentRecoveryPreflightResponse(command)
-                        : ComponentActionResponse(command);
+                        ? ComponentRecoveryPreflightResponse(command, fbb)
+                        : ComponentActionResponse(command, fbb);
               } else if (lane == CommandLane::kObservation &&
                          command.kind != CommandKind::kObservation &&
                          command.kind != CommandKind::kReadVolatileMotionTrace) {
-                response = ErrorResponse(
+                response = RefuseKernel(
                     "execution_observation_command_unsupported",
                     "the independent observation socket accepts only "
                     "observation");
               } else if (command.kind == CommandKind::kSetCarriedObjectLost) {
-                response = ErrorResponse(
+                response = RefuseKernel(
                     "execution_ordinary_command_unsupported",
                     "carried-object-lost signals are published on the "
                     "independent Stop control socket");
               } else if (IsPlanningJobControl(command.kind)) {
                 // The ordinary thread can wait for a whole plan behind a
                 // value publication that takes the submission lock.
-                response = ErrorResponse(
+                response = RefuseKernel(
                     "execution_ordinary_command_unsupported",
                     "a planning job is read, cancelled and released on the "
                     "independent Stop control socket");
               } else if (IsStopLaneRead(command.kind)) {
-                response = ErrorResponse(
+                response = RefuseKernel(
                     "execution_ordinary_command_unsupported",
                     "Stop status is served by the independent Stop control "
                     "socket");
               } else if (command.kind == CommandKind::kSetRuntimeScaleControl) {
-                response = ErrorResponse(
+                response = RefuseKernel(
                     "execution_ordinary_command_unsupported",
                     "speed changes are served by the independent Stop control "
                     "socket");
               } else if (IsComponentLaneCommand(command.kind)) {
-                response = ErrorResponse(
+                response = RefuseKernel(
                     "execution_ordinary_command_unsupported",
                     "the component model and component actions are served "
                     "by the independent component socket");
@@ -4773,13 +5251,13 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                   deferred.emplace(&motion_trace_lane_, command);
                 else
                   response = ReadVolatileMotionTrace(
-                      command, AtomicResponseCapacity(client.get()));
+                      command, AtomicResponseCapacity(client.get()), fbb);
               } else if (command.kind == CommandKind::kEvents) {
-                response = EventsResponse(command);
+                response = EventsResponse(command, fbb);
               } else if (command.kind == CommandKind::kSetRuleActive ||
                          command.kind == CommandKind::kResetRuleActivation ||
                          command.kind == CommandKind::kClearOutsideChange) {
-                response = RuleEffectResponse(command);
+                response = RuleEffectResponse(command, fbb);
               } else if (command.kind == CommandKind::kSetIoOutput ||
                          command.kind == CommandKind::kSetIoOutputs) {
                 // Allowed when idle and during a pause; the Kernel refuses
@@ -4792,13 +5270,13 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                 // rules' evaluation of the frame, never mere socket
                 // receipt or an enqueue awaiting later work.
                 response = ProgramBlackboardResponse(
-                    *command.blackboard_publication, StableKernel());
+                    *command.blackboard_publication, StableKernel(), fbb);
               } else if (command.kind == CommandKind::kRegisterIoWatch ||
                          command.kind == CommandKind::kReadIoWatch ||
                          command.kind == CommandKind::kReleaseIoWatch) {
                 // Zero-claim watches use the stable captured authority, also
                 // after Run teardown has removed the physical composition.
-                response = IoWatchResponse(command, StableKernel());
+                response = IoWatchResponse(command, StableKernel(), fbb);
               } else {
                 std::shared_lock composition_lock(composition_access_.mutex);
                 if (composition_access_.product() == nullptr) {
@@ -4808,19 +5286,19 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                   response = composition_access_.current == nullptr
                                  ? OwnerNotReadyResponse(command)
                                  : AcceptPlanningJob(
-                                       command, *composition_access_.current);
+                                       command, *composition_access_.current, fbb);
                 } else if (composition_access_.current == nullptr) {
                   if (ordinary && IsSubmissionOrdered(command.kind))
                     deferred.emplace(&submission_ordered_lane_, command);
                   else if (ordinary && ReadsManagerScene(command.kind))
                     deferred.emplace(&scene_read_lane_, command);
                   else
-                    response = ExecuteLogicalProduct(command, *composition_access_.product());
+                    response = ExecuteLogicalProduct(command, *composition_access_.product(), fbb);
                 } else if (lane == CommandLane::kObservation &&
                            command.observation_cursor_supplied) {
                   composition_lock.unlock();
                   response = ObservationResponseAfter(command, client.get(),
-                                                      stop_token);
+                                                      stop_token, fbb);
                 } else if (ordinary && IsSubmissionOrdered(command.kind)) {
                   deferred.emplace(&submission_ordered_lane_, command);
                 } else if (ordinary && ReadsManagerScene(command.kind)) {
@@ -4829,31 +5307,33 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                   response = Execute(
                       command, *composition_access_.current,
                       composition_access_.current->projection_revision,
-                      std::stop_token{});
-                  if (command.kind == CommandKind::kReset) {
-                    const auto *accepted = response.find_object_member("ok");
-                    if (accepted != nullptr && accepted->is_bool() &&
-                        accepted->as_bool()) {
-                      PreemptPlanning();
-                      planning_jobs_.Preempt(std::nullopt);
-                    }
+                      std::stop_token{}, fbb);
+                  if (command.kind == CommandKind::kReset && Accepted(response)) {
+                    PreemptPlanning();
+                    planning_jobs_.Preempt(std::nullopt);
                   }
                 }
               }
             }
           } catch (const std::exception &error) {
+            // A handler may have thrown in the middle of a write.
+            fbb.Clear();
             const auto failure = ExecutionCommandExceptionError(error);
             response = cell_admission_command.has_value()
-                           ? detail::CellAdmissionResponseValue(
-                                 *cell_admission_command, failure, "kernel")
-                           : ErrorResponse(failure.code, failure.message,
-                                           failure.details);
+                           ? detail::CellAdmissionReply(fbb, *cell_admission_command, failure, "kernel")
+                           : RefuseKernel(failure.code, failure.message, failure.details);
           }
         }
         // Core and composition scopes have unwound. Only a real source
         // teardown requests work; unchanged readiness heartbeats stay inert.
         if (auto runtime = std::dynamic_pointer_cast<HostIoSignalRuntime>(actual_retired_service))
           runtime->RequestRuleEvidenceProcessing();
+        if (held_stop_read.has_value()) {
+          if (HoldStopRead(client, held_stop_read->first, held_stop_read->second)) return false;
+          response = RefuseKernel("execution_command_lane_busy",
+                                  "the execution owner already holds its fixed number "
+                                  "of held Stop reads");
+        }
         if (deferred.has_value()) {
           // The composition lock is released: the deferred lane takes its own
           // while it executes.
@@ -4862,13 +5342,17 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
                               std::move(deferred_command))) {
             return false;
           }
-          response = ErrorResponse(
+          response = RefuseKernel(
               std::string(deferred_lane->busy_code),
               "the execution owner already holds its bounded number of "
               "pending requests on this lane");
         }
-        SendResponse(client.get(), response, cell_admission_command);
-        return lane == CommandLane::kObservation;
+        const auto refused_command =
+            cell_admission_command.has_value()
+                ? std::optional<link::RefusedCommand>(detail::CellAdmissionRefusedCommand(*cell_admission_command))
+                : std::nullopt;
+        return SendResponse(client.get(), fbb, response, refused_command) &&
+               lane == CommandLane::kObservation;
       }
     } catch (...) {
       // A malformed/disappearing private client cannot retire the sole owner.
@@ -4876,34 +5360,36 @@ bool ExecutionCommandSurface::ServeRequest(FileDescriptor &client,
     return false;
   }
 
-void ExecutionCommandSurface::SendResponse(
-      const int client, const CanonicalValue &response,
-      const std::optional<std::string> &cell_admission_command) const {
-    auto bytes = content_identity::canonical_json(response);
-    if (bytes.empty() || bytes.size() > AtomicResponseCapacity(client)) {
-      const core::ErrorDTO error{
-          "execution_command_response_oversized",
-          "execution owner result exceeds the bounded private transport",
-          {}};
-      bytes = content_identity::canonical_json(
-          cell_admission_command.has_value()
-              ? detail::CellAdmissionResponseValue(*cell_admission_command,
-                                                   error)
-              : ErrorResponse(error.code, error.message));
+bool ExecutionCommandSurface::SendResponse(
+      const int client, flatbuffers::FlatBufferBuilder &fbb, const ReplyOutcome &response,
+      const std::optional<link::RefusedCommand> cell_admission_command) const {
+    auto bytes = typed_values::FinishExecutionReply(fbb, response);
+    if (bytes.size() > AtomicResponseCapacity(client)) {
+      fbb.Clear();
+      ReplyRefusal oversized;
+      oversized.error = core::ErrorDTO{"execution_command_response_oversized",
+                                       "execution owner result exceeds the bounded private transport",
+                                       {}};
+      oversized.producer = "kernel";
+      oversized.refused_command = cell_admission_command;
+      bytes = typed_values::FinishExecutionReply(fbb, oversized);
     }
-    pollfd outbound{client, POLLOUT, 0};
-    int response_ready = -1;
-    do {
-      response_ready = ::poll(&outbound, 1, kResponseSendDeadlineMilliseconds);
-    } while (response_ready < 0 && errno == EINTR);
-    Require(response_ready > 0 && (outbound.revents & POLLOUT) != 0,
-            "execution command client did not accept a response in time");
+    // V-H1b (OD-470 (az)): never waits for the client. A reply that does not
+    // fit (the client stopped reading its earlier replies) closes the client;
+    // a client already gone is closed too.
     ssize_t sent = -1;
     do {
-      sent = ::send(client, bytes.data(), bytes.size(), MSG_NOSIGNAL);
+      sent = ::send(client, bytes.data(), bytes.size(),
+                    MSG_NOSIGNAL | MSG_DONTWAIT);
     } while (sent < 0 && errno == EINTR);
-    Require(sent == static_cast<ssize_t>(bytes.size()),
-            "execution command response was not sent atomically");
+    if (sent == static_cast<ssize_t>(bytes.size())) return true;
+    if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK) &&
+        !client_not_reading_logged_.exchange(true, std::memory_order_relaxed))
+      core::LogLine(core::LogSeverity::kWarning,
+                    "execution command client closed: its reply did not fit "
+                    "(the client does not read its replies)",
+                    "execution_command_client_not_reading");
+    return false;
   }
 
 /// Lane and ordering contract of the execution sockets.
@@ -4965,19 +5451,19 @@ void ExecutionCommandSurface::SendResponse(
     return *owner;
   }
 
-[[nodiscard]] CanonicalValue
+[[nodiscard]] ReplyOutcome
   ExecutionCommandSurface::OwnerNotReadyResponse(const Command &command) const {
-    if (command.kind == CommandKind::kIdentity) {
-      return ExecutionOwnerNotReadyIdentityResponse(StableKernel());
-    }
-    if (command.kind == CommandKind::kResetRobotPosition) {
-      return ErrorResponse("execution_owner_not_ready",
-                           "the managed execution owner has no active physical product",
-                           {{"effect_disposition", "known_no_effect"}});
-    }
-    return ErrorResponse("execution_owner_not_ready",
-                         "the managed execution owner has no active physical "
-                         "product");
+    std::map<std::string, std::string> details;
+    if (command.kind == CommandKind::kResetRobotPosition)
+      details.emplace("effect_disposition", "known_no_effect");
+    auto outcome = RefuseKernel("execution_owner_not_ready",
+                                "the managed execution owner has no active physical product",
+                                std::move(details));
+    // An identity read names the admission generation beside the refusal.
+    if (command.kind == CommandKind::kIdentity)
+      std::get<ReplyRefusal>(outcome).admission_generation =
+          StableKernel().GetAuthoringAdmission().admission_generation.value();
+    return outcome;
   }
 
 [[nodiscard]] bool ExecutionCommandSurface::EnqueueDeferred(DeferredLane &lane, FileDescriptor &client,
@@ -5026,10 +5512,10 @@ void ExecutionCommandSurface::PreemptPlanningJobs(
                              : std::optional<core::ProgramRunNumber>{});
 }
 
-CanonicalValue ExecutionCommandSurface::AcceptPlanningJob(
-    const Command &command, Composition &composition) {
+ReplyOutcome ExecutionCommandSurface::AcceptPlanningJob(
+    const Command &command, Composition &composition, flatbuffers::FlatBufferBuilder &fbb) {
   if (!composition.pick_place_planning_owner) {
-    return ErrorResponse(
+    return RefuseKernel(
         "pick_place_planning_owner_unavailable",
         "the selected native process has no joined logical-scene "
         "planning owner");
@@ -5041,61 +5527,59 @@ CanonicalValue ExecutionCommandSurface::AcceptPlanningJob(
       pick ? command.pick_planning->sequence_id
            : command.place_planning->sequence_id,
       pick, approach.program_run_id);
-  if (!accepted.ok()) {
-    return ErrorResponse(accepted.error().code, accepted.error().message,
-                         accepted.error().details);
-  }
+  if (!accepted.ok())
+    return RefuseKernel(accepted.error().code, accepted.error().message, accepted.error().details);
   auto queued = command;
   queued.planning_job_ticket = accepted.value().ticket;
   FileDescriptor no_client;
   if (!EnqueueDeferred(submission_ordered_lane_, no_client, std::move(queued))) {
     planning_jobs_.Withdraw(accepted.value().ticket);
-    return ErrorResponse(
+    return RefuseKernel(
         std::string(submission_ordered_lane_.busy_code),
         "the execution owner already holds its bounded number of "
         "pending requests on this lane");
   }
-  return CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"command", CanonicalValue(pick ? "plan_pick" : "plan_place")},
-      {"ok", CanonicalValue(true)},
-      {"planning_job", PlanningJobValue(accepted.value().job)},
-  });
+  const auto job = typed_values::WritePlanningJob(fbb, accepted.value().job);
+  if (pick)
+    return Ok(link::Reply::plan_pick, link::CreatePlanPickReply(fbb, job));
+  return Ok(link::Reply::plan_place, link::CreatePlanPlaceReply(fbb, job));
 }
 
-CanonicalValue
-ExecutionCommandSurface::PlanningJobResponse(const Command &command) {
+ReplyOutcome ExecutionCommandSurface::PlanningJobResponse(const Command &command,
+                                                          flatbuffers::FlatBufferBuilder &fbb) {
   const auto &job_id = *command.planning_job_id;
-  const auto name = command.kind == CommandKind::kReadPlanningJob
-                        ? "read_planning_job"
-                    : command.kind == CommandKind::kCancelPlanningJob
-                        ? "cancel_planning_job"
-                        : "release_planning_job";
   if (command.kind == CommandKind::kReleasePlanningJob) {
     const auto released = planning_jobs_.Release(job_id);
-    if (!released.ok()) {
-      return ErrorResponse(released.error().code, released.error().message,
-                           released.error().details);
-    }
-    return CanonicalValue(CanonicalValue::Object{
-        {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-        {"command", CanonicalValue(name)},
-        {"ok", CanonicalValue(true)},
-    });
+    if (!released.ok())
+      return RefuseKernel(released.error().code, released.error().message, released.error().details);
+    return Ok(link::Reply::release_planning_job, link::CreateReleasePlanningJobReply(fbb));
   }
-  const auto job = command.kind == CommandKind::kReadPlanningJob
-                       ? planning_jobs_.Read(job_id)
-                       : planning_jobs_.Cancel(job_id);
-  if (!job.ok()) {
-    return ErrorResponse(job.error().code, job.error().message,
-                         job.error().details);
-  }
-  return CanonicalValue(CanonicalValue::Object{
-      {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-      {"command", CanonicalValue(name)},
-      {"ok", CanonicalValue(true)},
-      {"planning_job", PlanningJobValue(job.value())},
-  });
+  const bool read = command.kind == CommandKind::kReadPlanningJob;
+  const auto job = read ? planning_jobs_.Read(job_id) : planning_jobs_.Cancel(job_id);
+  if (!job.ok())
+    return RefuseKernel(job.error().code, job.error().message, job.error().details);
+  const auto value = typed_values::WritePlanningJob(fbb, job.value());
+  if (read)
+    return Ok(link::Reply::read_planning_job, link::CreateReadPlanningJobReply(fbb, value));
+  return Ok(link::Reply::cancel_planning_job, link::CreateCancelPlanningJobReply(fbb, value));
+}
+
+PlanningJobOutcome ExecutionCommandSurface::PlanPickPlace(
+    const Command &command, Composition &composition, const std::stop_token planning_stop_token,
+    const std::optional<core::ProjectionRevisionDTO> &latched_scene) {
+  if (!composition.pick_place_planning_owner)
+    return PlanningJobFailure{{"pick_place_planning_owner_unavailable",
+                               "the selected native process has no joined logical-scene "
+                               "planning owner",
+                               {}},
+                              "kernel"};
+  auto result = command.kind == CommandKind::kPlanPick
+                    ? composition.pick_place_planning_owner->PlanPick(*command.pick_planning,
+                                                                      planning_stop_token, latched_scene)
+                    : composition.pick_place_planning_owner->PlanPlace(*command.place_planning,
+                                                                       planning_stop_token, latched_scene);
+  if (!result.ok()) return PlanningJobFailure{result.error(), {}};
+  return std::move(result.value());
 }
 
 void ExecutionCommandSurface::RunPlanningJob(
@@ -5106,23 +5590,30 @@ void ExecutionCommandSurface::RunPlanningJob(
   // preemption, or the owner leaving. A Stop never reaches it.
   const std::stop_callback cancel_on_shutdown(
       lane_stop_token, [stop = *source]() mutable { stop.request_stop(); });
-  CanonicalValue response;
+  // Only a refusal before planning (owner not ready) writes into it.
+  auto &fbb = ReplyBuilder();
+  std::optional<PlanningJobOutcome> planned;
   try {
-    response = DeferredResponse(command, source->get_token(), lane_stop_token);
+    const auto outcome = WithDeferredComposition(
+        command, lane_stop_token, fbb,
+        [&](std::shared_lock<CompositionMutex> &, Composition &composition, const core::ProjectionRevisionDTO &,
+            const std::optional<core::ProjectionRevisionDTO> &latched_scene) -> ReplyOutcome {
+          planned = PlanPickPlace(command, composition, source->get_token(), latched_scene);
+          return ReplyValue{};
+        });
+    if (!planned.has_value()) {
+      const auto &refusal = std::get<ReplyRefusal>(outcome);
+      planned = PlanningJobFailure{refusal.error, refusal.producer};
+    }
   } catch (const std::exception &error) {
-    const auto failure = ExecutionCommandExceptionError(error);
-    response = ErrorResponse(failure.code, failure.message, failure.details);
+    planned = PlanningJobFailure{ExecutionCommandExceptionError(error), "kernel"};
   }
-  const auto *ok = response.find_object_member("ok");
-  const bool succeeded = ok != nullptr && ok->is_bool() && ok->as_bool();
-  const auto *outcome =
-      response.find_object_member(succeeded ? "planning_result" : "error");
-  planning_jobs_.Finish(command.planning_job_ticket, succeeded,
-                        outcome != nullptr ? *outcome : CanonicalValue(nullptr));
+  planning_jobs_.Finish(command.planning_job_ticket, std::move(*planned));
 }
 
-CanonicalValue ExecutionCommandSurface::ReadVolatileMotionTrace(
-    const Command &command, const std::size_t response_capacity) const {
+ReplyOutcome ExecutionCommandSurface::ReadVolatileMotionTrace(
+    const Command &command, const std::size_t response_capacity,
+    flatbuffers::FlatBufferBuilder &fbb) const {
 #if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
     // An inline trace travels in the one response packet: bound it by what
     // that client socket carries atomically, less room for the envelope.
@@ -5137,31 +5628,59 @@ CanonicalValue ExecutionCommandSurface::ReadVolatileMotionTrace(
                               response_capacity - kInlineTraceEnvelopeBytes))
         : core::Result<CanonicalValue>::Err({"volatile_motion_trace_unavailable",
             "this execution host has no volatile trace collector", {}});
-    return snapshot.ok()
-        ? CanonicalValue(CanonicalValue::Object{
-            {"api_version", CanonicalValue(std::string(kResponseApiVersion))},
-            {"command", CanonicalValue("read_volatile_motion_trace")},
-            {"ok", CanonicalValue(true)},
-            {disk ? "trace_file" : "trace", std::move(snapshot.value())}})
-        : ErrorResponse(snapshot.error().code, snapshot.error().message,
-                        snapshot.error().details);
+    if (!snapshot.ok())
+      return RefuseKernel(snapshot.error().code, snapshot.error().message,
+                          snapshot.error().details);
+    // The collector (manyforge_ros2_control_execution) hands its snapshot
+    // over in canonical form; it is read into its schema table here, at the
+    // edge (the schema keeps its rows dynamic: `goals`, `controller_samples`,
+    // `scale_events` are [Value]).
+    namespace sj = link::schema_json;
+    if (disk) {
+      static const int table = sj::TableIndex("MotionTraceFile");
+      const flatbuffers::Offset<link::MotionTraceFile> file(
+          sj::FromCanonicalValue(fbb, table, snapshot.value()).o);
+      return Ok(link::Reply::read_volatile_motion_trace,
+                link::CreateReadVolatileMotionTraceReply(fbb, 0, file));
+    }
+    static const int table = sj::TableIndex("VolatileMotionTrace");
+    const flatbuffers::Offset<link::VolatileMotionTrace> inline_trace(
+        sj::FromCanonicalValue(fbb, table, snapshot.value()).o);
+    return Ok(link::Reply::read_volatile_motion_trace,
+              link::CreateReadVolatileMotionTraceReply(fbb, inline_trace, 0));
 #else
     (void)command;
     (void)response_capacity;
-    return ErrorResponse("volatile_motion_trace_unavailable",
+    (void)fbb;
+    return RefuseKernel("volatile_motion_trace_unavailable",
         "this execution host has no ROS trajectory collector");
 #endif
   }
 
-[[nodiscard]] CanonicalValue
+[[nodiscard]] ReplyOutcome
   ExecutionCommandSurface::DeferredResponse(const Command &command, const std::stop_token cancellation,
-                   const std::stop_token lane_stop_token) {
+                   const std::stop_token lane_stop_token, flatbuffers::FlatBufferBuilder &fbb) {
+    return WithDeferredComposition(
+        command, lane_stop_token, fbb,
+        [&](std::shared_lock<CompositionMutex> &composition_lock, Composition &composition,
+            const core::ProjectionRevisionDTO &projection,
+            const std::optional<core::ProjectionRevisionDTO> &latched_scene) {
+          if (command.kind == CommandKind::kResetRobotPosition || command.kind == CommandKind::kResetActiveTcp)
+            return ResetEffectResponse(command, composition_lock, cancellation, fbb);
+          return Execute(command, composition, projection, cancellation, fbb, latched_scene);
+        });
+  }
+
+template <class Body>
+[[nodiscard]] ReplyOutcome
+  ExecutionCommandSurface::WithDeferredComposition(const Command &command, const std::stop_token lane_stop_token,
+                                                   flatbuffers::FlatBufferBuilder &fbb, Body &&run) {
     const ResetCapabilityMarkAfterUnlock reset_mark{command.kind == CommandKind::kResetRobotPosition};
     std::shared_lock composition_lock(composition_access_.mutex);
     if (composition_access_.product() == nullptr)
       return OwnerNotReadyResponse(command);
     if (composition_access_.current == nullptr)
-      return ExecuteLogicalProduct(command, *composition_access_.product());
+      return ExecuteLogicalProduct(command, *composition_access_.product(), fbb);
     auto projection = composition_access_.current->projection_revision;
     const auto scene = composition_access_.current->scene_authority_proxy;
     if (ReadsManagerScene(command.kind) && scene != nullptr) {
@@ -5201,12 +5720,10 @@ CanonicalValue ExecutionCommandSurface::ReadVolatileMotionTrace(
                       synchronizer,
               "execution identity changed during the before-planning scene latch");
       if (!latched.ok())
-        return ErrorResponse(latched.error().code, latched.error().message,
-                             latched.error().details);
+        return RefuseKernel(latched.error().code, latched.error().message, latched.error().details);
       latched_scene = std::move(latched.value());
     }
-    return Execute(command, *composition_access_.current, projection,
-                   cancellation, latched_scene);
+    return run(composition_lock, *composition_access_.current, projection, latched_scene);
   }
 
 void ExecutionCommandSurface::RunDeferredLane(DeferredLane &lane,
@@ -5240,7 +5757,8 @@ void ExecutionCommandSurface::RunDeferredLane(DeferredLane &lane,
             source.request_stop();
           });
       try {
-        CanonicalValue response;
+        auto &fbb = ReplyBuilder();
+        ReplyOutcome response;
         try {
           // Diagnostic encoding and disk I/O never retain a composition or
           // command lock. An output write uses only the stable Kernel and
@@ -5252,26 +5770,28 @@ void ExecutionCommandSurface::RunDeferredLane(DeferredLane &lane,
               pending->command.kind == CommandKind::kReadVolatileMotionTrace
                   ? ReadVolatileMotionTrace(
                         pending->command,
-                        AtomicResponseCapacity(pending->client.get()))
+                        AtomicResponseCapacity(pending->client.get()), fbb)
               : pending->command.kind == CommandKind::kSetIoOutput
-                  ? SetIoOutputResponse(pending->command, StableKernel())
+                  ? SetIoOutputResponse(pending->command, StableKernel(), fbb)
               : pending->command.kind == CommandKind::kSetIoOutputs
-                  ? SetIoOutputsResponse(pending->command, StableKernel())
+                  ? SetIoOutputsResponse(pending->command, StableKernel(), fbb)
               : pending->command.kind == CommandKind::kSetRuntimeScaleControl
-                  ? SetRuntimeScaleControlResponse(pending->command, StableKernel())
+                  ? SetRuntimeScaleControlResponse(pending->command, StableKernel(), fbb)
                   : DeferredResponse(pending->command,
                                      pending->cancellation.get_token(),
-                                     stop_token);
+                                     stop_token, fbb);
         } catch (const std::exception &error) {
+          // A handler may have thrown in the middle of a write.
+          fbb.Clear();
           const auto failure = ExecutionCommandExceptionError(error);
-          response = ErrorResponse(failure.code, failure.message,
-                                   failure.details);
+          response = RefuseKernel(failure.code, failure.message, failure.details);
         }
         {
           std::lock_guard lock(lane.mutex);
           lane.in_flight.reset();
         }
-        SendResponse(pending->client.get(), response, std::nullopt);
+        static_cast<void>(
+            SendResponse(pending->client.get(), fbb, response, std::nullopt));
       } catch (...) {
         // A disappearing private client cannot retire the sole owner.
         std::lock_guard lock(lane.mutex);
@@ -5290,7 +5810,8 @@ void RunManagedExecutionCommandSurface(
             "managed execution command surface configuration is incomplete");
     ExecutionCommandSurface surface(
         control.run_root, *control.composition_access,
-        *control.manager_liveness_admission, control.application_start_id);
+        *control.manager_liveness_admission, control.application_start_id,
+        control.manager_run_root);
     // Unpublish the surface before it is destroyed, also when Run throws.
     struct Unpublish final {
       ManagedExecutionSurfaceControl &control;

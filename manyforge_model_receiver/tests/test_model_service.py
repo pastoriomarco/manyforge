@@ -251,6 +251,14 @@ def _call(
     attempt: str = "attempt-1",
 ) -> ModelCall:
     number = _ATTEMPTS.setdefault(attempt, len(_ATTEMPTS) + 1)
+    context = _context(program or _program(), parameters, assistant_projection=assistant_projection)
+    if node_id != "assistant.query_model" and context["assistant"] is not None:
+        # The selection nodes' `context.assistant` carries the projection's
+        # audit policy and digest only (l3.fbs ModelAssistantContext,
+        # model_requests.cpp AssistantContext; C13).
+        context["assistant"] = {
+            key: context["assistant"][key] for key in ("audit_policy", "projection_digest")
+        }
     return ModelCall(
         node_id=node_id,
         program_run_id=1,
@@ -258,9 +266,7 @@ def _call(
         node_attempt_id=number,
         parameters=dict(parameters),
         blackboard=dict(blackboard or {}),
-        context=_context(
-            program or _program(), parameters, assistant_projection=assistant_projection
-        ),
+        context=context,
     )
 
 
@@ -461,12 +467,14 @@ class _AuditSink:
         self.attempted_records: list[dict[str, Any]] = []
         self.failures = failures
 
-    def commit(self, record: Mapping[str, Any]) -> None:
+    def commit(self, record: Mapping[str, Any]) -> str:
         self.attempted_records.append(deepcopy(dict(record)))
         if self.failures:
             self.failures -= 1
             raise RuntimeError("historian unavailable")
         self.records.append(deepcopy(dict(record)))
+        # The History record's event id, as the receipt names it.
+        return f"event-{len(self.records):032x}"
 
 
 class _Link:
@@ -474,17 +482,32 @@ class _Link:
 
     def __init__(self) -> None:
         self.answers: dict[int, tuple[str, Any]] = {}
+        # The request command each result names (its L3Result value, B14).
+        self.commands: dict[int, str] = {}
+        # The History record each refusal names (OD-501 (3)).
+        self.history_event_ids: dict[int, str | None] = {}
         self.answered = Event()
 
     def next_request(self, timeout_s: float) -> None:
         return None
 
-    def send_result(self, request_id: int, value: dict[str, Any]) -> bool:
+    def send_result(self, request_id: int, command: str, value: dict[str, Any]) -> bool:
+        self.commands.setdefault(request_id, command)
         self.answers.setdefault(request_id, ("result", deepcopy(value)))
         self.answered.set()
         return True
 
-    def send_refusal(self, request_id: int, code: str, message: str, details: dict[str, Any]) -> bool:
+    def send_refusal(
+        self,
+        request_id: int,
+        command: str,
+        code: str,
+        message: str,
+        details: dict[str, Any],
+        history_event_id: str | None = None,
+    ) -> bool:
+        self.commands.setdefault(request_id, command)
+        self.history_event_ids.setdefault(request_id, history_event_id)
         self.answers.setdefault(request_id, ("refusal", (code, message, deepcopy(details))))
         self.answered.set()
         return True
@@ -1250,6 +1273,45 @@ def test_query_model_ai_model_failures_are_typed(
     assert [record["outcome"] for record in audit.records] == audited
     if audited:
         assert audit.records[0]["error_code"] == reason_code
+
+
+class _LongFailureModelTransport(_ModelTransport):
+    def complete(self, request: ProgramModelRequest, _cancel_event: Event) -> ProgramModelResponse:
+        self.requests.append(request)
+        raise ProgramModelTransportError("x" * 6_000, reason_code="model_request_failed")
+
+
+def test_an_attempt_failure_refusal_names_the_record_keeping_its_whole_text() -> None:
+    # OD-501 (3), OD-506 (77) S2: the attempt's record keeps the whole text
+    # (no longer cut at 4 KiB); the refusal names that record.
+    audit = _AuditSink()
+    link = _Link()
+    receiver = ModelReceiver(link, _service(_LongFailureModelTransport(), audit=audit))
+    try:
+        call = _query(_query_parameters(_sphere_context()), attempt="long-failure-1")
+        receiver.dispatch(_request(call, 1))
+        kind, (code, message, _details) = link.wait(1)
+        assert (kind, code) == ("refusal", "model_request_failed")
+        assert message == "x" * 6_000
+        assert [record["error_message"] for record in audit.records] == ["x" * 6_000]
+        assert link.history_event_ids[1] == f"event-{1:032x}"
+        assert link.commands[1] == "assistant.query_model"
+    finally:
+        receiver.close()
+
+
+def test_a_failure_without_an_attempt_names_no_attempt_record() -> None:
+    # The link keeps such a cut text in its own History record.
+    link = _Link()
+    receiver = ModelReceiver(link, _service(_ModelTransport(), audit=_AuditSink()))
+    try:
+        receiver.dispatch({"request_id": 4, "command": "bogus", "members": {}})
+        kind, (code, _message, _details) = link.wait(4)
+        assert (kind, code) == ("refusal", "model_receiver_request_invalid")
+        assert link.commands[4] == "bogus"
+        assert link.history_event_ids[4] is None
+    finally:
+        receiver.close()
 
 
 def test_timed_out_task_suppresses_a_transport_that_returns_late() -> None:

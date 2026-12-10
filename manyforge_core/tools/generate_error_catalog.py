@@ -93,7 +93,7 @@ def http_status(code: str) -> int:
         return 400
     if code in {"component_frame_lookup_stale", "component_reference_missing", "frame_missing"}:
         return 409
-    if code == "program_run_started_then_failed":
+    if code in {"program_run_started_then_failed", "program_value_capacity_exceeded"}:
         return 422
     if code == "full_stack_restart_required":
         return 409

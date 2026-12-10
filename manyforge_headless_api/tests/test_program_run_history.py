@@ -9,10 +9,13 @@ from typing import Any
 from pydantic import ValidationError
 import pytest
 
-from manyforge_headless_api.activity_history import SCHEMA_VERSION
 from manyforge_headless_api.models import ProgramNodeAttemptBatchRequest
 from manyforge_headless_api.native import native_rule
 from manyforge_headless_api.service import HeadlessService
+
+# The native History rules write activity_event v5 (OD-510 (5),
+# manager_history_payloads.fbs ManagerHistoryActivitySchema).
+NATIVE_SCHEMA_VERSION = "manyforge.activity_event.v5"
 
 
 def program_run_event_record(entry: dict[str, Any]) -> dict[str, Any]:
@@ -94,7 +97,7 @@ def test_the_v2_batch_refuses_malformed_run_events(changes: dict[str, Any]) -> N
 
 def test_a_run_start_names_the_program_and_its_caller() -> None:
     assert program_run_event_record(_event()) == {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": NATIVE_SCHEMA_VERSION,
         "kind": "program_run_event",
         "subject": "program_run_started",
         "action": None,
@@ -179,7 +182,7 @@ def test_the_v2_batch_refuses_a_malformed_loss_count(loss: dict[str, Any]) -> No
 
 def test_the_runners_losses_are_one_records_lost_record() -> None:
     assert runner_records_lost_record(_LOSS) == {
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": NATIVE_SCHEMA_VERSION,
         "kind": "records_lost",
         "subject": "program_runner_history_publisher",
         "action": None,

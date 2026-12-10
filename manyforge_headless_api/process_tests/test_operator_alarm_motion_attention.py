@@ -7,7 +7,6 @@ published, never a gate: acknowledgement never gates work.
 from __future__ import annotations
 
 from contextlib import contextmanager
-import json
 import math
 import os
 from pathlib import Path
@@ -28,7 +27,6 @@ from manyforge_headless_api.alarm_attention import (
 )
 from manyforge_headless_api.cell_admission import (
     EXECUTION_COMPONENT_SOCKET_FILE,
-    MAXIMUM_RESPONSE_BYTES,
     CellAdmissionClient,
 )
 import manyforge_headless_py  # type: ignore[import-not-found]
@@ -53,7 +51,7 @@ from manyforge_headless_api.process_tests.test_dual_robot_grouped_execution impo
 
 # --- Real-path publication timing qualification -------------
 
-_PUBLISH_COMMAND = b'"command":"cell_admission_publish_operator_alarm_attention"'
+_PUBLISH_COMMAND = "cell_admission_publish_operator_alarm_attention"
 
 
 class _KernelRelay:
@@ -62,7 +60,9 @@ class _KernelRelay:
     The attention heartbeat is published on the component socket, so that is
     the socket the relay serves and forwards to.
 
-    It forwards every packet unchanged and records, for each publication, when
+    It forwards every packet unchanged (read through the host's view of the
+    frames, ``decode_execution_command``/``decode_execution_reply``) and
+    records, for each publication, when
     the request arrived and when the Kernel's acceptance came back. A
     configurable delay holds the publication before the Kernel sees it, which
     is a Kernel that answers late; client sockets the publisher's shutdown
@@ -103,8 +103,11 @@ class _KernelRelay:
 
     def _forward(self, connection: socket.socket) -> None:
         with connection:
-            request = connection.recv(MAXIMUM_RESPONSE_BYTES)
-            publication = _PUBLISH_COMMAND in request
+            request = connection.recv(manyforge_headless_py.MAXIMUM_EXECUTION_PACKET_BYTES)
+            publication = (
+                manyforge_headless_py.decode_execution_command(request)["command"]
+                == _PUBLISH_COMMAND
+            )
             if publication:
                 with self.lock:
                     self.requested_at.append(time.monotonic())
@@ -118,13 +121,14 @@ class _KernelRelay:
                 return
             with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as upstream:
                 upstream.setsockopt(
-                    socket.SOL_SOCKET, socket.SO_RCVBUF, MAXIMUM_RESPONSE_BYTES
+                    socket.SOL_SOCKET, socket.SO_RCVBUF, manyforge_headless_py.MAXIMUM_EXECUTION_RESPONSE_BYTES
                 )
                 upstream.settimeout(10.0)
                 upstream.connect(str(self._upstream))
                 upstream.send(request)
-                response = upstream.recv(MAXIMUM_RESPONSE_BYTES)
-            if publication and json.loads(response).get("ok") is True:
+                response = upstream.recv(manyforge_headless_py.MAXIMUM_EXECUTION_RESPONSE_BYTES)
+            if (publication
+                    and manyforge_headless_py.decode_execution_reply(response)["ok"] is True):
                 with self.lock:
                     self.accepted_at.append(time.monotonic())
             try:
@@ -281,7 +285,9 @@ def test_attention_publication_stays_within_freshness_on_the_real_core_and_kerne
         )
         pump = ExecutionEventPump(
             core,
-            manyforge_headless_py.ExecutionEvents(str(stack.execution_run_root)),
+            manyforge_headless_py.ExecutionEvents(
+                str(stack.execution_run_root), stack.application_start_id
+            ),
             application_start_id=stack.application_start_id,
             poll_seconds=0.1,
         )

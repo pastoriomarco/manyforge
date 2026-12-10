@@ -1,8 +1,18 @@
-// The two ends of the engine link (engine_link_connection.hpp): real
-// SEQPACKET sockets in a private temporary root, the engine's end connected
-// through the gateway's PinnedRunRoot (whose connect alone is limited). Waits
-// are bounded condition or poll waits on the link's own events, never sleeps;
-// the link itself has no timer.
+// A receiver's end of the engine link (engine_link_connection.hpp, OD-470
+// (aw), (s), (v)) over real SEQPACKET sockets in a private temporary root:
+// the engine's end is a raw connection (connected through the gateway's
+// PinnedRunRoot, as the engine connects) that writes and reads typed frames
+// with the generated encoders and the link layer's verifier. Waits are
+// bounded poll waits on the link's own events, never sleeps.
+//
+// The engine's own end (closed-link report, refusals before sending, the
+// receiver's request checks) is the event loop's EngineLinkPort
+// (manyforge_program_engine/test/test_engine_link_port.cpp).
+//
+// OD-487 (model §8.1): a link is one ordered, lossless connection; frames
+// carry no transport sequence number (the receiver's writer no longer numbers
+// them) and the version is checked once, at the hello. Send order is the
+// order the engine reads.
 
 #include <gtest/gtest.h>
 
@@ -25,16 +35,21 @@
 #include <string>
 #include <string_view>
 #include <thread>
-#include <tuple>
 #include <utility>
-#include <variant>
 #include <vector>
 
-#include <manyforge_content_identity/canonical_value.hpp>
+#include <flatbuffers/flatbuffers.h>
+
+#include <manyforge_link_schema/l1_encode.generated.hpp>
+#include <manyforge_link_schema/l1_values_encode.generated.hpp>
+#include <manyforge_link_schema/l2_encode.generated.hpp>
+#include <manyforge_link_schema/l2_link_encode.generated.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_private_stream/engine_link.hpp>
 #include <manyforge_private_stream/engine_link_connection.hpp>
 #include <manyforge_private_stream/packet_framing.hpp>
 
+#include "engine_link_test_peer.hpp"
 #include "manyforge_headless/gateway_core.hpp"
 
 namespace {
@@ -42,12 +57,11 @@ namespace {
 namespace el = manyforge::engine_link;
 namespace gw = manyforge::headless::gateway;
 namespace ps = manyforge::private_stream;
-using manyforge::content_identity::CanonicalValue;
-using Object = CanonicalValue::Object;
+namespace link = manyforge::link;
+namespace catalog = manyforge::link::catalog;
 using namespace std::chrono_literals;
 
-constexpr auto kBound = 5000ms;
-constexpr std::string_view kStart = "00000000000000a1";
+using namespace engine_link_peer;
 
 /// What a handler hands over, taken by the test with a bounded wait.
 template <typename T>
@@ -79,25 +93,6 @@ class Inbox {
   std::deque<T> items_;
 };
 
-class EngineLinkTest : public ::testing::Test {
- protected:
-  void SetUp() override {
-    std::string pattern =
-        (std::filesystem::temp_directory_path() / "engine-link-XXXXXX").string();
-    ASSERT_NE(::mkdtemp(pattern.data()), nullptr);
-    root_ = std::filesystem::canonical(pattern);
-    ASSERT_EQ(::chmod(root_.c_str(), 0700), 0);
-  }
-  void TearDown() override { std::filesystem::remove_all(root_); }
-
-  /// The engine's connect, as the engine makes it.
-  [[nodiscard]] int Connect(const std::string_view leaf) const {
-    return gw::PinnedRunRoot(root_).Connect(leaf, 2000ms);
-  }
-
-  std::filesystem::path root_;
-};
-
 /// A non-blocking listening socket of mode 0600 at `root/leaf`.
 class Listener {
  public:
@@ -107,9 +102,7 @@ class Listener {
     sockaddr_un address{};
     address.sun_family = AF_UNIX;
     std::memcpy(address.sun_path, path.c_str(), path.size() + 1U);
-    EXPECT_EQ(::bind(fd_, reinterpret_cast<const sockaddr *>(&address),
-                     sizeof(address)),
-              0);
+    EXPECT_EQ(::bind(fd_, reinterpret_cast<const sockaddr *>(&address), sizeof(address)), 0);
     EXPECT_EQ(::chmod(path.c_str(), 0600), 0);
     EXPECT_EQ(::listen(fd_, 4), 0);
   }
@@ -117,14 +110,6 @@ class Listener {
   Listener(const Listener &) = delete;
   Listener &operator=(const Listener &) = delete;
   [[nodiscard]] int get() const { return fd_; }
-
-  /// One accepted connection (blocking), or -1 after the bound.
-  [[nodiscard]] int Accept() const {
-    pollfd ready{fd_, POLLIN, 0};
-    if (::poll(&ready, 1, static_cast<int>(kBound.count())) != 1)
-      return -1;
-    return ::accept4(fd_, nullptr, nullptr, SOCK_CLOEXEC);
-  }
 
  private:
   int fd_;
@@ -135,21 +120,18 @@ class Listener {
 class ServedReceiver {
  public:
   ServedReceiver(const std::filesystem::path &root, const std::string_view leaf,
-                 const el::ReceiverProfile profile,
-                 const std::string_view start = kStart)
+                 const el::ReceiverProfile profile)
       : listener_(root, leaf),
-        receiver_(profile, std::string(start),
-                  [this](el::Request request) { requests.Push(std::move(request)); }),
-        thread_([this](const std::stop_token stop) {
-          receiver_.Run(listener_.get(), stop);
-        }) {}
+        receiver_(profile, std::string(kStart),
+                  [this](el::ReceivedRequest request) { requests.Push(std::move(request)); }),
+        thread_([this](const std::stop_token stop) { receiver_.Run(listener_.get(), stop); }) {}
   ~ServedReceiver() {
     thread_.request_stop();
     thread_.join();
   }
   el::EngineLinkReceiver &receiver() { return receiver_; }
 
-  Inbox<el::Request> requests;
+  Inbox<el::ReceivedRequest> requests;
 
  private:
   Listener listener_;
@@ -157,244 +139,210 @@ class ServedReceiver {
   std::jthread thread_;
 };
 
-/// The engine's end with its frames and its close report.
-class Engine {
- public:
-  Engine(const int connected, const el::LinkProfile profile,
-         const std::string_view start = kStart)
-      : link_(connected, profile, std::string(start),
-              el::EngineLink::Handlers{
-                  [this](el::ReceiverFrame frame) { frames.Push(std::move(frame)); },
-                  [this](el::LinkClosed closed) { closes.Push(std::move(closed)); }}) {}
-  el::EngineLink &link() { return link_; }
+// --- frames, encoded with the generated encoders ---------------------------
 
-  Inbox<el::ReceiverFrame> frames;
-  Inbox<el::LinkClosed> closes;
+/// The engine's hello (or another one: role, start, schema version).
+std::string L1Hello(const link::Role role = link::Role::program_runner,
+                    const std::string_view start = kStart,
+                    const std::uint32_t version = el::SchemaVersion(el::Link::kL1)) {
+  const link::HelloIn hello{role, start, version, kOwnerRoutes};
+  return Encoded<link::L1FrameIn>(catalog::kL1FrameRequestBytes, catalog::kL1FrameRequestOffsets,
+                                  "MFL1", link::L1Message::hello, &hello);
+}
 
- private:
-  el::EngineLink link_;
+/// One L1 request (a robot cancel) on `element`.
+std::string L1Request(const std::uint64_t request_id, const std::string_view component = "lite6_robot",
+                      const std::optional<std::uint64_t> run = 7U,
+                      const std::size_t bound = catalog::kL1FrameRequestBytes) {
+  const link::ElementIn element{component, std::string_view("arm")};
+  const link::CancelMembersIn cancel{3U, nullptr, {}};
+  link::L1RequestFrameIn frame{};
+  frame.request_id = request_id;
+  frame.program_run_id = run;
+  frame.element = &element;
+  frame.body = link::UnionIn<link::L1Request>{link::L1Request::robot_cancel, &cancel};
+  return Encoded<link::L1FrameIn>(bound, catalog::kL1FrameRequestOffsets, "MFL1",
+                                  link::L1Message::request, &frame);
+}
+
+/// The receiver's result of an L1 robot cancel.
+std::string L1CancelResult(const std::uint64_t request_id) {
+  const link::CancelResultIn result{link::CancelOutcome::cancelling};
+  link::L1ResultFrameIn frame{};
+  frame.request_id = request_id;
+  frame.value = link::UnionIn<link::L1Result>{link::L1Result::robot_cancel, &result};
+  return Encoded<link::L1FrameIn>(catalog::kL1FrameAnswerBytes, catalog::kL1FrameAnswerOffsets,
+                                  "MFL1", link::L1Message::result, &frame);
+}
+
+/// A result over several packets: a current_facts result whose `values`
+/// (no capacity, l1_values.fbs CurrentFactsResult) carry one rule-state row
+/// per id of `rule_ids` (each id at most the identity capacity).
+std::string L1LargeResult(const std::uint64_t request_id, const std::vector<std::string> &rule_ids) {
+  std::vector<link::RuleStateSubjectIn> subjects(rule_ids.size());
+  std::vector<link::RuleStateCurrentIn> currents(rule_ids.size());
+  std::vector<link::CurrentFactValueRowIn> rows(rule_ids.size());
+  for (std::size_t index = 0U; index < rule_ids.size(); ++index) {
+    subjects[index].rule_id = rule_ids[index];
+    currents[index].subject = &subjects[index];
+    rows[index].current = link::UnionIn<link::CurrentFactValue>{link::CurrentFactValue::rule_state, &currents[index]};
+  }
+  link::CurrentFactsResultIn result{};
+  result.values = link::Seq<link::CurrentFactValueRowIn>{rows.data(), rows.size()};
+  link::L1ResultFrameIn frame{};
+  frame.request_id = request_id;
+  frame.value = link::UnionIn<link::L1Result>{link::L1Result::run_current_facts, &result};
+  return Encoded<link::L1FrameIn>(catalog::kL1FrameAnswerBytes, catalog::kL1FrameAnswerOffsets,
+                                  "MFL1", link::L1Message::result, &frame);
+}
+
+std::string L2Hello() {
+  const link::HelloIn hello{link::Role::program_runner, kStart, el::SchemaVersion(el::Link::kL2), kOwnerRoutes};
+  return Encoded<link::L2FrameIn>(catalog::kL2FrameRequestBytes, catalog::kL2FrameRequestOffsets,
+                                  "MFL2", link::L2Message::hello, &hello);
+}
+
+std::string L2Request(const std::uint64_t request_id) {
+  const link::L2ElementIn element{};
+  const link::ManagerCellLatchCommandIn latch{};
+  link::L2RequestFrameIn frame{};
+  frame.request_id = request_id;
+  frame.element = &element;
+  frame.body = link::UnionIn<link::L2Request>{link::L2Request::manager_cell_latch, &latch};
+  return Encoded<link::L2FrameIn>(catalog::kL2FrameRequestBytes, catalog::kL2FrameRequestOffsets,
+                                  "MFL2", link::L2Message::request, &frame);
+}
+
+// --- the raw engine end -----------------------------------------------------
+
+/// A carried error's code and producer (what these tests check of it).
+struct CarriedError {
+  std::string code;
+  std::string producer;
 };
-
-el::Request Request(const std::string_view kind, const std::uint64_t run = 7U) {
-  return el::Request{0U,
-                     run,
-                     el::NodeAddress{"node_1", 1U},
-                     Object{{"kind", CanonicalValue(std::string(kind))}},
-                     "probe",
-                     Object{}};
+[[nodiscard]] CarriedError Carried(const link::LinkError &error) {
+  return {error.code()->str(), error.producer()->str()};
 }
 
-std::uint64_t IdOf(const std::variant<std::uint64_t, el::LinkError> &sent) {
-  EXPECT_EQ(sent.index(), 0U);
-  return sent.index() == 0U ? std::get<std::uint64_t>(sent) : 0U;
-}
-
-std::string CodeOf(const std::variant<std::uint64_t, el::LinkError> &sent) {
-  return sent.index() == 1U ? std::get<el::LinkError>(sent).code : "sent";
-}
-
-/// The next message of a raw connection, within the bound.
-std::optional<std::string> ReadRaw(const int fd) {
-  std::string message;
-  bool over = false;
-  const auto read = ps::ReadMessage(fd, -1, message, el::kMaximumHostFrameBytes, over,
-                                    ps::FramingClock::now() + kBound);
-  if (read != ps::PacketRead::kLast)
-    return std::nullopt;
-  return message;
-}
-
-void SendRaw(const int fd, const std::string &bytes) {
-  EXPECT_EQ(ps::SendMessage(fd, -1, bytes, el::kMaximumHostFrameBytes,
-                            ps::FramingClock::now() + kBound),
-            ps::MessageSent::kSent);
-}
-
-/// The raw peer's view of an error frame among the messages of `fd`.
-std::optional<el::LinkError> ErrorFrameOn(const int fd) {
+/// The first error frame among the messages of `fd` (verified as `which`).
+std::optional<CarriedError> ErrorFrameOn(const int fd, const el::Link which = el::Link::kL1) {
   for (;;) {
     const auto message = ReadRaw(fd);
     if (!message.has_value())
       return std::nullopt;
-    try {
-      const auto frame = el::DecodeEngineFrame(*message, el::kMaximumHostFrameBytes);
-      if (const auto *error = std::get_if<el::ErrorFrame>(&frame))
-        return error->error;
-    } catch (const el::EnvelopeViolation &) {
-      const auto frame = el::DecodeReceiverFrame(*message, el::kMaximumHostFrameBytes);
-      if (const auto *error = std::get_if<el::ErrorFrame>(&frame))
-        return error->error;
+    if (!el::Verify(which, *message))
+      continue;
+    if (const auto *error = el::ErrorOf(which, *message))
+      return Carried(*error);
+  }
+}
+
+/// An engine end that sent its hello and read the receiver's.
+int LinkedEngine(const int fd) {
+  SendRaw(fd, L1Hello());
+  const auto hello = ReadRaw(fd);
+  EXPECT_TRUE(hello.has_value() && el::Verify(el::Link::kL1, *hello));
+  if (hello.has_value()) {
+    const auto *answer = el::HelloOf(el::Link::kL1, *hello);
+    EXPECT_NE(answer, nullptr);
+    if (answer != nullptr) {
+      EXPECT_EQ(el::CheckHello(el::Link::kL1, *answer, link::Role::execution_host, kStart),
+                el::HelloCheck::kAccepted);
     }
   }
+  return fd;
 }
 
-TEST_F(EngineLinkTest, AnEngineHoldsBothLinksAndExchangesFramesInOrder) {
+const link::L1ResultFrame *ResultOf(const std::string &message) {
+  EXPECT_TRUE(el::Verify(el::Link::kL1, message));
+  return flatbuffers::GetRoot<link::L1Frame>(message.data())->message_as_result();
+}
+
+TEST_F(EngineLinkTest, AReceiverHandsEachRequestTypedAndSendsItsFramesInSendOrder) {
   ServedReceiver host(root_, el::kExecutionEngineSocketName, el::kExecutionHostReceiver);
-  ServedReceiver manager(root_, el::kManagerEngineSocketName, el::kManagerReceiver);
-  Engine to_host(Connect(el::kExecutionEngineSocketName), el::kExecutionHostLink);
-  Engine to_manager(Connect(el::kManagerEngineSocketName), el::kManagerLink);
+  const int engine = LinkedEngine(Connect(el::kExecutionEngineSocketName));
+  SendRaw(engine, L1Request(1U));
+  SendRaw(engine, L1Request(2U, "ur5e_robot", std::nullopt));
 
-  // Request ids start at 1 on each link.
-  EXPECT_EQ(IdOf(to_host.link().Send(Request("robot"))), 1U);
-  EXPECT_EQ(IdOf(to_host.link().Send(Request("io"))), 2U);
-  EXPECT_EQ(IdOf(to_manager.link().Send(Request("scene"))), 1U);
+  const auto first = host.requests.Pop();
+  const auto second = host.requests.Pop();
+  ASSERT_TRUE(first && second);
+  EXPECT_EQ(first->link(), el::Link::kL1);
+  EXPECT_EQ(first->request_id(), 1U);
+  EXPECT_EQ(first->program_run_id(), std::optional<std::uint64_t>(7U));
+  ASSERT_NE(first->l1(), nullptr);
+  EXPECT_EQ(first->l1()->element()->component_id()->string_view(), "lite6_robot");
+  EXPECT_EQ(first->l1()->body_type(), link::L1Request::robot_cancel);
+  EXPECT_EQ(first->l2(), nullptr);
+  EXPECT_EQ(second->request_id(), 2U);
+  EXPECT_EQ(second->program_run_id(), std::nullopt);
 
-  const auto motion = host.requests.Pop();
-  const auto write = host.requests.Pop();
-  const auto scene = manager.requests.Pop();
-  ASSERT_TRUE(motion && write && scene);
-  EXPECT_EQ(motion->request_id, 1U);
-  EXPECT_EQ(motion->element, (Object{{"kind", CanonicalValue("robot")}}));
-  EXPECT_EQ(motion->program_run_id, 7U);
-  EXPECT_EQ(write->request_id, 2U);
-  EXPECT_EQ(scene->command, "probe");
-
-  // R1: accepted < a fact < the result; the second request answered last.
-  auto &receiver = host.receiver();
-  ASSERT_TRUE(receiver.SendAccepted(1U, Object{{"operation_id", CanonicalValue(3.0)}}));
-  ASSERT_TRUE(receiver.SendFact("operation_assessment",
-                                Object{{"request_id", CanonicalValue(1.0)}},
-                                Object{{"state", CanonicalValue("moving")}}));
-  ASSERT_TRUE(receiver.SendResult(1U, Object{{"outcome", CanonicalValue("success")}}));
-  ASSERT_TRUE(receiver.SendRefusal(
-      2U, el::LinkError{"rule_holds", "held", {}, "kernel"}));
-  ASSERT_TRUE(manager.receiver().SendResult(1U, Object{}));
-
-  const auto accepted = to_host.frames.Pop();
-  const auto fact = to_host.frames.Pop();
-  const auto result = to_host.frames.Pop();
-  const auto refusal = to_host.frames.Pop();
-  ASSERT_TRUE(accepted && fact && result && refusal);
-  EXPECT_EQ(std::get<el::Accepted>(*accepted).seq, 1U);
-  EXPECT_EQ(std::get<el::Fact>(*fact).seq, 2U);
-  EXPECT_EQ(std::get<el::Fact>(*fact).fact, "operation_assessment");
-  const auto &first = std::get<el::Result>(*result);
-  EXPECT_EQ(first.seq, 3U);
-  EXPECT_EQ(first.request_id, 1U);
-  EXPECT_TRUE(first.ok());
-  const auto &second = std::get<el::Result>(*refusal);
-  EXPECT_EQ(second.seq, 4U);
-  EXPECT_FALSE(second.ok());
-  EXPECT_EQ(std::get<el::LinkError>(second.outcome).code, "rule_holds");
-  const auto scene_result = to_manager.frames.Pop();
-  ASSERT_TRUE(scene_result);
-  EXPECT_EQ(std::get<el::Result>(*scene_result).seq, 1U);
-
-  // Both links stay open: nothing closed them.
-  EXPECT_EQ(to_host.closes.size(), 0U);
-  EXPECT_EQ(to_manager.closes.size(), 0U);
-}
-
-TEST_F(EngineLinkTest, AClosedReceiverIsAComponentFaultAndNothingIsResent) {
-  for (const auto &[profile, receiver_profile, leaf] :
-       {std::tuple{el::kExecutionHostLink, el::kExecutionHostReceiver,
-                   el::kExecutionEngineSocketName},
-        std::tuple{el::kManagerLink, el::kManagerReceiver,
-                   el::kManagerEngineSocketName}}) {
-    std::optional<ServedReceiver> receiver;
-    receiver.emplace(root_, leaf, receiver_profile);
-    Engine engine(Connect(leaf), profile);
-    ASSERT_EQ(IdOf(engine.link().Send(Request("robot"))), 1U);
-    ASSERT_EQ(IdOf(engine.link().Send(Request("robot", 8U))), 2U);
-    ASSERT_TRUE(receiver->requests.Pop() && receiver->requests.Pop());
-    ASSERT_TRUE(receiver->receiver().SendAccepted(2U, Object{}));
-    ASSERT_TRUE(engine.frames.Pop());
-    // The receiver process ends: its link closes.
-    receiver.reset();
-    std::filesystem::remove(root_ / std::string(leaf));
-
-    const auto closed = engine.closes.Pop();
-    ASSERT_TRUE(closed);
-    EXPECT_EQ(closed->code, profile.connection_lost_code);
-    EXPECT_EQ(closed->cause, el::CloseCause::kPeerClosed);
-    EXPECT_EQ(el::CloseCauseName(closed->cause), "closed_by_peer");
-    EXPECT_FALSE(closed->error.has_value());
-    ASSERT_EQ(closed->outstanding.size(), 2U);
-    EXPECT_EQ(closed->outstanding[0],
-              (el::OutstandingRequest{1U, 7U, el::NodeAddress{"node_1", 1U}, false}));
-    EXPECT_EQ(closed->outstanding[1].request_id, 2U);
-    EXPECT_EQ(closed->outstanding[1].program_run_id, 8U);
-    EXPECT_TRUE(closed->outstanding[1].accepted);
-    // Never re-sent, no reconnect: every later request is refused typed.
-    EXPECT_EQ(CodeOf(engine.link().Send(Request("robot"))), profile.connection_lost_code);
-    EXPECT_EQ(engine.closes.size(), 0U);
-  }
-}
-
-TEST_F(EngineLinkTest, ClosingHereReportsEveryOutstandingRequestOnce) {
-  ServedReceiver host(root_, el::kExecutionEngineSocketName, el::kExecutionHostReceiver);
-  Engine engine(Connect(el::kExecutionEngineSocketName), el::kExecutionHostLink);
-  ASSERT_EQ(IdOf(engine.link().Send(Request("robot"))), 1U);
-  ASSERT_TRUE(host.requests.Pop());
-  engine.link().Close();
-  engine.link().Close();
-  const auto closed = engine.closes.Pop();
-  ASSERT_TRUE(closed);
-  EXPECT_EQ(closed->cause, el::CloseCause::kClosedHere);
-  EXPECT_EQ(closed->code, "execution_owner_connection_lost");
-  ASSERT_EQ(closed->outstanding.size(), 1U);
-  EXPECT_EQ(closed->outstanding[0].request_id, 1U);
-  EXPECT_EQ(engine.closes.size(), 0U);
-  EXPECT_EQ(CodeOf(engine.link().Send(Request("robot"))),
-            "execution_owner_connection_lost");
+  // The writer sends the frames in the order they were handed in (CHANGED-BY
+  // OD-487: the order is the transport's; no sequence number is written).
+  ASSERT_TRUE(host.receiver().Send(L1CancelResult(1U)));
+  const el::PlainError held("rule_holds", "held", "kernel");
+  ASSERT_TRUE(host.receiver().SendRefusal(2U, held.in()));
+  const auto result = ReadRaw(engine);
+  const auto refusal = ReadRaw(engine);
+  ASSERT_TRUE(result && refusal);
+  const auto *ok = ResultOf(*result);
+  ASSERT_NE(ok, nullptr);
+  EXPECT_EQ(ok->request_id(), 1U);
+  EXPECT_EQ(ok->value_type(), link::L1Result::robot_cancel);
+  EXPECT_EQ(ok->error(), nullptr);
+  const auto *refused = ResultOf(*refusal);
+  ASSERT_NE(refused, nullptr);
+  EXPECT_EQ(refused->request_id(), 2U);
+  ASSERT_NE(refused->error(), nullptr);
+  EXPECT_EQ(refused->error()->code()->string_view(), "rule_holds");
+  EXPECT_EQ(refused->error()->message()->string_view(), "held");
+  EXPECT_EQ(refused->error()->producer()->string_view(), "kernel");
+  EXPECT_EQ(refused->error()->details_type(), link::HistErrorDetails::fallback);
+  ::close(engine);
 }
 
 TEST_F(EngineLinkTest, AHelloOfAnotherApplicationStartIsRefusedTyped) {
   ServedReceiver host(root_, el::kExecutionEngineSocketName, el::kExecutionHostReceiver);
   {
-    Engine stale(Connect(el::kExecutionEngineSocketName), el::kExecutionHostLink,
-                 "00000000000000b2");
-    const auto closed = stale.closes.Pop();
-    ASSERT_TRUE(closed);
-    EXPECT_EQ(closed->cause, el::CloseCause::kPeerError);
-    ASSERT_TRUE(closed->error.has_value());
-    EXPECT_EQ(closed->error->code, "stale_application_start_id");
-    EXPECT_EQ(closed->error->producer, "kernel");
+    const int stale = Connect(el::kExecutionEngineSocketName);
+    SendRaw(stale, L1Hello(link::Role::program_runner, "00000000000000b2"));
+    const auto error = ErrorFrameOn(stale);
+    ASSERT_TRUE(error);
+    EXPECT_EQ(error->code, "stale_application_start_id");
+    EXPECT_EQ(error->producer, "kernel");
+    ::close(stale);
   }
   // A refused hello takes no link: the engine of this start still links.
-  Engine engine(Connect(el::kExecutionEngineSocketName), el::kExecutionHostLink);
-  ASSERT_EQ(IdOf(engine.link().Send(Request("robot"))), 1U);
-  EXPECT_TRUE(host.requests.Pop());
+  const int engine = LinkedEngine(Connect(el::kExecutionEngineSocketName));
+  SendRaw(engine, L1Request(1U));
+  const auto served = host.requests.Pop();
+  ASSERT_TRUE(served);
+  EXPECT_EQ(served->request_id(), 1U);
+  ::close(engine);
 }
 
-TEST_F(EngineLinkTest, TheEngineRefusesAReceiverOfAnotherStartOrRole) {
-  for (const auto &[hello, code] :
-       {std::pair{el::Hello{el::Role::kExecutionHost, "00000000000000b2"},
-                  "stale_application_start_id"},
-        std::pair{el::Hello{el::Role::kManager, std::string(kStart)},
-                  "execution_command_response_invalid"}}) {
-    std::filesystem::remove(root_ / "execution-engine.sock");
-    const Listener listener(root_, el::kExecutionEngineSocketName);
-    Engine engine(Connect(el::kExecutionEngineSocketName), el::kExecutionHostLink);
-    const int peer = listener.Accept();
-    ASSERT_GE(peer, 0);
-    ASSERT_TRUE(ReadRaw(peer));  // The engine's hello.
-    SendRaw(peer, el::EncodeFrame(hello));
-    const auto closed = engine.closes.Pop();
-    ASSERT_TRUE(closed);
-    EXPECT_EQ(closed->cause, el::CloseCause::kViolation);
-    ASSERT_TRUE(closed->error.has_value());
-    EXPECT_EQ(closed->error->code, code);
-    const auto error = ErrorFrameOn(peer);
-    ASSERT_TRUE(error);
-    EXPECT_EQ(error->code, code);
-    EXPECT_EQ(error->producer, "program_runner");
-    ::close(peer);
-  }
+TEST_F(EngineLinkTest, AHelloOfAnotherSchemaVersionIsRefusedWithItsCode) {
+  // OD-470 (j), (v): the version is checked first, whatever else the hello says.
+  ServedReceiver host(root_, el::kExecutionEngineSocketName, el::kExecutionHostReceiver);
+  const int engine = Connect(el::kExecutionEngineSocketName);
+  SendRaw(engine, L1Hello(link::Role::program_runner, "00000000000000b2",
+                          el::SchemaVersion(el::Link::kL1) + 1U));
+  const auto error = ErrorFrameOn(engine);
+  ASSERT_TRUE(error);
+  EXPECT_EQ(error->code, el::kSchemaVersionMismatchCode);
+  EXPECT_EQ(error->producer, "kernel");
+  EXPECT_EQ(host.requests.size(), 0U);
+  ::close(engine);
 }
 
 TEST_F(EngineLinkTest, TheReceiverRefusesAFirstFrameThatIsNotTheEnginesHello) {
   ServedReceiver host(root_, el::kExecutionEngineSocketName, el::kExecutionHostReceiver);
-  auto request = Request("robot");
-  request.request_id = 1U;
   for (const auto &first :
-       {el::EncodeFrame(request),
-        el::EncodeFrame(el::Hello{el::Role::kManager, std::string(kStart)}),
-        std::string("{\"not\":\"a frame\"}")}) {
+       {L1Request(1U), L1Hello(link::Role::manager), std::string("{\"not\":\"a frame\"}")}) {
     const int engine = Connect(el::kExecutionEngineSocketName);
     SendRaw(engine, first);
     const auto error = ErrorFrameOn(engine);
-    ASSERT_TRUE(error) << first;
+    ASSERT_TRUE(error);
     EXPECT_EQ(error->code, "execution_command_invalid");
     EXPECT_EQ(error->producer, "kernel");
     ::close(engine);
@@ -402,174 +350,125 @@ TEST_F(EngineLinkTest, TheReceiverRefusesAFirstFrameThatIsNotTheEnginesHello) {
   EXPECT_EQ(host.requests.size(), 0U);
 }
 
-TEST_F(EngineLinkTest, AReceiverSeqGapDuplicateOrUnknownRequestClosesTheLink) {
-  const el::Hello hello{el::Role::kExecutionHost, std::string(kStart)};
-  const std::vector<std::vector<std::string>> cases{
-      // A gap: the first frame after the hello has seq 2.
-      {el::EncodeFrame(el::Result{2U, 1U, Object{}})},
-      // A duplicate seq.
-      {el::EncodeFrame(el::Accepted{1U, 1U, Object{}}),
-       el::EncodeFrame(el::Result{1U, 1U, Object{}})},
-      // An unknown request id.
-      {el::EncodeFrame(el::Result{1U, 9U, Object{}})},
-      // A second result for one request.
-      {el::EncodeFrame(el::Result{1U, 1U, Object{}}),
-       el::EncodeFrame(el::Result{2U, 1U, Object{}})},
-      // An envelope violation.
-      {std::string("{\"api_version\":\"manyforge.engine_link.v1\",\"type\":\"result\"}")},
-  };
-  for (const auto &frames : cases) {
-    std::filesystem::remove(root_ / "execution-engine.sock");
-    const Listener listener(root_, el::kExecutionEngineSocketName);
-    Engine engine(Connect(el::kExecutionEngineSocketName), el::kExecutionHostLink);
-    ASSERT_EQ(IdOf(engine.link().Send(Request("robot"))), 1U);
-    const int peer = listener.Accept();
-    ASSERT_GE(peer, 0);
-    ASSERT_TRUE(ReadRaw(peer));  // hello
-    ASSERT_TRUE(ReadRaw(peer));  // request 1
-    SendRaw(peer, el::EncodeFrame(hello));
-    for (const auto &frame : frames)
-      SendRaw(peer, frame);
-    const auto closed = engine.closes.Pop();
-    ASSERT_TRUE(closed) << frames.back();
-    EXPECT_EQ(closed->code, "execution_owner_connection_lost");
-    EXPECT_EQ(closed->cause, el::CloseCause::kViolation);
-    ASSERT_TRUE(closed->error.has_value());
-    EXPECT_EQ(closed->error->code, "execution_command_response_invalid");
-    const auto error = ErrorFrameOn(peer);
-    ASSERT_TRUE(error);
-    EXPECT_EQ(error->code, "execution_command_response_invalid");
-    ::close(peer);
-  }
-}
-
-TEST_F(EngineLinkTest, ARequestIdThatDoesNotIncreaseClosesTheLink) {
+TEST_F(EngineLinkTest, AFrameThatDoesNotVerifyAfterTheHelloEndsTheLinkTyped) {
+  // OD-470 (s): strict; the old envelope-violation case.
   ServedReceiver host(root_, el::kExecutionEngineSocketName, el::kExecutionHostReceiver);
-  const int engine = Connect(el::kExecutionEngineSocketName);
-  SendRaw(engine, el::EncodeFrame(el::Hello{el::Role::kProgramRunner, std::string(kStart)}));
-  const auto hello = ReadRaw(engine);
-  ASSERT_TRUE(hello);
-  EXPECT_EQ(std::get<el::Hello>(el::DecodeReceiverFrame(*hello, el::kMaximumHostFrameBytes)),
-            (el::Hello{el::Role::kExecutionHost, std::string(kStart)}));
-  auto request = Request("robot");
-  request.request_id = 2U;
-  SendRaw(engine, el::EncodeFrame(request));
-  SendRaw(engine, el::EncodeFrame(request));
+  const int engine = LinkedEngine(Connect(el::kExecutionEngineSocketName));
+  SendRaw(engine, std::string("{\"api_version\":\"manyforge.engine_link.v1\",\"type\":\"request\"}"));
   const auto error = ErrorFrameOn(engine);
   ASSERT_TRUE(error);
   EXPECT_EQ(error->code, "execution_command_invalid");
-  const auto served = host.requests.Pop();
-  ASSERT_TRUE(served);
-  EXPECT_EQ(served->request_id, 2U);
   EXPECT_EQ(host.requests.size(), 0U);
-  // The link closed: answers are dropped, never sent.
-  EXPECT_FALSE(ReadRaw(engine).has_value());
-  EXPECT_FALSE(host.receiver().SendResult(2U, Object{}));
   ::close(engine);
 }
 
-TEST_F(EngineLinkTest, AnOversizedRequestIsRefusedBeforeItIsSent) {
+TEST_F(EngineLinkTest, AnEngineFrameAboveItsBoundEndsTheLinkTyped) {
   ServedReceiver host(root_, el::kExecutionEngineSocketName, el::kExecutionHostReceiver);
-  Engine engine(Connect(el::kExecutionEngineSocketName), el::kExecutionHostLink);
-  auto large = Request("robot");
-  large.members = Object{
-      {"blob", CanonicalValue(std::string(el::kMaximumEngineFrameBytes, 'x'))}};
-  EXPECT_EQ(CodeOf(engine.link().Send(large)), "execution_command_oversized");
-  auto invalid = Request("robot");
-  invalid.element.clear();
-  EXPECT_EQ(CodeOf(engine.link().Send(invalid)), "execution_command_invalid");
-  // Neither took an id; the link stays.
-  EXPECT_EQ(IdOf(engine.link().Send(Request("robot"))), 1U);
-  const auto served = host.requests.Pop();
-  ASSERT_TRUE(served);
-  EXPECT_EQ(served->request_id, 1U);
-  EXPECT_EQ(engine.closes.size(), 0U);
+  const int engine = LinkedEngine(Connect(el::kExecutionEngineSocketName));
+  const std::string component(el::kMaximumEngineFrameBytes + 1024U, 'm');
+  SendRaw(engine, L1Request(1U, component, 7U, 2U * el::kMaximumEngineFrameBytes));
+  const auto error = ErrorFrameOn(engine);
+  ASSERT_TRUE(error);
+  EXPECT_EQ(error->code, el::kExecutionHostReceiver.frame_oversized_code);
+  EXPECT_EQ(error->producer, "kernel");
+  EXPECT_EQ(host.requests.size(), 0U);
+  ::close(engine);
 }
 
-TEST_F(EngineLinkTest, AResultAboveTheManagersBoundBecomesItsTypedRefusal) {
+TEST_F(EngineLinkTest, ARefusalAboveTheManagersBoundBecomesItsTooLargeCode) {
   ServedReceiver manager(root_, el::kManagerEngineSocketName, el::kManagerReceiver);
-  Engine engine(Connect(el::kManagerEngineSocketName), el::kManagerLink);
-  ASSERT_EQ(IdOf(engine.link().Send(Request("scene"))), 1U);
+  const int engine = Connect(el::kManagerEngineSocketName);
+  SendRaw(engine, L2Hello());
+  ASSERT_TRUE(ReadRaw(engine));
+  SendRaw(engine, L2Request(1U));
   ASSERT_TRUE(manager.requests.Pop());
-  ASSERT_TRUE(manager.receiver().SendResult(
-      1U, Object{{"snapshot", CanonicalValue(std::string(el::kMaximumManagerFrameBytes, 'x'))}}));
-  const auto frame = engine.frames.Pop();
-  ASSERT_TRUE(frame);
-  const auto &result = std::get<el::Result>(*frame);
-  EXPECT_EQ(result.seq, 1U);
-  ASSERT_FALSE(result.ok());
-  EXPECT_EQ(std::get<el::LinkError>(result.outcome).code,
-            "manager_command_response_oversized");
-  EXPECT_EQ(std::get<el::LinkError>(result.outcome).producer, "component_manager");
-  EXPECT_EQ(engine.closes.size(), 0U);
+  const std::string text(el::kMaximumManagerFrameBytes, 'x');
+  const el::PlainError large("scene_refused", text, "component_manager");
+  ASSERT_TRUE(manager.receiver().SendRefusal(1U, large.in()));
+  const auto message = ReadRaw(engine);
+  ASSERT_TRUE(message && el::Verify(el::Link::kL2, *message));
+  const auto *result = flatbuffers::GetRoot<link::L2Frame>(message->data())->message_as_result();
+  ASSERT_NE(result, nullptr);
+  EXPECT_EQ(result->request_id(), 1U);
+  ASSERT_NE(result->error(), nullptr);
+  const auto error = Carried(*result->error());
+  EXPECT_EQ(error.code, "manager_command_response_oversized");
+  EXPECT_EQ(error.producer, "component_manager");
+  ::close(engine);
 }
 
 TEST_F(EngineLinkTest, FramesAboveOnePacketArriveWholeBothWays) {
   ServedReceiver host(root_, el::kExecutionEngineSocketName, el::kExecutionHostReceiver);
-  Engine engine(Connect(el::kExecutionEngineSocketName), el::kExecutionHostLink);
-  auto request = Request("robot");
-  const std::string members(900U * 1024U, 'm');
-  request.members = Object{{"blob", CanonicalValue(members)}};
-  ASSERT_EQ(IdOf(engine.link().Send(request)), 1U);
+  const int engine = LinkedEngine(Connect(el::kExecutionEngineSocketName));
+  const std::string component(900U * 1024U, 'm');
+  SendRaw(engine, L1Request(1U, component));
   const auto served = host.requests.Pop();
   ASSERT_TRUE(served);
-  EXPECT_EQ(served->members, request.members);
-  const std::string value(3U * 1024U * 1024U, 'v');
-  ASSERT_TRUE(host.receiver().SendResult(1U, Object{{"blob", CanonicalValue(value)}}));
-  const auto frame = engine.frames.Pop();
+  EXPECT_EQ(served->l1()->element()->component_id()->string_view(), component);
+  // CHANGED-BY OD-491 (C19): a LinkError's `message` is bounded (1 KiB), so
+  // a large answer is no longer a refusal with a 3 MiB message; it is a
+  // result whose member without a capacity carries it. CHANGED-BY OD-502
+  // (67): SubmitResult `triggers` (the former carrier) is deleted; the
+  // carrier is now current_facts' `values`: 16384 rule-state rows of
+  // 120-byte ids, about 2.9 MiB. The receiver's writer does not read the
+  // value's arm.
+  std::vector<std::string> rule_ids;
+  for (std::size_t index = 0U; index < 16384U; ++index) {
+    auto id = "rule." + std::to_string(index);
+    id.resize(120U, 'v');
+    rule_ids.push_back(std::move(id));
+  }
+  const auto large = L1LargeResult(1U, rule_ids);
+  ASSERT_GT(large.size(), 2U * 1024U * 1024U);
+  ASSERT_TRUE(host.receiver().Send(large));
+  const auto frame = ReadRaw(engine);
   ASSERT_TRUE(frame);
-  EXPECT_EQ(std::get<Object>(std::get<el::Result>(*frame).outcome),
-            (Object{{"blob", CanonicalValue(value)}}));
-}
-
-TEST_F(EngineLinkTest, ASilentLiveReceiverEndsNoRequest) {
-  // D10: no per-request limit, no heartbeat, no dead-link timer. A silent
-  // live peer is a stalled component for component supervision.
-  ServedReceiver host(root_, el::kExecutionEngineSocketName, el::kExecutionHostReceiver);
-  Engine engine(Connect(el::kExecutionEngineSocketName), el::kExecutionHostLink);
-  ASSERT_EQ(IdOf(engine.link().Send(Request("robot"))), 1U);
-  ASSERT_TRUE(host.requests.Pop());
-  // The receiver holds the request without answering; the engine's link
-  // ends nothing and keeps sending.
-  EXPECT_EQ(engine.frames.size(), 0U);
-  EXPECT_EQ(engine.closes.size(), 0U);
-  ASSERT_EQ(IdOf(engine.link().Send(Request("robot"))), 2U);
-  ASSERT_TRUE(host.requests.Pop());
-  ASSERT_TRUE(host.receiver().SendResult(1U, Object{}));
-  ASSERT_TRUE(engine.frames.Pop());
-  EXPECT_EQ(engine.closes.size(), 0U);
+  const auto *result = ResultOf(*frame);
+  ASSERT_NE(result, nullptr);
+  const auto *facts = result->value_as_run_current_facts();
+  ASSERT_NE(facts, nullptr);
+  ASSERT_EQ(facts->values()->size(), rule_ids.size());
+  for (std::size_t index = 0U; index < rule_ids.size(); ++index) {
+    const auto *current = facts->values()->Get(static_cast<flatbuffers::uoffset_t>(index))->current_as_rule_state();
+    ASSERT_NE(current, nullptr);
+    ASSERT_EQ(current->subject()->rule_id()->string_view(), rule_ids[index]);
+  }
+  ::close(engine);
 }
 
 TEST_F(EngineLinkTest, AReceiverHoldsOneLinkPerLifetime) {
   ServedReceiver host(root_, el::kExecutionEngineSocketName, el::kExecutionHostReceiver);
-  std::optional<Engine> first;
-  first.emplace(Connect(el::kExecutionEngineSocketName), el::kExecutionHostLink);
-  ASSERT_EQ(IdOf(first->link().Send(Request("robot"))), 1U);
+  const int first = LinkedEngine(Connect(el::kExecutionEngineSocketName));
+  SendRaw(first, L1Request(1U));
   ASSERT_TRUE(host.requests.Pop());  // held
   {
     // Another connection while the link is held is closed at once.
-    Engine second(Connect(el::kExecutionEngineSocketName), el::kExecutionHostLink);
-    const auto closed = second.closes.Pop();
-    ASSERT_TRUE(closed);
-    EXPECT_EQ(closed->cause, el::CloseCause::kPeerClosed);
+    // The receiver may close it before the hello is written: the send's
+    // outcome is not what is checked here, the close is.
+    const int second = Connect(el::kExecutionEngineSocketName);
+    static_cast<void>(ps::SendMessage(second, -1, L1Hello(), el::kMaximumEngineFrameBytes,
+                                      ps::FramingClock::now() + kBound));
+    EXPECT_FALSE(ReadRaw(second).has_value());
+    ::close(second);
   }
-  first.reset();
+  ::close(first);
   // After the held link closed, no other is opened in this lifetime.
-  Engine third(Connect(el::kExecutionEngineSocketName), el::kExecutionHostLink);
-  const auto closed = third.closes.Pop();
-  ASSERT_TRUE(closed);
-  EXPECT_EQ(closed->cause, el::CloseCause::kPeerClosed);
+  const int third = Connect(el::kExecutionEngineSocketName);
+  static_cast<void>(ps::SendMessage(third, -1, L1Hello(), el::kMaximumEngineFrameBytes,
+                                    ps::FramingClock::now() + kBound));
+  EXPECT_FALSE(ReadRaw(third).has_value());
+  ::close(third);
   EXPECT_EQ(host.requests.size(), 0U);
 }
 
 TEST_F(EngineLinkTest, AReceiverServedByPollDropsItsFramesOnceTheLinkClosed) {
-  // The Manager's command lane serves the link this way: Serve after its own
+  // The Manager's link thread serves the link this way: Serve after its own
   // poll, never waiting.
   const Listener listener(root_, el::kManagerEngineSocketName);
-  Inbox<el::Request> requests;
+  Inbox<el::ReceivedRequest> requests;
   el::EngineLinkReceiver receiver(
       el::kManagerReceiver, std::string(kStart),
-      [&requests](el::Request request) { requests.Push(std::move(request)); });
+      [&requests](el::ReceivedRequest request) { requests.Push(std::move(request)); });
   const auto serve_until = [&](const std::function<bool()> &done) {
     for (int turn = 0; turn < 64 && !done(); ++turn) {
       pollfd ready[2]{{listener.get(), POLLIN, 0}, {receiver.connection(), POLLIN, 0}};
@@ -579,23 +478,19 @@ TEST_F(EngineLinkTest, AReceiverServedByPollDropsItsFramesOnceTheLinkClosed) {
     }
     return done();
   };
-  EXPECT_FALSE(receiver.SendFact("scene_revision", {}, {}));  // no link yet
+  const el::PlainError refused("c", "m", "component_manager");
+  EXPECT_FALSE(receiver.SendRefusal(1U, refused.in()));
   EXPECT_EQ(receiver.connection(), -1);
-  std::optional<Engine> engine;
-  engine.emplace(Connect(el::kManagerEngineSocketName), el::kManagerLink);
-  ASSERT_TRUE(serve_until([&] {
-    return receiver.SendFact("scene_revision", {},
-                             Object{{"scene_revision_id", CanonicalValue(4.0)}});
-  }));
-  const auto fact = engine->frames.Pop();
-  ASSERT_TRUE(fact);
-  EXPECT_EQ(std::get<el::Fact>(*fact).seq, 1U);
-  ASSERT_EQ(IdOf(engine->link().Send(Request("scene"))), 1U);
+  int engine = Connect(el::kManagerEngineSocketName);
+  SendRaw(engine, L2Hello());
+  SendRaw(engine, L2Request(1U));
   ASSERT_TRUE(serve_until([&] { return requests.size() == 1U; }));
-  engine.reset();
+  ASSERT_TRUE(ReadRaw(engine));  // the Manager's hello
+  ASSERT_TRUE(receiver.SendRefusal(1U, refused.in()));
+  ASSERT_TRUE(ReadRaw(engine));
+  ::close(engine);
   ASSERT_TRUE(serve_until([&] { return receiver.connection() == -1; }));
-  EXPECT_FALSE(receiver.SendResult(1U, Object{}));
-  EXPECT_FALSE(receiver.SendFact("scene_revision", {}, {}));
+  EXPECT_FALSE(receiver.SendRefusal(1U, refused.in()));
 }
 
 }  // namespace

@@ -18,9 +18,8 @@
 //   `caused_by` {node_instance_id, node_attempt_id}, and only such an
 //   attempt does;
 // - `ended_by`: how a motion ended (`target`, `commit`, `condition`,
-//   `end_reached`; D14, D27), null for every other node;
-// - `triggers`: the motion's trigger record as its result carried it (D30,
-//   D35), null when the node has none.
+//   `end_reached`; D14, D27), null for every other node.
+// (OD-508: v3's `triggers` is deleted; nothing produced it, OD-502 (67)(a).)
 // Every v2 member keeps its name and meaning. The run event is unchanged.
 //
 // v4 against v3 (OD-440): `outcome` adds `not_started`, a Start held before
@@ -39,23 +38,44 @@
 // takes a failure pause, is touched by a Stop or Halt, or the cell latches.
 // Both records go on P4 as standalone records (RecordSubmitter::SubmitRecord).
 
+//
+// F2 (OD-496): every record is built typed. The loop checks an entry's
+// format (a refusal is dropped, counted and logged here, OD-215) and hands
+// the typed facts on; the P4 input structs (`link::P4...In`) are filled from
+// them and encoded by the generated encoder (HistoryEncoder): a batch's
+// entries on the records writer's thread, a standalone record (counts,
+// flight recorder, Reset outcome) here, as its frame. The stored History
+// bytes are the Manager's canonical writer over that typed record.
+
 #include "manyforge_program_engine/clock.hpp"
 #include "manyforge_program_engine/event_loop.hpp"
-#include "manyforge_program_engine/records_writer.hpp"
 #include "manyforge_program_engine/types.hpp"
+
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/node_parameters_native.generated.hpp>
+#include <manyforge_link_schema/p2_encode.generated.hpp>
+#include <manyforge_link_schema/p4_encode.generated.hpp>
+#include <manyforge_private_stream/history_record.hpp>
 
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <map>
+#include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
 
 namespace manyforge::program_engine {
+
+/// UTC nanoseconds (the engine's wall clock).
+using UtcClock = std::function<std::int64_t()>;
 
 /// One finished node attempt (the facts of models.py
 /// ProgramNodeAttemptFacts, plus v3's).
@@ -68,40 +88,128 @@ struct AttemptRecordFacts {
   Nanoseconds finished_at_ns{};
   std::int64_t finished_at_utc_ns{};
   double duration_ms{};
-  /// succeeded | failed | interrupted | stopped | preempted |
-  /// stopped_by_earlier_failure | not_started.
-  std::string outcome;
+  link::P4AttemptOutcome outcome{link::P4AttemptOutcome::succeeded};
   /// Exactly when failed, interrupted or not_started (its cause).
   std::optional<TypedError> error;
   std::optional<std::string> scene_operation;
   std::optional<std::string> scene_resource_id;
   /// Exactly when stopped_by_earlier_failure.
   std::optional<NodeAttempt> caused_by;
-  std::optional<std::string> ended_by;
-  std::optional<CanonicalValue> triggers;
+  std::optional<link::P4AttemptEndedBy> ended_by;
+  /// OD-505 (71): the attempt's deciding F4 (an OperationAssessmentValue in
+  /// its verified message), absent when it had none. Its batch entry carries
+  /// it typed (p4.fbs `assessment`); the flight recorder does not keep it.
+  KeptFact assessment;
 };
+
+/// `program_run_started` (runtime.py `_record_run_started`).
+struct RunStartedFacts {
+  std::string scenario_id;
+  std::string program_revision;
+  std::string applied_record_digest;
+  std::string program_binding_id;
+  std::string request_key;
+  std::string source_label;
+};
+
+/// `program_run_finished` (runtime.py `_record_run_finished`): the run
+/// revision and the names its final `run_end` gives.
+struct RunFinishedFacts {
+  std::uint64_t run_revision{0U};
+  std::optional<link::P4RunEndReason> end_reason;
+  std::optional<link::P2RunStoppedBy> stopped_by;
+  std::optional<std::string> rule_id;
+  std::optional<std::string> component_id;
+  std::optional<std::string> node_instance_id;
+};
+
+/// One runtime-control audit event (RunOwner::Audit, runtime_controls.py
+/// `_event`; p2.fbs P2AuditEvent): its revision and its typed facts, one
+/// alternative per P2AuditFacts arm in union order (`facts.index() + 1` is the
+/// arm). The run owner keeps it; P2's audit and P4's run event are filled
+/// from it (AuditFactsIn; OD-487 item 23).
+struct AuditEvent {
+  struct RecoveryActionApplied {
+    std::string offer_id;
+    link::P2RecoveryOfferAction action_id{};
+    std::string node_instance_id;
+    std::uint64_t node_attempt_id{0U};
+    bool cycle_resumed{false};
+  };
+  struct HaltResumed {
+    std::optional<std::string> reason;
+  };
+  struct ManualResultStaged {
+    std::string node_instance_id;
+    std::uint64_t node_attempt_id{0U};
+    link::P2ManualResultOutcome outcome{};
+    /// The staged output (P1's typed `output`): present only when
+    /// succeeded and given.
+    std::optional<link::params::ProgramValue> output;
+  };
+  struct OperatorChoiceAnswered {
+    std::string node_instance_id;
+    std::optional<std::uint64_t> node_attempt_id;
+    std::string option_id;
+    std::string label;
+    link::P2OperatorChoiceResult result{};
+    std::string request_key;
+    std::string source_label;
+  };
+  struct HeldFailureResolutionRefused {
+    std::string node_instance_id;
+    std::string code;
+  };
+  struct MockSimulation {
+    std::string node_instance_id;
+    std::uint64_t node_attempt_id{0U};
+    std::string node_start_index;
+    std::string started_at_ns;
+    std::vector<link::params::SignalReference> applied;
+    std::vector<link::params::SignalReference> inactive;
+  };
+  struct RuntimeControlsReset {
+    std::string request_key;
+    std::optional<std::string> source_label;
+    link::P2RecoveryOfferAction action_id{};
+  };
+  struct NodeRetry {
+    std::string node_instance_id;
+    std::uint64_t retry_count{0U};
+  };
+  using Facts = std::variant<RecoveryActionApplied, HaltResumed, ManualResultStaged, OperatorChoiceAnswered,
+                             HeldFailureResolutionRefused, MockSimulation, RuntimeControlsReset, NodeRetry>;
+
+  std::uint64_t event_revision{0U};
+  Facts facts;
+
+  /// Its P2AuditFacts arm.
+  [[nodiscard]] link::P2AuditFacts kind() const noexcept {
+    return static_cast<link::P2AuditFacts>(facts.index() + 1U);
+  }
+};
+
+/// The audit event's P2 facts input (`P2Audit*In`, the arm of `event.kind()`),
+/// its views into `event`; `arena`: the frame's input storage (`Make<T>(n)`).
+template <class Arena>
+[[nodiscard]] link::UnionIn<link::P2AuditFacts> AuditFactsIn(Arena &arena, const AuditEvent &event);
 
 /// One run event: its start, its end or an audit event (diagnostics.py
 /// `program_run_event`), stamped at production.
 struct RunEventFacts {
   RunId program_run_id{};
-  /// [a-z0-9_]{1,64}: `program_run_started`, `program_run_finished`, ...
-  std::string event;
-  /// [a-z_]{1,64}.
-  std::string outcome;
+  link::P4RunEventOutcome outcome{link::P4RunEventOutcome::started};
   Nanoseconds occurred_at_ns{};
   std::int64_t occurred_at_utc_ns{};
   std::optional<TypedError> error;
-  /// At most 29 members.
-  CanonicalValue::Object facts;
+  std::variant<RunStartedFacts, RunFinishedFacts, AuditEvent> facts;
 };
 
-/// The attempt entry, or why it does not fit the format.
-[[nodiscard]] std::variant<CanonicalValue, std::string> NodeAttemptRecord(
-    const AttemptRecordFacts &facts);
-/// The run event entry, or why it does not fit the format.
-[[nodiscard]] std::variant<CanonicalValue, std::string> RunEventRecord(
-    const RunEventFacts &facts);
+/// Why an attempt does not fit the format (nullopt: it fits). Its error is
+/// the typed LinkError, kept whole (p4.fbs, OD-511 (c)).
+[[nodiscard]] std::optional<std::string> AttemptRefusal(const AttemptRecordFacts &facts);
+/// Why a run event does not fit the format.
+[[nodiscard]] std::optional<std::string> RunEventRefusal(const RunEventFacts &facts);
 
 /// One Program Reset's outcome (`manyforge.program_reset_outcome.v1`, the
 /// runner's ProgramResetOutcomeRequest body with its schema): outcome
@@ -121,8 +229,8 @@ struct ResetOutcomeFacts {
   std::optional<std::string> scene_content_hash;
   std::optional<std::string> cause_code;
 };
-[[nodiscard]] std::variant<CanonicalValue, std::string> ResetOutcomeRecord(
-    const ResetOutcomeFacts &facts);
+/// Why a Reset outcome does not fit the format.
+[[nodiscard]] std::optional<std::string> ResetOutcomeRefusal(const ResetOutcomeFacts &facts);
 
 /// OD-455: the records of instant nodes and of the flight recorder.
 inline constexpr std::string_view kProgramNodeCountsSchema = "manyforge.program_node_counts.v1";
@@ -135,12 +243,14 @@ inline constexpr Nanoseconds kNodeCountsPeriod = 5'000'000'000;
 inline constexpr std::size_t kFlightRecorderAttempts = 200U;
 /// The nodes one count record lists; a window with more is split in parts.
 inline constexpr std::size_t kNodeCountsPerRecord = 512U;
-/// A flight-recorder attempt keeps the first 256 bytes of its error message.
+/// A flight-recorder attempt keeps the first 256 bytes of its error message,
+/// marked `truncated` when cut (its own batch entry keeps the whole error).
 inline constexpr std::size_t kFlightRecorderMessageBytes = 256U;
-/// History keeps a payload of at most 256 KiB (event_historian.hpp
-/// kMaximumHistorianPayloadBytes); 1 KiB of it is left for the members
-/// History adds (its clock owner and row text).
-inline constexpr std::size_t kMaximumProgramRecordBytes = 255U * 1024U;
+/// History's one record ceiling (history_record.hpp
+/// kMaximumHistorianPayloadBytes, OD-510 (4)) less 1 KiB left for the
+/// members History adds (its clock owner and row text).
+inline constexpr std::size_t kMaximumProgramRecordBytes =
+    private_stream::history::kMaximumHistorianPayloadBytes - 1024U;
 
 /// One counted node in one window: its attempts by outcome and the end
 /// times of its first and last attempt in the window.
@@ -171,18 +281,21 @@ struct NodeCountsFacts {
   std::vector<NodeCountFacts> nodes;
 };
 
-/// A flight recorder's `counts`: the window, its totals and the number of
-/// `program_node_counts.v1` records (`parts`) that list its nodes at the
-/// same instant (reason `flight_recorder`; 0 when no counted node ran since
-/// the last count row); or why it does not fit the format. The nodes
-/// themselves are only in those records, so the flight recorder's size does
-/// not grow with the Program.
-[[nodiscard]] std::variant<CanonicalValue, std::string> NodeCountsSummary(const NodeCountsFacts &facts,
-                                                                          std::uint64_t parts);
+/// One `program_node_counts.v1` record of a window: its nodes
+/// [first, last).
+struct NodeCountsPart {
+  std::size_t first{0U};
+  std::size_t last{0U};
+};
 /// The window's `program_node_counts.v1` records, one per part (at most 512
-/// nodes, and within kMaximumProgramRecordBytes), each with the window and
-/// its totals; or why the window does not fit the format.
-[[nodiscard]] std::variant<std::vector<CanonicalValue>, std::string> NodeCountsRecords(
+/// nodes, and within kMaximumProgramRecordBytes of the stored canonical
+/// form, each with the window and its totals); or why the window does not
+/// fit the format. A flight recorder's `counts` names the window, its
+/// totals and the number of these records (`parts`) of the same instant
+/// (reason `flight_recorder`; 0 when no counted node ran since the last
+/// count row): the nodes themselves are only in those records, so the
+/// flight recorder's size does not grow with the Program.
+[[nodiscard]] std::variant<std::vector<NodeCountsPart>, std::string> NodeCountsParts(
     const NodeCountsFacts &facts);
 
 /// What saved a flight recorder.
@@ -212,10 +325,68 @@ struct FlightRecorderFacts {
   std::uint64_t counts_parts{0U};
 };
 
-/// The `program_flight_recorder.v1` record (each attempt's error message
-/// cut to 256 bytes), or why it does not fit the format.
-[[nodiscard]] std::variant<CanonicalValue, std::string> FlightRecorderRecord(
-    const FlightRecorderFacts &facts);
+/// Why the `program_flight_recorder.v1` record (each attempt's error
+/// message cut to 256 bytes) does not fit the format, its byte bound (the
+/// stored canonical form within kMaximumProgramRecordBytes) included.
+[[nodiscard]] std::optional<std::string> FlightRecorderRefusal(const FlightRecorderFacts &facts);
+/// The size of the record's stored canonical form (RFC 8785), counted from
+/// the facts (no JSON is built but the open data's: error details).
+[[nodiscard]] std::size_t FlightRecorderBytes(const FlightRecorderFacts &facts);
+
+/// Where History records are handed (the RecordsWriter in production; a
+/// fake in tests). Every call returns at once (memory only).
+class RecordSubmitter {
+ public:
+  virtual ~RecordSubmitter() = default;
+  /// One finished attempt's batch entry (copied: the recorder keeps the
+  /// facts in its flight recorder).
+  virtual void SubmitAttempt(const AttemptRecordFacts &attempt) noexcept = 0;
+  virtual void SubmitRunEvent(RunEventFacts &&event) noexcept = 0;
+  /// A standalone record (its own `schema_version`): one encoded
+  /// `P4Frame{record}` message (HistoryEncoder).
+  virtual void SubmitRecord(std::span<const std::uint8_t> frame) noexcept = 0;
+};
+
+/// The P4 frames of History's records (p4.fbs): the generated input structs
+/// filled from the typed facts and encoded by the generated encoder, one
+/// reused cold encoder (P4's `path: "cold"`, kP4FrameReservedUpFront).
+/// A frame is the encoder's bytes, valid until its next call; an empty span
+/// when the record cannot be encoded or passes `frame_bytes` (lost and
+/// counted by its caller). Facts are checked first (the `*Refusal`s).
+/// One thread at a time.
+class HistoryEncoder {
+ public:
+  explicit HistoryEncoder(std::size_t frame_bytes = link::catalog::kP4FrameRequestBytes);
+  ~HistoryEncoder();
+  HistoryEncoder(const HistoryEncoder &) = delete;
+  HistoryEncoder &operator=(const HistoryEncoder &) = delete;
+
+  /// `lost_since_last_batch`.
+  struct Loss {
+    std::uint64_t count{0U};
+    std::int64_t first_utc{0};
+    std::int64_t last_utc{0};
+  };
+  /// `manyforge.program_node_attempt_batch.v4`: each array in submission
+  /// order; each attempt's message cut to 2 KiB.
+  [[nodiscard]] std::span<const std::uint8_t> Batch(std::string_view application_start_id,
+                                                    std::span<const AttemptRecordFacts *const> attempts,
+                                                    std::span<const RunEventFacts *const> events,
+                                                    const std::optional<Loss> &loss);
+  /// Part `part` of `parts` of the window: its nodes [first, last).
+  [[nodiscard]] std::span<const std::uint8_t> NodeCounts(const NodeCountsFacts &facts, NodeCountsPart nodes,
+                                                         std::uint64_t part, std::uint64_t parts);
+  [[nodiscard]] std::span<const std::uint8_t> FlightRecorder(const FlightRecorderFacts &facts);
+  [[nodiscard]] std::span<const std::uint8_t> ResetOutcome(const ResetOutcomeFacts &facts);
+
+ private:
+  struct Storage;
+  [[nodiscard]] std::span<const std::uint8_t> Finish(link::P4Record type, const void *record);
+
+  const std::size_t frame_bytes_;
+  std::unique_ptr<Storage> storage_;
+  link::Encoder encoder_;
+};
 
 /// The engine's History producer (runtime.py `_NodeAttemptHistory`,
 /// `_record_run_started`, `_record_run_finished`, `_record_reset`): stamps
@@ -251,8 +422,13 @@ class HistoryRecorder {
   [[nodiscard]] std::optional<Nanoseconds> Deadline() const;
   /// Saves the run's flight recorder with the counts of this instant.
   void SaveFlightRecorder(RunId run, FlightRecorderTrigger trigger);
-  void RunEvent(RunId run, std::string event, std::string outcome, CanonicalValue::Object facts,
-                std::optional<TypedError> error = std::nullopt);
+  /// The run's start (outcome `started`).
+  void RunStarted(RunId run, RunStartedFacts facts);
+  /// The run's end (`outcome`: its end state), with a failed run's error.
+  void RunFinished(RunId run, link::P4RunEventOutcome outcome, RunFinishedFacts facts,
+                   std::optional<TypedError> error = std::nullopt);
+  /// An audit event (outcome `recorded`).
+  void Audit(RunId run, AuditEvent event);
   void ResetOutcome(const ResetOutcomeFacts &facts);
   /// The engine's wall clock (UTC ns), for the status's times.
   [[nodiscard]] std::int64_t UtcNow() const { return utc_(); }
@@ -285,21 +461,207 @@ class HistoryRecorder {
                                            Nanoseconds now, std::int64_t utc);
   /// The count records written (0: none ran, or refused).
   std::size_t WriteCounts(const NodeCountsFacts &counts);
+  void SubmitEvent(RunEventFacts entry);
   void Refused(std::string_view what, const std::string &why);
+
+  /// An open attempt's start. Slots [0, open_count_) are open; a closed
+  /// slot keeps its node text's buffer for the next attempt.
+  struct OpenAttempt {
+    RunId run{};
+    std::string node_instance_id;
+    Nanoseconds started_ns{};
+    std::int64_t started_utc_ns{};
+  };
+  void CloseOpen(std::size_t slot);
 
   RecordSubmitter &records_;
   const MonotonicClock &clock_;
   const UtcClock utc_;
   LogSink &log_;
   const std::string application_start_id_;
-  /// (run, node) -> (monotonic, UTC) of the open attempt's start.
-  std::map<std::pair<RunId, std::string>, std::pair<Nanoseconds, std::int64_t>> open_;
+  /// The open attempts' starts, one per (run, node) (a node's new start
+  /// replaces its open one). Found by a scan: the open attempts are the
+  /// runs' running leaves, few; the facts carry no node slot index.
+  std::vector<OpenAttempt> open_;
+  std::size_t open_count_{0U};
   std::map<RunId, RunRecords> runs_;
   std::uint64_t refused_{0U};
+  /// The standalone records' frames (cold: count periods, saves, Resets).
+  HistoryEncoder encoder_;
 };
 
 /// UTC nanoseconds as Python's `datetime.fromtimestamp(ns / 1e9,
 /// timezone.utc).isoformat()` (microseconds, `+00:00`).
 [[nodiscard]] std::string WallTime(std::int64_t utc_ns);
+
+// --- AuditFactsIn (template: P2's and P4's frame arenas) ---
+
+namespace audit_detail {
+
+template <class Arena, class T>
+[[nodiscard]] link::Seq<double> Reals(Arena &arena, const T &values) {
+  double *out = arena.template Make<double>(values.size());
+  std::size_t i = 0U;
+  for (const double value : values)
+    out[i++] = value;
+  return {out, values.size()};
+}
+
+template <class Arena>
+[[nodiscard]] link::Seq<link::SignalReferenceIn> Signals(Arena &arena,
+                                                        const std::vector<link::params::SignalReference> &signals) {
+  auto *rows = arena.template Make<link::SignalReferenceIn>(signals.size());
+  for (std::size_t i = 0U; i < signals.size(); ++i) {
+    rows[i].component_id = signals[i].component_id;
+    rows[i].signal_name = signals[i].signal_name;
+  }
+  return {rows, signals.size()};
+}
+
+/// The staged output (shared.fbs ProgramValue) as P2StagedValue: the same
+/// arms in the same order.
+template <class Arena>
+[[nodiscard]] link::UnionIn<link::P2StagedValue> StagedValueIn(Arena &arena, const link::params::ProgramValue &value) {
+  namespace params = link::params;
+  using link::P2StagedValue;
+  if (const auto *flag = std::get_if<params::BoolValue>(&value.value)) {
+    auto *in = arena.template Make<link::BoolValueIn>(1U);
+    in->value = flag->value;
+    return {P2StagedValue::bool_value, in};
+  }
+  if (const auto *integer = std::get_if<params::Int64Value>(&value.value)) {
+    auto *in = arena.template Make<link::Int64ValueIn>(1U);
+    in->value = integer->value;
+    return {P2StagedValue::int64_value, in};
+  }
+  if (const auto *real = std::get_if<params::Float64Value>(&value.value)) {
+    auto *in = arena.template Make<link::Float64ValueIn>(1U);
+    in->value = real->value;
+    return {P2StagedValue::float64_value, in};
+  }
+  if (const auto *text = std::get_if<params::TextValue>(&value.value)) {
+    auto *in = arena.template Make<link::P2StagedTextIn>(1U);
+    in->value = text->value;
+    return {P2StagedValue::text_value, in};
+  }
+  if (const auto *texts = std::get_if<params::TextListValue>(&value.value)) {
+    auto *items = arena.template Make<std::string_view>(texts->value.size());
+    for (std::size_t i = 0U; i < texts->value.size(); ++i)
+      items[i] = texts->value[i];
+    auto *in = arena.template Make<link::P2StagedTextListIn>(1U);
+    in->value = {items, texts->value.size()};
+    return {P2StagedValue::text_list_value, in};
+  }
+  if (const auto *pose = std::get_if<params::StoredPose>(&value.value)) {
+    auto *in = arena.template Make<link::StoredPoseIn>(1U);
+    if (std::holds_alternative<params::CellFrameReference>(pose->frame_ref.value)) {
+      in->frame_ref = {link::PoseFrameRef::cell_frame, arena.template Make<link::CellFrameReferenceIn>(1U)};
+    } else if (const auto *component = std::get_if<params::ComponentFrameReference>(&pose->frame_ref.value)) {
+      auto *frame = arena.template Make<link::FrameReferenceIn>(1U);
+      frame->component_id = component->frame.component_id;
+      frame->frame_id = component->frame.frame_id;
+      auto *ref = arena.template Make<link::ComponentFrameReferenceIn>(1U);
+      ref->frame = frame;
+      in->frame_ref = {link::PoseFrameRef::target_frame, ref};
+    } else {
+      auto *ref = arena.template Make<link::SceneResourceReferenceIn>(1U);
+      ref->scene_resource_id = std::get<params::SceneResourceReference>(pose->frame_ref.value).scene_resource_id;
+      in->frame_ref = {link::PoseFrameRef::scene_resource, ref};
+    }
+    in->position_m = Reals(arena, pose->position_m);
+    auto *orientation = arena.template Make<link::PoseOrientationIn>(1U);
+    if (pose->orientation.xyzw.has_value())
+      orientation->xyzw = Reals(arena, *pose->orientation.xyzw);
+    if (pose->orientation.rpy_deg.has_value())
+      orientation->rpy_deg = Reals(arena, *pose->orientation.rpy_deg);
+    in->orientation = orientation;
+    return {P2StagedValue::stored_pose_value, in};
+  }
+  const auto &entry = std::get<params::TcpEntryReference>(value.value);
+  auto *target = arena.template Make<link::TargetReferenceIn>(1U);
+  target->component_id = entry.target.component_id;
+  target->command_target_id = entry.target.command_target_id;
+  auto *frame = arena.template Make<link::FrameReferenceIn>(1U);
+  frame->component_id = entry.frame.component_id;
+  frame->frame_id = entry.frame.frame_id;
+  auto *in = arena.template Make<link::TcpEntryReferenceIn>(1U);
+  in->target = target;
+  in->frame = frame;
+  return {P2StagedValue::tcp_entry_value, in};
+}
+
+template <class T>
+[[nodiscard]] std::optional<std::string_view> ViewOf(const std::optional<T> &text) {
+  return text.has_value() ? std::optional<std::string_view>(*text) : std::nullopt;
+}
+
+}  // namespace audit_detail
+
+template <class Arena>
+link::UnionIn<link::P2AuditFacts> AuditFactsIn(Arena &arena, const AuditEvent &event) {
+  using E = AuditEvent;
+  return std::visit(
+      [&arena](const auto &facts) -> link::UnionIn<link::P2AuditFacts> {
+        using F = std::decay_t<decltype(facts)>;
+        if constexpr (std::is_same_v<F, E::RecoveryActionApplied>) {
+          auto *in = arena.template Make<link::P2AuditRecoveryActionAppliedIn>(1U);
+          in->offer_id = facts.offer_id;
+          in->action_id = facts.action_id;
+          in->node_instance_id = facts.node_instance_id;
+          in->node_attempt_id = facts.node_attempt_id;
+          in->cycle_resumed = facts.cycle_resumed;
+          return {link::P2AuditFacts::cycle_recovery_action_applied, in};
+        } else if constexpr (std::is_same_v<F, E::HaltResumed>) {
+          auto *in = arena.template Make<link::P2AuditHaltResumedIn>(1U);
+          in->reason = audit_detail::ViewOf(facts.reason);
+          return {link::P2AuditFacts::halt_resumed, in};
+        } else if constexpr (std::is_same_v<F, E::ManualResultStaged>) {
+          auto *in = arena.template Make<link::P2AuditManualResultStagedIn>(1U);
+          in->node_instance_id = facts.node_instance_id;
+          in->node_attempt_id = facts.node_attempt_id;
+          in->outcome = facts.outcome;
+          if (facts.output.has_value())
+            in->output = audit_detail::StagedValueIn(arena, *facts.output);
+          return {link::P2AuditFacts::manual_result_staged, in};
+        } else if constexpr (std::is_same_v<F, E::OperatorChoiceAnswered>) {
+          auto *in = arena.template Make<link::P2AuditOperatorChoiceAnsweredIn>(1U);
+          in->node_instance_id = facts.node_instance_id;
+          in->node_attempt_id = facts.node_attempt_id;
+          in->option_id = facts.option_id;
+          in->label = facts.label;
+          in->result = facts.result;
+          in->request_key = facts.request_key;
+          in->source_label = facts.source_label;
+          return {link::P2AuditFacts::program_operator_choice_answered, in};
+        } else if constexpr (std::is_same_v<F, E::HeldFailureResolutionRefused>) {
+          auto *in = arena.template Make<link::P2AuditHeldFailureResolutionRefusedIn>(1U);
+          in->node_instance_id = facts.node_instance_id;
+          in->code = facts.code;
+          return {link::P2AuditFacts::held_failure_resolution_refused, in};
+        } else if constexpr (std::is_same_v<F, E::MockSimulation>) {
+          auto *in = arena.template Make<link::P2AuditMockSimulationIn>(1U);
+          in->node_instance_id = facts.node_instance_id;
+          in->node_attempt_id = facts.node_attempt_id;
+          in->node_start_index = facts.node_start_index;
+          in->started_at_ns = facts.started_at_ns;
+          in->applied = audit_detail::Signals(arena, facts.applied);
+          in->inactive = audit_detail::Signals(arena, facts.inactive);
+          return {link::P2AuditFacts::program_node_mock_simulation, in};
+        } else if constexpr (std::is_same_v<F, E::RuntimeControlsReset>) {
+          auto *in = arena.template Make<link::P2AuditRuntimeControlsResetIn>(1U);
+          in->request_key = facts.request_key;
+          in->source_label = audit_detail::ViewOf(facts.source_label);
+          in->action_id = facts.action_id;
+          return {link::P2AuditFacts::program_runtime_controls_reset, in};
+        } else {
+          static_assert(std::is_same_v<F, E::NodeRetry>);
+          auto *in = arena.template Make<link::P2AuditNodeRetryIn>(1U);
+          in->node_instance_id = facts.node_instance_id;
+          in->retry_count = facts.retry_count;
+          return {link::P2AuditFacts::program_node_retry, in};
+        }
+      },
+      event.facts);
+}
 
 }  // namespace manyforge::program_engine

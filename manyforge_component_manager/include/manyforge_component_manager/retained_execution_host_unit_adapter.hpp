@@ -166,9 +166,9 @@ public:
   EnsureStopped(const RuntimeUnitConvergenceQueryDTO &query) override;
   [[nodiscard]] std::optional<RuntimeUnitSourceReport>
   ObserveProgress(const RuntimeUnitConvergenceQueryDTO &query,
-                  const manyforge::core::RuntimeEpoch &runtime_epoch,
-                  std::uint64_t answering_after) override;
-  [[nodiscard]] std::uint64_t ProgressRequestMark() override;
+                  const manyforge::core::RuntimeEpoch &runtime_epoch) override;
+  [[nodiscard]] std::optional<RuntimeUnitSourceReport>
+  EnsuredReadiness(const RuntimeUnitConvergenceQueryDTO &query) override;
   [[nodiscard]] manyforge::core::ConfigurationFenceAdmissionSnapshotDTO
   ObserveAdmission(const manyforge::core::ConfigurationFenceAdmissionQueryDTO
                        &query) const override;
@@ -243,6 +243,12 @@ public:
   /// Lock-free: read by the Manager's observation tick, which ends the
   /// application on it (OD-122 (1)).
   [[nodiscard]] std::optional<ExecutionHostExitDTO> HostExit() const noexcept;
+
+  /// OD-470 (bj) 127: whether the host child has exited, now, without
+  /// waiting: its pidfd is readable once it exited, even before it was
+  /// reaped; a readable one is reaped here (waitpid WNOHANG) so HostExit()
+  /// carries its exit. Non-blocking calls under the adapter's lock only.
+  [[nodiscard]] std::optional<ExecutionHostExitDTO> ObserveHostExit();
 
   /// The oldest management exchange whose reply has not arrived yet
   /// (OD-290 (a)); none when every reply is in. A failed management channel

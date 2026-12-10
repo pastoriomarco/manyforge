@@ -57,7 +57,7 @@ const program: ProgramAuthoringDocument = {
   program_profile: 'manyforge-cell-v1',
   catalog: {
     api_version: 'manyforge.node_catalog.v4',
-    content_version: '5.1.0',
+    content_version: '5.2.0',
   },
   schema_version: 'manyforge.composer_authoring_forest.v2',
   forest: [],

@@ -15,6 +15,10 @@ namespace {
 
 using Object = CanonicalValue::Object;
 
+// The catalog's parameters are the build's own (OD-493: node parameters are
+// typed by a generator from node_catalog.yaml, so a catalog is read only for
+// the build's kinds with exactly their parameters). The test catalog keeps
+// its own schemas for them (an `offset` schema type, a two-value operator).
 [[nodiscard]] CanonicalValue Catalog() {
   const CanonicalValue wait_parameters = Arr({
       Obj({{"id", Text("key")}, {"required", Flag(true)}, {"schema", Obj({{"type", Text("string")}})}}),
@@ -27,11 +31,12 @@ using Object = CanonicalValue::Object;
            {"schema", Obj({{"type", Text("key_value")},
                            {"value_type_from_key", Text("key")},
                            {"value_types", Arr({Text("bool"), Text("int64")})}})}}),
+      Obj({{"id", Text("tolerance")}, {"required", Flag(false)}}),
       Obj({{"id", Text("timeout_s")},
            {"required", Flag(false)},
            {"schema", Obj({{"type", Text("float")},
                            {"constraints", Obj({{"min_inclusive", Num(0.01)}, {"max_inclusive", Num(3600.0)}})}})}}),
-      Obj({{"id", Text("offset")}, {"required", Flag(false)}, {"schema_ref", Text("#/schema_types/offset")}}),
+      Obj({{"id", Text("timeout_while_held")}, {"required", Flag(false)}}),
   });
   return Obj({{"api_version", Text("manyforge.node_catalog.v4")},
               {"schema_types",
@@ -48,21 +53,37 @@ using Object = CanonicalValue::Object;
                                                                        {"default", Text("stop_here")}})}})}})})}});
 }
 
-[[nodiscard]] std::shared_ptr<const CatalogParameterRules> Rules() {
+[[nodiscard]] CatalogParameterRules Rules() {
   auto read = CatalogParameterRules::FromCatalog(Catalog());
-  EXPECT_TRUE(std::holds_alternative<std::shared_ptr<const CatalogParameterRules>>(read));
-  return std::get<std::shared_ptr<const CatalogParameterRules>>(read);
+  EXPECT_TRUE(std::holds_alternative<CatalogParameterRules>(read));
+  return std::get<CatalogParameterRules>(std::move(read));
+}
+
+constexpr link::NodeParameters kWait = link::NodeParameters::logic_wait_for_value;
+
+/// The first parameter of `logic.wait_for_value` (authored `parameters`)
+/// outside its catalog schema, as the attempt checks each one.
+[[nodiscard]] std::optional<CatalogParameterRules::Problem> Check(const CatalogParameterRules &rules,
+                                                                   CanonicalValue::Object parameters,
+                                                                   const ValueStore &store) {
+  const params::Parameters typed = TypedParameters("logic.wait_for_value", std::move(parameters));
+  for (std::size_t i = 0U; i < params::ParametersOf(kWait).size(); ++i)
+    if (auto problem = rules.CheckParameter(typed, i, store))
+      return problem;
+  return std::nullopt;
 }
 
 TEST(CatalogRules, ParametersCarryTheirRequiredFlagsAndDefaults) {
   const auto rules = Rules();
-  const auto *parameters = rules->Parameters("logic.wait_for_value");
-  ASSERT_NE(parameters, nullptr);
-  ASSERT_EQ(parameters->size(), 5U);
-  EXPECT_TRUE((*parameters)[0].required);
-  EXPECT_EQ((*parameters)[1].default_value, Text("=="));
-  EXPECT_EQ(rules->Parameters("unknown.kind"), nullptr);
-  const auto *execution = rules->Execution("logic.wait_for_value");
+  const auto parameters = params::ParametersOf(kWait);
+  // OD-493: the kind's parameters are the build's (six since 0.4.1's
+  // `tolerance` and `timeout_while_held`), not a test catalog's.
+  ASSERT_EQ(parameters.size(), 6U);
+  EXPECT_TRUE(parameters[0].required);
+  EXPECT_EQ(params::MemberValue(params::Defaults(kWait), 1U), std::optional<CanonicalValue>(Text("==")));
+  EXPECT_FALSE(params::KindOf("unknown.kind").has_value());
+  const auto *execution = rules.Execution(kWait);
+  ASSERT_NE(execution, nullptr);
   EXPECT_TRUE(execution->awaits_result);
   EXPECT_EQ(execution->accepted_timings, (std::vector<std::string>{"stop_here", "confirm_at_blend"}));
   EXPECT_EQ(execution->default_timing, std::optional<std::string>("stop_here"));
@@ -79,7 +100,7 @@ TEST(CatalogRules, OnlyCatalogV4IsRead) {
   const CanonicalValue blocking = Obj(
       {{"api_version", Text("manyforge.node_catalog.v4")},
        {"entries", Arr({Obj({{"id", Text("io.set_output")},
-                             {"parameters", Arr({})},
+                             {"parameters", Arr({Obj({{"id", Text("signal")}}), Obj({{"id", Text("value")}})})},
                              {"execution", Obj({{"blocking", Flag(true)}, {"cancellable", Flag(true)},
                                                 {"owner_api", Text("kernel.command_target")}})}})})}});
   EXPECT_TRUE(std::holds_alternative<TypedError>(CatalogParameterRules::FromCatalog(blocking)));
@@ -88,13 +109,12 @@ TEST(CatalogRules, OnlyCatalogV4IsRead) {
 TEST(CatalogRules, AValueOutsideItsSchemaNamesItsPath) {
   const auto rules = Rules();
   auto store = OpenStore(Program({Key("count", "int64", KeyAccess::kReadWrite, Int(0))}));
-  const auto problem = rules->Check("logic.wait_for_value",
-                                    {{"key", Text("count")}, {"value", Int(1)}, {"timeout_s", Num(0.0)}}, *store);
+  const auto problem = Check(rules, {{"key", Text("count")}, {"value", Int(1)}, {"timeout_s", Num(0.0)}}, *store);
   ASSERT_TRUE(problem.has_value());
   EXPECT_EQ(problem->path, "timeout_s");
-  const auto offset = rules->Check(
-      "logic.wait_for_value",
-      {{"key", Text("count")}, {"value", Int(1)}, {"offset", Obj({{"position_m", Arr({Num(1.0)})}})}}, *store);
+  // A nested member is named by its path (the `offset` schema type).
+  const auto offset = rules.CheckValue(Obj({{"schema_ref", Text("#/schema_types/offset")}}),
+                                       Obj({{"position_m", Arr({Num(1.0)})}}), "offset");
   ASSERT_TRUE(offset.has_value());
   EXPECT_EQ(offset->path, "offset.position_m");
 }
@@ -102,8 +122,8 @@ TEST(CatalogRules, AValueOutsideItsSchemaNamesItsPath) {
 TEST(CatalogRules, AKeyTypedValueIsNarrowedToTheNamedKeysType) {
   const auto rules = Rules();
   auto store = OpenStore(Program({Key("count", "int64", KeyAccess::kReadWrite, Int(0))}));
-  EXPECT_FALSE(rules->Check("logic.wait_for_value", {{"key", Text("count")}, {"value", Int(1)}}, *store).has_value());
-  const auto problem = rules->Check("logic.wait_for_value", {{"key", Text("count")}, {"value", Flag(true)}}, *store);
+  EXPECT_FALSE(Check(rules, {{"key", Text("count")}, {"value", Int(1)}}, *store).has_value());
+  const auto problem = Check(rules, {{"key", Text("count")}, {"value", Flag(true)}}, *store);
   ASSERT_TRUE(problem.has_value());
   EXPECT_EQ(problem->path, "value");
 }
@@ -111,9 +131,7 @@ TEST(CatalogRules, AKeyTypedValueIsNarrowedToTheNamedKeysType) {
 TEST(CatalogRules, AnEnumOutsideItsValuesIsRefused) {
   const auto rules = Rules();
   auto store = OpenStore(Program({Key("count", "int64", KeyAccess::kReadWrite, Int(0))}));
-  EXPECT_TRUE(rules->Check("logic.wait_for_value",
-                           {{"key", Text("count")}, {"value", Int(1)}, {"operator", Text("<")}}, *store)
-                  .has_value());
+  EXPECT_TRUE(Check(rules, {{"key", Text("count")}, {"value", Int(1)}, {"operator", Text("<")}}, *store).has_value());
 }
 
 // OD-455: History counts exactly the instant kinds of the shipped catalog

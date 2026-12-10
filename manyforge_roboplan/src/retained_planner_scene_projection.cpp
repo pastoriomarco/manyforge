@@ -9,6 +9,7 @@
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/logical_scene_identity.hpp>
 #include <manyforge_core/logical_scene_projection.hpp>
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_roboplan/retained_planner_scene_projection.hpp>
 #include <stdexcept>
 #include <string_view>
@@ -137,7 +138,39 @@ void projection_construction_test_boundary(
 }
 #endif
 
+/// OD-470 (bh): the host's one projection health revision.
+std::atomic<std::uint64_t> &ProjectionHealthRevision() noexcept {
+  static std::atomic<std::uint64_t> revision{0U};
+  return revision;
+}
+
+/// A participant's health changed: the revision goes up and the change
+/// signal is raised (with no projection lock held).
+void PublishProjectionHealthChange() noexcept {
+  ProjectionHealthRevision().fetch_add(1U, std::memory_order_acq_rel);
+  core::NotifyExecutionEventChange();
+}
+
 } // namespace
+
+std::uint64_t HostProjectionHealthRevision() noexcept {
+  return ProjectionHealthRevision().load(std::memory_order_acquire);
+}
+
+void RetainedPlannerSceneProjection::HealthPublishingMutex::unlock() noexcept {
+  const bool changed = std::exchange(health_changed_, false);
+  mutex_.unlock();
+  if (changed) PublishProjectionHealthChange();
+}
+
+void RetainedPlannerSceneProjection::NoteHealthLocked(
+    const core::ProjectionHealthDTO &before) const noexcept {
+  if (before.state != health_.state ||
+      before.execution_host_binding != health_.execution_host_binding ||
+      before.active_projection_revision != health_.active_projection_revision ||
+      before.error != health_.error)
+    mutex_.NoteHealthChanged();
+}
 
 RetainedPlannerSceneProjection::RetainedPlannerSceneProjection(
     RetainedCollisionWorldProjector projector,
@@ -323,6 +356,8 @@ RetainedPlannerSceneProjection::CreateInitialized(
   };
   projection->active_publisher_.store(std::move(publisher.value()),
                                       std::memory_order_release);
+  // A new participant, healthy (no lock of it is held here).
+  PublishProjectionHealthChange();
   return result;
 }
 
@@ -409,11 +444,13 @@ core::ProjectionCommitResultDTO RetainedPlannerSceneProjection::RollbackProven(
 core::ProjectionCommitResultDTO RetainedPlannerSceneProjection::Desynchronize(
     const std::optional<std::uint64_t> transaction_sequence,
     const core::ProjectionRevisionDTO &proposed, core::ErrorDTO value) {
+  const auto before = health_;
   if (health_.source_sequence != std::numeric_limits<std::uint64_t>::max()) {
     ++health_.source_sequence;
   }
   health_.state = core::ProjectionHealthState::kDesynchronized;
   health_.error = value;
+  NoteHealthLocked(before);
   active_publisher_.store(nullptr, std::memory_order_release);
   return {transaction_sequence,
           proposed,
@@ -518,7 +555,8 @@ RetainedPlannerSceneProjection::ApplyTransaction(
   transaction_records_.emplace(transaction.transaction_sequence,
                                TransactionRecord{transaction, success});
   logical_snapshot_ = std::move(candidate_snapshot);
-  health_ = std::move(next_health);
+  const auto before = std::exchange(health_, std::move(next_health));
+  NoteHealthLocked(before);
   if (!no_native_change) {
     scene_change_.fetch_add(1U, std::memory_order_acq_rel);
   }
@@ -748,12 +786,14 @@ RetainedPlannerSceneProjection::RebuildProjectionLocked(
             error("projection_state_uncertain", published.error().message,
                   "native_projection_maintenance_publication_uncertain"));
       }
+      const auto before = health_;
       ++health_.source_sequence;
       health_.active_projection_revision = request.target_projection_revision;
       health_.native_projection_generation =
           health_.native_projection_generation.value_or(0U) + 1U;
       health_.projection_content_digest =
           projection_digest(*request.logical_scene);
+      NoteHealthLocked(before);
       built_change_.store(scene_change_.load(std::memory_order_acquire),
                           std::memory_order_release);
       logical_snapshot_ = request.logical_scene;
@@ -791,10 +831,12 @@ RetainedPlannerSceneProjection::RebuildProjectionLocked(
                    "native_projection_rebuild_counter_exhausted");
   }
 
+  const auto before_rebuild = health_;
   ++health_.source_sequence;
   health_.state = core::ProjectionHealthState::kRebuilding;
   health_.active_projection_revision = std::nullopt;
   health_.error = std::nullopt;
+  NoteHealthLocked(before_rebuild);
   active_publisher_.store(nullptr, std::memory_order_release);
 #if defined(MANYFORGE_ENABLE_NATIVE_PROJECTION_CONSTRUCTION_TEST_BOUNDARY)
   projection_construction_test_boundary(
@@ -835,7 +877,8 @@ RetainedPlannerSceneProjection::RebuildProjectionLocked(
   };
   logical_snapshot_ = std::move(next_snapshot);
   transaction_records_.clear();
-  health_ = std::move(next_health);
+  const auto before_rebuilt = std::exchange(health_, std::move(next_health));
+  NoteHealthLocked(before_rebuilt);
   active_publisher_.store(std::move(rebuilt.value()),
                           std::memory_order_release);
   built_change_.store(scene_change_.load(std::memory_order_acquire),

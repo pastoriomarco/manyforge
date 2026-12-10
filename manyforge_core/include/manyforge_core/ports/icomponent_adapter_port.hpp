@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <manyforge_core/types/component_state.hpp>
 #include <stop_token>
 #include <vector>
@@ -22,6 +23,18 @@ class IComponentAdapter {
   /// and streams. The coordinator fills `component_id`, `capabilities`,
   /// `action` and `last_action`.
   [[nodiscard]] virtual ComponentState State(std::int64_t now_ns) const = 0;
+
+  /// OD-499 (57) F11: the earliest time, on `now_ns`'s clock and after it, at
+  /// which State() changes with no new report (a stale bound, a settle
+  /// window, a result bound); none when no such time-based fact is pending.
+  /// Every other change of what State() reads is reported where it is
+  /// stored (`NotifyComponentChange`, `execution_event_change_signal.hpp`):
+  /// the host reads its adapters again only then or at this time. Pure,
+  /// nonblocking.
+  [[nodiscard]] virtual std::optional<std::int64_t> NextStateChangeAt(
+      [[maybe_unused]] std::int64_t now_ns) const {
+    return std::nullopt;
+  }
 
   /// Blocking: runs the vendor sequence for `action` and returns its outcome
   /// and, unless it succeeded, a typed error. An action whose effect is

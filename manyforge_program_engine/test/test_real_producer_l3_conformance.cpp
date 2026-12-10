@@ -10,14 +10,21 @@
 namespace manyforge::program_engine::test {
 namespace {
 
-namespace el = engine_link;
 namespace fx = test_fixtures;
+
+/// L3 fixture `name` (the receiver's answer {ok, value | error}) as the
+/// result frame of request `ref`, whose arm is `arm`.
+HeldEvent L3Answer(const std::string_view name, const RequestRef ref, const std::string &arm) {
+  CanonicalValue::Object answer = fx::LoadFixtureObject("l3", name);
+  answer.emplace_back("type", Text("result"));
+  answer.emplace_back("request_id", IntegerValue(static_cast<std::int64_t>(ref.request_id)));
+  return FrameOf(ref.link, std::move(answer), {{"L3Result", arm}});
+}
 
 TEST(RealProducerL3Conformance, ModelActionConsumesRealModelReceiverResultOk) {
   Rig rig({Key("answer", "object")});
   const CanonicalValue fixture = fx::LoadFixtureValue("l3", "model_result_ok");
   ASSERT_TRUE(fixture.find_object_member("ok")->as_bool());
-  const CanonicalValue::Object &value = fixture.find_object_member("value")->as_object();
 
   auto action = rig.Make("assistant.query_model",
                          {{"output_key", Text("answer")},
@@ -26,19 +33,24 @@ TEST(RealProducerL3Conformance, ModelActionConsumesRealModelReceiverResultOk) {
   auto ctx = rig.Context();
   ASSERT_TRUE(action->Enter(ctx).running());
   ASSERT_EQ(ctx.sent.size(), 1U);
-  const LeafStep step2 = action->Resume(ctx, ResultOf(ctx.LastRef(), value));
+  const LeafStep step2 =
+      JudgeAct(*action, ctx, L3Answer("model_result_ok", ctx.LastRef(), ctx.ArmOf(ctx.LastRef())));
   EXPECT_TRUE(step2.succeeded());
   const auto written = rig.store->Read("answer");
   ASSERT_TRUE(std::holds_alternative<CanonicalValue>(written));
   const CanonicalValue &val = std::get<CanonicalValue>(written);
   ASSERT_TRUE(val.is_object());
-  EXPECT_EQ(val.find_object_member("target_id")->as_string(), "part_a");
+  // The real ModelNodeService's validated output (the selection template's
+  // tool arguments, generate_real_producer_fixtures.py).
+  const CanonicalValue *selected = val.find_object_member("selected_object_id");
+  ASSERT_NE(selected, nullptr);
+  EXPECT_EQ(selected->as_string(), "sphere_part");
 }
 
 TEST(RealProducerL3Conformance, ModelActionConsumesRealModelReceiverInterrupted) {
   Rig rig({Key("answer", "object")});
   const CanonicalValue fixture = fx::LoadFixtureValue("l3", "model_result_interrupted");
-  const CanonicalValue::Object &value = fixture.find_object_member("value")->as_object();
+  ASSERT_TRUE(fixture.find_object_member("ok")->as_bool());
 
   auto action = rig.Make("assistant.query_model",
                          {{"output_key", Text("answer")},
@@ -46,38 +58,28 @@ TEST(RealProducerL3Conformance, ModelActionConsumesRealModelReceiverInterrupted)
                           {"model_endpoint_alias", Text("ep")}});
   auto ctx = rig.Context();
   ASSERT_TRUE(action->Enter(ctx).running());
-  const LeafStep step2 = action->Resume(ctx, ResultOf(ctx.LastRef(), value));
+  const LeafStep step2 =
+      JudgeAct(*action, ctx, L3Answer("model_result_interrupted", ctx.LastRef(), ctx.ArmOf(ctx.LastRef())));
   EXPECT_TRUE(step2.interrupted());
   ASSERT_TRUE(step2.failure().has_value());
-  EXPECT_EQ(step2.failure()->code, "assistant_task_cancelled");
+  EXPECT_EQ(step2.failure()->code(), "assistant_task_cancelled");
 }
 
 TEST(RealProducerL3Conformance, ModelActionConsumesRealModelReceiverRefusal) {
   Rig rig({Key("answer", "object")});
   const CanonicalValue fixture = fx::LoadFixtureValue("l3", "model_refusal");
   ASSERT_FALSE(fixture.find_object_member("ok")->as_bool());
-  const CanonicalValue::Object &err = fixture.find_object_member("error")->as_object();
-  el::LinkError link_err;
-  for (const auto &[k, v] : err) {
-    if (k == "code") link_err.code = v.as_string();
-    if (k == "message") link_err.message = v.as_string();
-    if (k == "details" && v.is_object()) link_err.details = v.as_object();
-    if (k == "producer") link_err.producer = v.as_string();
-  }
-
   auto action = rig.Make("assistant.query_model",
                          {{"output_key", Text("answer")},
                           {"prompt_template_id", Text("tpl")},
                           {"model_endpoint_alias", Text("ep")}});
   auto ctx = rig.Context();
   ASSERT_TRUE(action->Enter(ctx).running());
-  el::Result refusal_result;
-  refusal_result.request_id = ctx.LastRef().request_id;
-  refusal_result.outcome = link_err;
-  const LeafStep step2 = action->Resume(ctx, LinkFrame{ctx.LastRef().link, refusal_result});
+  const LeafStep step2 =
+      JudgeAct(*action, ctx, L3Answer("model_refusal", ctx.LastRef(), ctx.ArmOf(ctx.LastRef())));
   EXPECT_TRUE(step2.failed());
   ASSERT_TRUE(step2.failure().has_value());
-  EXPECT_EQ(step2.failure()->code, "model_confidence_below_threshold");
+  EXPECT_EQ(step2.failure()->code(), "model_confidence_below_threshold");
 }
 
 }  // namespace

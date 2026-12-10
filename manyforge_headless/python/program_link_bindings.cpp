@@ -1,31 +1,59 @@
-// Python binding of the Program runner's command and status sockets
-// (program_link.hpp). JSON text is written and read here with Python's own
-// `json` module and the GIL held, so the members keep exactly the values
-// the runner and Headless exchanged before (floats stay floats, text stays
-// as sent); every wait releases the GIL.
+// Python binding of Headless's side of the Manager's run sockets M1 and M2
+// (program_link.hpp). OD-470 (br) (decision 144): Python does not decode the
+// binary links; this gateway encodes and decodes each frame once with the
+// generated codecs and hands Python today's JSON through the shared
+// canonical writer (schema_json::ToCanonicalValue):
+// - `call(command, request, limit_s)` (M1): Headless's Hello (role headless,
+//   P1Request's schema version; encoded once per link) and the request
+//   written from Python's canonical-JSON value as P1RequestFrame
+//   {command, request} (document::Convert); the Manager's Hello checked at
+//   the connection's first frame (C22: its role and P1Reply's schema
+//   version), its reply read into {ok: true, value} or {ok: false, error};
+//   an error frame raised as its typed LinkError (C18, C19).
+// - `subscribe_status()` (M2): Headless's Hello; the Manager's Hello checked
+//   once, then its snapshot and P2's deltas applied in order by the
+//   Manager's own P2 state (manager_program_state_internal.hpp
+//   ProgramStatus, the one applier of p2.fbs deltas); each publication point
+//   given to Python as today's frame {event_class, program_cycle,
+//   schema_version, server_sequence}.
+// Cold path (P1Request path "cold"; M2 here feeds the display): conversions
+// allocate. Every wait releases the GIL; Python conversions run with it held.
+// The link stand-ins of the Manager's M1/M2 for Python tests:
+// program_link_standin_bindings.cpp.
 
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <manyforge_link_schema/common_encode.generated.hpp>
+#include <manyforge_link_schema/document_converter.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/p1_encode.generated.hpp>
+#include <manyforge_link_schema/p2_encode.generated.hpp>
+#include <manyforge_link_schema/schema_json.hpp>
+
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
+#include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
+#include "../src/manager_program_state_internal.hpp"
 #include "gateway_py_convert.hpp"
 #include "manyforge_headless/program_link.hpp"
+#include "program_link_frames.hpp"
 
 namespace manyforge::headless::gateway {
 namespace {
 
 namespace py = pybind11;
+namespace sj = link::schema_json;
+namespace doc = link::document;
+namespace cat = link::catalog;
 using namespace pybind11::literals;
-
-/// The engine's answer to a malformed request (engine_surface.cpp
-/// `Malformed()`); the producer is the engine's (`kEngineProducer`).
-constexpr const char *kMalformedRequestCode = "program_engine_request_invalid";
-constexpr const char *kMalformedRequestMessage = "the Program engine refused a malformed request";
+using Clock = std::chrono::steady_clock;
 
 std::chrono::milliseconds Milliseconds(const double seconds) {
   // poll() takes an int; a day bounds one wait call, not the caller's wait.
@@ -33,336 +61,267 @@ std::chrono::milliseconds Milliseconds(const double seconds) {
   return std::chrono::milliseconds(static_cast<long long>(bounded * 1000.0));
 }
 
-std::string Dumps(const py::handle &value, const bool sort_keys) {
-  const py::object text = py::module_::import("json").attr("dumps")(
-      value, "allow_nan"_a = false, "ensure_ascii"_a = false,
-      "separators"_a = py::make_tuple(",", ":"), "sort_keys"_a = sort_keys);
-  return text.cast<std::string>();
+/// P1's refusal of a request that its schema does not take, as the Manager
+/// gives it for a malformed M1 request (manager_run_relay_internal.hpp
+/// `Malformed`), here before it is sent.
+GatewayError RequestRefused(const doc::DocumentRefusal &refusal) {
+  if (refusal.error == doc::DocumentError::kOversized)
+    return GatewayError("program_runner_request_body_oversized",
+                        "the Program runner request exceeds its byte bound", {},
+                        std::string(frames::kRunnerProducer));
+  return GatewayError("program_engine_request_invalid",
+                      "the Program engine refused a malformed request: " + refusal.where, {},
+                      std::string(frames::kRunnerProducer));
 }
 
-/// One JSON object, or nullopt for invalid UTF-8 or JSON, a duplicate name,
-/// a non-finite number or another root.
-std::optional<py::dict> StrictLoads(const std::string &bytes) {
-  const py::cpp_function pairs([](const py::list &items) {
-    py::dict members;
-    for (const auto &item : items) {
-      const auto pair = item.cast<py::tuple>();
-      if (members.contains(pair[0]))
-        throw py::value_error("duplicate JSON member");
-      members[pair[0]] = pair[1];
-    }
-    return members;
-  });
-  const py::cpp_function constant([](const py::str &) -> py::object {
-    throw py::value_error("non-finite JSON number");
-  });
-  py::object value;
-  try {
-    const py::str text(bytes.data(), bytes.size());
-    value = py::module_::import("json").attr("loads")(
-        text, "object_pairs_hook"_a = pairs, "parse_constant"_a = constant);
-  } catch (const py::error_already_set &error) {
-    if (!error.matches(PyExc_ValueError))
-      throw;
-    return std::nullopt;
+/// `request` as the M1 request frame of `command` (P1Request{request}).
+std::string EncodeRequest(const std::string &command, CanonicalValue request) {
+  static const int kFrame = sj::TableIndex("P1RequestFrame");
+  CanonicalValue::Object members;
+  members.emplace_back("command", CanonicalValue(command));
+  members.emplace_back("request", std::move(request));
+  link::Encoder encoder(cat::kP1RequestRequestBytes, cat::kP1RequestRequestOffsets,
+                        cat::kP1RequestReservedUpFront);
+  encoder.Begin();
+  const auto converted = doc::Convert(encoder, kFrame, CanonicalValue(std::move(members)));
+  if (!converted.ok())
+    throw RequestRefused(converted.refusal);
+  link::P1RequestFrameIn frame{};
+  frame.built = flatbuffers::Offset<link::P1RequestFrame>(converted.offset.o);
+  link::P1RequestIn root{};
+  root.message = {link::P1RequestMessage::request, &frame};
+  const auto bytes = encoder.Finish(link::Encode(encoder, root), link::P1RequestIdentifier());
+  if (encoder.failed() || bytes.empty())
+    throw RequestRefused({encoder.error() == link::EncodeError::kOversized
+                              ? doc::DocumentError::kOversized
+                              : doc::DocumentError::kShape,
+                          "the P1 request frame is refused by its encoder"});
+  return frames::Text(bytes);
+}
+
+/// Headless's Hello on M1 (P1Request{hello}) and M2 (P2Frame{hello}).
+std::string EncodeP1Hello(const std::string_view application_start_id) {
+  link::Encoder encoder(cat::kP1RequestRequestBytes, cat::kP1RequestRequestOffsets, false);
+  encoder.Begin();
+  const link::HelloIn hello{link::Role::headless, application_start_id, cat::kP1RequestSchemaVersion};
+  link::P1RequestIn root{};
+  root.message = {link::P1RequestMessage::hello, &hello};
+  return frames::Text(encoder.Finish(link::Encode(encoder, root), link::P1RequestIdentifier()));
+}
+
+std::string EncodeP2Hello(const std::string_view application_start_id) {
+  link::Encoder encoder(cat::kP2FrameRequestBytes, cat::kP2FrameRequestOffsets, false);
+  encoder.Begin();
+  const link::HelloIn hello{link::Role::headless, application_start_id, cat::kP2FrameSchemaVersion};
+  link::P2FrameIn root{};
+  root.message = {link::P2Message::hello, &hello};
+  return frames::Text(encoder.Finish(link::Encode(encoder, root), link::P2FrameIdentifier()));
+}
+
+/// The decoded M1 reply: {ok, value} or {ok: false, error}.
+struct Reply {
+  bool ok{false};
+  CanonicalValue member;
+};
+
+/// The Manager's two messages of one M1 exchange, decoded (GIL released).
+Reply DecodeExchange(const ProgramRunnerLink::Exchange &answer) {
+  const link::P1Reply *greeting = detail::VerifiedP1Reply(answer.hello);
+  const link::Hello *hello = greeting != nullptr ? greeting->message_as_hello() : nullptr;
+  if (hello == nullptr || hello->role() != link::Role::manager)
+    throw frames::ResponseInvalid("the Manager's first M1 frame is not its hello");
+  if (hello->schema_version() != cat::kP1ReplySchemaVersion)
+    throw frames::Mismatch("M1", cat::kP1ReplySchemaVersion, hello->schema_version());
+  const link::P1Reply *root = detail::VerifiedP1Reply(answer.reply);
+  if (root == nullptr)
+    throw frames::ResponseInvalid("the M1 reply is no P1Reply frame");
+  if (const link::ErrorFrame *error = root->message_as_error())
+    throw frames::FromLinkError(*error->error());
+  const link::P1ReplyFrame *frame = root->message_as_reply();
+  if (frame == nullptr)
+    throw frames::ResponseInvalid("the M1 reply is neither a reply nor an error frame");
+  if (frame->ok()) {
+    static const auto &answers = sj::EnumAt(sj::EnumIndex("P1Answer"));
+    const auto type = static_cast<std::size_t>(frame->value_type());
+    if (frame->value() == nullptr || type == 0U || type >= answers.count)
+      throw frames::ResponseInvalid("an accepted M1 reply carries no value");
+    return {true, frames::View(frame->value(), answers.values[type].table)};
   }
-  if (!py::isinstance<py::dict>(value))
-    return std::nullopt;
-  return py::reinterpret_borrow<py::dict>(value);
+  if (frame->error() == nullptr)
+    throw frames::ResponseInvalid("a refused M1 reply carries no error");
+  return {false, frames::View(frame->error(), frames::LinkErrorTable())};
 }
 
-bool IsText(const py::dict &value, const char *name, const bool non_empty) {
-  if (!value.contains(name) || !py::isinstance<py::str>(value[name]))
-    return false;
-  return !non_empty || py::len(value[name]) > 0;
-}
+/// One M2 subscription: the Manager's frames applied to the Manager's own
+/// P2 state, read one publication point at a time.
+class StatusSubscription {
+ public:
+  explicit StatusSubscription(std::unique_ptr<ProgramRunnerLink::Subscription> subscription)
+      : subscription_(std::move(subscription)) {}
 
-[[noreturn]] void RaiseResponseInvalid() {
-  python::RaiseGatewayError(GatewayError(
-      "program_runner_response_invalid",
-      "Program runner returned an invalid response", {}, "program_runner"));
-}
-
-/// The runner's error object as Headless reads it (code, message, details,
-/// producer), or nullopt for another shape.
-std::optional<py::dict> ErrorObject(const py::handle &value) {
-  if (!py::isinstance<py::dict>(value))
-    return std::nullopt;
-  const auto error = py::reinterpret_borrow<py::dict>(value);
-  if (py::len(error) != 4 || !IsText(error, "code", true) ||
-      !IsText(error, "message", false) || !IsText(error, "producer", true) ||
-      !error.contains("details") || !py::isinstance<py::dict>(error["details"]))
-    return std::nullopt;
-  return error;
-}
-
-void ReplyMalformed(ProgramCommandServer &server, const std::uint64_t token) {
-  py::dict error;
-  error["code"] = kMalformedRequestCode;
-  error["details"] = py::dict();
-  error["message"] = kMalformedRequestMessage;
-  error["producer"] = "program_runner";
-  py::dict envelope;
-  envelope["api_version"] = std::string(kProgramCommandResponseApiVersion);
-  envelope["ok"] = false;
-  envelope["error"] = error;
-  const auto bytes = Dumps(envelope, false);
-  const py::gil_scoped_release release;
-  server.Reply(token, bytes);
-}
-
-py::object NextRequest(ProgramCommandServer &server, const double timeout_s) {
-  const auto deadline = std::chrono::steady_clock::now() + Milliseconds(timeout_s);
-  for (;;) {
-    std::optional<ProgramCommandServer::Request> request;
+  /// The next publication point {event_class, program_cycle,
+  /// schema_version, server_sequence}, or None after `timeout_s`.
+  py::object Next(const double timeout_s) {
+    std::optional<Frame> frame;
+    std::optional<GatewayError> failure;
     {
       const py::gil_scoped_release release;
-      const auto remaining = std::max(
-          std::chrono::duration_cast<std::chrono::milliseconds>(
-              deadline - std::chrono::steady_clock::now()),
-          std::chrono::milliseconds(0));
-      request = server.Next(remaining);
+      try {
+        frame = Read(Clock::now() + Milliseconds(timeout_s));
+      } catch (const GatewayError &error) {
+        failure = error;
+      }
     }
-    if (!request.has_value())
+    if (failure.has_value())
+      python::RaiseGatewayError(*failure);
+    if (!frame.has_value())
       return py::none();
-    const auto envelope = StrictLoads(request->bytes);
-    if (envelope.has_value() && py::len(*envelope) == 3 &&
-        IsText(*envelope, "api_version", true) &&
-        (*envelope)["api_version"].cast<std::string>() ==
-            kProgramCommandApiVersion &&
-        IsText(*envelope, "command", true) && envelope->contains("request") &&
-        py::isinstance<py::dict>((*envelope)["request"])) {
-      py::dict value;
-      value["command"] = (*envelope)["command"];
-      value["request"] = (*envelope)["request"];
-      return py::make_tuple(request->token, value);
-    }
-    ReplyMalformed(server, request->token);
+    py::dict value;
+    value["event_class"] = frame->event_class;
+    value["program_cycle"] = python::ToPython(*frames::Member(frame->snapshot, "program_cycle"));
+    value["schema_version"] = python::ToPython(*frames::Member(frame->snapshot, "schema_version"));
+    value["server_sequence"] = std::to_string(frame->sequence);
+    return value;
   }
-}
 
-void SendReply(ProgramCommandServer &server, const std::uint64_t token,
-               const py::dict &reply) {
-  if (!reply.contains("ok") || !py::isinstance<py::bool_>(reply["ok"]))
-    throw py::value_error("a Program command reply needs a boolean `ok`");
-  const bool ok = reply["ok"].cast<bool>();
-  const char *member = ok ? "value" : "error";
-  if (py::len(reply) != 2 || !reply.contains(member))
-    throw py::value_error(
-        "a Program command reply is {ok: true, value} or {ok: false, error}");
-  if (!ok && !ErrorObject(reply["error"]).has_value())
-    throw py::value_error(
-        "a Program command error is {code, details, message, producer}");
-  py::dict envelope;
-  envelope["api_version"] = std::string(kProgramCommandResponseApiVersion);
-  envelope["ok"] = reply["ok"];
-  envelope[member] = reply[member];
-  const auto bytes = Dumps(envelope, false);
-  const py::gil_scoped_release release;
-  server.Reply(token, bytes);
-}
+  void Close() noexcept { subscription_->Close(); }
 
-void PublishStatus(ProgramStatusPublisher &publisher, const py::dict &cycle,
-                   const bool critical) {
-  // The frame's former encoding: sorted members, compact, UTF-8.
-  auto bytes = Dumps(cycle, true);
-  const py::gil_scoped_release release;
-  publisher.Publish(std::move(bytes), critical);
-}
+ private:
+  struct Frame {
+    std::string_view event_class;
+    std::uint64_t sequence{0};
+    /// The held state's P2Snapshot as today's JSON.
+    CanonicalValue snapshot;
+  };
 
-/// Runs `start` (binds a socket) and raises core.GatewayError for its typed
-/// refusal.
-template <typename Server>
-void StartServer(Server &server) {
-  std::optional<GatewayError> failure;
-  {
-    const py::gil_scoped_release release;
+  std::optional<Frame> Read(const Clock::time_point deadline) {
+    static const int kSnapshot = sj::TableIndex("P2Snapshot");
+    for (;;) {
+      const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now());
+      const auto message = subscription_->Next(std::max(left, std::chrono::milliseconds(0)));
+      if (!message.has_value())
+        return std::nullopt;
+      const link::P2Frame *frame = detail::VerifiedP2Frame(*message);
+      if (frame == nullptr)
+        throw frames::ResponseInvalid("an M2 message is no P2Frame");
+      if (!greeted_) {
+        // C22: the version is checked once, at the first frame.
+        const link::Hello *hello = frame->message_as_hello();
+        if (hello == nullptr || hello->role() != link::Role::manager)
+          throw frames::ResponseInvalid("the Manager's first M2 frame is not its hello");
+        if (hello->schema_version() != cat::kP2FrameSchemaVersion)
+          throw frames::Mismatch("M2", cat::kP2FrameSchemaVersion, hello->schema_version());
+        status_.Opened(hello->application_start_id()->str());
+        greeted_ = true;
+        continue;
+      }
+      if (const link::ErrorFrame *error = frame->message_as_error())
+        throw frames::FromLinkError(*error->error());
+      if (!status_.Apply(*frame))
+        throw frames::ResponseInvalid("an M2 frame is out of sequence or names no node of the run");
+      const link::P2Delta *delta = frame->message_as_delta();
+      const std::string snapshot = status_.Snapshot();
+      const link::P2Frame *held = detail::VerifiedP2Frame(snapshot);
+      return Frame{delta != nullptr ? link::EnumNameP2EventClass(delta->event_class())
+                                    : link::EnumNameP2EventClass(link::P2EventClass::critical),
+                   status_.sequence(), frames::View(held->message_as_snapshot(), kSnapshot)};
+    }
+  }
+
+  std::unique_ptr<ProgramRunnerLink::Subscription> subscription_;
+  detail::ProgramStatus status_;
+  bool greeted_{false};
+};
+
+class PyProgramRunnerLink {
+ public:
+  PyProgramRunnerLink(const std::string &socket_root, const std::string &application_start_id,
+                      const double connect_limit_s, const std::string &command_socket,
+                      const std::string &status_socket)
+      : p1_hello_(EncodeP1Hello(application_start_id)), p2_hello_(EncodeP2Hello(application_start_id)) {
+    // The Hello's application start is at most 16 bytes (common.fbs Hello).
+    if (p1_hello_.empty() || p2_hello_.empty())
+      throw py::value_error("application_start_id is not an application start (16 hex digits)");
     try {
-      server.Start();
+      link_ = std::make_unique<ProgramRunnerLink>(socket_root, Milliseconds(connect_limit_s), command_socket,
+                                                  status_socket);
     } catch (const GatewayError &error) {
-      failure = error;
+      python::RaiseGatewayError(error);
     }
   }
-  if (failure.has_value())
-    python::RaiseGatewayError(*failure);
-}
 
-py::dict CallRunner(const ProgramRunnerLink &link, const std::string &command,
-                    const py::dict &request, const std::optional<double> limit_s) {
-  py::dict envelope;
-  envelope["api_version"] = std::string(kProgramCommandApiVersion);
-  envelope["command"] = command;
-  envelope["request"] = request;
-  const auto bytes = Dumps(envelope, false);
-  std::string reply;
-  std::optional<GatewayError> failure;
-  {
-    const py::gil_scoped_release release;
+  /// One M1 exchange: {ok: true, value} or {ok: false, error}.
+  py::dict Call(const std::string &command, const py::handle &request, const std::optional<double> limit_s) const {
+    std::optional<CanonicalValue> json;
+    std::optional<GatewayError> failure;
     try {
-      reply = link.Call(bytes, limit_s.has_value()
-                                   ? std::optional(Milliseconds(*limit_s))
-                                   : std::nullopt);
+      json = python::ToCanonical(request);
     } catch (const GatewayError &error) {
-      failure = error;
+      failure = RequestRefused({doc::DocumentError::kShape, error.what()});
     }
-  }
-  if (failure.has_value())
-    python::RaiseGatewayError(*failure);
-  const auto parsed = StrictLoads(reply);
-  if (!parsed.has_value())
-    RaiseResponseInvalid();
-  const py::dict &value = *parsed;
-  if (py::len(value) != 3 || !IsText(value, "api_version", true) ||
-      value["api_version"].cast<std::string>() !=
-          kProgramCommandResponseApiVersion ||
-      !value.contains("ok") || !py::isinstance<py::bool_>(value["ok"]))
-    RaiseResponseInvalid();
-  const bool ok = value["ok"].cast<bool>();
-  py::dict result;
-  result["ok"] = value["ok"];
-  if (ok) {
-    if (!value.contains("value"))
-      RaiseResponseInvalid();
-    result["value"] = value["value"];
+    Reply reply;
+    if (!failure.has_value()) {
+      const py::gil_scoped_release release;
+      try {
+        const std::string bytes = EncodeRequest(command, std::move(*json));
+        reply = DecodeExchange(
+            link_->Call(p1_hello_, bytes, limit_s.has_value() ? std::optional(Milliseconds(*limit_s)) : std::nullopt));
+      } catch (const GatewayError &error) {
+        failure = error;
+      }
+    }
+    if (failure.has_value())
+      python::RaiseGatewayError(*failure);
+    py::dict result;
+    result["ok"] = reply.ok;
+    result[reply.ok ? "value" : "error"] = python::ToPython(reply.member);
     return result;
   }
-  if (!value.contains("error") || !ErrorObject(value["error"]).has_value())
-    RaiseResponseInvalid();
-  result["error"] = value["error"];
-  return result;
-}
 
-py::object NextStatus(ProgramRunnerLink::Subscription &subscription,
-                      const double timeout_s) {
-  std::optional<std::string> message;
-  std::optional<GatewayError> failure;
-  {
-    const py::gil_scoped_release release;
-    try {
-      message = subscription.Next(Milliseconds(timeout_s));
-    } catch (const GatewayError &error) {
-      failure = error;
+  std::unique_ptr<StatusSubscription> SubscribeStatus() const {
+    std::unique_ptr<ProgramRunnerLink::Subscription> subscription;
+    std::optional<GatewayError> failure;
+    {
+      const py::gil_scoped_release release;
+      try {
+        subscription = link_->SubscribeStatus(p2_hello_);
+      } catch (const GatewayError &error) {
+        failure = error;
+      }
     }
+    if (failure.has_value())
+      python::RaiseGatewayError(*failure);
+    return std::make_unique<StatusSubscription>(std::move(subscription));
   }
-  if (failure.has_value())
-    python::RaiseGatewayError(*failure);
-  if (!message.has_value())
-    return py::none();
-  const auto parsed = StrictLoads(*message);
-  if (!parsed.has_value())
-    RaiseResponseInvalid();
-  const py::dict &value = *parsed;
-  if (py::len(value) != 3 || !IsText(value, "api_version", true) ||
-      value["api_version"].cast<std::string>() != kProgramStatusStreamApiVersion ||
-      !IsText(value, "type", true))
-    RaiseResponseInvalid();
-  const auto type = value["type"].cast<std::string>();
-  if (type == "frame" && value.contains("frame") &&
-      py::isinstance<py::dict>(value["frame"]))
-    return value["frame"];
-  if (type == "error" && value.contains("error") &&
-      py::isinstance<py::dict>(value["error"])) {
-    const auto error = py::reinterpret_borrow<py::dict>(value["error"]);
-    if (IsText(error, "code", true) && IsText(error, "message", false))
-      python::RaiseGatewayError(GatewayError(error["code"].cast<std::string>(),
-                                             error["message"].cast<std::string>(),
-                                             {}, "program_runner"));
-  }
-  RaiseResponseInvalid();
-}
+
+ private:
+  const std::string p1_hello_;
+  const std::string p2_hello_;
+  std::unique_ptr<ProgramRunnerLink> link_;
+};
 
 }  // namespace
+
+void RegisterProgramLinkStandIns(py::module_ &module);
 
 void RegisterProgramLink(py::module_ &module) {
   // The Manager's relay of the engine's two sockets (S1.10, M1 and M2).
   module.attr("MANAGER_RUN_SOCKET") = std::string(kManagerRunSocketName);
-  module.attr("MANAGER_RUN_STATUS_SOCKET") =
-      std::string(kManagerRunStatusSocketName);
-  py::class_<ProgramCommandServer>(module, "ProgramCommandServer")
-      .def(py::init([](const std::string &socket_root,
-                       const std::string &socket_name) {
-             return std::make_unique<ProgramCommandServer>(socket_root,
-                                                           socket_name);
-           }),
-           "socket_root"_a,
-           "socket_name"_a = std::string(kProgramCommandSocketName))
-      .def("start", &StartServer<ProgramCommandServer>)
-      .def("close", &ProgramCommandServer::Close,
-           py::call_guard<py::gil_scoped_release>())
-      .def("next", &NextRequest, "timeout_s"_a)
-      .def("reply", &SendReply, "token"_a, "reply"_a);
+  module.attr("MANAGER_RUN_STATUS_SOCKET") = std::string(kManagerRunStatusSocketName);
 
-  py::class_<ProgramStatusPublisher>(module, "ProgramStatusPublisher")
-      .def(py::init([](const std::string &socket_root,
-                       const std::string &socket_name) {
-             return std::make_unique<ProgramStatusPublisher>(socket_root,
-                                                             socket_name);
-           }),
-           "socket_root"_a,
-           "socket_name"_a = std::string(kProgramStatusSocketName))
-      .def("start", &StartServer<ProgramStatusPublisher>)
-      .def("close", &ProgramStatusPublisher::Close,
-           py::call_guard<py::gil_scoped_release>())
-      .def("publish", &PublishStatus, "program_cycle"_a, "critical"_a)
-      .def(
-          "withdraw",
-          [](ProgramStatusPublisher &publisher, const std::string &code,
-             const std::string &message) {
-            const py::gil_scoped_release release;
-            publisher.Withdraw(code, message);
-          },
-          "code"_a, "message"_a)
-      .def("request_read", &ProgramStatusPublisher::RequestRead,
-           py::call_guard<py::gil_scoped_release>())
-      .def(
-          "wait_read_request",
-          [](ProgramStatusPublisher &publisher,
-             const std::optional<double> timeout_s) {
-            const py::gil_scoped_release release;
-            return publisher.WaitReadRequest(
-                timeout_s.has_value() ? std::optional(Milliseconds(*timeout_s))
-                                      : std::nullopt);
-          },
-          "timeout_s"_a = py::none());
+  py::class_<StatusSubscription>(module, "ProgramStatusSubscription")
+      .def("next", &StatusSubscription::Next, "timeout_s"_a)
+      .def("close", &StatusSubscription::Close);
 
-  py::class_<ProgramRunnerLink::Subscription>(module, "ProgramStatusSubscription")
-      .def("next", &NextStatus, "timeout_s"_a)
-      .def("close", &ProgramRunnerLink::Subscription::Close);
+  py::class_<PyProgramRunnerLink>(module, "ProgramRunnerLink")
+      .def(py::init<const std::string &, const std::string &, double, const std::string &, const std::string &>(),
+           "socket_root"_a, "application_start_id"_a, "connect_limit_s"_a = 10.0,
+           "command_socket"_a = std::string(kManagerRunSocketName),
+           "status_socket"_a = std::string(kManagerRunStatusSocketName))
+      .def("call", &PyProgramRunnerLink::Call, "command"_a, "request"_a, "limit_s"_a = py::none())
+      .def("subscribe_status", &PyProgramRunnerLink::SubscribeStatus);
 
-  py::class_<ProgramRunnerLink>(module, "ProgramRunnerLink")
-      .def(py::init([](const std::string &socket_root, const double connect_limit_s,
-                       const std::string &command_socket,
-                       const std::string &status_socket) {
-             try {
-               return std::make_unique<ProgramRunnerLink>(
-                   socket_root, Milliseconds(connect_limit_s), command_socket,
-                   status_socket);
-             } catch (const GatewayError &error) {
-               python::RaiseGatewayError(error);
-             }
-           }),
-           "socket_root"_a, "connect_limit_s"_a = 10.0,
-           "command_socket"_a = std::string(kProgramCommandSocketName),
-           "status_socket"_a = std::string(kProgramStatusSocketName))
-      .def("call", &CallRunner, "command"_a, "request"_a,
-           "limit_s"_a = py::none())
-      .def(
-          "subscribe_status",
-          [](const ProgramRunnerLink &link) {
-            std::unique_ptr<ProgramRunnerLink::Subscription> subscription;
-            std::optional<GatewayError> failure;
-            {
-              const py::gil_scoped_release release;
-              try {
-                subscription = link.SubscribeStatus();
-              } catch (const GatewayError &error) {
-                failure = error;
-              }
-            }
-            if (failure.has_value())
-              python::RaiseGatewayError(*failure);
-            return subscription;
-          });
+  RegisterProgramLinkStandIns(module);
 }
 
 }  // namespace manyforge::headless::gateway

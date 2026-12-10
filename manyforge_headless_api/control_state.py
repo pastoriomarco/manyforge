@@ -321,6 +321,20 @@ def _without_ages(value: Any) -> Any:
     return value
 
 
+def _node_policies_text(run: dict[str, Any]) -> str | None:
+    """A run capture's node policies as exact JSON text (types kept: ``1``,
+    ``1.0`` and ``true`` differ), or ``None`` when they are not plain JSON."""
+
+    capture = run.get("capture")
+    policies = capture.get("node_policies") if isinstance(capture, dict) else None
+    if not isinstance(policies, list):
+        return None
+    try:
+        return json.dumps(policies, allow_nan=False, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return None
+
+
 def _shell_key(shell: dict[str, Any]) -> tuple[Any, ...]:
     return (
         control_shell_fact_key(shell, "runtime"),
@@ -529,6 +543,10 @@ class HeadlessControlStateSource:
         # The caller of a hold-releasing command, by its key (OD-457).
         self._release_caller = release_caller
         self._program_failure_control_revision: int | None = None
+        # The node policies of the last validated run capture, as exact JSON
+        # text, and their digest: a frame repeating them is not re-encoded in
+        # RFC 8785 (workflow item, OD-470 (z)).
+        self._verified_node_policies: tuple[str, str] | None = None
         self._program_failures: dict[str, _ProgramFailureOccurrence] = {}
         self._program_failures_resend = False
         self._program_failure_observer_failed = False
@@ -1033,22 +1051,37 @@ class HeadlessControlStateSource:
             and facts.program_cycle == cycle
         )
 
-    def _frame(self, event_class: str) -> ControlStateFrame:
+    def _frame(
+        self,
+        event_class: str,
+        control: ExecutionControlProjectionDTO | None = None,
+    ) -> ControlStateFrame:
+        """``control``: the projection of the current cycle the caller
+        already built (an accepted Program frame); else it is built here."""
+
         assert self._cycle is not None
         assert self._shell is not None
         return ControlStateFrame(
             generation=self._generation,
             event_class=event_class,
-            control=build_control_projection(self._cycle, self._ingress),
+            control=(
+                build_control_projection(self._cycle, self._ingress)
+                if control is None
+                else control
+            ),
             shell={**self._shell, **self._pump_facts},
         )
 
-    def _publish(self, event_class: str) -> None:
+    def _publish(
+        self,
+        event_class: str,
+        control: ExecutionControlProjectionDTO | None = None,
+    ) -> None:
         if not self._is_synchronized():
             return
         self._generation += 1
         self._publications[event_class] += 1
-        frame = self._frame(event_class)
+        frame = self._frame(event_class, control)
         self._published_observation_key = execution_observation_values_key(
             frame.shell.get("execution_control_state")
         )
@@ -1080,8 +1113,25 @@ class HeadlessControlStateSource:
         # identity must not poison recovery or publish new command freshness.
         ProgramCycleFrameDTO.model_validate(cycle)
         if cycle["run"] is not None:
-            HeadlessService._validate_program_run_snapshot(cycle["run"])
-        build_control_projection(cycle, self._ingress)
+            policies = _node_policies_text(cycle["run"])
+            HeadlessService._validate_program_run_snapshot(
+                cycle["run"],
+                node_policy_digest=(
+                    self._verified_node_policies[1]
+                    if policies is not None
+                    and self._verified_node_policies is not None
+                    and self._verified_node_policies[0] == policies
+                    else None
+                ),
+            )
+            if policies is not None:
+                # Validated: the capture's digest is these policies' digest.
+                self._verified_node_policies = (
+                    policies, cycle["run"]["capture"]["node_policy_digest"]
+                )
+        # Built once: it validates the cycle here and is this publication's
+        # projection (its freshness issued once).
+        control = build_control_projection(cycle, self._ingress)
         self._program_source_current = True
         self._source_transition("program", failed=False)
         self._cycle = cycle
@@ -1107,7 +1157,7 @@ class HeadlessControlStateSource:
             self._shell = shell
             self._shell_key = _shell_key(shell)
             self._semantic_reason = None
-        self._publish(event_class)
+        self._publish(event_class, control)
         if (
             event_class == "critical"
             and self._facts is not None
@@ -1433,11 +1483,15 @@ class HeadlessControlStateSource:
             or targets.get("identity") != control.get("identity")
         ):
             targets = control = None
+        # The captured fact objects themselves (never mutated): a shell
+        # rebuilt for a new Program frame keeps their identity, so a session's
+        # delta skips them without comparing their keys (workflow item,
+        # OD-470 (z)).
         return {
-            "runtime": dict(facts.runtime),
-            "alarms": dict(facts.alarms),
+            "runtime": facts.runtime,
+            "alarms": facts.alarms,
             "component_overview": facts.reduce(),
-            "authoring_admission": dict(facts.authoring_admission),
+            "authoring_admission": facts.authoring_admission,
             # Beside the Kernel's Idle admission: whether the existing
             # Program run leaves the Draft editable (one rule, also applied
             # by Composer to every Draft edit).

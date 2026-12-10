@@ -153,6 +153,16 @@ core::ComponentState PointCloudSourceAdapter::State(const std::int64_t now_ns) c
       forwarding, observed, static_cast<std::int64_t>(settings_.stream_budget_s * 1e9), now_ns);
 }
 
+std::optional<std::int64_t> PointCloudSourceAdapter::NextStateChangeAt(
+    const std::int64_t now_ns) const {
+  const auto observed = link_->Observed();
+  const auto budget = static_cast<std::int64_t>(settings_.stream_budget_s * 1e9);
+  if (!observed.watching || !observed.last_received_ns ||
+      now_ns - *observed.last_received_ns > budget)
+    return std::nullopt;
+  return *observed.last_received_ns + budget + 1;
+}
+
 core::ActionResult PointCloudSourceAdapter::Run(const core::ComponentAction action,
                                                 std::stop_token) {
   core::ActionResult result;

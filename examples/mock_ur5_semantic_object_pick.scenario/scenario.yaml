@@ -7,11 +7,11 @@
   "description": "Mock UR5 semantic object pick. A model selects one scene object from a deterministic manifest plus a viewer snapshot, and the pick sequence is then computed deterministically from the scene state. Needs a model endpoint; Load and Execute the Program.",
   "members": {
     "deployment.yaml": "sha256:fa7c23858583f12fbd78d6a174f3605dc1cccafb56c2901480a8fff15b503874",
-    "program.yaml": "sha256:4f6b9eb95f162abd340e3c47a00a628c6b44b82cd9b8d7ce66d918553114b574"
+    "program.yaml": "sha256:ff62d1593e8032c80e64dd89e2e4180ae7b663a557829fc8eea1ca7dcf7999ad"
   },
   "name": "mock_ur5_semantic_object_pick",
   "saved_status": {
-    "checked_content_digest": "sha256:a462837fef00bac2081f107f290a79888c2db465bdec8f50fef4408e55a67d57",
+    "checked_content_digest": "sha256:ff2e81075a77c0cc2eb6c71b07a5f9b0e89d2d3e33bd035ebfa7517916db8fe6",
     "last_known_status": "unknown",
     "manyforge_version": "0.4.2"
   },

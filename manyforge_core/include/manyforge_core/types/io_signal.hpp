@@ -175,7 +175,10 @@ enum class IoSourceLossReason {
   kDisconnected,
   kIncarnationChanged,
   kIngressOverflow,
-  kIngressLoss
+  kIngressLoss,
+  /// The exact installed Program-values sender declared its own source lost
+  /// (its `lost` frame; OD-498 (c), OD-499 (52)).
+  kSenderDeclaredLost
 };
 
 enum class IoIngressLossReason {

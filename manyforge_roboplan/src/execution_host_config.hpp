@@ -57,12 +57,16 @@ inline constexpr int kManagedProgramArtifactRootFd = 8;
 // package root.
 inline constexpr int kManagedSceneContentRootFd = 9;
 inline constexpr int kSocketBacklog = 16;
-// The host tick: subordinate reconciliation and the component-state refresh.
-inline constexpr int kReconcilePeriodMilliseconds = 5;
-// Room in a connected client's receive queue for its one reply datagram; it
-// runs out only for a client that is gone or never reads. A request itself
-// is waited for without a time limit.
-inline constexpr int kResponseSendDeadlineMilliseconds = 100;
+// OD-470 (bf), C3: the connections each execution-command lane holds at once
+// (waiting for their request, or an observation session between requests).
+// A client beyond it is accepted, answered `execution_command_lane_busy` and
+// closed; the lane's table never grows. Each value is set from the Orin
+// measurement of concurrent clients per lane; the current one is a
+// placeholder until that measurement.
+inline constexpr std::size_t kOrdinaryLaneClientCapacity = 16U;
+inline constexpr std::size_t kStopLaneClientCapacity = 16U;
+inline constexpr std::size_t kObservationLaneClientCapacity = 16U;
+inline constexpr std::size_t kComponentLaneClientCapacity = 16U;
 // Requests the ordinary socket handed to one deferred lane and that are not
 // yet answered: the one executing plus those queued behind it. Upstream
 // admits one preview per cell target; this host-side bound keeps a

@@ -11,6 +11,8 @@ from typing import Any
 
 import pytest
 
+import manyforge_headless_py  # type: ignore[import-not-found]
+
 from manyforge_headless_api import cell_admission
 from manyforge_headless_api.cell_admission import (
     CellAdmissionClient,
@@ -212,6 +214,7 @@ def _attention_projection(generation: int = 4) -> dict[str, Any]:
             "retained_bundle_id": "bundle.1",
         },
         "cell_id": "cell.test",
+        "disk_cannot_keep_records": False,
         "generation": generation,
         "members": [
             {
@@ -231,25 +234,6 @@ def _attention_projection(generation: int = 4) -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize(
-    "payload",
-    [
-        b'{"api_version":"manyforge.execution_command_response.v5",'
-        b'"api_version":"manyforge.execution_command_response.v5"}',
-        b'{"ok":NaN}',
-        b'{ "ok":true}',
-        b"[]",
-        b"\xff",
-    ],
-)
-def test_strict_response_rejects_duplicate_nonfinite_noncanonical_packets(
-    payload: bytes,
-) -> None:
-    with pytest.raises(CellAdmissionError) as invalid:
-        CellAdmissionClient._strict_object(payload)
-    assert invalid.value.code == "execution_command_response_invalid"
-
-
 def test_publication_waits_for_its_answer_until_stopped(tmp_path) -> None:
     """OD-307: a peer that accepts but never answers is waited for; only the
     caller's stop pipe (or the peer closing) ends the wait."""
@@ -264,7 +248,7 @@ def test_publication_waits_for_its_answer_until_stopped(tmp_path) -> None:
     def serve() -> None:
         connection, _address = listener.accept()
         with connection:
-            connection.recv(cell_admission.MAXIMUM_PACKET_BYTES)
+            connection.recv(manyforge_headless_py.MAXIMUM_EXECUTION_PACKET_BYTES)
             received.set()
             done.wait()  # never answers
 
@@ -323,7 +307,7 @@ def _host_that_exits_before_answering(run_root, socket_file: str):
     def serve() -> None:
         connection, _address = listener.accept()
         with connection:
-            connection.recv(cell_admission.MAXIMUM_PACKET_BYTES)
+            connection.recv(manyforge_headless_py.MAXIMUM_EXECUTION_PACKET_BYTES)
 
     peer = threading.Thread(target=serve, daemon=True)
     peer.start()

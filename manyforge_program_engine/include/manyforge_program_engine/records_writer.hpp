@@ -24,11 +24,22 @@
 // the writer waits on its condition only. At shutdown queued log lines are
 // written and queued records are counted lost (delivery never extends the
 // engine's shutdown, diagnostics.py `close`).
+//
+// F2 (OD-496): the hand-off carries typed facts, never a name/value tree.
+// The batch entries (attempts, run events) wait in a ring of
+// `attempt_capacity` slots made at construction: a submit copies or moves
+// the facts into a slot (its texts' buffers kept, an identity reserved at
+// its 256-byte bound), so the loop allocates nothing for a batch entry; the
+// writer swaps a batch's slots with its own and encodes them
+// (HistoryEncoder, the generated P4 encoder). A standalone record arrives
+// encoded (its frame) in a ring of `record_capacity` texts.
 
 #include "manyforge_program_engine/event_loop.hpp"
+#include "manyforge_program_engine/history_records.hpp"
 #include "manyforge_program_engine/types.hpp"
 
 #include <manyforge_core/process_diagnostics.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
 
 #include <condition_variable>
 #include <cstddef>
@@ -37,31 +48,31 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 namespace manyforge::program_engine {
 
-/// The P4 frame (contract §7, new): each frame carries one record in its
-/// own format.
-inline constexpr std::string_view kRecordsStreamSchema =
-    "manyforge.program_records_stream.v1";
-/// One Program Reset's outcome on P4 (S2.5: the runner's
-/// `POST /api/execution/history/program-reset-outcomes` body, models.py
-/// ProgramResetOutcomeRequest, with this schema).
-inline constexpr std::string_view kProgramResetOutcomeSchema =
-    "manyforge.program_reset_outcome.v1";
 /// The batch of finished node attempts and run events (contract §7: v2 → v3
 /// on P4, read by the Manager's historian, S1.10; v4 adds the outcome
-/// `not_started`, OD-440).
+/// `not_started`, OD-440): its `schema_version`, which names its P4 record
+/// arm (p4.fbs P4Record).
 inline constexpr std::string_view kNodeAttemptBatchSchema =
     "manyforge.program_node_attempt_batch.v4";
-/// P4 uses P2's bound with the same continuation packets (O24).
-inline constexpr std::size_t kMaximumRecordFrameBytes = 16U * 1024U * 1024U;
+/// P4's message bound (p4.fbs P4Frame request_bytes, O24).
+inline constexpr std::size_t kMaximumRecordFrameBytes = link::catalog::kP4FrameRequestBytes;
+
+/// The engine's P4 Hello (OD-470 (j)): `P4Frame{hello}`, role
+/// program_runner, P4's schema version; the first message of every
+/// subscription (the records socket sends it, program_link.hpp).
+[[nodiscard]] std::string EncodeP4Hello(std::string_view application_start_id);
 
 /// S2.5: P4's sending side (the records socket, its one subscriber, the
-/// continuation packets). Called on the records writer's thread only; it may
+/// continuation packets). Each frame is one `P4Frame{record}` message
+/// (p4.fbs). Called on the records writer's thread only; it may
 /// wait for socket room, and returns false when the frame was not delivered
 /// (no subscriber, the peer gone). It must return when its peer is gone.
 class RecordsChannel {
@@ -74,8 +85,6 @@ class RecordsChannel {
 using LogLineWriter =
     std::function<void(core::LogSeverity severity, std::string_view text,
                        std::string_view code)>;
-/// UTC nanoseconds, for the loss times a batch carries.
-using UtcClock = std::function<std::int64_t()>;
 
 struct RecordsLimits {
   std::size_t attempt_capacity{512U};
@@ -97,17 +106,6 @@ struct DeliveryHealth {
   bool closed{false};
 };
 
-/// Where History records are handed (the RecordsWriter in production; a
-/// fake in tests). Every call returns at once (memory only).
-class RecordSubmitter {
- public:
-  virtual ~RecordSubmitter() = default;
-  virtual void SubmitAttempt(CanonicalValue attempt) noexcept = 0;
-  virtual void SubmitRunEvent(CanonicalValue event) noexcept = 0;
-  /// A standalone record (its own `schema_version`) in its own P4 frame.
-  virtual void SubmitRecord(CanonicalValue record) noexcept = 0;
-};
-
 class RecordsWriter final : public LogSink, public RecordSubmitter {
  public:
   /// `channel` may be null until P4 exists (S2.5): records are then lost and
@@ -122,24 +120,25 @@ class RecordsWriter final : public LogSink, public RecordSubmitter {
   /// is written with the next line that fits.
   void Line(core::LogSeverity severity, std::string_view code,
             std::string text) noexcept override;
-  /// One finished node attempt (its record in the batch format's attempt
-  /// shape, S2.3/S2.5).
-  void SubmitAttempt(CanonicalValue attempt) noexcept override;
+  /// One finished node attempt (its facts, checked by HistoryRecorder).
+  void SubmitAttempt(const AttemptRecordFacts &attempt) noexcept override;
   /// One run event (started, finished, audit), stamped by its producer.
-  void SubmitRunEvent(CanonicalValue event) noexcept override;
-  /// One standalone record (a Program Reset outcome, node counts, a flight
-  /// recorder): bounded, a full or closed queue drops it and counts it
+  void SubmitRunEvent(RunEventFacts &&event) noexcept override;
+  /// One standalone record's frame (a Program Reset outcome, node counts, a
+  /// flight recorder): bounded, a full or closed queue drops it and counts it
   /// (OD-215).
-  void SubmitRecord(CanonicalValue record) noexcept override;
+  void SubmitRecord(std::span<const std::uint8_t> frame) noexcept override;
 
   [[nodiscard]] DeliveryHealth AttemptHealth() const;
   [[nodiscard]] DeliveryHealth RecordHealth() const;
   [[nodiscard]] std::uint64_t dropped_log_lines() const;
 
  private:
+  /// One batch entry: an attempt or a run event (`attempt`).
   struct Entry {
     bool attempt{true};
-    CanonicalValue value;
+    AttemptRecordFacts attempt_facts;
+    RunEventFacts event_facts;
   };
   struct LogEntry {
     core::LogSeverity severity{core::LogSeverity::kWarning};
@@ -159,14 +158,20 @@ class RecordsWriter final : public LogSink, public RecordSubmitter {
   };
 
   void Write(std::stop_token stop);
-  void Submit(Entry entry) noexcept;
+  /// The next free slot, or null when the queue is closed or full (the
+  /// entry is then lost and counted). Under `mutex_`.
+  [[nodiscard]] Entry *FreeSlotLocked();
   void LoseLocked(Delivery &delivery, std::uint64_t count, bool batch);
   void Unreport(const Loss &loss);
-  void Deliver(std::deque<Entry> entries);
-  void DeliverRecord(CanonicalValue record);
+  /// Sends the first `count` entries of `batch_`.
+  void Deliver(std::size_t count);
+  /// Sends batch_[first, first + count) (halved while it does not fit one
+  /// frame, OD-505 (71)); the number delivered. `loss` goes with the first
+  /// frame sent and is reset then.
+  std::size_t DeliverEntries(std::size_t first, std::size_t count, std::optional<HistoryEncoder::Loss> &loss);
+  void DeliverRecord();
   void WriteLines(std::deque<LogEntry> lines, std::uint64_t dropped);
-  [[nodiscard]] bool SendRecord(const CanonicalValue &record);
-  [[nodiscard]] std::string Wall(std::int64_t utc_ns) const;
+  [[nodiscard]] bool Send(std::span<const std::uint8_t> frame);
 
   const std::string application_start_id_;
   RecordsChannel *const channel_;
@@ -176,8 +181,15 @@ class RecordsWriter final : public LogSink, public RecordSubmitter {
 
   mutable std::mutex mutex_;
   std::condition_variable_any ready_;
-  std::deque<Entry> entries_;
-  std::deque<CanonicalValue> records_;
+  /// The batch entries' ring (attempt_capacity slots): `entries_count_`
+  /// queued from `entries_head_`.
+  std::vector<Entry> entries_;
+  std::size_t entries_head_{0U};
+  std::size_t entries_count_{0U};
+  /// The standalone frames' ring (record_capacity slots).
+  std::vector<std::string> records_;
+  std::size_t records_head_{0U};
+  std::size_t records_count_{0U};
   std::deque<LogEntry> log_lines_;
   std::uint64_t dropped_lines_{0U};
   std::uint64_t dropped_lines_total_{0U};
@@ -185,6 +197,16 @@ class RecordsWriter final : public LogSink, public RecordSubmitter {
   Delivery records_delivery_;
   std::optional<Loss> unreported_;
   bool closed_{false};
+  // The writer thread's own (cold path, OD-470 (p): History is written
+  // behind, never on the reaction path).
+  /// The batch being sent (attempt_batch slots, swapped with the ring's).
+  std::vector<Entry> batch_;
+  std::vector<const AttemptRecordFacts *> batch_attempts_;
+  std::vector<const RunEventFacts *> batch_events_;
+  /// The standalone frame being sent (swapped with the ring's).
+  std::string standalone_;
+  /// The P4 frames' one encoder, reused.
+  HistoryEncoder encoder_;
   std::jthread writer_;
 };
 

@@ -14,6 +14,8 @@ import json
 from pathlib import Path
 from typing import Any, Final
 
+import rfc8785
+
 
 RECEIPT_SCHEMA: Final = "manyforge.program_model_attempt_commit.v1"
 
@@ -40,13 +42,16 @@ class ManagerModelAttemptAuditSink:
         self._root = str(manager_run_root)
         self._commit = commit or _native_commit()
 
-    def commit(self, record: Mapping[str, Any]) -> None:
+    def commit(self, record: Mapping[str, Any]) -> str:
+        """Commits ``record``; the History record's ``event_id`` (the record
+        that keeps the attempt's whole failure text, OD-501 (3))."""
+
         model_attempt_id = record.get("model_attempt_id")
         if not isinstance(model_attempt_id, str) or not model_attempt_id:
             raise ModelAttemptAuditCommitError("Program model-attempt identity is absent")
-        text = json.dumps(
-            dict(record), allow_nan=False, ensure_ascii=False, separators=(",", ":"), sort_keys=True
-        )
+        # RFC 8785 canonical JSON, as the Manager requires: an integral float
+        # such as ``latency_ms: 0.0`` is written ``0`` (I-266).
+        text = rfc8785.dumps(dict(record)).decode("utf-8")
         envelope = json.loads(self._commit(self._root, text))
         if envelope.get("ok") is not True:
             error = envelope.get("error") or {}
@@ -66,6 +71,7 @@ class ManagerModelAttemptAuditSink:
             raise ModelAttemptAuditCommitError(
                 "History returned an invalid Program model-attempt receipt"
             )
+        return receipt["event_id"]
 
 
 __all__ = [

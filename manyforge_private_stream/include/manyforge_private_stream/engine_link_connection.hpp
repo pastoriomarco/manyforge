@@ -1,48 +1,45 @@
 #pragma once
 
-// The two ends of one engine link (engine_link.hpp; contract §1).
+// A receiver's end of one engine link (engine_link.hpp; contract §1), and the
+// close report the engine's end (the event loop's EngineLinkPort,
+// manyforge_program_engine) gives its loop.
 //
-// EngineLink, the engine's end: one per receiver (L1, L2, L3), one reader
-// thread and one writer thread (contract §1, "Threads and rules"). The reader
-// decodes each receiver frame, checks the sequence rules and hands the frame
-// to the engine; the writer sends the queued frames and waits only for socket
-// room. A closed link is reported once, with every request that has no
-// result: their outcome is unknown, they are never re-sent, and the link is
-// not reopened (OD-405).
+// EngineLinkReceiver (the execution host's `execution-engine.sock`, the
+// Manager's `manager-engine.sock`, the model receiver's `model-receiver.sock`):
+// served by the receiver's own thread through `Serve` after its poll (or
+// `Run`). It holds one link per lifetime: the first connection whose hello
+// names the engine, this application start and the link's schema version.
+// Any other connection is closed at once; after the held link closed, every
+// later one is closed at once (no reconnect during an application start).
+// When the link closes the receiver does nothing beyond dropping what is
+// still queued for it (OD-122: the Manager ends the application on the
+// engine's exit; OD-116).
 //
-// EngineLinkReceiver, a receiver's end (the execution host's
-// `execution-engine.sock`, the Manager's `manager-engine.sock`): served by
-// the receiver's own thread through `Serve` after its poll (or `Run`), so the
-// Manager's command lane can poll it beside its one-shot socket. It holds one
-// link per lifetime: the first connection whose hello names the engine and
-// this application start. Any other connection is closed at once; after the
-// held link closed, every later one is closed at once (no reconnect during an
-// application start). When the link closes the receiver does nothing beyond
-// dropping what is still queued for it (OD-122: the Manager ends the
-// application on the engine's exit; OD-116).
+// Each request is verified as the link's root (OD-470 (s): a frame that does
+// not verify ends the link with the profile's error frame) and handed over
+// as a ReceivedRequest: the bytes as read, moved, with typed views. Each
+// answer and fact is encoded by its producer, one encoder per producing
+// thread (OD-470 (ax)); the link's one writer sends them in queue order (the
+// transport keeps that order, model §8.1: no sequence number on the wire).
 //
 // Rules (AGENTS.md, "Concurrency and real-time rules"):
-// - One leaf lock per link guards the outgoing queue, the closed state and
-//   the sequence state; under it only bounded memory work, never a socket
-//   call, an encode of a frame body, a handler call or a second lock.
-// - Handlers run on the reader (engine) or serving (receiver) thread and must
-//   not block: they hand the frame on (the run's inbox, an element's line).
-// - No timer, no time limit after the first connect (which the caller makes,
-//   e.g. gateway::PinnedRunRoot::Connect with its connect limit), no disk.
-// TODO(S1.5, S2.1): the outgoing queues are bounded by the capacities sized at
-// `open_run` (contract §1, "Capacities"); until then by the outstanding
-// requests the engine holds and the frames the receiver hands over.
+// - One leaf lock per link guards the outgoing queue and the closed state;
+//   under it only bounded memory work, never a socket call, an encode, a
+//   handler call or a second lock.
+// - Handlers run on the serving thread and must not block: they hand the
+//   request on (an element's line, the planner pool).
+// - No timer, no time limit after the first connect, no disk.
 
 #include "manyforge_private_stream/engine_link.hpp"
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
 #include <stop_token>
 #include <string>
-#include <thread>
-#include <variant>
-#include <vector>
+#include <string_view>
 
 namespace manyforge::engine_link {
 
@@ -59,64 +56,25 @@ enum class CloseCause {
   kReceiveFailed,
   /// Closed by this side (`Close`, the process stopping).
   kClosedHere,
+  /// A non-blocking send found the peer's socket buffer full: the peer
+  /// stopped reading, a link fault (OD-470 (aw), (w)).
+  kPeerStoppedReading,
 };
 
 [[nodiscard]] std::string_view CloseCauseName(CloseCause cause) noexcept;
 
-/// The engine's report of its closed link: a component fault (OD-405).
+/// The engine's report of its closed link: a component fault (OD-405). Every
+/// request of the link without its result has outcome `unknown` with `code`
+/// and is never re-sent; the engine's routes hold those requests (design N5).
 struct LinkClosed {
   /// The profile's connection-lost code: `execution_owner_connection_lost`,
   /// `manager_connection_lost` or `model_receiver_connection_lost`.
   std::string code;
   CloseCause cause{CloseCause::kPeerClosed};
-  /// The peer's error frame (kPeerError) or the defect found here
-  /// (kViolation).
-  std::optional<LinkError> error;
-  /// Every request without its result, in request-id order: each is
-  /// recorded with outcome `unknown` and `code`, and never re-sent.
-  // TODO(S2.1, S2.4): the engine ends every run and records these.
-  std::vector<OutstandingRequest> outstanding;
-};
-
-/// The engine's end of one link.
-class EngineLink {
- public:
-  struct Handlers {
-    /// Every receiver frame after the hello, in `seq` order, on the reader
-    /// thread. Must not block.
-    // TODO(S2.1): post to the run's inbox and set its wake flag.
-    std::function<void(ReceiverFrame)> frame;
-    /// Once, on the reader thread, when the link closed. Must not block.
-    std::function<void(LinkClosed)> closed;
-  };
-
-  /// Takes the connected SEQPACKET socket `connected`, queues the hello
-  /// (role `program_runner`, `application_start_id`) and starts the reader
-  /// and the writer.
-  EngineLink(int connected, LinkProfile profile,
-             std::string application_start_id, Handlers handlers);
-  /// Close().
-  ~EngineLink();
-  EngineLink(const EngineLink &) = delete;
-  EngineLink &operator=(const EngineLink &) = delete;
-
-  /// Hands `request` to the writer, memory only, and returns its request id,
-  /// which is assigned here (the `request_id` passed in is ignored). Called
-  /// from one thread only (the engine's event loop). A request that cannot be
-  /// encoded or is over its bound is refused with the profile's code and
-  /// nothing is sent; once the link closed every request is refused with the
-  /// connection-lost code.
-  [[nodiscard]] std::variant<std::uint64_t, LinkError> Send(Request request);
-
-  /// Ends the link: the reader reports it closed (kClosedHere) unless it
-  /// already did, and both threads end. Not from a handler.
-  void Close() noexcept;
-
- private:
-  struct State;
-  std::shared_ptr<State> state_;
-  std::jthread writer_;
-  std::jthread reader_;
+  /// The verified error frame of the peer (kPeerError) or the one this side
+  /// sent for the defect it found (kViolation); empty otherwise. Read its
+  /// typed error zero-copy with ErrorOf(link, error_frame).
+  std::string error_frame;
 };
 
 /// A receiver's end of its link.
@@ -124,10 +82,9 @@ class EngineLinkReceiver {
  public:
   /// Each request in send order, on the serving thread. Must not block:
   /// apply at once what is a short state change, hand the rest to its line.
-  /// The Manager's serving thread is its scene element's one line (contract
-  /// §1, §5.6), so its handler runs the scene request there.
-  // TODO(S1.5): the execution host's element routing.
-  using RequestHandler = std::function<void(Request)>;
+  /// The Manager's link thread serves its manager element inline and hands
+  /// scene requests to its command lane (OD-470 (bh) 113).
+  using RequestHandler = std::function<void(ReceivedRequest)>;
   /// Called once, on the serving thread with no lock held, when the link is
   /// held (the engine's hello answered): frames queued from then on reach
   /// the engine. Must not block.
@@ -152,16 +109,55 @@ class EngineLinkReceiver {
   /// Polls and serves until `stop` (a receiver's own link thread).
   void Run(int listening, std::stop_token stop);
 
-  /// Any thread; memory only. Queue one frame on the held link, in the order
-  /// of these calls (its `seq` order). False when no link is held: the frame
-  /// is dropped (before the hello or after the link closed).
-  bool SendAccepted(std::uint64_t request_id, CanonicalValue::Object value);
-  bool SendResult(std::uint64_t request_id, CanonicalValue::Object value);
-  bool SendRefusal(std::uint64_t request_id, LinkError error);
-  // TODO(S1.6): facts are read from the Kernel's change signal in Kernel
-  // order; this hand-off is their one way onto the link.
-  bool SendFact(std::string fact, CanonicalValue::Object subject,
-                CanonicalValue::Object value);
+  // The connection's one queue (OD-470 (bo), (bp)): a fixed set of slots in
+  // send order, its storage sized only at configuration (the hello, a run's
+  // open, the declared subjects), never on a send:
+  // - frame slots: the engine's outstanding routes x 2 (`accepted` +
+  //   `result`): the hello's `owner_routes` and each run's `route_capacity`
+  //   (L1 `open_run`, L2/L3 run-capacity notices), plus the frames of
+  //   "queued" facts (catalog::FactEdgeCapacity per subject) and, until
+  //   decision 157, "pending" ones, which their producer adds
+  //   (AddFrameSlots / RemoveFrameSlots);
+  // - one slot per declared subject (DeclareSubject), holding its latest
+  //   fact and, for an "ordered" fact, its edges since its last delivery.
+  // A frame with no free slot means the engine has more answers pending
+  // than its routes allow: it stopped reading, a link fault (the link ends);
+  // never a loss, never growth.
+
+  /// Any thread; memory only. Queues one answer frame (`accepted` or
+  /// `result` of the profile's link) on the held link, sent in the order of
+  /// these calls. False when no link is held: the frame is dropped (before
+  /// the hello or after the link closed), and when no frame slot is free: the
+  /// link ends.
+  bool Send(std::string frame);
+  /// Any thread; memory only after one read of the frame (the producer's own
+  /// bytes). A fact by its generated form (catalog::FactFormOf):
+  /// - "latest": replaces the subject's fact not yet sent;
+  /// - "ordered" (encoded with catalog::FactEdgeCapacity placeholder entries,
+  ///   every field ~0, and `edge_count = ~0u`): also records its deciding
+  ///   members in the subject's entries (first-seen, row and scope ordinals,
+  ///   WIRE-SWITCH-042.md §8b);
+  /// - "queued" and "pending": a frame slot each, as Send (`subject` unused).
+  /// A subject's fact moves to the end of the queue: it never goes ahead of a
+  /// frame queued before it. OD-470 (bp): no decisive transient is missed.
+  bool Publish(std::uint32_t subject, std::string fact_frame);
+  /// Whether `subject` has a fact not yet sent (a per-request subject slot
+  /// is reused only when it has none).
+  [[nodiscard]] bool SubjectPending(std::uint32_t subject) const;
+  /// Configuration time, any thread: frame slots added or removed (a run's
+  /// routes x 2, a queued fact's frames). Removed slots stay admitted until
+  /// the frames queued before the removal have been taken: a closed scope's
+  /// last frames never take the room of another scope's (C3, C17).
+  void AddFrameSlots(std::size_t frames);
+  void RemoveFrameSlots(std::size_t frames);
+  /// Configuration time, any thread: subject `subject` (index chosen by the
+  /// producer) with room for `edge_capacity` entries (an "ordered" fact's
+  /// catalog::FactEdgeCapacity; 0 for a "latest" fact). Never shrinks.
+  void DeclareSubject(std::uint32_t subject, std::uint32_t edge_capacity);
+  /// Any thread. A refused request's result: EncodeReceiverRefusal (a cold
+  /// path; the profile's `frame_too_large_code` only for a producer defect,
+  /// OD-499 (50)). Then as Send.
+  bool SendRefusal(std::uint64_t request_id, const LinkErrorIn &error);
 
  private:
   struct State;

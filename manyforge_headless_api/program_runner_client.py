@@ -13,6 +13,9 @@ A command, and the cycle status read that decides whether a command is
 forwarded, wait for the runner's answer with only the connect limited; every
 other read ends within ``timeout_seconds`` as a whole
 (``program_runner_unavailable``, ``transport_error`` ``read_timeout``).
+
+The frames are binary (p1.fbs, p1_reply.fbs, p2.fbs); the core decodes and
+encodes them once and gives this adapter today's JSON (OD-470 (br)).
 """
 
 from __future__ import annotations
@@ -180,6 +183,7 @@ class ProgramRunnerClient:
         self,
         socket_root: Path | str,
         *,
+        application_start_id: str | None = None,
         timeout_seconds: float = 30.0,
         link: Any | None = None,
     ) -> None:
@@ -196,8 +200,11 @@ class ProgramRunnerClient:
         self._read_limit_seconds = timeout_seconds
         if link is None:
             try:
+                # The Hello of each M1 exchange and M2 subscription names
+                # this application start (common.fbs Hello).
                 link = core.ProgramRunnerLink(
                     str(socket_root),
+                    application_start_id,
                     timeout_seconds,
                     command_socket=core.MANAGER_RUN_SOCKET,
                     status_socket=core.MANAGER_RUN_STATUS_SOCKET,

@@ -32,11 +32,8 @@ const std::set<std::string> kEditFields{
 const std::set<std::string> kActivationFields{"application_start_id", "apply_id",
                                               "project_path", "record_digest"};
 
-[[nodiscard]] TypedError StorageError(std::string message) {
-  TypedError error;
-  error.code = std::string(codes::kPersistentKeyStorageUnavailable);
-  error.message = std::move(message);
-  return error;
+[[nodiscard]] TypedError StorageError(const std::string &message) {
+  return TypedError::Plain(codes::kPersistentKeyStorageUnavailable, message);
 }
 
 [[nodiscard]] bool BoundedId(const std::string_view value) noexcept {
@@ -171,17 +168,6 @@ class RegisterBinding final : public PersistentValues {
 
 }  // namespace
 
-std::string DeclarationFingerprint(const KeyDeclaration &declaration) {
-  CanonicalValue::Object fields;
-  for (const auto &field : declaration.fields)
-    fields.emplace_back(field.name, CanonicalValue(field.type));
-  const CanonicalValue structure(CanonicalValue::Object{
-      {"fields", CanonicalValue(std::move(fields))},
-      {"type", CanonicalValue(declaration.type)},
-  });
-  return content_identity::sha256_digest(json_text::PythonCompactAscii(structure));
-}
-
 RegisterEditIdentity RegisterEditIdentity::FromOrigin(const WriteOrigin &origin) {
   RegisterEditIdentity edit;
   edit.request_key = origin.request_key;
@@ -204,8 +190,7 @@ PersistentRegister::PersistentRegister(std::filesystem::path path,
                                        LogSink &log)
     : path_(std::move(path)),
       application_start_id_(std::move(application_start_id)),
-      log_(log),
-      edits_(std::make_shared<const std::vector<CanonicalValue>>()) {}
+      log_(log) {}
 
 std::variant<std::unique_ptr<PersistentRegister>, TypedError> PersistentRegister::Open(
     const std::filesystem::path &directory, std::string application_start_id,
@@ -220,6 +205,10 @@ std::variant<std::unique_ptr<PersistentRegister>, TypedError> PersistentRegister
       log));
   if (auto refused = registry->Load())
     return std::move(*refused);
+  // The writer's own copy of the document, before its thread starts (F7:
+  // afterwards it receives only the changes).
+  registry->written_ = State{registry->rows_, registry->edits_, registry->sequence_,
+                             registry->activation_};
   registry->writer_ = std::jthread(
       [raw = registry.get()](const std::stop_token stop) { raw->Write(stop); });
   return registry;
@@ -282,14 +271,12 @@ std::optional<TypedError> PersistentRegister::Load() {
       document.is_object() ? document.find_object_member("schema_version") : nullptr;
   if (found == nullptr || !found->is_string() ||
       found->as_string() != kRegisterSchema) {
-    TypedError error;
-    error.code = std::string(codes::kPersistentKeyRegisterVersionUnsupported);
-    error.message = "persistent-key register " + path_.string() +
-                    " has another schema_version; this Program engine reads only '" +
-                    std::string(kRegisterSchema) +
-                    "'. It was left untouched: move it aside to start with an "
-                    "empty register.";
-    return error;
+    return TypedError::Plain(codes::kPersistentKeyRegisterVersionUnsupported,
+                             "persistent-key register " + path_.string() +
+                                 " has another schema_version; this Program engine reads only '" +
+                                 std::string(kRegisterSchema) +
+                                 "'. It was left untouched: move it aside to start with an "
+                                 "empty register.");
   }
   const auto &object = document.as_object();
   const CanonicalValue &sequence = At(object, "sequence");
@@ -344,7 +331,7 @@ std::optional<TypedError> PersistentRegister::Load() {
                                 static_cast<std::uint64_t>(apply.as_number())};
   }
   rows_ = std::move(loaded);
-  edits_ = std::make_shared<const std::vector<CanonicalValue>>(edits.as_array());
+  edits_.assign(edits.as_array().begin(), edits.as_array().end());
   sequence_ = static_cast<std::uint64_t>(sequence.as_number());
   activation_ = std::move(stored);
   return std::nullopt;
@@ -377,32 +364,34 @@ CanonicalValue PersistentRegister::Audit(const RegisterEditIdentity &edit,
   });
 }
 
-void PersistentRegister::Change(std::map<Identity, std::shared_ptr<const Row>> rows,
-                                const std::uint64_t sequence,
-                                std::vector<CanonicalValue> audits,
-                                std::optional<RegisterActivation> activation) {
-  if (!audits.empty()) {
-    auto edits = std::make_shared<std::vector<CanonicalValue>>(*edits_);
-    for (auto &audit : audits)
-      edits->push_back(std::move(audit));
-    if (edits->size() > kMaximumRegisterEdits)
-      edits->erase(edits->begin(),
-                   edits->begin() +
-                       static_cast<std::ptrdiff_t>(edits->size() - kMaximumRegisterEdits));
-    edits_ = std::move(edits);
-  }
-  rows_ = std::move(rows);
-  sequence_ = sequence;
-  if (activation.has_value())
-    activation_ = std::move(activation);
-  auto state = std::make_shared<State>();
-  state->rows = rows_;  // Pointers to immutable rows: bounded by the row cap.
-  state->edits = edits_;
-  state->sequence = sequence_;
-  state->activation = activation_;
+void PersistentRegister::Keep(std::deque<CanonicalValue> &edits, CanonicalValue audit) {
+  edits.push_back(std::move(audit));
+  if (edits.size() > kMaximumRegisterEdits)
+    edits.pop_front();
+}
+
+void PersistentRegister::Change(Delta delta) {
+  // Memory first: the loop's state already holds the rows; the audits,
+  // sequence and activation follow here. Then the change is merged into the
+  // writer's pending one (F7: no copy of the rows or the edits per change).
+  for (const auto &audit : delta.audits)
+    Keep(edits_, audit);
+  sequence_ = delta.sequence;
+  if (delta.activation.has_value())
+    activation_ = delta.activation;
   {
     const std::lock_guard lock(slot_mutex_);
-    latest_ = std::move(state);
+    if (!pending_.has_value()) {
+      pending_ = std::move(delta);
+    } else {
+      for (auto &[identity, row] : delta.rows)
+        pending_->rows.insert_or_assign(identity, std::move(row));
+      for (auto &audit : delta.audits)
+        Keep(pending_->audits, std::move(audit));
+      pending_->sequence = delta.sequence;
+      if (delta.activation.has_value())
+        pending_->activation = std::move(delta.activation);
+    }
   }
   slot_ready_.notify_one();
 }
@@ -415,9 +404,9 @@ Reconciliation PersistentRegister::Reconcile(const CommittedActivation &activati
       activation_->application_start_id == application_start_id_ &&
       activation.apply_id < activation_->apply_id)
     return Reconciliation{ReconcileOutcome::kStale, {}};
-  auto rows = rows_;
+  Delta delta;
   std::vector<PersistentNotice> notices;
-  for (auto it = rows.begin(); it != rows.end();) {
+  for (auto it = rows_.begin(); it != rows_.end();) {
     if (it->first.first != activation.project_path) {
       ++it;
       continue;
@@ -427,7 +416,7 @@ Reconciliation PersistentRegister::Reconcile(const CommittedActivation &activati
     if (declaration == nullptr ||
         declaration->persistence != KeyPersistence::kPersistent)
       reason = std::string(kReasonNotDeclared);
-    else if (it->second->fingerprint != DeclarationFingerprint(*declaration))
+    else if (it->second->fingerprint != declaration->fingerprint)
       reason = std::string(kReasonDeclarationChanged);
     if (reason.empty()) {
       ++it;
@@ -435,18 +424,18 @@ Reconciliation PersistentRegister::Reconcile(const CommittedActivation &activati
     }
     notices.push_back(PersistentNotice{it->first.first, it->first.second, reason,
                                        std::nullopt});
-    it = rows.erase(it);
+    delta.rows.emplace(it->first, nullptr);
+    it = rows_.erase(it);
   }
-  const std::uint64_t sequence = sequence_ + 1U;
+  delta.sequence = sequence_ + 1U;
   RegisterEditIdentity reconciliation;
   reconciliation.source_label = "committed_apply";
-  std::vector<CanonicalValue> audits;
   for (const auto &notice : notices)
-    audits.push_back(Audit(reconciliation, "dropped", notice.project_path,
-                           notice.key, notice.reason, notice.detail, sequence));
-  Change(std::move(rows), sequence, std::move(audits),
-         RegisterActivation{activation.record_digest, activation.project_path,
-                            application_start_id_, activation.apply_id});
+    delta.audits.push_back(Audit(reconciliation, "dropped", notice.project_path,
+                                 notice.key, notice.reason, notice.detail, delta.sequence));
+  delta.activation = RegisterActivation{activation.record_digest, activation.project_path,
+                                        application_start_id_, activation.apply_id};
+  Change(std::move(delta));
   return Reconciliation{ReconcileOutcome::kReconciled, std::move(notices)};
 }
 
@@ -461,7 +450,7 @@ KeyValues PersistentRegister::Restore(const std::string_view project_path,
     const auto *declaration = program.Find(identity.second);
     if (declaration != nullptr &&
         declaration->persistence == KeyPersistence::kPersistent &&
-        row->fingerprint == DeclarationFingerprint(*declaration))
+        row->fingerprint == declaration->fingerprint)
       restored.emplace(identity.second, row->value);
   }
   return restored;
@@ -476,15 +465,14 @@ void PersistentRegister::Drop(const std::string_view project_path,
                           std::string(reason), BoundedDetail(detail)};
   notices_.push_back(notice);
   const Identity identity{std::string(project_path), std::string(key)};
-  if (rows_.count(identity) == 0U)
+  if (rows_.erase(identity) == 0U)
     return;
-  auto rows = rows_;
-  rows.erase(identity);
-  const std::uint64_t sequence = sequence_ + 1U;
-  Change(std::move(rows), sequence,
-         {Audit(edit, "dropped", notice.project_path, notice.key, notice.reason,
-                notice.detail, sequence)},
-         std::nullopt);
+  Delta delta;
+  delta.sequence = sequence_ + 1U;
+  delta.rows.emplace(identity, nullptr);
+  delta.audits.push_back(Audit(edit, "dropped", notice.project_path, notice.key, notice.reason,
+                               notice.detail, delta.sequence));
+  Change(std::move(delta));
 }
 
 std::optional<TypedError> PersistentRegister::CheckStorable(
@@ -506,7 +494,7 @@ std::optional<TypedError> PersistentRegister::Commit(
     return StorageError("project_path must be bounded non-empty text");
   if (auto refused = CheckStorable(declaration, value))
     return refused;
-  const std::string fingerprint = DeclarationFingerprint(declaration);
+  const std::string &fingerprint = declaration.fingerprint;
   const Identity identity{std::string(project_path), declaration.key};
   const auto stored = rows_.find(identity);
   if (stored != rows_.end() && stored->second->fingerprint == fingerprint &&
@@ -515,14 +503,15 @@ std::optional<TypedError> PersistentRegister::Commit(
   if (stored == rows_.end() && rows_.size() >= kMaximumRegisterRows)
     return StorageError("persistent-key register is full (" +
                         std::to_string(kMaximumRegisterRows) + " rows)");
-  auto rows = rows_;
-  const std::uint64_t sequence = sequence_ + 1U;
-  rows[identity] = std::make_shared<const Row>(
-      Row{fingerprint, value, IntegerValue(static_cast<std::int64_t>(sequence))});
-  Change(std::move(rows), sequence,
-         {Audit(edit, "set", project_path, declaration.key, std::nullopt,
-                std::nullopt, sequence)},
-         std::nullopt);
+  Delta delta;
+  delta.sequence = sequence_ + 1U;
+  auto row = std::make_shared<const Row>(
+      Row{fingerprint, value, IntegerValue(static_cast<std::int64_t>(delta.sequence))});
+  rows_.insert_or_assign(identity, row);
+  delta.rows.emplace(identity, std::move(row));
+  delta.audits.push_back(Audit(edit, "set", project_path, declaration.key, std::nullopt,
+                               std::nullopt, delta.sequence));
+  Change(std::move(delta));
   return std::nullopt;
 }
 
@@ -530,40 +519,38 @@ bool PersistentRegister::Remove(const std::string_view project_path,
                                 const std::string_view key,
                                 const RegisterEditIdentity &edit) {
   const Identity identity{std::string(project_path), std::string(key)};
-  if (rows_.count(identity) == 0U)
+  if (rows_.erase(identity) == 0U)
     return false;
-  auto rows = rows_;
-  rows.erase(identity);
-  const std::uint64_t sequence = sequence_ + 1U;
-  Change(std::move(rows), sequence,
-         {Audit(edit, "reset", project_path, std::string(key), std::nullopt,
-                std::nullopt, sequence)},
-         std::nullopt);
+  Delta delta;
+  delta.sequence = sequence_ + 1U;
+  delta.rows.emplace(identity, nullptr);
+  delta.audits.push_back(Audit(edit, "reset", project_path, std::string(key), std::nullopt,
+                               std::nullopt, delta.sequence));
+  Change(std::move(delta));
   return true;
 }
 
 std::size_t PersistentRegister::Clear(const std::string_view project_path,
                                       const ProgramValues &program,
                                       const RegisterEditIdentity &edit) {
-  auto rows = rows_;
-  std::size_t removed = 0U;
-  for (auto it = rows.begin(); it != rows.end();) {
+  Delta delta;
+  for (auto it = rows_.begin(); it != rows_.end();) {
     const auto *declaration = program.Find(it->first.second);
     if (it->first.first == project_path && declaration != nullptr &&
         Writable(declaration->access)) {
-      it = rows.erase(it);
-      ++removed;
+      delta.rows.emplace(it->first, nullptr);
+      it = rows_.erase(it);
     } else {
       ++it;
     }
   }
+  const std::size_t removed = delta.rows.size();
   if (removed == 0U)
     return 0U;
-  const std::uint64_t sequence = sequence_ + 1U;
-  Change(std::move(rows), sequence,
-         {Audit(edit, "clear", project_path, std::nullopt, std::nullopt,
-                std::nullopt, sequence)},
-         std::nullopt);
+  delta.sequence = sequence_ + 1U;
+  delta.audits.push_back(Audit(edit, "clear", project_path, std::nullopt, std::nullopt,
+                               std::nullopt, delta.sequence));
+  Change(std::move(delta));
   return removed;
 }
 
@@ -571,27 +558,27 @@ KeyValues PersistentRegister::ResetToInitial(const std::string_view project_path
                                              const ProgramValues &program,
                                              const RegisterEditIdentity &edit) {
   KeyValues forgotten;
-  auto rows = rows_;
-  for (auto it = rows.begin(); it != rows.end();) {
+  Delta delta;
+  for (auto it = rows_.begin(); it != rows_.end();) {
     const auto *declaration = program.Find(it->first.second);
     if (it->first.first == project_path && declaration != nullptr &&
         declaration->persistence == KeyPersistence::kPersistent) {
       forgotten.emplace(it->first.second, it->second->value);
-      it = rows.erase(it);
+      delta.rows.emplace(it->first, nullptr);
+      it = rows_.erase(it);
     } else {
       ++it;
     }
   }
   if (forgotten.empty())
     return forgotten;
-  const std::uint64_t sequence = sequence_ + 1U;
-  std::vector<CanonicalValue> audits;
+  delta.sequence = sequence_ + 1U;
   for (const auto &[key, value] : forgotten)
-    audits.push_back(Audit(edit, "reset", project_path, key, std::nullopt,
-                           "Reset to the initial value; was " +
-                               json_text::PythonCompactAscii(value),
-                           sequence));
-  Change(std::move(rows), sequence, std::move(audits), std::nullopt);
+    delta.audits.push_back(Audit(edit, "reset", project_path, key, std::nullopt,
+                                 "Reset to the initial value; was " +
+                                     json_text::PythonCompactAscii(value),
+                                 delta.sequence));
+  Change(std::move(delta));
   return forgotten;
 }
 
@@ -617,7 +604,7 @@ std::map<std::string, StoredValue> PersistentRegister::Values(
 std::vector<CanonicalValue> PersistentRegister::Edits(
     const std::string_view project_path) const {
   std::vector<CanonicalValue> edits;
-  for (const auto &edit : *edits_) {
+  for (const auto &edit : edits_) {
     const auto *project =
         edit.is_object() ? edit.find_object_member("project_path") : nullptr;
     if (project != nullptr && project->is_string() &&
@@ -654,7 +641,7 @@ std::string PersistentRegister::Encode(const State &state) {
     }));
   const CanonicalValue document(CanonicalValue::Object{
       {"activation", ActivationValue(state.activation)},
-      {"edits", CanonicalValue(*state.edits)},
+      {"edits", CanonicalValue(CanonicalValue::Array(state.edits.begin(), state.edits.end()))},
       {"rows", CanonicalValue(std::move(rows))},
       {"schema_version", CanonicalValue(std::string(kRegisterSchema))},
       {"sequence", IntegerValue(static_cast<std::int64_t>(state.sequence))},
@@ -708,32 +695,39 @@ std::string PersistentRegister::WriteState(const State &state) const {
 }
 
 void PersistentRegister::Write(const std::stop_token stop) {
-  // A state whose write failed: the next change, or the stop, writes the
-  // latest state again (persistent_keys.py `_flush`).
-  std::shared_ptr<const State> unwritten;
+  // The writer applies each merged change to its own copy of the document
+  // and writes it whole. A failed write: the next change, or the stop,
+  // writes the latest document again (persistent_keys.py `_flush`).
+  bool unwritten = false;
   for (;;) {
-    std::shared_ptr<const State> state;
-    bool last = false;
+    std::optional<Delta> delta;
     {
       std::unique_lock lock(slot_mutex_);
-      slot_ready_.wait(lock, stop, [this] { return latest_ != nullptr; });
-      state = std::exchange(latest_, nullptr);
-      if (state == nullptr && stop.stop_requested()) {
-        state = std::exchange(unwritten, nullptr);
-        last = true;
-      }
+      slot_ready_.wait(lock, stop, [this] { return pending_.has_value(); });
+      delta = std::exchange(pending_, std::nullopt);
     }
-    if (state == nullptr)
+    const bool last = !delta.has_value();
+    if (last && (!stop.stop_requested() || !unwritten))
       return;
-    const std::string failure = WriteState(*state);
-    if (failure.empty()) {
-      unwritten.reset();
-    } else {
-      unwritten = state;
+    if (delta.has_value()) {
+      for (auto &[identity, row] : delta->rows) {
+        if (row == nullptr)
+          written_.rows.erase(identity);
+        else
+          written_.rows.insert_or_assign(identity, std::move(row));
+      }
+      for (auto &audit : delta->audits)
+        Keep(written_.edits, std::move(audit));
+      written_.sequence = delta->sequence;
+      if (delta->activation.has_value())
+        written_.activation = std::move(delta->activation);
+    }
+    const std::string failure = WriteState(written_);
+    unwritten = !failure.empty();
+    if (unwritten)
       log_.Line(core::LogSeverity::kError, codes::kPersistentKeyStorageUnavailable,
                 "stored values could not be written (" + failure +
                     "); the next change or shutdown writes the latest state again");
-    }
     if (last)
       return;
   }

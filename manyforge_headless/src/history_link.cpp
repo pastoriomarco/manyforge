@@ -246,24 +246,22 @@ int Connect(const std::filesystem::path &root) {
 // --- Wire values ----------------------------------------------------------------
 
 CanonicalValue HistoryEventWire(const HistorianEvent &event) {
-  return CanonicalValue(Object{
-      {"component", CanonicalValue(event.component)},
-      {"event_id", CanonicalValue(event.event_id)},
-      {"event_type", CanonicalValue(event.event_type)},
-      {"occurred_at_ns", IntegerText(event.occurred_at_ns)},
-      {"occurred_at_wall", CanonicalValue(event.occurred_at_wall)},
-      {"payload", event.payload},
-      {"severity", CanonicalValue(event.severity)}});
+  return private_stream::history::HistoryEventWireValue(event.event_id, event.component, event.event_type,
+                                                        event.severity, event.occurred_at_ns,
+                                                        event.occurred_at_wall, event.payload);
 }
 
 HistorianEvent HistoryEventFromWire(const CanonicalValue &value) {
+  const auto &payload = Member(value, "payload");
+  // M13: the payload is encoded once here, where the event is made again.
   return HistorianEvent{Text(value, "event_id"),
                         Text(value, "component"),
                         Text(value, "event_type"),
                         Text(value, "severity"),
                         IntegerOf<std::int64_t>(value, "occurred_at_ns"),
                         Text(value, "occurred_at_wall"),
-                        Member(value, "payload")};
+                        payload,
+                        content_identity::canonical_json(payload)};
 }
 
 CanonicalValue HistoryQueryWire(const HistorianQuery &query) {
@@ -423,7 +421,7 @@ RemoteEventHistoryStore::Append(const HistorianEvent &event) {
                                                : AppendStatus::kStored;
 }
 
-bool RemoteEventHistoryStore::SendWriteLocked(const CanonicalValue &message) {
+bool RemoteEventHistoryStore::SendWrite(const CanonicalValue &message) {
   if (writes_fd_ < 0) {
     writes_fd_ = Connect(root_);
     if (!SendValue(writes_fd_, Request("writes", {}))) {
@@ -441,10 +439,9 @@ bool RemoteEventHistoryStore::SendWriteLocked(const CanonicalValue &message) {
 IEventHistoryStore::AppendBatchResult
 RemoteEventHistoryStore::AppendBatch(const std::span<const HistorianEvent> events) {
   AppendBatchResult result;
-  const std::lock_guard lock(writes_mutex_);
   try {
     for (const auto &event : events) {
-      if (!SendWriteLocked(CanonicalValue(Object{{"event", HistoryEventWire(event)}})))
+      if (!SendWrite(CanonicalValue(Object{{"event", HistoryEventWire(event)}})))
         Unavailable("the writes connection ended");
       result.statuses.push_back(AppendStatus::kStored);
     }
@@ -455,10 +452,9 @@ RemoteEventHistoryStore::AppendBatch(const std::span<const HistorianEvent> event
 }
 
 void RemoteEventHistoryStore::ObserveDeliveryLoss(const std::uint64_t cumulative_losses) {
-  const std::lock_guard lock(writes_mutex_);
   try {
     // Lost with the connection: the next count carries it.
-    static_cast<void>(SendWriteLocked(CanonicalValue(Object{{"loss", IntegerText(cumulative_losses)}})));
+    static_cast<void>(SendWrite(CanonicalValue(Object{{"loss", IntegerText(cumulative_losses)}})));
   } catch (...) {
   }
 }
@@ -521,7 +517,6 @@ CanonicalValue RemoteEventHistoryStore::Discover(
 }
 
 void RemoteEventHistoryStore::Close() {
-  const std::lock_guard lock(writes_mutex_);
   if (writes_fd_ >= 0) ::close(writes_fd_);
   writes_fd_ = -1;
 }
@@ -560,6 +555,13 @@ HistoryServer::HistoryServer(const int listening,
       stop_fd_(::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)) {
   if (stop_fd_ < 0)
     throw std::runtime_error(std::string("eventfd failed: ") + std::strerror(errno));
+  try {
+    // M14: each worker's own read connection, opened here (configuration).
+    for (auto &worker : workers_) worker.reader = store_->OpenReader();
+  } catch (...) {
+    ::close(stop_fd_);
+    throw;
+  }
 }
 
 HistoryServer::~HistoryServer() {
@@ -568,6 +570,9 @@ HistoryServer::~HistoryServer() {
 }
 
 void HistoryServer::Start() {
+  for (auto &worker : workers_)
+    worker.thread = std::jthread(
+        [this, &worker](const std::stop_token stop) { Work(stop, worker); });
   acceptor_ = std::jthread([this](const std::stop_token stop) { Accept(stop); });
 }
 
@@ -576,32 +581,41 @@ void HistoryServer::Close() noexcept {
   const std::uint64_t one = 1U;
   [[maybe_unused]] const auto written = ::write(stop_fd_, &one, sizeof(one));
   if (acceptor_.joinable()) acceptor_.join();
-  std::list<Worker> workers;
   {
+    // Ends a waiting read (the kept writes connection, a request arriving);
+    // one non-waiting call per connection under the leaf lock, so a
+    // descriptor is never shut down after its worker closed it.
     const std::lock_guard lock(mutex_);
-    workers.swap(workers_);
+    for (auto &worker : workers_) {
+      if (worker.serving >= 0) ::shutdown(worker.serving, SHUT_RDWR);
+      if (worker.handed >= 0) ::shutdown(worker.handed, SHUT_RDWR);
+    }
   }
-  // Ends a waiting read (the kept writes connection, a request arriving).
-  for (auto &worker : workers) ::shutdown(worker.fd, SHUT_RDWR);
-  for (auto &worker : workers) {
-    if (worker.thread.joinable()) worker.thread.join();
-    ::close(worker.fd);
+  for (auto &worker : workers_) {
+    if (!worker.thread.joinable()) continue;
+    worker.thread.request_stop();
+    worker.thread.join();
+    // A connection handed over but never taken.
+    if (worker.handed >= 0) ::close(worker.handed);
+    worker.handed = -1;
   }
 }
 
-void HistoryServer::Reap() {
-  std::list<Worker> ended;
-  {
-    const std::lock_guard lock(mutex_);
-    for (auto worker = workers_.begin(); worker != workers_.end();) {
-      auto next = std::next(worker);
-      if (worker->done->load()) ended.splice(ended.end(), workers_, worker);
-      worker = next;
+void HistoryServer::Work(const std::stop_token &stop, Worker &worker) noexcept {
+  while (true) {
+    int client = -1;
+    {
+      std::unique_lock lock(mutex_);
+      if (!worker.wake.wait(lock, stop, [&] { return worker.handed >= 0; })) return;
+      client = std::exchange(worker.handed, -1);
+      worker.serving = client;
     }
-  }
-  for (auto &worker : ended) {
-    if (worker.thread.joinable()) worker.thread.join();
-    ::close(worker.fd);
+    Serve(client, *worker.reader);
+    {
+      const std::lock_guard lock(mutex_);
+      worker.serving = -1;
+    }
+    ::close(client);
   }
 }
 
@@ -611,7 +625,6 @@ void HistoryServer::Accept(const std::stop_token &stop) noexcept {
     const int count = ::poll(ready, 2, -1);
     if (count < 0 && errno == EINTR) continue;
     if (count < 0 || (ready[1].revents & POLLIN) != 0) return;
-    Reap();
     if ((ready[0].revents & POLLIN) == 0) continue;
     const int client = ::accept4(listening_, nullptr, nullptr, SOCK_CLOEXEC);
     if (client < 0) continue;
@@ -619,33 +632,32 @@ void HistoryServer::Accept(const std::stop_token &stop) noexcept {
       ::close(client);
       continue;
     }
-    try {
-      bool busy = false;
-      {
-        const std::lock_guard lock(mutex_);
-        busy = workers_.size() >= kMaximumHistoryConnections;
-        if (!busy) {
-          auto done = std::make_shared<std::atomic<bool>>(false);
-          workers_.push_back(Worker{done, client, std::jthread([this, client, done] {
-                                      Serve(client);
-                                      done->store(true);
-                                    })});
+    Worker *idle = nullptr;
+    {
+      const std::lock_guard lock(mutex_);
+      for (auto &worker : workers_)
+        if (worker.handed < 0 && worker.serving < 0) {
+          idle = &worker;
+          idle->handed = client;
+          break;
         }
-      }
-      if (busy) {
-        // Answered at once, never queued behind the others.
-        static_cast<void>(SendValue(
-            client, Refusal("historian_owner_busy",
-                            "the Manager's History serves its bounded number of connections")));
-        ::close(client);
-      }
-    } catch (const std::exception &) {
-      ::close(client);
     }
+    if (idle != nullptr) {
+      idle->wake.notify_one();
+      continue;
+    }
+    // Answered at once, never queued behind the others.
+    try {
+      static_cast<void>(SendValue(
+          client, Refusal("historian_owner_busy",
+                          "the Manager's History serves its bounded number of connections")));
+    } catch (const std::exception &) {
+    }
+    ::close(client);
   }
 }
 
-void HistoryServer::Serve(const int client) noexcept {
+void HistoryServer::Serve(const int client, SqliteEventHistoryStore::Reader &reader) noexcept {
   try {
     const auto bytes = ReceiveMessage(client);
     if (!bytes.has_value()) return;
@@ -665,7 +677,7 @@ void HistoryServer::Serve(const int client) noexcept {
     }
     CanonicalValue reply;
     try {
-      reply = Reply(Answer(command->as_string(), request));
+      reply = Reply(Answer(command->as_string(), request, reader));
     } catch (const core::TypedError &error) {
       reply = Refusal(error.code(), error.what());
     } catch (const std::exception &error) {
@@ -700,7 +712,8 @@ void HistoryServer::ServeWrites(const int client) noexcept {
 }
 
 CanonicalValue HistoryServer::Answer(const std::string &command,
-                                     const CanonicalValue &request) {
+                                     const CanonicalValue &request,
+                                     SqliteEventHistoryStore::Reader &reader) {
   if (command == "append") {
     const auto status = store_->Append(HistoryEventFromWire(Member(request, "event")));
     return CanonicalValue(Object{
@@ -708,22 +721,23 @@ CanonicalValue HistoryServer::Answer(const std::string &command,
                                       ? "stored"
                                       : "duplicate")}});
   }
+  // The reads: on this worker's own connection (M14).
   if (command == "query")
-    return HistoryPageWire(store_->Query(HistoryQueryFromWire(Member(request, "query"))));
+    return HistoryPageWire(reader.Query(HistoryQueryFromWire(Member(request, "query"))));
   if (command == "query_export")
     return HistoryPageWire(
-        store_->QueryExport(HistoryQueryFromWire(Member(request, "query"))));
+        reader.QueryExport(HistoryQueryFromWire(Member(request, "query"))));
   if (command == "query_summaries")
-    return store_->QuerySummaries(HistoryQueryFromWire(Member(request, "query")));
+    return reader.QuerySummaries(HistoryQueryFromWire(Member(request, "query")));
   if (command == "captures")
-    return store_->Captures(OptionalIntegerOf<std::uint64_t>(request, "before_capture_id"),
-                            SizeOf(request, "limit"));
+    return reader.Captures(OptionalIntegerOf<std::uint64_t>(request, "before_capture_id"),
+                           SizeOf(request, "limit"));
   if (command == "discover")
-    return store_->Discover(Text(request, "kind"), Text(request, "after"),
-                            SizeOf(request, "limit"),
-                            OptionalTextOf(request, "application_start_id"));
+    return reader.Discover(Text(request, "kind"), Text(request, "after"),
+                           SizeOf(request, "limit"),
+                           OptionalTextOf(request, "application_start_id"));
   if (command == "read") {
-    const auto stored = store_->Read(IntegerOf<std::uint64_t>(request, "sequence"));
+    const auto stored = reader.Read(IntegerOf<std::uint64_t>(request, "sequence"));
     return CanonicalValue(Object{{"event", stored.has_value()
                                                ? HistoryStoredEventWire(*stored)
                                                : CanonicalValue(nullptr)}});

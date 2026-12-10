@@ -11,18 +11,6 @@ namespace manyforge::core {
 
 [[nodiscard]] Result<PreparedOperationParticipantDTO> MakePreparedOperationParticipant(
     PreparedOperationParticipantDTO candidate, const RuntimeParticipantBinding& binding,
-    const RuntimeParticipantStopReadiness& readiness,
-    std::span<const HardStopResourceLimitDTO> retained_default_limits,
-    MotionInterruptNodeCategory node_category);
-[[nodiscard]] Result<void> VerifyPreparedOperationParticipant(
-    const PreparedOperationParticipantDTO& value, const RuntimeParticipantBinding& binding,
-    const RuntimeParticipantStopReadiness& readiness,
-    std::span<const HardStopResourceLimitDTO> retained_default_limits,
-    MotionInterruptNodeCategory node_category);
-[[nodiscard]] Result<std::string> EncodePreparedOperationParticipant(
-    const PreparedOperationParticipantDTO& value, const RuntimeParticipantBinding& binding,
-    const RuntimeParticipantStopReadiness& readiness,
-    std::span<const HardStopResourceLimitDTO> retained_default_limits,
-    MotionInterruptNodeCategory node_category);
+    const RuntimeParticipantStopReadiness& readiness);
 
 }  // namespace manyforge::core

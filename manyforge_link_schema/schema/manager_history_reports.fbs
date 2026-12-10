@@ -1,0 +1,90 @@
+include "shared.fbs";
+
+namespace manyforge.link;
+
+// The previous-session report (OD-470 (bb), (bh)): a History payload of its own
+// (manager_history_payloads.fbs ManagerHistoryPayload previous_session_v3/v4)
+// and embedded whole in the previous_session_unclean alarm's details
+// (manager_history_closed.fbs, generated). Kept in its own file so both the
+// hand-written payloads and the generated closed shapes include it (flatc
+// allows no include cycle). Moved unchanged from manager_history_payloads.fbs.
+// HAC = manyforge_headless/src/headless_api_core.cpp (0.4.1 tree).
+
+enum ManagerHistoryPreviousSessionV3Schema : ubyte {
+  v2 (json: "manyforge.workbench_previous_session.v2"),
+  v3 (json: "manyforge.workbench_previous_session.v3")
+}
+enum ManagerHistoryPreviousSessionV4Schema : ubyte { v4 (json: "manyforge.workbench_previous_session.v4") }
+enum ManagerHistoryPreviousSessionShutdown : ubyte { clean, unknown }
+enum ManagerHistoryPreviousSessionEffects : ubyte { closed, unresolved, unknown }
+enum ManagerHistoryPreviousSessionCoverage : ubyte { not_imported }
+/// The fixed journal inventory (HAC:288-298; `scene` only in v2).
+enum ManagerHistoryJournalFamily : ubyte { program_cycle, scene, manager, kernel_operation }
+enum ManagerHistoryUnfinishedDisposition : ubyte { host_replaced }
+
+/// One unfinished operation of the previous start (HAC:316-331).
+table ManagerHistoryUnfinishedOperation {
+  disposition:ManagerHistoryUnfinishedDisposition;
+  operation_id:ulong;
+}
+
+/// The members of every version (HAC:274-331), less schema_version.
+table ManagerHistoryPreviousSessionBody {
+  /// 32 lowercase hex.
+  session_id:string (required);
+  /// "previous-runs/" + session_id.
+  archive_relative_path:string (required);
+  shutdown:ManagerHistoryPreviousSessionShutdown;
+  effects:ManagerHistoryPreviousSessionEffects;
+  history_coverage:ManagerHistoryPreviousSessionCoverage;
+  message:string (required);
+  journal_families:[ManagerHistoryJournalFamily] (required);
+  /// At most 64; null with unfinished_operation_count and
+  /// application_start_id when the journal was unreadable.
+  unfinished_operations:[ManagerHistoryUnfinishedOperation] (nullable);
+  unfinished_operation_count:ulong = null (nullable);
+  application_start_id:string (nullable);
+}
+
+/// v2/v3: exactly 11 members.
+table ManagerHistoryPreviousSessionV3Payload {
+  schema_version:ManagerHistoryPreviousSessionV3Schema;
+  report:ManagerHistoryPreviousSessionBody (required, json_inline);
+}
+
+enum ManagerHistoryApplicationEndSchema : ubyte { v1 (json: "manyforge.application_end.v1") }
+/// `execution_host_stream_lost` (OD-470 (bk) 134): the host's event stream
+/// was lost while the host lived; appended, earlier values keep their numbers.
+enum ManagerHistoryApplicationEndedBy : ubyte {
+  process_exit, stop_signal, shutdown_runtime, manager_failure, execution_host_stream_lost
+}
+
+/// The ended process (ValidateApplicationEnd HAC:180-191), exactly 5 members.
+table ManagerHistoryEndedProcess {
+  role:string (required);
+  pid:ulong;
+  exit_status:long = null (nullable);
+  signal:long = null (nullable);
+  core_dumped:bool;
+}
+
+/// `manyforge.application_end.v1` (HAC:165-194; writer the Manager,
+/// OBSERVABILITY.md "How the application ended"), exactly 4 members.
+table ManagerHistoryApplicationEnd {
+  schema_version:ManagerHistoryApplicationEndSchema;
+  ended_by:ManagerHistoryApplicationEndedBy;
+  /// Exactly when process_exit.
+  process:ManagerHistoryEndedProcess (nullable);
+  ended_at_wall:string (required);
+}
+
+/// v4: exactly 15 members (HAC:265-273, 337-351).
+table ManagerHistoryPreviousSessionV4Payload {
+  schema_version:ManagerHistoryPreviousSessionV4Schema;
+  report:ManagerHistoryPreviousSessionBody (required, json_inline);
+  application_end:ManagerHistoryApplicationEnd (nullable);
+  /// "manyforge.workbench_session.v<digits>" or null (HAC:196-204).
+  archived_older_marker:string (nullable);
+  started_at_wall:string (nullable);
+  reported_at_wall:string (required);
+}

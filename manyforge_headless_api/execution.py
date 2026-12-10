@@ -6,7 +6,8 @@ OD-214). The core owns the wire: envelope, attribution, lane socket, version
 and the command kind a reply names. This module keeps only what decides an
 outcome or reshapes a reply into what the routes return. The event pump
 follows the core's ``ExecutionEvents`` subscription. The viewer's long-lived
-observation session (``execution-observation.sock``) stays here.
+observation session (``execution-observation.sock``) keeps its own connection
+here; the core's codec encodes its command frames and decodes the replies.
 """
 
 from __future__ import annotations
@@ -88,7 +89,6 @@ def _require_planning_job_id(job_id: Any) -> str:
     return job_id
 
 
-MAX_EXECUTION_RESPONSE_BYTES = 4 * 1024 * 1024
 MOTION_PREVIEW_RESPONSE_KEYS = frozenset(
     {"api_version", "command", "ok", "preview_receipt"}
 )
@@ -384,8 +384,23 @@ def _canonical_json(value: Any) -> bytes:
         ) from exc
 
 
+def _execution_command_frame(command: dict[str, Any]) -> bytes:
+    """One command of the observation session as its typed frame, encoded by
+    the gateway core's codec (OD-470 (br))."""
+
+    import manyforge_headless_py as core  # type: ignore[import-not-found]
+
+    try:
+        return core.encode_execution_command(command)
+    except core.GatewayError as error:
+        raise gateway_api_error(error) from error
+
+
 def _decode_observation_response(payload: bytes, flags: int) -> dict[str, Any]:
-    """One packet of the viewer's observation session (not a gateway call)."""
+    """One reply packet of the viewer's observation session (not a gateway
+    call), decoded by the gateway core's codec (OD-470 (br))."""
+
+    import manyforge_headless_py as core  # type: ignore[import-not-found]
 
     if flags & socket.MSG_TRUNC or not payload:
         raise HeadlessApiError(
@@ -393,38 +408,13 @@ def _decode_observation_response(payload: bytes, flags: int) -> dict[str, Any]:
             "execution response is empty or oversized",
         )
     try:
-        text = payload.decode("utf-8", errors="strict")
-    except UnicodeDecodeError as exc:
-        raise HeadlessApiError(
-            "execution_command_response_invalid",
-            "execution response is not UTF-8",
-        ) from exc
-    response = strict_json_object(text, label="execution command response")
-    try:
-        canonical_response = rfc8785.dumps(response)
-    except (
-        rfc8785.CanonicalizationError,
-        UnicodeError,
-        ValueError,
-    ) as exc:
-        raise HeadlessApiError(
-            "execution_command_response_invalid",
-            "execution response is not canonically encodable",
-        ) from exc
-    if canonical_response != payload:
-        raise HeadlessApiError(
-            "execution_command_response_invalid",
-            "execution response is not canonical JSON",
-        )
-    if response.get("api_version") != EXECUTION_RESPONSE_VERSION:
+        response = core.decode_execution_reply(payload)
+    except core.GatewayError as error:
+        raise gateway_api_error(error) from error
+    if response["api_version"] != EXECUTION_RESPONSE_VERSION:
         raise HeadlessApiError(
             "execution_command_response_invalid",
             "execution response version is unsupported",
-        )
-    if type(response.get("ok")) is not bool:
-        raise HeadlessApiError(
-            "execution_command_response_invalid",
-            "execution response has no boolean result",
         )
     return response
 
@@ -439,8 +429,11 @@ class ExecutionObservationSession(
         run_root: PinnedRunRoot,
         socket_path: Path,
     ) -> None:
+        import manyforge_headless_py as core  # type: ignore[import-not-found]
+
         self._run_root = run_root
         self._socket_path = socket_path
+        self._maximum_response_bytes: int = core.MAXIMUM_EXECUTION_RESPONSE_BYTES
         self._address_context: Any | None = None
         self._socket: socket.socket | None = None
         self._close_lock = threading.Lock()
@@ -458,7 +451,7 @@ class ExecutionObservationSession(
             client.setsockopt(
                 socket.SOL_SOCKET,
                 socket.SO_RCVBUF,
-                MAX_EXECUTION_RESPONSE_BYTES,
+                self._maximum_response_bytes,
             )
             # A short receive timeout only makes cancellation observable. It
             # never causes another request or owner read.
@@ -523,7 +516,7 @@ class ExecutionObservationSession(
             ),
             "command": "observation",
         }
-        encoded = _canonical_json(command)
+        encoded = _execution_command_frame(command)
         client = self._socket
         if client is None:
             raise HeadlessApiError(
@@ -542,7 +535,7 @@ class ExecutionObservationSession(
                 try:
                     operation = "recvmsg"
                     payload, _ancillary, flags, _address = client.recvmsg(
-                        MAX_EXECUTION_RESPONSE_BYTES
+                        self._maximum_response_bytes
                     )
                     response = _decode_observation_response(payload, flags)
                     if response.get("ok") is True and (
@@ -703,8 +696,14 @@ class ExecutionCommandClient:
 
     def observation(self) -> dict[str, Any]:
         # A one-shot snapshot on the ordinary command lane: it never queues
-        # behind the long-poll observation session's own lane.
-        return self._host("observation")
+        # behind the long-poll observation session's own lane. No cursor: the
+        # three cursor members are null (execution_command.fbs
+        # ObservationCommand, nullable).
+        return self._host("observation", {
+            "after_application_start_id": None,
+            "after_source_epoch": None,
+            "after_source_sequence": None,
+        })
 
     def open_observation_session(self) -> ExecutionObservationSession:
         if self._observation_root is None:

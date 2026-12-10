@@ -19,6 +19,7 @@ import type {
   ProgramUnresolvedReference,
   AppliedProgramStatus,
   ManagerDiffProjection,
+  ManagerFault,
   ManagerGraphProjection,
   ManagerRuntimeProjection,
   ManagerSourceMetadata,
@@ -46,6 +47,7 @@ import {
   sourceFreshnessAt,
   stringArrayAt,
   stringAt,
+  stringRecordAt,
 } from './shared';
 
 /** The application-start id `A`: 16 lowercase hex characters, not all zeros. */
@@ -420,9 +422,10 @@ export function parseManagerStatusProjection(
     );
   }
   const status = objectAt(record.status, 'managerStatus.status');
-  exactKeysAt(
+  allowedKeysAt(
     status,
     ['active', 'api_version', 'apply', 'cell_id', 'manager_ready', 'runtime'],
+    ['fault'],
     'managerStatus.status',
   );
   const apiVersion = stringAt(
@@ -457,7 +460,20 @@ export function parseManagerStatusProjection(
         status.runtime,
         'managerStatus.status.runtime',
       ),
+      ...(status.fault === undefined
+        ? {}
+        : { fault: parseManagerFault(status.fault, 'managerStatus.status.fault') }),
     },
+  };
+}
+
+/** OD-529: the Manager's own fault, raised once (its operator alarm shows it). */
+function parseManagerFault(value: unknown, path: string): ManagerFault {
+  const record = objectAt(value, path);
+  exactKeysAt(record, ['code', 'details'], path);
+  return {
+    code: stringAt(record.code, path + '.code'),
+    details: stringRecordAt(record.details, path + '.details'),
   };
 }
 

@@ -15,14 +15,16 @@
 
 #include "engine_test_support.hpp"
 #include "node_action_test_support.hpp"
+#include "typed_values_support.hpp"
 
 #include "manyforge_program_engine/engine_liveness.hpp"
-#include "manyforge_program_engine/json_text.hpp"
 #include "manyforge_program_engine/run_owner.hpp"
 #include "manyforge_program_engine/value_publication.hpp"
 #include "manyforge_program_engine/value_store.hpp"
 
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/p3_encode.generated.hpp>
 
 #include <limits>
 #include <set>
@@ -35,9 +37,8 @@ namespace {
 
 using Object = CanonicalValue::Object;
 
-const std::string kLossSequence = std::to_string(std::numeric_limits<std::uint64_t>::max());
-const std::string kBeforeLossSequence =
-    std::to_string(std::numeric_limits<std::uint64_t>::max() - 1U);
+constexpr std::string_view kPublicationArm = "publish_program_bbkeys";
+constexpr std::string_view kStart = "3f9a00000000002a";
 
 /// The reference's keys (`_program`): count, door_open, label, speed.
 std::vector<KeyDeclaration> ReferenceKeys() {
@@ -49,21 +50,57 @@ std::vector<KeyDeclaration> ReferenceKeys() {
 
 const std::set<std::string, std::less<>> kAllKeys{"count", "door_open", "label", "speed"};
 
-Object AcceptedValue(const std::string &epoch = "source-1", const std::string &status = "accepted",
-                     std::optional<CanonicalValue> accepted_sequence = std::nullopt) {
-  Object value{{"source_epoch", Text(epoch)}, {"status", Text(status)}};
-  // The host names an accepted frame's sequence and none for a superseded one.
+/// The host's typed publication reply. `status` "accepted" or "superseded";
+/// any other text is a result without a reply (the typed reply's status is
+/// a closed enum: "queued" or a missing status cannot be written).
+/// `accepted_sequence` text, or null; by default the frame's for accepted,
+/// null for superseded.
+ResultBytes AcceptedValue(const std::string &epoch = "source-1", const std::string &status = "accepted",
+                          std::optional<CanonicalValue> accepted_sequence = std::nullopt) {
   if (!accepted_sequence.has_value())
     accepted_sequence = status == "accepted" ? Text("1") : CanonicalValue();
-  value.emplace_back("accepted_sequence", std::move(*accepted_sequence));
-  return value;
+  link::PublishProgramBbkeysReplyIn reply;
+  reply.status = status == "superseded" ? link::BlackboardAckStatus::superseded
+                                        : link::BlackboardAckStatus::accepted;
+  reply.program_binding_id = "binding-1";
+  reply.source_epoch = epoch;
+  std::string sequence;
+  if (accepted_sequence->is_string()) {
+    sequence = accepted_sequence->as_string();
+    reply.accepted_sequence = std::string_view(sequence);
+  }
+  link::L1ResultFrameIn result;
+  if (status == "accepted" || status == "superseded")
+    result.value = {link::L1Result::values_publish_program_bbkeys, &reply};
+  return ResultBytes(result);
 }
 
-el::Result ResultWith(Object value) {
-  el::Result result;
-  result.outcome = std::move(value);
-  return result;
+/// The `request` members of a publication request sent.
+[[nodiscard]] const Object &RequestMembers(const SentRequest &request) {
+  return Member(request.members, "request").as_object();
 }
+
+/// The host's reply accepting the publication request `request` (its frame's
+/// sequence named; ref6 `Accepted`).
+[[nodiscard]] Object PublicationReply(const SentRequest &request) {
+  const Object &frame = RequestMembers(request);
+  return {{"status", Text("accepted")},
+          {"program_binding_id", Member(frame, "program_binding_id")},
+          {"active_publication_generation", Member(frame, "active_publication_generation")},
+          {"cycle_generation", Member(frame, "cycle_generation")},
+          {"program_run_id", Member(frame, "program_run_id")},
+          {"source_epoch", Text("source-1")},
+          {"accepted_sequence", Member(frame, "message_sequence")}};
+}
+
+/// The `publish_program_bbkeys` request a captured frame is sent as
+/// (PublicationRequest::Build, encoded and read back).
+[[nodiscard]] SentRequest RequestOf(const PublicationFrame &frame) {
+  PublicationRequest request;
+  request.Reserve(frame.rows.size());
+  return Recorded(request.Build(frame), 1U);
+}
+[[nodiscard]] Object FrameMembers(const PublicationFrame &frame) { return RequestMembers(RequestOf(frame)); }
 
 // --- A publisher and its store, frames recorded (no run owner). ---
 
@@ -79,8 +116,7 @@ struct Source {
   /// The baseline (the first frame) answered accepted.
   void Install() {
     std::vector<PublicationFrame> next;
-    EXPECT_EQ(publisher.OnResult(frames.frames.at(0), ResultWith(AcceptedValue()), next),
-              FrameOutcome::kAccepted);
+    EXPECT_EQ(publisher.OnResult(frames.frames.at(0), AcceptedValue(), next), FrameOutcome::kAccepted);
     EXPECT_EQ(publisher.state(), PublisherState::kInstalled);
   }
   void Write(const std::string &key, CanonicalValue value) {
@@ -119,12 +155,12 @@ struct OwnerSource {
   explicit OwnerSource(const std::set<std::string, std::less<>> &published = {"count"},
                        const bool subscribe = true)
       : requests(engine.loop),
-        liveness(LivenessIdentity{"cell", "program-runner", "3f9a00000000002a"}, surface, loop_progress,
-                 liveness_log, false) {
+        liveness(LivenessIdentity{"cell", "program-runner", std::string(kStart)}, loop_progress, liveness_log,
+                 false) {
     RunOwnerSetup setup;
     setup.program_run_id = 7U;
     setup.fault_latch = &liveness;
-    owner = std::make_unique<RunOwner>(std::move(setup), requests, progress, sink);
+    owner = std::make_unique<RunOwner>(std::move(setup), requests, keys, progress, sink);
     publisher = std::make_unique<ValuePublisher>(RunScope(), 1U, owner.get());
     auto opened = ValueStore::Open(Program(ReferenceKeys()), RunId{7}, nullptr, {}, nullptr, owner.get());
     EXPECT_TRUE(std::holds_alternative<std::unique_ptr<ValueStore>>(opened));
@@ -136,59 +172,52 @@ struct OwnerSource {
     engine.Settle();
   }
 
-  [[nodiscard]] std::vector<const el::Request *> Sent(const std::string &command) const {
-    std::vector<const el::Request *> found;
+  [[nodiscard]] std::vector<const SentRequest *> Sent(const std::string_view command) const {
+    std::vector<const SentRequest *> found;
     for (const auto &request : engine.host.sent)
       if (request.command == command)
         found.push_back(&request);
     return found;
   }
-  [[nodiscard]] std::vector<const el::Request *> Frames() const {
-    return Sent(std::string(kPublicationCommand));
-  }
+  [[nodiscard]] std::vector<const SentRequest *> Frames() const { return Sent(kPublicationArm); }
   /// message_sequence of every frame sent, in send order.
   [[nodiscard]] std::vector<std::string> Sequences() const {
     std::vector<std::string> sequences;
     for (const auto *frame : Frames())
-      sequences.push_back(Member(Member(frame->members, "request").as_object(), "message_sequence").as_string());
+      sequences.push_back(Member(RequestMembers(*frame), "message_sequence").as_string());
     return sequences;
   }
-  void Answer(const std::uint64_t request, Object value) {
-    el::Result result;
-    result.seq = ++engine.seq;
-    result.request_id = request;
-    result.outcome = std::move(value);
-    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+  /// The host accepts publication request `request`.
+  void Accept(const std::uint64_t request) {
+    const SentRequest *sent = engine.host.Find(request);
+    ASSERT_NE(sent, nullptr);
+    Deliver(engine.loop, ResultFrame(LinkId::kExecutionHost, request, sent->arm, PublicationReply(*sent)));
     engine.Settle();
   }
   void Refuse(const std::uint64_t request, const std::string &code, const std::string &reason = {}) {
-    el::Result result;
-    result.seq = ++engine.seq;
-    result.request_id = request;
-    el::LinkError error{code, "refused", {}, "kernel"};
+    Object details;
     if (!reason.empty())
-      error.details = {{"reason", Text(reason)}};
-    result.outcome = std::move(error);
-    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+      details.emplace_back("reason", Text(reason));
+    Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, request, code, std::move(details)));
     engine.Settle();
   }
   void Install() {
-    Answer(Frames().at(0)->request_id, AcceptedValue());
+    Accept(Frames().at(0)->request_id);
     EXPECT_EQ(publisher->state(), PublisherState::kInstalled);
   }
-  /// An operator's runtime write, applied as at the run's next tick.
+  /// An operator's runtime write, applied at its arrival (OD-470 (aw) B6).
   void Write(const std::uint64_t row, const std::string &key, CanonicalValue value) {
-    owner->Post(RunCommand{row, "write_runtime_blackboard", {{"key", Text(key)}, {"value", std::move(value)}}});
-    owner->OnTickStart();
+    owner->Post(RunCommand{row, RunCommandKind::kWriteRuntimeBlackboard,
+                           BlackboardWriteRequest{"", "", std::nullopt, key, std::move(value)}});
     engine.Settle();
   }
-  [[nodiscard]] CanonicalValue LivenessStatus() const { return CanonicalValue(liveness.Status()); }
+  [[nodiscard]] LivenessStatus Status() const { return liveness.Status(); }
 
   Engine engine;
   LoopOwnerRequests requests;
+  RunnerKeyMinter keys;
   Progress progress;
   StateSink sink;
-  SurfaceState surface;
   LoopProgress loop_progress;
   RecordingLog liveness_log;
   EngineLiveness liveness;
@@ -197,18 +226,25 @@ struct OwnerSource {
   std::unique_ptr<ValueStore> store;
 };
 
-[[nodiscard]] std::map<std::string, CanonicalValue> RequestRows(const el::Request &request) {
+[[nodiscard]] std::map<std::string, CanonicalValue> RequestRows(const SentRequest &request) {
   std::map<std::string, CanonicalValue> rows;
-  for (const auto &row : Member(Member(request.members, "request").as_object(), "values").as_array())
+  for (const auto &row : Member(RequestMembers(request), "values").as_array())
     rows[Member(row.as_object(), "name").as_string()] = Member(row.as_object(), "value");
   return rows;
 }
 
-const CanonicalValue &At(const CanonicalValue &value, const std::string_view name) {
-  const CanonicalValue *member = value.find_object_member(name);
-  if (member == nullptr)
-    throw std::out_of_range(std::string(name));
-  return *member;
+/// The latched fault is the publication fault.
+[[nodiscard]] bool IsPublicationFault(const std::optional<RunnerFault> &fault) {
+  return fault.has_value() && link::EnumNameP3RunnerFaultCode(fault->code) == kPublicationFaultCode;
+}
+
+/// The fault's reference: sha256 of the canonical `{code, details: {}, message}`
+/// (engine_liveness.hpp RunnerFault; the details are always `{}`).
+[[nodiscard]] std::string ExpectedReference(const RunnerFault &fault) {
+  return content_identity::sha256_digest(content_identity::canonical_json(CanonicalValue(
+      Object{{"code", Text(link::EnumNameP3RunnerFaultCode(fault.code))},
+             {"details", CanonicalValue(Object{})},
+             {"message", Text(fault.message)}})));
 }
 
 // ---------------------------------------------------------------------------
@@ -228,7 +264,7 @@ TEST(BbkeyPublicationReference, BaselineCaptureIsAtomicWithConcurrentWrites) {
     source.Write("count", Int(value));
   ASSERT_EQ(source.frames.frames.size(), 451U);
   EXPECT_TRUE(source.frames.frames[0].baseline);
-  EXPECT_EQ(Member(source.frames.frames[0].request.members, "kind"), Text("baseline"));
+  EXPECT_EQ(Member(FrameMembers(source.frames.frames[0]), "kind"), Text("baseline"));
   for (std::size_t i = 0U; i < source.frames.frames.size(); ++i)
     EXPECT_EQ(Rows(source.frames.frames[i]).at("count"), Text(std::to_string(50U + i)));
   EXPECT_FALSE(source.publisher.fault().has_value());
@@ -252,11 +288,11 @@ TEST(BbkeyPublicationReference, WritesBeforeTheSourceExistsAreCarriedByItsBaseli
   source.store->SourceReady();
   ASSERT_EQ(source.frames.frames.size(), 2U);
   const PublicationFrame baseline = source.frames.frames[1];
-  EXPECT_EQ(Member(baseline.request.members, "kind"), Text("baseline"));
+  EXPECT_EQ(Member(FrameMembers(baseline), "kind"), Text("baseline"));
   EXPECT_EQ(Sequence(baseline), "1");
   EXPECT_EQ(Rows(baseline), (std::map<std::string, CanonicalValue>{{"count", Text("4")},
                                                                     {"door_open", CanonicalValue(true)}}));
-  EXPECT_EQ(source.publisher.OnResult(baseline, ResultWith(AcceptedValue()), next), FrameOutcome::kAccepted);
+  EXPECT_EQ(source.publisher.OnResult(baseline, AcceptedValue(), next), FrameOutcome::kAccepted);
   source.Write("count", Int(5));
   ASSERT_EQ(source.frames.frames.size(), 3U);
   EXPECT_EQ(Sequence(source.frames.frames[2]), "2");
@@ -272,12 +308,12 @@ TEST(BbkeyPublicationReference, AckEchoIsNotCompared) {
   source.Subscribe(kAllKeys);
   std::vector<PublicationFrame> next;
   EXPECT_EQ(source.publisher.OnResult(source.frames.frames.at(0),
-                                      ResultWith(AcceptedValue("source-1", "accepted", Text("9"))), next),
+                                      AcceptedValue("source-1", "accepted", Text("9")), next),
             FrameOutcome::kAccepted);
   source.Write("count", Int(1));
   ASSERT_EQ(source.frames.frames.size(), 2U);
   EXPECT_EQ(source.publisher.OnResult(source.frames.frames[1],
-                                      ResultWith(AcceptedValue("source-1", "accepted", Text("9"))), next),
+                                      AcceptedValue("source-1", "accepted", Text("9")), next),
             FrameOutcome::kAccepted);
   EXPECT_TRUE(source.faults.faults.empty());
   EXPECT_FALSE(source.publisher.fault().has_value());
@@ -313,8 +349,8 @@ TEST(BbkeyPublicationReference, UnknownOrStaleReplyForTheCurrentSourceStillLatch
                                       Refused("stale_generation", "program_bb_scope_stale"), next),
             FrameOutcome::kLost);
   ASSERT_EQ(source.faults.faults.size(), 1U);
-  EXPECT_EQ(source.faults.faults[0].second.code, codes::kProgramBbkeyPublicationFailed);
-  EXPECT_NE(source.faults.faults[0].second.message.find("code=stale_generation reason=program_bb_scope_stale"),
+  EXPECT_EQ(source.faults.faults[0].second.code(), codes::kProgramBbkeyPublicationFailed);
+  EXPECT_NE(source.faults.faults[0].second.message().find("code=stale_generation reason=program_bb_scope_stale"),
             std::string::npos);
   // An unknown answer of the current source latches the same way.
   Source other;
@@ -332,7 +368,7 @@ TEST(BbkeyPublicationReference, NextRunOrShutdownRetiresTheSender) {
   source.publisher.Retire();
   source.Write("count", Int(4));
   ASSERT_EQ(source.frames.frames.size(), 1U);
-  EXPECT_EQ(Member(source.frames.frames[0].request.members, "kind"), Text("baseline"));
+  EXPECT_EQ(Member(FrameMembers(source.frames.frames[0]), "kind"), Text("baseline"));
   EXPECT_TRUE(source.faults.faults.empty());
 }
 
@@ -347,34 +383,36 @@ TEST(BbkeyPublicationReference, KernelClientSendsTheFrameAndChecksTheAckSequence
   source.Install();
   source.Write("count", Int(-4));
   ASSERT_EQ(source.frames.frames.size(), 2U);
-  const PublicationFrame &frame = source.frames.frames[1];
-  EXPECT_EQ(frame.request.element, (Object{{"kind", Text("values")}}));
-  EXPECT_EQ(frame.request.command, "publish_program_bbkeys");
+  const SentRequest request = RequestOf(source.frames.frames[1]);
+  EXPECT_EQ(request.element, (Object{{"kind", Text("values")}}));
+  EXPECT_EQ(request.command, "publish_program_bbkeys");
+  const Object &frame = RequestMembers(request);
   std::set<std::string> members;
-  for (const auto &[name, value] : frame.request.members) {
+  for (const auto &[name, value] : frame) {
     static_cast<void>(value);
     members.insert(name);
   }
   EXPECT_EQ(members, (std::set<std::string>{"schema_version", "claim_generation", "program_run_id",
                                             "program_binding_id", "active_publication_generation",
                                             "cycle_generation", "kind", "message_sequence",
-                                            "previous_sequence", "values"}));
-  EXPECT_EQ(Member(frame.request.members, "schema_version"), Text("manyforge.program_bbkey_publication.v2"));
-  EXPECT_EQ(Member(frame.request.members, "kind"), Text("update"));
-  EXPECT_EQ(Member(frame.request.members, "message_sequence"), Text("2"));
-  EXPECT_EQ(Member(frame.request.members, "previous_sequence"), Text("1"));
-  const auto &row = Member(frame.request.members, "values").as_array().at(0).as_object();
+                                            "values"}));
+  EXPECT_EQ(Member(frame, "schema_version"), Text("manyforge.program_bbkey_publication.v2"));
+  EXPECT_EQ(Member(frame, "kind"), Text("update"));
+  EXPECT_EQ(Member(frame, "message_sequence"), Text("2"));
+  const auto &row = Member(frame, "values").as_array().at(0).as_object();
   EXPECT_EQ(Member(row, "name"), Text("count"));
   EXPECT_EQ(Member(row, "value_type"), Text("int64"));
   EXPECT_EQ(Member(row, "value"), Text("-4"));
 
   // A reply that does not say `accepted` is no acknowledgement.
-  for (const Object &bad : {Object{{"source_epoch", Text("source-1")}},
-                            AcceptedValue("source-1", "queued")}) {
+  // Typed: the reply's status is a closed enum {accepted, superseded}; a
+  // reply without a status or saying "queued" cannot be written, so both
+  // rows are a result without a reply.
+  for (const std::string bad : {"", "queued"}) {
     Source each;
     each.Subscribe({"count"});
     std::vector<PublicationFrame> next;
-    EXPECT_EQ(each.publisher.OnResult(each.frames.frames.at(0), ResultWith(bad), next), FrameOutcome::kLost);
+    EXPECT_EQ(each.publisher.OnResult(each.frames.frames.at(0), AcceptedValue("source-1", bad), next), FrameOutcome::kLost);
   }
   // The owner's typed refusal keeps its code.
   {
@@ -387,7 +425,7 @@ TEST(BbkeyPublicationReference, KernelClientSendsTheFrameAndChecksTheAckSequence
                                       Refused(std::string(codes::kBbSourceNotReady)), next),
               FrameOutcome::kLost);
     ASSERT_EQ(each.faults.faults.size(), 1U);
-    EXPECT_NE(each.faults.faults[0].second.message.find("code=bb_source_not_ready"), std::string::npos);
+    EXPECT_NE(each.faults.faults[0].second.message().find("code=bb_source_not_ready"), std::string::npos);
   }
   // Superseded with no sequence: the replacement is installed, no fault.
   {
@@ -395,7 +433,7 @@ TEST(BbkeyPublicationReference, KernelClientSendsTheFrameAndChecksTheAckSequence
     each.Subscribe({"count"});
     std::vector<PublicationFrame> next;
     EXPECT_EQ(each.publisher.OnResult(each.frames.frames.at(0),
-                                      ResultWith(AcceptedValue("source-2", "superseded", CanonicalValue())), next),
+                                      AcceptedValue("source-2", "superseded", CanonicalValue()), next),
               FrameOutcome::kSuperseded);
     EXPECT_TRUE(each.faults.faults.empty());
   }
@@ -413,7 +451,7 @@ TEST(BbkeyPublicationReference, KernelClientRefusesAnAckWhoseSequenceDoesNotMatc
     each.Subscribe({"count"});
     std::vector<PublicationFrame> next;
     EXPECT_EQ(each.publisher.OnResult(each.frames.frames.at(0),
-                                      ResultWith(AcceptedValue("source-1", "accepted", CanonicalValue())), next),
+                                      AcceptedValue("source-1", "accepted", CanonicalValue()), next),
               FrameOutcome::kLost);
   }
   {
@@ -421,7 +459,7 @@ TEST(BbkeyPublicationReference, KernelClientRefusesAnAckWhoseSequenceDoesNotMatc
     each.Subscribe({"count"});
     std::vector<PublicationFrame> next;
     EXPECT_EQ(each.publisher.OnResult(each.frames.frames.at(0),
-                                      ResultWith(AcceptedValue("source-2", "superseded", Text("2"))), next),
+                                      AcceptedValue("source-2", "superseded", Text("2")), next),
               FrameOutcome::kLost);
   }
 }
@@ -445,10 +483,8 @@ TEST(BbkeyPublicationReference, ConcurrentWritersReachTheWireInStrictlyIncreasin
     }
   }
   ASSERT_EQ(source.frames.frames.size(), 401U);
-  for (std::size_t i = 0U; i < source.frames.frames.size(); ++i) {
+  for (std::size_t i = 0U; i < source.frames.frames.size(); ++i)
     EXPECT_EQ(Sequence(source.frames.frames[i]), std::to_string(i + 1U));
-    EXPECT_EQ(Member(source.frames.frames[i].request.members, "previous_sequence"), Text(std::to_string(i)));
-  }
   for (const auto &[key, values] : written) {
     std::vector<CanonicalValue> rows;
     for (std::size_t i = 1U; i < source.frames.frames.size(); ++i) {
@@ -475,13 +511,13 @@ TEST(BbkeyPublicationReference, AFailedForwardIsSourceLossSentNextOnTheSameDrain
   source.Install();
   source.Write(1U, "count", Int(1));
   ASSERT_EQ(source.Frames().size(), 2U);
-  source.Refuse(source.Frames()[1]->request_id, "execution_owner_unavailable");
-  std::vector<std::pair<std::string, std::string>> sequences;
+  source.Refuse(source.Frames()[1]->request_id, "execution_owner_unavailable", "limit_expired");
+  std::vector<std::pair<std::string, std::string>> frames;
   for (const auto *frame : source.Frames())
-    sequences.emplace_back(Member(Member(frame->members, "request").as_object(), "message_sequence").as_string(),
-                           Member(Member(frame->members, "request").as_object(), "previous_sequence").as_string());
-  EXPECT_EQ(sequences, (std::vector<std::pair<std::string, std::string>>{
-                           {"1", "0"}, {"2", "1"}, {kLossSequence, kBeforeLossSequence}}));
+    frames.emplace_back(Member(RequestMembers(*frame), "kind").as_string(),
+                        Member(RequestMembers(*frame), "message_sequence").as_string());
+  EXPECT_EQ(frames, (std::vector<std::pair<std::string, std::string>>{
+                        {"baseline", "1"}, {"update", "2"}, {"lost", "3"}}));
   ASSERT_TRUE(source.publisher->fault().has_value());
   EXPECT_FALSE(source.publisher->loss_confirmed());
   source.Write(2U, "count", Int(2));
@@ -490,16 +526,27 @@ TEST(BbkeyPublicationReference, AFailedForwardIsSourceLossSentNextOnTheSameDrain
   const auto stops = source.Sent("stop_program_run");
   ASSERT_EQ(stops.size(), 1U);
   // Today's members {request_context, program_run_id}; the reason stays local.
-  EXPECT_TRUE(Member(Member(stops[0]->members, "request").as_object(), "request_context").is_object());
+  EXPECT_TRUE(Member(RequestMembers(*stops[0]), "request_context").is_object());
   const auto refusal = source.liveness.Refusal();
   ASSERT_TRUE(refusal.has_value());
-  EXPECT_EQ(refusal->code, codes::kProgramBbkeyPublicationFailed);
-  const CanonicalValue status = source.LivenessStatus();
-  EXPECT_EQ(At(At(status, "runner_fault"), "code"), Text(std::string(codes::kProgramBbkeyPublicationFailed)));
-  EXPECT_EQ(At(At(status, "runner_fault"), "details"), CanonicalValue(Object{}));
-  EXPECT_EQ(At(status, "command_fenced"), CanonicalValue(true));
-  EXPECT_EQ(At(status, "fault_reference"),
-            Text(content_identity::sha256_digest(content_identity::canonical_json(At(status, "runner_fault")))));
+  EXPECT_EQ(refusal->code(), codes::kProgramBbkeyPublicationFailed);
+  const LivenessStatus status = source.Status();
+  ASSERT_TRUE(IsPublicationFault(status.fault));
+  // The details are always `{}` (P3FaultDetails): the reference names them.
+  EXPECT_TRUE(status.command_fenced);
+  EXPECT_EQ(status.fault->reference, ExpectedReference(*status.fault));
+}
+
+// W13, OD-470 (ao): the run status carries the run's values revision; an
+// operator's write moves it by one.
+TEST(BbkeyPublicationReference, AnOperatorWriteMovesTheRunStatusValuesRevision) {
+  OwnerSource source(kAllKeys);
+  source.Install();
+  const double before = Member(source.owner->StatusObject(), "values_revision").as_number();
+  source.Write(1U, "count", Int(1));
+  ASSERT_EQ(source.Frames().size(), 2U);
+  source.Accept(source.Frames()[1]->request_id);
+  EXPECT_EQ(Member(source.owner->StatusObject(), "values_revision").as_number(), before + 1.0);
 }
 
 // KEEP-AS-REFERENCE test_bbkey_publication.py::test_refused_run_publication_still_stops_the_run_and_fences:
@@ -507,16 +554,15 @@ TEST(BbkeyPublicationReference, AFailedForwardIsSourceLossSentNextOnTheSameDrain
 // with the publication fault, naming the host's reason.
 TEST(BbkeyPublicationReference, RefusedRunPublicationStillStopsTheRunAndFences) {
   OwnerSource source;
-  source.Refuse(source.Frames().at(0)->request_id, "stale_generation", "program_bb_sequence_stale");
+  source.Refuse(source.Frames().at(0)->request_id, "stale_generation", "program_bb_scope_stale");
   EXPECT_EQ(source.Sent("stop_program_run").size(), 1U);
   EXPECT_TRUE(source.publisher->fault().has_value());
-  const CanonicalValue status = source.LivenessStatus();
-  EXPECT_EQ(At(At(status, "runner_fault"), "code"), Text(std::string(codes::kProgramBbkeyPublicationFailed)));
-  EXPECT_NE(At(At(status, "runner_fault"), "message").as_string().find("program_bb_sequence_stale"),
-            std::string::npos);
-  EXPECT_EQ(At(status, "command_fenced"), CanonicalValue(true));
+  const LivenessStatus status = source.Status();
+  ASSERT_TRUE(IsPublicationFault(status.fault));
+  EXPECT_NE(status.fault->message.find("program_bb_scope_stale"), std::string::npos);
+  EXPECT_TRUE(status.command_fenced);
   ASSERT_TRUE(source.liveness.Refusal().has_value());
-  EXPECT_EQ(source.liveness.Refusal()->code, codes::kProgramBbkeyPublicationFailed);
+  EXPECT_EQ(source.liveness.Refusal()->code(), codes::kProgramBbkeyPublicationFailed);
 }
 
 // KEEP-AS-REFERENCE test_bbkey_publication.py::test_a_run_source_fault_ends_once_the_kernel_confirms_its_loss:
@@ -528,17 +574,17 @@ TEST(BbkeyPublicationReference, ARunSourceFaultEndsOnceTheKernelConfirmsItsLoss)
   source.Install();
   EXPECT_TRUE(source.publisher->baseline_accepted());
   source.Write(1U, "count", Int(3));
-  source.Refuse(source.Frames().at(1)->request_id, "stale_generation", std::string(kSequenceGapReason));
+  source.Refuse(source.Frames().at(1)->request_id, "stale_generation", std::string(kSourceLostReason));
   ASSERT_EQ(source.Frames().size(), 3U);
-  EXPECT_EQ(Member(Member(source.Frames()[1]->members, "request").as_object(), "kind"), Text("update"));
-  EXPECT_EQ(source.Sequences(), (std::vector<std::string>{"1", "2", kLossSequence}));
+  EXPECT_EQ(Member(RequestMembers(*source.Frames()[1]), "kind"), Text("update"));
+  EXPECT_EQ(source.Sequences(), (std::vector<std::string>{"1", "2", "3"}));
+  EXPECT_EQ(Member(RequestMembers(*source.Frames()[2]), "kind"), Text("lost"));
   EXPECT_EQ(source.Sent("stop_program_run").size(), 1U);
   EXPECT_TRUE(source.liveness.Refusal().has_value());  // fenced until the loss is confirmed
-  source.Refuse(source.Frames()[2]->request_id, "stale_generation", std::string(kSequenceGapReason));
+  source.Refuse(source.Frames()[2]->request_id, "stale_generation", std::string(kSourceLostReason));
   EXPECT_TRUE(source.publisher->fault().has_value());
   EXPECT_TRUE(source.publisher->loss_confirmed());
-  const CanonicalValue status = source.LivenessStatus();
-  EXPECT_TRUE(At(status, "runner_fault").is_null());
+  EXPECT_FALSE(source.Status().fault.has_value());
   EXPECT_FALSE(source.liveness.Refusal().has_value());
   EXPECT_EQ(source.Sent("stop_program_run").size(), 1U);
 }
@@ -549,13 +595,13 @@ TEST(BbkeyPublicationReference, ARunSourceFaultEndsOnceTheKernelConfirmsItsLoss)
 TEST(BbkeyPublicationReference, AContactLossWithoutARefusedValueLeavesTheRunPublishing) {
   OwnerSource source;
   source.Install();
-  EXPECT_TRUE(At(source.LivenessStatus(), "runner_fault").is_null());
+  EXPECT_FALSE(source.Status().fault.has_value());
   EXPECT_FALSE(source.liveness.Refusal().has_value());
   source.Write(1U, "count", Int(4));
   std::vector<std::pair<std::string, std::string>> frames;
   for (const auto *frame : source.Frames())
-    frames.emplace_back(Member(Member(frame->members, "request").as_object(), "kind").as_string(),
-                        Member(Member(frame->members, "request").as_object(), "message_sequence").as_string());
+    frames.emplace_back(Member(RequestMembers(*frame), "kind").as_string(),
+                        Member(RequestMembers(*frame), "message_sequence").as_string());
   EXPECT_EQ(frames, (std::vector<std::pair<std::string, std::string>>{{"baseline", "1"}, {"update", "2"}}));
   EXPECT_FALSE(source.publisher->fault().has_value());
   EXPECT_TRUE(source.Sent("stop_program_run").empty());
@@ -567,15 +613,18 @@ TEST(BbkeyPublicationReference, ARunSourceFrameReachesTheHostBeforeTheNextRunReq
   OwnerSource source;
   source.Install();
   source.Write(1U, "count", Int(1));
-  static_cast<void>(source.requests.Send(7U, LinkId::kExecutionHost,
-                                         OutgoingRequest{{{"kind", Text("motion")}}, "submit", {}, false},
-                                         *source.owner));
+  // The run's next request (typed; the reference's motion `submit` is any
+  // run request here: only its place on the wire is read).
+  static const link::ClearOutsideChangeCommandIn kNext{"io", "test_signal", {}};
+  OutgoingRequest next;
+  next.frame = OutgoingRequest::L1{{}, {link::L1Request::io_clear_outside_change, &kNext}};
+  const std::string next_command = Recorded(next, 0U).command;
+  static_cast<void>(source.requests.Send(7U, next, *source.owner));
   std::vector<std::string> wire;
   for (const auto &request : source.engine.host.sent)
-    wire.push_back(request.command == kPublicationCommand
-                       ? Member(Member(request.members, "request").as_object(), "message_sequence").as_string()
-                       : request.command);
-  EXPECT_EQ(wire, (std::vector<std::string>{"1", "2", "submit"}));
+    wire.push_back(request.command == kPublicationArm ? Member(RequestMembers(request), "message_sequence").as_string()
+                                                      : request.command);
+  EXPECT_EQ(wire, (std::vector<std::string>{"1", "2", next_command}));
 }
 
 // KEEP-AS-REFERENCE test_bbkey_publication.py::test_a_write_is_answered_once_the_host_answered_its_frame:
@@ -589,7 +638,7 @@ TEST(BbkeyPublicationReference, AWriteIsAnsweredOnceTheHostAnsweredItsFrame) {
   EXPECT_EQ(std::get<CanonicalValue>(source.store->Read("count")), Int(1));
   ASSERT_EQ(source.Frames().size(), 2U);
   EXPECT_EQ(RequestRows(*source.Frames()[1]), (std::map<std::string, CanonicalValue>{{"count", Text("1")}}));
-  source.Answer(source.Frames()[1]->request_id, AcceptedValue());
+  source.Accept(source.Frames()[1]->request_id);
   ASSERT_TRUE(source.progress.ended.contains(1U));
   EXPECT_FALSE(source.progress.ended.at(1U).has_value());
   source.Write(2U, "speed", CanonicalValue(2.0));  // not published
@@ -613,10 +662,10 @@ TEST(BbkeyPublicationReference, ARefusedWriteIsAnsweredAfterTheLossAndItsContain
   const std::uint64_t later = source.Frames()[2]->request_id;
   source.Refuse(source.Frames()[1]->request_id, "stale_generation", "program_bb_scope_stale");
   // The loss and the containment went out with the refused write's answer.
-  EXPECT_EQ(source.Sequences().back(), kLossSequence);
+  EXPECT_EQ(source.Sequences().back(), "4");
   EXPECT_EQ(source.Sent("stop_program_run").size(), 1U);
   EXPECT_TRUE(source.publisher->fault().has_value());
-  source.Answer(later, AcceptedValue());
+  source.Accept(later);
   ASSERT_TRUE(source.progress.ended.contains(1U));
   ASSERT_TRUE(source.progress.ended.contains(2U));
   EXPECT_FALSE(source.progress.ended.at(1U).has_value());
@@ -654,7 +703,7 @@ TEST(BbkeyPublicationReference, DroppedFramesAreAnsweredWithoutASend) {
     source.Install();
     source.Write(1U, "count", Int(5));
     source.publisher->Retire();
-    source.Answer(source.Frames().at(1)->request_id, AcceptedValue());
+    source.Accept(source.Frames().at(1)->request_id);
     ASSERT_TRUE(source.progress.ended.contains(1U));
     source.Write(2U, "count", Int(6));  // the retired source sends nothing
     ASSERT_TRUE(source.progress.ended.contains(2U));
@@ -667,57 +716,58 @@ TEST(BbkeyPublicationReference, DroppedFramesAreAnsweredWithoutASend) {
 // The liveness latch.
 // ---------------------------------------------------------------------------
 
-/// An idle publication (test_engine_liveness.cpp `Frame({})`): the Kernel
-/// cycle facts and the flat frame of the same facts.
-std::shared_ptr<const CycleFrame> CycleFrameValue() {
-  Object base{{"cycle_generation", Num(7)},
-              {"state", Text("idle_after_reset")},
-              {"program_run_id", CanonicalValue()},
-              {"cycle_claim_generation", CanonicalValue()},
-              {"terminal_or_settlement_reference", CanonicalValue()},
-              {"accepted_reset", CanonicalValue()}};
-  Object frame;
-  for (const auto &[name, value] : base)
-    if (name != "accepted_reset")
-      frame.emplace_back(name, value);
-  frame.emplace_back("run", CanonicalValue());
-  return std::make_shared<const CycleFrame>(CycleFrame{CanonicalValue(std::move(frame)), std::move(base)});
+/// A P3 frame (`message`) handed to `liveness`; the verified reply frame (its
+/// bytes kept in `reply`), or null when none.
+[[nodiscard]] const link::P3Frame *SendP3(EngineLiveness &liveness, const link::P3Message type, const void *message,
+                                          std::string &reply) {
+  namespace catalog = link::catalog;
+  link::Encoder encoder(catalog::kP3FrameRequestBytes, catalog::kP3FrameRequestOffsets, false);
+  link::P3FrameIn root;
+  root.schema_version = catalog::kP3FrameSchemaVersion;
+  root.message = {type, message};
+  encoder.Begin();
+  const auto bytes = encoder.Finish(link::Encode(encoder, root), link::P3FrameIdentifier());
+  auto answered = liveness.Handle(std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size()));
+  if (!answered.has_value())
+    return nullptr;
+  reply = std::move(*answered);
+  const auto *data = reinterpret_cast<const std::uint8_t *>(reply.data());
+  flatbuffers::Verifier::Options options;
+  options.max_depth = catalog::kP3FrameVerifierMaxDepth;
+  options.max_tables = catalog::kP3FrameVerifierMaxTables;
+  flatbuffers::Verifier verifier(data, reply.size(), options);
+  EXPECT_TRUE(link::VerifyP3FrameBuffer(verifier));
+  return link::GetP3Frame(data);
+}
+
+/// The Manager's heartbeat `sequence` (manager_daemon.cpp EncodeP3); its
+/// acknowledgement, or null.
+[[nodiscard]] const link::P3HeartbeatAck *Heartbeat(EngineLiveness &liveness, const std::uint64_t sequence,
+                                                     std::string &reply) {
+  const std::string active = "sha256:" + std::string(64U, 'a');
+  const std::string digest = "sha256:" + std::string(64U, 'b');
+  const std::string required = "sha256:" + std::string(64U, 'c');
+  link::P3HeartbeatIn heartbeat;
+  heartbeat.active_bundle_id = active;
+  heartbeat.cell_id = "cell";
+  heartbeat.heartbeat_sequence = sequence;
+  heartbeat.manager_runtime_unit_id = "component-manager.cell";
+  heartbeat.receiver_runtime_epoch = kStart;
+  heartbeat.receiver_runtime_unit_id = "program-runner";
+  heartbeat.reconciliation_digest = digest;
+  heartbeat.required_runtime_set_digest = required;
+  heartbeat.runtime_policy_id = link::P3PolicyId::manager_presence_v1;
+  heartbeat.runtime_policy_revision = link::P3PolicyRevision::r1;
+  const link::P3Frame *frame = SendP3(liveness, link::P3Message::heartbeat, &heartbeat, reply);
+  return frame == nullptr ? nullptr : frame->message_as_heartbeat_ack();
 }
 
 struct Receiver {
-  Receiver()
-      : liveness(LivenessIdentity{"cell", "program-runner", "3f9a00000000002a"}, state, progress, log, true) {
-    state.SetFrame(CycleFrameValue());
-  }
-  CanonicalValue Send(const CanonicalValue &packet) {
-    const auto reply = liveness.Handle(content_identity::canonical_json(packet));
-    if (!reply.has_value())
-      return CanonicalValue();
-    auto parsed = json_text::Parse(*reply, 16U * 1024U);
-    return std::get<CanonicalValue>(parsed);
-  }
-  SurfaceState state;
+  Receiver() : liveness(LivenessIdentity{"cell", "program-runner", std::string(kStart)}, progress, log, true) {}
   LoopProgress progress;
   RecordingLog log;
   EngineLiveness liveness;
 };
-
-CanonicalValue Heartbeat(const double sequence) {
-  return CanonicalValue(Object{
-      {"active_bundle_id", Text("sha256:" + std::string(64U, 'a'))},
-      {"api_version", Text(std::string(kLivenessApiVersion))},
-      {"cell_id", Text("cell")},
-      {"heartbeat_sequence", Num(sequence)},
-      {"kind", Text("heartbeat")},
-      {"manager_runtime_unit_id", Text("component-manager.cell")},
-      {"receiver_runtime_epoch", Text("3f9a00000000002a")},
-      {"receiver_runtime_unit_id", Text("program-runner")},
-      {"reconciliation_digest", Text("sha256:" + std::string(64U, 'b'))},
-      {"required_runtime_set_digest", Text("sha256:" + std::string(64U, 'c'))},
-      {"runtime_policy_id", Text(std::string(kLivenessPolicyId))},
-      {"runtime_policy_revision", Text(std::string(kLivenessPolicyRevision))},
-  });
-}
 
 // KEEP-AS-REFERENCE test_bbkey_publication.py::test_reconciliation_and_later_heartbeats_never_clear_the_latch:
 // once a publication fault is latched, neither a probe nor later
@@ -725,22 +775,29 @@ CanonicalValue Heartbeat(const double sequence) {
 // commands stay fenced; a second fault is not latched over it.
 TEST(BbkeyPublicationReference, ReconciliationAndLaterHeartbeatsNeverClearTheLatch) {
   Receiver receiver;
-  ASSERT_FALSE(receiver.Send(Heartbeat(1)).is_null());
-  const CanonicalValue probe = receiver.Send(CanonicalValue(Object{
-      {"api_version", Text(std::string(kLivenessApiVersion))}, {"cell_id", Text("cell")}, {"kind", Text("probe")}}));
-  EXPECT_FALSE(probe.is_null());
-  const CanonicalValue healthy = receiver.Send(Heartbeat(2));
-  EXPECT_TRUE(At(healthy, "runner_fault").is_null());
+  std::string reply;
+  ASSERT_NE(Heartbeat(receiver.liveness, 1U, reply), nullptr);
+  link::P3ProbeIn probe;
+  probe.cell_id = "cell";
+  const link::P3Frame *probed = SendP3(receiver.liveness, link::P3Message::probe, &probe, reply);
+  ASSERT_NE(probed, nullptr);
+  EXPECT_NE(probed->message_as_probe_ack(), nullptr);
+  const link::P3HeartbeatAck *healthy = Heartbeat(receiver.liveness, 2U, reply);
+  ASSERT_NE(healthy, nullptr);
+  EXPECT_EQ(healthy->runner_fault(), nullptr);
   const auto reference = receiver.liveness.LatchPublicationFault("lost");
   ASSERT_TRUE(reference.has_value());
-  for (int sequence = 3; sequence < 6; ++sequence) {
-    const CanonicalValue ack = receiver.Send(Heartbeat(sequence));
-    const CanonicalValue &fault = At(ack, "runner_fault");
-    EXPECT_EQ(At(fault, "code"), Text(std::string(codes::kProgramBbkeyPublicationFailed)));
-    EXPECT_EQ(At(fault, "message"), Text("lost"));
-    EXPECT_EQ(At(fault, "details"), CanonicalValue(Object{}));
-    EXPECT_EQ(At(ack, "command_fenced"), CanonicalValue(true));
-    EXPECT_EQ(At(ack, "fault_reference"), Text(*reference));
+  for (std::uint64_t sequence = 3U; sequence < 6U; ++sequence) {
+    const link::P3HeartbeatAck *ack = Heartbeat(receiver.liveness, sequence, reply);
+    ASSERT_NE(ack, nullptr);
+    const link::P3RunnerFault *fault = ack->runner_fault();
+    ASSERT_NE(fault, nullptr);
+    EXPECT_EQ(link::EnumNameP3RunnerFaultCode(fault->code()), kPublicationFaultCode);
+    EXPECT_EQ(fault->message()->string_view(), "lost");
+    EXPECT_NE(fault->details(), nullptr);  // always `{}` (P3FaultDetails has no members)
+    EXPECT_TRUE(ack->command_fenced());
+    ASSERT_NE(ack->fault_reference(), nullptr);
+    EXPECT_EQ(ack->fault_reference()->str(), *reference);
   }
   EXPECT_TRUE(receiver.liveness.Refusal().has_value());
   EXPECT_FALSE(receiver.liveness.LatchPublicationFault("other").has_value());
@@ -757,7 +814,7 @@ struct PublishingRig {
       : rig(std::move(keys)), publisher(RunScope(), 1U, &faults) {
     EXPECT_FALSE(rig.store->Subscribe(published, publisher).has_value());
     std::vector<PublicationFrame> next;
-    EXPECT_EQ(publisher.OnResult(rig.frames.frames.at(0), ResultWith(AcceptedValue()), next),
+    EXPECT_EQ(publisher.OnResult(rig.frames.frames.at(0), AcceptedValue(), next),
               FrameOutcome::kAccepted);
   }
   Rig rig;
@@ -779,10 +836,10 @@ TEST(BbkeyPublicationReference, AStopAfterTheWriteEndsTheNodeWithItsRealResult) 
   EXPECT_EQ(context.Last().command, "publish_program_bbkeys");
   const EndResult ended = action->End(context);
   EXPECT_FALSE(ended.ended());  // the sent frame completes by itself
-  const auto &rows = Member(Member(context.Last().members, "request").as_object(), "values").as_array();
+  const auto &rows = Member(RequestMembers(context.Last()), "values").as_array();
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(Member(rows[0].as_object(), "value"), Text("7"));
-  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), AcceptedValue())).succeeded());
+  EXPECT_TRUE(JudgeAct(*action, context, ResultOf(context, context.LastRef(), PublicationReply(context.Last()))).succeeded());
   EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read("count")), Int(7));
   EXPECT_EQ(context.sent.size(), 1U);
 }
@@ -809,14 +866,14 @@ TEST(BbkeyPublicationReference, AnInvocationStoppedAfterItsSendWritesItsOutput) 
   observation.emplace_back("value", Obj({{"value", Flag(true)}, {"quality", Text("fresh")}}));
   EXPECT_FALSE(action->End(context).ended());  // the read is sent: it completes
   const LeafStep answered =
-      action->Resume(context, ResultOf(read, {{"target_observation", CanonicalValue(std::move(observation))}}));
+      JudgeAct(*action, context, CompleteResultOf(context, read, {{"target_observation", CanonicalValue(std::move(observation))}}));
   ASSERT_TRUE(answered.running());  // its output is on its way to the host
   ASSERT_EQ(context.sent.size(), 2U);
   EXPECT_EQ(context.Last().command, "publish_program_bbkeys");
-  const auto &rows = Member(Member(context.Last().members, "request").as_object(), "values").as_array();
+  const auto &rows = Member(RequestMembers(context.Last()), "values").as_array();
   ASSERT_EQ(rows.size(), 1U);
   EXPECT_EQ(Member(rows[0].as_object(), "value"), Flag(true));
-  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), AcceptedValue())).succeeded());
+  EXPECT_TRUE(JudgeAct(*action, context, ResultOf(context, context.LastRef(), PublicationReply(context.Last()))).succeeded());
   EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read("seen")), Flag(true));
 }
 

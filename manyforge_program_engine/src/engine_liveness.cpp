@@ -2,11 +2,10 @@
 
 #include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/p3_encode.generated.hpp>
 
 #include <algorithm>
-#include <cmath>
-#include <exception>
-#include <set>
 #include <stdexcept>
 #include <utility>
 
@@ -14,51 +13,15 @@ namespace manyforge::program_engine {
 namespace {
 
 namespace codes = core::error_codes;
-using Object = CanonicalValue::Object;
+namespace catalog = link::catalog;
 
 constexpr std::uint64_t kMaximumSequence = 9'007'199'254'740'991ULL;
-constexpr std::size_t kMaximumPacketBytes = 16U * 1024U;
 constexpr std::size_t kMaximumFaultMessageBytes = 1024U;
-
-[[nodiscard]] CanonicalValue Str(const std::string_view text) {
-  return CanonicalValue(std::string(text));
-}
-[[nodiscard]] CanonicalValue Count(const std::uint64_t value) {
-  return CanonicalValue(static_cast<double>(std::min(value, kMaximumSequence)));
-}
 
 [[noreturn]] void Reject(const std::string &why) { throw std::invalid_argument(why); }
 
-[[nodiscard]] const CanonicalValue &Member(const CanonicalValue &object,
-                                           const std::string_view name) {
-  const CanonicalValue *member = object.find_object_member(name);
-  if (member == nullptr)
-    Reject("packet has a non-closed shape");
-  return *member;
-}
-
-void Exact(const CanonicalValue &value, const std::set<std::string_view> &names) {
-  if (!value.is_object() || value.as_object().size() != names.size())
-    Reject("packet has a non-closed shape");
-  for (const auto &[name, member] : value.as_object()) {
-    static_cast<void>(member);
-    if (!names.contains(name))
-      Reject("packet has a non-closed shape");
-  }
-}
-
-[[nodiscard]] std::optional<std::uint64_t> SafeInteger(const CanonicalValue &value) {
-  if (!value.is_number())
-    return std::nullopt;
-  const double number = value.as_number();
-  if (number < 1.0 || number > static_cast<double>(kMaximumSequence) ||
-      std::floor(number) != number)
-    return std::nullopt;
-  return static_cast<std::uint64_t>(number);
-}
-
-[[nodiscard]] bool Sha256Text(const CanonicalValue &value) {
-  return value.is_string() && content_identity::is_sha256_digest(value.as_string());
+[[nodiscard]] bool Present(const flatbuffers::String *text) noexcept {
+  return text != nullptr && text->size() != 0U;
 }
 
 /// At most `bytes` bytes of NFC text, cut on a character boundary; the
@@ -77,79 +40,66 @@ void Exact(const CanonicalValue &value, const std::set<std::string_view> &names)
   return text;
 }
 
-}  // namespace
-
-// ---------------------------------------------------------------------------
-// The loop driver.
-// ---------------------------------------------------------------------------
-
-void DriveLoop(EventLoop &loop, LoopWaiter &waiter, LoopProgress &progress,
-               const std::atomic<bool> &stop,
-               const std::function<void(std::string)> &on_internal_error) {
-  bool faulted = false;
-  while (!stop.load(std::memory_order_acquire)) {
-    if (faulted) {
-      // The engine's state is not trusted after an internal error: no more
-      // turns, until the application ends.
-      waiter.Wait(std::nullopt);
-      continue;
-    }
-    progress.signalled.store(false, std::memory_order_release);
-    progress.in_turn.store(true, std::memory_order_release);
-    bool ticked = false;
-    std::optional<std::string> failure;
-    try {
-      ticked = loop.Turn();
-    } catch (const std::exception &error) {
-      failure = error.what();
-    } catch (...) {
-      failure = "the Program engine's event loop failed with an unknown error";
-    }
-    progress.in_turn.store(false, std::memory_order_release);
-    const std::uint64_t turns = progress.turns.load(std::memory_order_relaxed);
-    if (turns < kMaximumSequence)
-      progress.turns.store(turns + 1U, std::memory_order_release);
-    if (failure.has_value()) {
-      faulted = true;
-      on_internal_error(std::move(*failure));
-      continue;
-    }
-    if (ticked)
-      continue;
-    if (stop.load(std::memory_order_acquire))
-      break;
-    waiter.Wait(loop.NextDeadline());
-  }
+[[nodiscard]] std::string_view CodeText(const link::P3RunnerFaultCode code) noexcept {
+  return link::EnumNameP3RunnerFaultCode(code);
 }
+
+/// The fault's reference: sha256 of the canonical JSON of
+/// {code, details: {}, message} (liveness v3; the bytes 0.4.1 digested).
+[[nodiscard]] std::string Reference(const link::P3RunnerFaultCode code, const std::string &message) {
+  const CanonicalValue fault(CanonicalValue::Object{
+      {"code", CanonicalValue(std::string(CodeText(code)))},
+      {"message", CanonicalValue(message)},
+      {"details", CanonicalValue(CanonicalValue::Object{})},
+  });
+  return content_identity::sha256_digest(content_identity::canonical_json(fault));
+}
+
+/// The P3 code of a lost link (S2b D5: typed, nothing to refuse).
+[[nodiscard]] link::P3RunnerFaultCode LinkFaultCode(const LinkId link) noexcept {
+  switch (link) {
+    case LinkId::kExecutionHost:
+      return link::P3RunnerFaultCode::execution_owner_connection_lost;
+    case LinkId::kManager:
+      return link::P3RunnerFaultCode::manager_connection_lost;
+    case LinkId::kModelReceiver:
+      return link::P3RunnerFaultCode::model_receiver_connection_lost;
+  }
+  return link::P3RunnerFaultCode::execution_owner_connection_lost;
+}
+
+}  // namespace
 
 // ---------------------------------------------------------------------------
 // EngineLiveness
 // ---------------------------------------------------------------------------
 
-EngineLiveness::EngineLiveness(LivenessIdentity identity, const SurfaceState &state,
-                               const LoopProgress &progress, LogSink &log,
+EngineLiveness::EngineLiveness(LivenessIdentity identity, const LoopProgress &progress, LogSink &log,
                                const bool manager_presence)
-    : identity_(std::move(identity)), state_(state), progress_(progress), log_(log),
-      manager_presence_(manager_presence) {}
+    : identity_(std::move(identity)),
+      progress_(progress),
+      log_(log),
+      manager_presence_(manager_presence),
+      encoder_(catalog::kP3FrameAnswerBytes, catalog::kP3FrameAnswerOffsets, true) {}
 
 std::optional<std::string> EngineLiveness::Handle(const std::string_view packet) {
   try {
-    if (packet.empty() || packet.size() > kMaximumPacketBytes)
-      Reject("empty or oversized liveness packet");
-    content_identity::CanonicalJsonParseLimits limits;
-    limits.maximum_bytes = kMaximumPacketBytes;
-    CanonicalValue request;
-    try {
-      // Canonical JSON only: any other spelling of the same value is refused.
-      request = content_identity::parse_canonical_json(packet, limits);
-    } catch (const std::exception &) {
-      Reject("packet is not canonical JSON");
-    }
-    if (!request.is_object())
-      Reject("packet is not a JSON object");
-    std::string reply = content_identity::canonical_json(Respond(request));
+    const auto *data = reinterpret_cast<const std::uint8_t *>(packet.data());
+    flatbuffers::Verifier::Options options;
+    options.max_depth = catalog::kP3FrameVerifierMaxDepth;
+    options.max_tables = catalog::kP3FrameVerifierMaxTables;
+    flatbuffers::Verifier verifier(data, packet.size(), options);
+    if (packet.empty() || packet.size() > catalog::kP3FrameRequestBytes ||
+        !link::VerifyP3FrameBuffer(verifier))
+      Reject("packet is not a P3 frame");
+    const link::P3Frame &request = *link::GetP3Frame(data);
+    const auto reply = request.schema_version() != catalog::kP3FrameSchemaVersion
+                           ? Mismatch(request.schema_version())
+                           : Respond(request);
+    if (reply.empty())
+      throw std::logic_error("a P3 answer could not be encoded");
     last_rejection_.clear();
-    return reply;
+    return std::string(reinterpret_cast<const char *>(reply.data()), reply.size());
   } catch (const std::exception &error) {
     // Strict rejection is response-free; one line per distinct refusal in a
     // row (liveness.py `_last_rejection`).
@@ -162,47 +112,59 @@ std::optional<std::string> EngineLiveness::Handle(const std::string_view packet)
   }
 }
 
-CanonicalValue EngineLiveness::Respond(const CanonicalValue &request) {
-  const CanonicalValue &version = Member(request, "api_version");
-  if (!version.is_string() || version.as_string() != kLivenessApiVersion)
-    Reject("unsupported liveness API");
-  const CanonicalValue &kind = Member(request, "kind");
-  if (kind.is_string() && kind.as_string() == "probe") {
-    Exact(request, {"api_version", "cell_id", "kind"});
-    return CanonicalValue(Object{
-        {"api_version", Str(kLivenessApiVersion)},
-        {"cell_id", Str(identity_.cell_id)},
-        {"kind", Str("probe_ack")},
-        {"program_cycle_status", ProjectCycle()},
-        {"receiver_runtime_epoch", Str(identity_.runtime_epoch)},
-        {"receiver_runtime_unit_id", Str(identity_.runtime_unit_id)},
-        {"runtime_policy_id", Str(kLivenessPolicyId)},
-        {"runtime_policy_revision", Str(kLivenessPolicyRevision)},
-        {"engine_progress", Progress()},
-    });
+std::span<const std::uint8_t> EngineLiveness::Mismatch(const std::uint32_t version) {
+  // OD-470 (j), (v): the one refusal P3 answers.
+  const std::string message = "the Program engine reads P3 schema version " +
+                              std::to_string(catalog::kP3FrameSchemaVersion) + ", the Manager sends version " +
+                              std::to_string(version);
+  link::HistErrorDetailsFallbackIn none;
+  link::LinkErrorIn error;
+  error.code = codes::kLinkSchemaVersionMismatch;
+  error.message = message;
+  error.details = {link::HistErrorDetails::fallback, &none};
+  error.producer = kEngineProducer;
+  link::ErrorFrameIn frame;
+  frame.error = &error;
+  link::P3FrameIn root;
+  root.schema_version = catalog::kP3FrameSchemaVersion;
+  root.message = {link::P3Message::error, &frame};
+  encoder_.Begin();
+  return encoder_.Finish(link::Encode(encoder_, root), link::P3FrameIdentifier());
+}
+
+std::span<const std::uint8_t> EngineLiveness::Respond(const link::P3Frame &request) {
+  link::P3EngineProgressIn progress;
+  progress.counter = std::min(progress_.turns.load(std::memory_order_acquire), kMaximumSequence);
+  progress.work_pending = progress_.work_pending();
+  link::P3FrameIn root;
+  root.schema_version = catalog::kP3FrameSchemaVersion;
+  if (request.message_type() == link::P3Message::probe) {
+    link::P3ProbeAckIn ack;
+    ack.cell_id = identity_.cell_id;
+    ack.receiver_runtime_epoch = identity_.runtime_epoch;
+    ack.receiver_runtime_unit_id = identity_.runtime_unit_id;
+    ack.runtime_policy_id = link::P3PolicyId::manager_presence_v1;
+    ack.runtime_policy_revision = link::P3PolicyRevision::r1;
+    ack.engine_progress = &progress;
+    root.message = {link::P3Message::probe_ack, &ack};
+    encoder_.Begin();
+    return encoder_.Finish(link::Encode(encoder_, root), link::P3FrameIdentifier());
   }
-  if (!kind.is_string() || kind.as_string() != "heartbeat")
+  const link::P3Heartbeat *heartbeat = request.message_as_heartbeat();
+  if (heartbeat == nullptr)
     Reject("unsupported liveness packet kind");
-  Exact(request, {"active_bundle_id", "api_version", "cell_id", "heartbeat_sequence", "kind",
-                  "manager_runtime_unit_id", "receiver_runtime_epoch",
-                  "receiver_runtime_unit_id", "reconciliation_digest",
-                  "required_runtime_set_digest", "runtime_policy_id",
-                  "runtime_policy_revision"});
-  for (const std::string_view key :
-       {"active_bundle_id", "manager_runtime_unit_id", "required_runtime_set_digest"}) {
-    const CanonicalValue &value = Member(request, key);
-    if (!value.is_string() || value.as_string().empty())
-      Reject("invalid " + std::string(key));
-  }
-  if (!SafeInteger(Member(request, "heartbeat_sequence")).has_value())
+  if (!Present(heartbeat->active_bundle_id()))
+    Reject("invalid active_bundle_id");
+  if (!Present(heartbeat->manager_runtime_unit_id()))
+    Reject("invalid manager_runtime_unit_id");
+  if (!Present(heartbeat->required_runtime_set_digest()))
+    Reject("invalid required_runtime_set_digest");
+  if (heartbeat->heartbeat_sequence() < 1U || heartbeat->heartbeat_sequence() > kMaximumSequence)
     Reject("foreign heartbeat identity");
-  const CanonicalValue &reconciliation = Member(request, "reconciliation_digest");
-  if (!reconciliation.is_null() && !Sha256Text(reconciliation))
+  const flatbuffers::String *reconciliation = heartbeat->reconciliation_digest();
+  if (reconciliation != nullptr && !content_identity::is_sha256_digest(reconciliation->string_view()))
     Reject("invalid reconciliation digest");
-  // The cycle is projected before the state moves: a packet refused for it
-  // changes nothing.
-  CanonicalValue cycle = ProjectCycle();
-  Object status;
+  LivenessStatus status;
   {
     // Memory only; heartbeats are served one at a time on the server's
     // thread.
@@ -212,111 +174,51 @@ CanonicalValue EngineLiveness::Respond(const CanonicalValue &request) {
     ++receiver_status_sequence_;
     // Receipt proves the Manager's presence, not its readiness: only a
     // reconciled heartbeat makes it current; nothing ever expires it.
-    if (!reconciliation.is_null())
+    if (reconciliation != nullptr)
       current_ = true;
     status = StatusLocked();
   }
-  status.emplace_back("api_version", Str(kLivenessApiVersion));
-  status.emplace_back("kind", Str("heartbeat_ack"));
-  status.emplace_back("program_cycle_status", std::move(cycle));
-  status.emplace_back("engine_progress", Progress());
-  return CanonicalValue(std::move(status));
+  link::P3FaultDetailsIn details;
+  link::P3RunnerFaultIn fault;
+  link::P3HeartbeatAckIn ack;
+  ack.schema_version = link::P3StatusSchema::v3;
+  ack.receiver_status_sequence = status.receiver_status_sequence;
+  ack.state = status.current ? link::P3PresenceState::current : link::P3PresenceState::unreconciled;
+  ack.command_fenced = status.command_fenced;
+  if (status.fault.has_value()) {
+    fault.code = status.fault->code;
+    fault.message = status.fault->message;
+    fault.details = &details;
+    ack.runner_fault = &fault;
+    ack.fault_reference = status.fault->reference;
+  }
+  ack.engine_progress = &progress;
+  root.message = {link::P3Message::heartbeat_ack, &ack};
+  encoder_.Begin();
+  return encoder_.Finish(link::Encode(encoder_, root), link::P3FrameIdentifier());
 }
 
-CanonicalValue EngineLiveness::Progress() const {
-  return CanonicalValue(Object{
-      {"counter", Count(progress_.turns.load(std::memory_order_acquire))},
-      {"work_pending", CanonicalValue(progress_.work_pending())},
-  });
+LivenessStatus EngineLiveness::StatusLocked() const {
+  return LivenessStatus{receiver_status_sequence_, current_, !current_ || fault_.has_value(), fault_};
 }
 
-CanonicalValue EngineLiveness::ProjectCycle() const {
-  // The cycle owner's KernelCycleStatus, published with the frame in one
-  // value (CycleFrame): the six members, `accepted_reset` among them.
-  const auto frame = state_.frame();
-  if (frame == nullptr)
-    Reject("the Program engine has published no cycle");
-  const Object &cycle = frame->kernel_cycle_status;
-  const auto find = [&cycle](const std::string_view name) -> const CanonicalValue * {
-    for (const auto &[key, value] : cycle)
-      if (key == name)
-        return &value;
-    return nullptr;
-  };
-  const CanonicalValue *generation = find("cycle_generation");
-  const CanonicalValue *state = find("state");
-  const CanonicalValue *run = find("program_run_id");
-  static const std::set<std::string_view> kStates{
-      "idle_after_reset", "starting", "running", "resetting", "terminal_awaiting_reset"};
-  if (generation == nullptr || !SafeInteger(*generation).has_value() || state == nullptr ||
-      !state->is_string() || !kStates.contains(state->as_string()) || run == nullptr ||
-      (!run->is_null() && !SafeInteger(*run).has_value()))
-    Reject("malformed Program-cycle identity");
-  const std::string &name = state->as_string();
-  if (name == "idle_after_reset" && !run->is_null())
-    Reject("malformed idle Program cycle");
-  if ((name == "running" || name == "terminal_awaiting_reset") && run->is_null())
-    Reject("malformed Program-cycle run identity");
-  // The claim, terminal evidence and accepted Reset, checked as the
-  // runner's projection checked them (liveness.py `_project_cycle_status`).
-  const auto member = [&find](const std::string_view member_name) {
-    const CanonicalValue *value = find(member_name);
-    return value != nullptr ? *value : CanonicalValue();
-  };
-  CanonicalValue claim = member("cycle_claim_generation");
-  if (!claim.is_null() && !SafeInteger(claim).has_value())
-    Reject("malformed Program-cycle claim");
-  if (!claim.is_null() && run->is_null())
-    Reject("malformed Program-cycle run identity");
-  CanonicalValue terminal = member("terminal_or_settlement_reference");
-  if (!terminal.is_null() && !Sha256Text(terminal))
-    Reject("malformed Program-cycle reference");
-  if (name == "terminal_awaiting_reset" && terminal.is_null())
-    Reject("terminal Program cycle lacks evidence");
-  CanonicalValue accepted_reset = member("accepted_reset");
-  if (!accepted_reset.is_null() && (!accepted_reset.is_object() || name != "resetting"))
-    Reject("accepted Reset context has no current Reset");
-  return CanonicalValue(Object{
-      {"cycle_generation", *generation},
-      {"state", *state},
-      {"program_run_id", *run},
-      {"cycle_claim_generation", std::move(claim)},
-      {"terminal_or_settlement_reference", std::move(terminal)},
-      {"accepted_reset", std::move(accepted_reset)},
-  });
-}
-
-Object EngineLiveness::StatusLocked() const {
-  return Object{
-      {"schema_version", Str(kLivenessStatusSchema)},
-      {"receiver_status_sequence", Count(receiver_status_sequence_)},
-      {"state", Str(current_ ? "current" : "unreconciled")},
-      {"command_fenced", CanonicalValue(!current_ || fault_.has_value())},
-      {"fault_reference", fault_.has_value() ? Str(fault_reference_) : CanonicalValue()},
-      {"runner_fault", fault_.has_value() ? *fault_ : CanonicalValue()},
-  };
-}
-
-Object EngineLiveness::Status() const {
+LivenessStatus EngineLiveness::Status() const {
   const std::lock_guard lock(mutex_);
   return StatusLocked();
 }
 
 std::optional<TypedError> EngineLiveness::Refusal() const {
+  // Neither code has a details shape of its own (error_details.fbs): the
+  // fallback arm.
   const std::lock_guard lock(mutex_);
-  TypedError error;
-  error.producer = std::string(kEngineProducer);
   if (fault_.has_value()) {
-    const std::string code = fault_->find_object_member("code")->as_string();
-    error.code = code;
-    error.message = "the Program engine is fenced by its fault: " + code;
-    return error;
+    const std::string_view code = CodeText(fault_->code);
+    return TypedError::Plain(code, "the Program engine is fenced by its fault: " + std::string(code),
+                             kEngineProducer);
   }
-  if (manager_presence_ && !current_) {
-    error.code = std::string(codes::kProgramRunnerManagerLivenessUnavailable);
-    error.message = "the Program engine awaits the Manager's reconciliation";
-    return error;
-  }
+  if (manager_presence_ && !current_)
+    return TypedError::Plain(codes::kProgramRunnerManagerLivenessUnavailable,
+                             "the Program engine awaits the Manager's reconciliation", kEngineProducer);
   return std::nullopt;
 }
 
@@ -325,48 +227,45 @@ void EngineLiveness::Bump() {
     ++receiver_status_sequence_;
 }
 
-void EngineLiveness::LatchInternalError(std::string message) {
-  CanonicalValue fault(Object{
-      {"code", Str(kEngineInternalErrorCode)},
-      {"message", Str(FaultMessage(std::move(message)))},
-      {"details", CanonicalValue(Object{})},
-  });
-  std::string reference =
-      content_identity::sha256_digest(content_identity::canonical_json(fault));
+template <class Keep>
+std::optional<std::string> EngineLiveness::Latch(const link::P3RunnerFaultCode code, std::string message, Keep keep) {
+  RunnerFault fault{code, FaultMessage(std::move(message)), {}};
+  fault.reference = Reference(fault.code, fault.message);
   const std::lock_guard lock(mutex_);
-  if (fault_.has_value() &&
-      fault_->find_object_member("code")->as_string() == kEngineInternalErrorCode)
-    return;  // Latched once; never cleared.
-  fault_ = std::move(fault);
-  fault_reference_ = std::move(reference);
-  Bump();
-}
-
-std::optional<std::string> EngineLiveness::LatchPublicationFault(std::string message) {
-  CanonicalValue fault(Object{
-      {"code", Str(kPublicationFaultCode)},
-      {"message", Str(FaultMessage(std::move(message)))},
-      {"details", CanonicalValue(Object{})},
-  });
-  std::string reference =
-      content_identity::sha256_digest(content_identity::canonical_json(fault));
-  const std::lock_guard lock(mutex_);
-  if (fault_.has_value())
+  if (fault_.has_value() && keep(*fault_))
     return std::nullopt;
+  std::string reference = fault.reference;
   fault_ = std::move(fault);
-  fault_reference_ = reference;
   Bump();
   return reference;
 }
 
+void EngineLiveness::LatchInternalError(std::string message) {
+  // Latched once; never cleared.
+  static_cast<void>(Latch(link::P3RunnerFaultCode::program_engine_internal_error, std::move(message),
+                          [](const RunnerFault &held) {
+                            return held.code == link::P3RunnerFaultCode::program_engine_internal_error;
+                          }));
+}
+
+void EngineLiveness::LatchLinkFault(const LinkId link, std::string message) {
+  // The first fault that is never cleared stays.
+  static_cast<void>(Latch(LinkFaultCode(link), std::move(message), [](const RunnerFault &held) {
+    return held.code != link::P3RunnerFaultCode::program_bbkey_publication_failed;
+  }));
+}
+
+std::optional<std::string> EngineLiveness::LatchPublicationFault(std::string message) {
+  return Latch(link::P3RunnerFaultCode::program_bbkey_publication_failed, std::move(message),
+               [](const RunnerFault &) { return true; });
+}
+
 bool EngineLiveness::ClearPublicationFault(const std::string_view reference) {
   const std::lock_guard lock(mutex_);
-  if (!fault_.has_value() ||
-      fault_->find_object_member("code")->as_string() != kPublicationFaultCode ||
-      fault_reference_ != reference)
+  if (!fault_.has_value() || fault_->code != link::P3RunnerFaultCode::program_bbkey_publication_failed ||
+      fault_->reference != reference)
     return false;
   fault_.reset();
-  fault_reference_.clear();
   Bump();
   return true;
 }

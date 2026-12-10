@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from manyforge_headless_api.control_dispatch import HeadlessExecutionControlDispatch
+from manyforge_headless_api.tests.ingress_fed_dispatch import IngressFedDispatch
 from manyforge_headless_api.control_protocol import (
     EXECUTION_COMMAND_SCHEMA,
     ControlFreshnessAuthority,
@@ -69,9 +69,7 @@ def _dispatch(service, payload, kind="operation_start"):
             "payload": payload,
         }
     )
-    return HeadlessExecutionControlDispatch(
-        service, RequestAdmission(_APPLICATION_START_ID)
-    )(
+    return IngressFedDispatch(service, RequestAdmission(_APPLICATION_START_ID))(
         request,
         ExecutionIngressStamp(transport_kind="websocket",
                               received_server_sequence=1, received_monotonic_ns=1),

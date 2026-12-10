@@ -126,8 +126,6 @@ const std::vector<ManagerCommandSpec> kManagerCommands{
     {"manager_graph"},
     {"manager_status"},
     {"node_environment"},
-    // S2.5: the engine's frame facts source.
-    {"retained_model_map"},
     {"run_readiness"},
 };
 
@@ -295,12 +293,12 @@ CanonicalValue Gateway::Host(std::string_view command,
   if (!execution_root_)
     throw GatewayError("execution_owner_unavailable",
                        "the execution host run root is not configured");
-  const auto request = Envelope(std::move(envelope), std::move(members),
-                                "execution_command_invalid");
+  auto request = Envelope(std::move(envelope), std::move(members),
+                          "execution_command_invalid");
   auto response =
       Exchange(*execution_root_, HostLaneSocketFile(spec->lane),
-               OwnerProtocol::kExecutionHost, spec->response_version, request,
-               config_.connect_limit);
+               OwnerProtocol::kExecutionHost, spec->response_version, std::move(request),
+               config_.connect_limit, std::nullopt, config_.stop_fd);
   if (spec->reply_names_command &&
       response.find_object_member("ok")->as_bool()) {
     const auto *named = response.find_object_member("command");
@@ -323,12 +321,12 @@ CanonicalValue Gateway::Manager(
   if (!manager_root_)
     throw GatewayError("manager_command_unavailable",
                        "the Manager run root is not configured");
-  const auto request = Envelope(
+  auto request = Envelope(
       CanonicalValue::Object{{"api_version", Text(kManagerCommandApiVersion)},
                              {"command", Text(command)}},
       std::move(members), "manager_command_invalid");
   return Exchange(*manager_root_, kManagerSocketFile, OwnerProtocol::kManager,
-                  kManagerResponseApiVersion, request, config_.connect_limit,
+                  kManagerResponseApiVersion, std::move(request), config_.connect_limit,
                   limit);
 }
 
@@ -433,13 +431,13 @@ CanonicalValue Gateway::SceneCommit(
                                    "encodable: ") +
                            error.what());
   }
-  const CanonicalValue request(CanonicalValue::Object{
+  CanonicalValue request(CanonicalValue::Object{
       {"api_version", Text(kManagerCommandApiVersion)},
       {"command", Text("scene_commit")},
       {"transaction", std::move(body)},
   });
   return Exchange(*manager_root_, kManagerSocketFile, OwnerProtocol::kManager,
-                  kManagerResponseApiVersion, request, config_.connect_limit);
+                  kManagerResponseApiVersion, std::move(request), config_.connect_limit);
 }
 
 }  // namespace manyforge::headless::gateway

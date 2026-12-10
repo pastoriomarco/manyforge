@@ -11,21 +11,21 @@
 #include <manyforge_roboplan/simulator_component_adapter.hpp>
 
 #include <stop_token>
-#include <string_view>
+#include <variant>
 
 namespace manyforge::roboplan_backend::host_detail::engine_elements {
 
 /// Serves one simulator request on `requests` (null: the Scenario has no
 /// simulator component, refused `program_runtime_owner_unavailable`):
 ///
-///   simulation_reset           {}                               ResetSimulation (scope state)
-///   simulation_set_state       {state: play|pause}              SetSimulationState
-///   simulation_step            {steps}                          StepSimulation
-///   simulation_set_entity_pose {entity, pose: {frame_id,        SetEntityState
-///                               position_m, orientation_xyzw
-///                               | orientation_rpy_deg}}
+///   simulator_simulation_reset           SimulationResetMembers {}       ResetSimulation (scope state)
+///   simulator_simulation_set_state       {state: play|pause}             SetSimulationState
+///   simulator_simulation_step            {steps}                         StepSimulation
+///   simulator_simulation_set_entity_pose {entity, pose: {frame_id,       SetEntityState
+///                                         position_m, orientation_xyzw
+///                                         | orientation_rpy_deg}}
 ///
-/// The value is `{outcome}`: `succeeded`; `failed` with `terminal_error`
+/// `body` is the row's typed body table. The end's outcome: `succeeded`; `failed` with `terminal_error`
 /// `simulation_control_failed` and the client's text (a service not
 /// available, a response timeout, a refused result) or
 /// `simulation_control_exception` and the client's refusal of its input (a
@@ -33,9 +33,7 @@ namespace manyforge::roboplan_backend::host_detail::engine_elements {
 /// `simulation_request_cancelled` once `cancel` was requested: the call is
 /// never withdrawn, it settles first and its result is fenced. Messages are
 /// bounded to 4096 bytes.
-[[nodiscard]] Answer ServeSimulationRequest(ISimulationRequests *requests,
-                                            std::string_view command,
-                                            const CanonicalValue::Object &members,
-                                            const std::stop_token &cancel) noexcept;
+[[nodiscard]] std::variant<SimulationEnd, core::ErrorDTO> ServeSimulationRequest(
+    ISimulationRequests *requests, link::L1Request row, const void *body, const std::stop_token &cancel) noexcept;
 
 }  // namespace manyforge::roboplan_backend::host_detail::engine_elements

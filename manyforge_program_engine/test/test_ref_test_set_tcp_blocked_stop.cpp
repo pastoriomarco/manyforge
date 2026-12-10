@@ -48,12 +48,12 @@ struct TwoSetTcp {
     run = std::get<EngineRun *>(opened);
     engine.Settle();
   }
+  /// The submit's result: `ended_by` and `caused_by` are nullable members
+  /// the result always carries (l1_values.fbs SubmitResult; null here).
   void Answer(const std::uint64_t request_id, CanonicalValue::Object value) {
-    el::Result result;
-    result.seq = ++engine.seq;
-    result.request_id = request_id;
-    result.outcome = std::move(value);
-    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    value.emplace_back("ended_by", CanonicalValue(nullptr));
+    value.emplace_back("caused_by", CanonicalValue(nullptr));
+    Deliver(engine.loop, ResultFrame(LinkId::kExecutionHost, request_id, "robot_submit", std::move(value)));
     engine.Settle();
   }
   [[nodiscard]] std::size_t Count(const std::string &command) const {

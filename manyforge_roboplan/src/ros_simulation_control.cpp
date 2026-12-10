@@ -1,5 +1,7 @@
 #include "ros_simulation_control.hpp"
 
+#include <manyforge_core/execution_event_change_signal.hpp>
+
 #include <manyforge_ros2_control_execution/ros2_transport_resources.hpp>
 
 #include <cmath>
@@ -189,8 +191,13 @@ struct RosSimulationControl::State final {
       timer->cancel();
   }
   void Record(std::optional<SimulationState> value) {
-    const std::lock_guard lock(observation->mutex);
-    observation->value = value;
+    {
+      const std::lock_guard lock(observation->mutex);
+      if (observation->value == value) return;
+      observation->value = value;
+    }
+    // OD-499 (57) F11: the simulator component's state reads it.
+    core::NotifyComponentChange();
   }
   // Runs on the single-threaded owner, as does the response callback, so the
   // request id recorded after the send precedes its response. The client

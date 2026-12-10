@@ -6,6 +6,7 @@
 #include <condition_variable>
 #include <future>
 #include <manyforge_core/component_coordinator.hpp>
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/time/fake_clock.hpp>
 #include <memory>
 #include <mutex>
@@ -24,6 +25,13 @@ TEST(ComponentFaultCode, OwnerStalledRoundTripsWithItsTypedWireName) {
   EXPECT_EQ(to_string(FaultCode::kOwnerStalled), "component_owner_stalled");
   ASSERT_TRUE(parse_fault_code("component_owner_stalled"));
   EXPECT_EQ(*parse_fault_code("component_owner_stalled"), FaultCode::kOwnerStalled);
+}
+
+// OD-499 (51) (a): an I/O device's full inbox is its own typed fault.
+TEST(ComponentFaultCode, IoInboxFullRoundTripsWithItsTypedWireName) {
+  EXPECT_EQ(to_string(FaultCode::kIoInboxFull), "io_inbox_full");
+  ASSERT_TRUE(parse_fault_code("io_inbox_full"));
+  EXPECT_EQ(*parse_fault_code("io_inbox_full"), FaultCode::kIoInboxFull);
 }
 
 TEST(ComponentFaultCode, RosTransportFailedRoundTripsWithItsTypedWireName) {
@@ -192,24 +200,34 @@ class Publications final {
     std::lock_guard lock(mutex_);
     return published_.back();
   }
+  /// The coordinator whose publications this records; `wait_last_action`
+  /// runs its passes as the host's reconciliation lane does.
+  void serve(ComponentCoordinator& coordinator) { coordinator_ = &coordinator; }
   /// Waits until a publication shows `component_id` with a `last_action`.
+  /// The host's lane in this thread (OD-510 (1)): it reads the wake's
+  /// generation, runs a pass and then waits for a later raise; only the
+  /// coordinator's own `NotifyComponentChange` wakes it here.
   std::optional<ActionResult> wait_last_action(const std::string& component_id) {
-    std::unique_lock lock(mutex_);
-    std::optional<ActionResult> found;
-    changed_.wait_for(lock, 5s, [&] {
-      for (const auto& state : published_.back()) {
-        if (state.component_id == component_id && state.last_action && !state.action) {
-          found = state.last_action;
-        }
+    auto& wake = reconcile_wake();
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    for (;;) {
+      const auto seen = wake.Generation();
+      if (coordinator_ != nullptr) static_cast<void>(coordinator_->Refresh());
+      {
+        std::lock_guard lock(mutex_);
+        for (const auto& state : published_.back())
+          if (state.component_id == component_id && state.last_action && !state.action)
+            return state.last_action;
       }
-      return found.has_value();
-    });
-    return found;
+      if (std::chrono::steady_clock::now() >= deadline) return std::nullopt;
+      static_cast<void>(wake.WaitAfter(seen, deadline, std::stop_token{}));
+    }
   }
 
  private:
   mutable std::mutex mutex_;
   std::condition_variable changed_;
+  ComponentCoordinator* coordinator_{};
   std::vector<std::vector<ComponentState>> published_{{}};
 };
 
@@ -222,7 +240,9 @@ struct Fixture {
   ComponentCoordinator coordinator{clock, publications.sink()};
 
   Fixture() {
+    publications.serve(coordinator);
     static_cast<void>(coordinator.SetComponents({{"robot", robot}, {"gripper", gripper}}));
+    coordinator.Refresh();  // the host's lane publishes the set
   }
 };
 
@@ -251,6 +271,7 @@ TEST(ComponentCoordinator, RunsAnActionAndKeepsItsResultAsLastAction) {
   EXPECT_EQ(accepted.value(), (ComponentActionInProgress{ComponentAction::kEnable, 100}));
   ASSERT_TRUE(f.robot->wait_running());
 
+  f.coordinator.Refresh();  // the host lane's next pass
   const auto running = f.coordinator.States();
   ASSERT_EQ(running.size(), 2U);
   EXPECT_EQ(running[0].action, accepted.value());
@@ -304,6 +325,7 @@ TEST(ComponentCoordinator, DrainWaitsForPreparedRecoveryCaptureDestruction) {
   FakeClock clock;
   Publications publications;
   ComponentCoordinator coordinator{clock, publications.sink()};
+  publications.serve(coordinator);
   std::promise<void> entered;
   auto entered_future = entered.get_future();
   std::promise<void> release;
@@ -568,6 +590,7 @@ TEST(ComponentCoordinator, RemovedComponentsLeaveTheCell) {
   ASSERT_TRUE(f.gripper->wait_running());
 
   static_cast<void>(f.coordinator.SetComponents({{"robot", f.robot}}));
+  f.coordinator.Refresh();  // the host lane's next pass
   const auto states = f.publications.last();
   ASSERT_EQ(states.size(), 1U);
   EXPECT_EQ(states[0].component_id, "robot");
@@ -609,6 +632,7 @@ TEST(ComponentCoordinator, RemovedActionsAreJoinedByTheCallerAfterItsLocks) {
   FakeClock clock;
   Publications publications;
   ComponentCoordinator coordinator{clock, publications.sink()};
+  publications.serve(coordinator);
   std::shared_mutex composition;
   auto io = std::make_shared<LockingAdapter>(composition);
   static_cast<void>(coordinator.SetComponents({{"io", io}}));
@@ -698,6 +722,7 @@ TEST(ComponentCoordinator, AStopDoesNotWaitForAnActionBeingAdmitted) {
   FakeClock clock;
   Publications publications;
   ComponentCoordinator coordinator{clock, publications.sink()};
+  publications.serve(coordinator);
   auto robot = std::make_shared<FakeAdapter>();
   auto gated = std::make_shared<GatedAdapter>(robot);
   static_cast<void>(coordinator.SetComponents({{"robot", gated}}));
@@ -730,6 +755,7 @@ TEST(ComponentCoordinator, ASubmitReadingTheAdaptersHoldsNothing) {
   FakeClock clock;
   Publications publications;
   ComponentCoordinator coordinator{clock, publications.sink()};
+  publications.serve(coordinator);
   auto robot = std::make_shared<FakeAdapter>();
   auto gated = std::make_shared<GatedAdapter>(robot);
   auto gripper = std::make_shared<FakeAdapter>();
@@ -768,7 +794,10 @@ TEST(ComponentCoordinator, ARefusalFromTheAdaptersFactsLeavesNoTrace) {
     std::shared_ptr<GatedAdapter> gated = std::make_shared<GatedAdapter>(robot);
     ComponentCoordinator coordinator{clock, publications.sink()};
 
-    Case() { static_cast<void>(coordinator.SetComponents({{"robot", gated}})); }
+    Case() {
+      publications.serve(coordinator);
+      static_cast<void>(coordinator.SetComponents({{"robot", gated}}));
+    }
 
     Result<ComponentActionInProgress> RefusedEnable() {
       auto stopped = Observed(ComponentLifecycle::kPrepared, ComponentActivity::kIdle);
@@ -801,6 +830,48 @@ TEST(ComponentCoordinator, ARefusalFromTheAdaptersFactsLeavesNoTrace) {
   ASSERT_TRUE(last);
   EXPECT_EQ(last->outcome, ActionOutcome::kSucceeded);
   EXPECT_EQ(c.robot->runs(), std::vector<ComponentAction>{ComponentAction::kEnable});
+}
+
+// OD-311, OD-510 (1): Apply takes the leaving components out of the set
+// (SetComponents) before it stops their processes. A lane pass that read the
+// old set and reads a leaving adapter after its process stopped publishes
+// nothing; the wake SetComponents raised after the pass's generation read
+// runs the next pass, which publishes the reduced set.
+TEST(ComponentCoordinator, APassHoldingTheOldSetNeverPublishesALeavingComponent) {
+  FakeClock clock;
+  Publications publications;
+  ComponentCoordinator coordinator{clock, publications.sink()};
+  publications.serve(coordinator);
+  auto robot = std::make_shared<FakeAdapter>();
+  auto gated = std::make_shared<GatedAdapter>(robot);
+  auto sensor = std::make_shared<FakeAdapter>();
+  static_cast<void>(coordinator.SetComponents({{"robot", gated}, {"sensor", sensor}}));
+  coordinator.Refresh();
+  const auto before = publications.count();
+  ASSERT_EQ(publications.last().size(), 2U);
+
+  auto& wake = reconcile_wake();
+  const auto seen = wake.Generation();
+  gated->gate.arm();
+  // The pass took its snapshot of {robot, sensor} and waits in robot's read.
+  auto pass = std::async(std::launch::async, [&] { return coordinator.Refresh(); });
+  ASSERT_TRUE(gated->gate.wait_entered());
+  static_cast<void>(coordinator.SetComponents({{"robot", gated}}));
+  // The process stop: the leaving sensor's stream stops; the pass reads it next.
+  sensor->set_state(Observed(ComponentLifecycle::kFault, ComponentActivity::kUnknown,
+                             Fault{FaultCode::kCommunication, "stream stopped", true,
+                                   FaultOperatorAction::kRecover, std::nullopt, std::nullopt,
+                                   {}, 0}));
+  gated->gate.open();
+  static_cast<void>(pass.get());
+  EXPECT_EQ(publications.count(), before);
+  EXPECT_NE(wake.Generation(), seen);
+
+  coordinator.Refresh();  // the next lane pass
+  ASSERT_EQ(publications.count(), before + 1U);
+  const auto states = publications.last();
+  ASSERT_EQ(states.size(), 1U);
+  EXPECT_EQ(states[0].component_id, "robot");
 }
 
 /// Runs until stopped; its stop callback blocks at `stop_gate` once armed (an
@@ -838,9 +909,11 @@ TEST(ComponentCoordinator, AStopCallbackRunsWithoutTheCoordinatorsLock) {
   FakeClock clock;
   Publications publications;
   ComponentCoordinator coordinator{clock, publications.sink()};
+  publications.serve(coordinator);
   auto slow = std::make_shared<SlowStopAdapter>();
   auto gripper = std::make_shared<FakeAdapter>();
   static_cast<void>(coordinator.SetComponents({{"robot", slow}, {"gripper", gripper}}));
+  coordinator.Refresh();  // the host's lane publishes the set
   ASSERT_TRUE(coordinator.Submit("robot", ComponentAction::kRecover).ok());
   ASSERT_TRUE(slow->wait_running());
   slow->stop_gate.arm();
@@ -875,9 +948,11 @@ struct RobotControllerFixture {
   ComponentCoordinator coordinator{clock, publications.sink()};
 
   RobotControllerFixture() {
+    publications.serve(coordinator);
     static_cast<void>(coordinator.SetComponents({{"lite6", owner, std::nullopt, std::nullopt, true},
                                                  {"lite6_robot", arm, "lite6", "arm"},
                                                  {"lite6_io", io, "lite6", "controller_io"}}));
+    coordinator.Refresh();  // the host's lane publishes the set
   }
 };
 
@@ -1312,6 +1387,7 @@ TEST(ComponentCoordinator, AnOwnerWithoutActiveMembersIsStillAnOwner) {
   FakeClock clock;
   Publications publications;
   ComponentCoordinator coordinator{clock, publications.sink()};
+  publications.serve(coordinator);
   // Every member deactivated: no member names it, the flag still does.
   static_cast<void>(coordinator.SetComponents(
       {{"lite6", std::make_shared<FakeAdapter>(), std::nullopt, std::nullopt, true}}));
@@ -1337,6 +1413,7 @@ TEST(ComponentCoordinator, AnOwnersPowerActionDisablesItsMembersFirstAsTheirOwnA
   ASSERT_TRUE(f.coordinator.Submit("lite6", ComponentAction::kPowerOff).ok());
   ASSERT_TRUE(f.arm->wait_running());
   EXPECT_EQ(f.arm->runs(), std::vector<ComponentAction>{ComponentAction::kDisable});
+  f.coordinator.Refresh();  // the host lane's next pass
   EXPECT_EQ(PublishedAction(f.publications, "lite6_robot")->action, ComponentAction::kDisable);
   EXPECT_EQ(PublishedAction(f.publications, "lite6_io")->action, ComponentAction::kDisable);
   EXPECT_EQ(f.coordinator.Submit("lite6_io", ComponentAction::kEnable).error().code,

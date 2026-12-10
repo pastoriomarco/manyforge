@@ -1,0 +1,49 @@
+// L3, the engine link to the model receiver (S2.6): the frames over l3.fbs's
+// requests and results. The receiver sends no `accepted` and no facts.
+include "l3.fbs";
+include "error_details.fbs";
+
+namespace manyforge.link;
+
+/// The element a request names besides its kind (the union value's `element`).
+table L3Element {
+  component_id:string (omittable);
+  command_target_id:string (omittable);
+}
+
+/// engine -> receiver.
+table L3RequestFrame {
+  request_id:ulong;
+  program_run_id:ulong = null (nullable);
+  node:NodeAddress (nullable);
+  element:L3Element (required);
+  body:L3Request (required, json_tag: "");
+}
+
+/// receiver -> engine: a request's one end; `value` (ok) or `error` (refused).
+table L3ResultFrame {
+  request_id:ulong;
+  value:L3Result (omittable, json_tag: "");
+  error:LinkError (omittable);
+}
+
+union L3Message {
+  hello:Hello,
+  request:L3RequestFrame,
+  result:L3ResultFrame,
+  error:ErrorFrame,
+  run_capacity:RunCapacityNotice
+}
+
+/// request_bytes: the engine's frames, kMaximumEngineFrameBytes
+/// (manyforge_private_stream/include/manyforge_private_stream/engine_link.hpp:69);
+/// answer_bytes: the model receiver's frames, kMaximumModelReceiverFrameBytes
+/// (engine_link.hpp:89).
+/// path "cold": the model receiver is off the timing path (contract C:188).
+table L3Frame (schema_version: "3", json_api_version: "manyforge.engine_link.v1",
+               request_bytes: "1048576", answer_bytes: "16777216", path: "cold") {
+  message:L3Message (required, json_tag: "");
+}
+
+root_type L3Frame;
+file_identifier "MFL3";

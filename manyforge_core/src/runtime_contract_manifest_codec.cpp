@@ -161,14 +161,6 @@ CanonicalValue manifest_set_content_value(
       {"offers", CanonicalValue(std::move(offers))}});
 }
 
-CanonicalValue manifest_set_value(
-    const RuntimeContractManifestSetDTO& manifest_set) {
-  auto value = manifest_set_content_value(manifest_set).as_object();
-  value.emplace_back("manifest_set_digest",
-                     CanonicalValue(manifest_set.manifest_set_digest.value()));
-  return CanonicalValue(std::move(value));
-}
-
 [[nodiscard]] bool capability_ref_less(
     const RuntimeCapabilityContractRefDTO& left,
     const RuntimeCapabilityContractRefDTO& right) noexcept {
@@ -357,30 +349,6 @@ RuntimeContractRequirementDTO decode_requirement_value(
       decode_api_contract_ids<ApiContractId>(
           member(value, "required_api_contract_ids")),
       decode_capability_refs(member(value, "required_capabilities"))};
-}
-
-RuntimeContractManifestSetDTO decode_manifest_set_value(
-    const CanonicalValue& value) {
-  exact(value, {"api_version", "manifest_set_digest", "offers"});
-  if (text(member(value, "api_version")) !=
-      kRuntimeContractManifestSetApiVersion) {
-    fail("api_version_mismatch");
-  }
-  const auto& encoded_offers = member(value, "offers");
-  if (!encoded_offers.is_array()) {
-    fail("array_required");
-  }
-  if (encoded_offers.as_array().size() > kMaxRuntimeContractManifestOffers) {
-    fail("manifest_offer_limit_exceeded");
-  }
-  std::vector<RuntimeContractOfferDTO> offers;
-  offers.reserve(encoded_offers.as_array().size());
-  for (const auto& item : encoded_offers.as_array()) {
-    offers.push_back(decode_offer_value(item));
-  }
-  return {RuntimeContractManifestSetDigest(
-              text(member(value, "manifest_set_digest"))),
-          std::move(offers)};
 }
 
 template <typename Value, typename Decoder>
@@ -635,37 +603,6 @@ Result<void> VerifyRuntimeContractManifestSet(
                  {{"reason", "manifest_set_content_not_canonical"}}});
   }
   return Result<void>::Ok();
-}
-
-Result<std::string> EncodeRuntimeContractManifestSet(
-    const RuntimeContractManifestSetDTO& manifest_set) {
-  const auto verified = VerifyRuntimeContractManifestSet(manifest_set);
-  if (!verified.ok()) {
-    return Result<std::string>::Err(verified.error());
-  }
-  try {
-    return Result<std::string>::Ok(
-        content_identity::canonical_json(manifest_set_value(manifest_set)));
-  } catch (const std::exception&) {
-    return canonical_failure<std::string>(
-        "runtime_contract_manifest_set_not_canonical",
-        "manifest_set_encoding_failed");
-  }
-}
-
-Result<RuntimeContractManifestSetDTO> DecodeRuntimeContractManifestSet(
-    std::string_view canonical_bytes) {
-  auto result = decode<RuntimeContractManifestSetDTO>(
-      canonical_bytes, decode_manifest_set_value,
-      "runtime_contract_manifest_set_decode_failed");
-  if (!result.ok()) {
-    return result;
-  }
-  const auto verified = VerifyRuntimeContractManifestSet(result.value());
-  if (!verified.ok()) {
-    return Result<RuntimeContractManifestSetDTO>::Err(verified.error());
-  }
-  return result;
 }
 
 Result<void> CheckRuntimeContractCompatibility(

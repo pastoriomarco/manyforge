@@ -1,0 +1,23 @@
+{
+  // The link schemas' generated TypeScript (src/generated, made at build time
+  // from manyforge_link_schema: flatc --ts readers and the canonical-JSON
+  // descriptors; OD-470 (bb), (br)). Its own project because flatc emits
+  // `enum` declarations, which the app's `erasableSyntaxOnly` refuses; the app
+  // reads it through this project's declarations (tsconfig.app.json
+  // references), where the enums are ambient.
+  "compilerOptions": {
+    "composite": true,
+    "tsBuildInfoFile": "./.tsbuildinfo/tsconfig.generated.tsbuildinfo",
+    "declaration": true,
+    "emitDeclarationOnly": true,
+    "outDir": "./.tsbuildinfo/generated",
+    "rootDir": "./src/generated",
+    "target": "ES2023",
+    "lib": ["ES2023"],
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "skipLibCheck": true,
+    "strict": true
+  },
+  "include": ["src/generated"]
+}

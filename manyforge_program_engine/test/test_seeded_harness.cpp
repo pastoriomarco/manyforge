@@ -7,6 +7,7 @@
 
 #include "seeded_harness_support.hpp"
 
+#include "manyforge_program_engine/applied_reads.hpp"
 #include "manyforge_program_engine/run_starter.hpp"
 
 #include <gtest/gtest-spi.h>
@@ -23,7 +24,7 @@ constexpr std::uint64_t kSeeds = 50U;
 
 [[nodiscard]] Object MoveParameters(const std::string &component) {
   Object parameters = {{"target", Target(component)},
-                       {"base_frame", Obj({{"kind", Text("target_frame")}})},
+                       {"base_frame", Obj({{"component_id", Text(component)}, {"frame_id", Text("base")}})},
                        {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target(component)}})},
                        {"goal", Pose()},
                        {"preempted_result", Text("failure")},
@@ -62,7 +63,7 @@ HarnessProgram SequenceProgram() {
       "root", {b.Node("out1", "io.set_output", OutputParameters("do1", true)),
                b.Node("m1", "motion.move_to_pose", MoveParameters("arm")),
                b.Node("set_count", "logic.set_value", {{"key", Text("count")}, {"value", Int(1)}}),
-               b.Node("check_count", "logic.check_value", Compare("count", Int(1)), {}, {"key"}),
+               b.Node("check_count", "logic.check_value", Compare("count", Int(1))),
                b.Node("pause", "timer", {{"duration_s", Num(0.02)}}),
                b.Node("out2", "io.set_output", OutputParameters("do2", false))});
   program.expected_entries["root"] = {"out1", "m1", "set_count", "check_count", "pause", "out2"};
@@ -77,7 +78,7 @@ HarnessProgram FallbackProgram() {
   program.keys = {OutcomeKey("m1"), Key("count", "int64", KeyAccess::kReadWrite, Int(0)),
                   Key("mark", "bool", KeyAccess::kReadWrite, Flag(false))};
   program.root = Fallback(
-      "root", {b.Node("never", "logic.check_value", Compare("count", Int(5)), {}, {"key"}),
+      "root", {b.Node("never", "logic.check_value", Compare("count", Int(5))),
                Sequence("recover", {b.Node("m1", "motion.move_to_pose", MoveParameters("arm")),
                                     b.Node("set_mark", "logic.set_value", {{"key", Text("mark")}, {"value", Flag(true)}}),
                                     b.Node("out", "io.set_output", OutputParameters("do1", true))})});
@@ -108,7 +109,7 @@ HarnessProgram ParallelAllProgram() {
                  Sequence("tool_line", {b.Node("wait_ready", "logic.wait_for_value", Compare("ready", Int(1))),
                                         b.Node("b1", "motion.move_to_pose", MoveParameters("tool")),
                                         b.Node("set_done", "logic.set_value", {{"key", Text("done")}, {"value", Int(1)}})})}),
-       b.Node("check_done", "logic.check_value", Compare("done", Int(1)), {}, {"key"}),
+       b.Node("check_done", "logic.check_value", Compare("done", Int(1))),
        b.Node("final_out", "io.set_output", OutputParameters("do3", true))});
   program.expected_entries["root"] = {"check_done", "final_out"};
   program.expected_entries["root/together[0]"] = {"a1", "arm_out", "a2"};
@@ -215,8 +216,42 @@ HarnessProgram NestedParallelProgram() {
   return found == kinds.end() ? std::nullopt : std::optional<NodeKind>(found->second);
 }
 
-/// The authored forest node as the tree and the leaf captures take it.
-NodeSpec ReadForestNode(const CanonicalValue &node, HarnessProgram &program) {
+/// The example's Program as the engine reads it on L2 (ProgramDocument): the
+/// authored file's members the document has, its one forest root as `tree`,
+/// and a revision (the Manager's Apply fills it). Owns its bytes.
+class ProgramDocumentBytes {
+ public:
+  explicit ProgramDocumentBytes(const CanonicalValue &authored) {
+    namespace jv = link::json_view;
+    Object document{{"program_revision", Text("sha256:" + std::string(64, '0'))}};
+    for (const auto &[name, value] : authored.as_object()) {
+      if (name == "forest" && value.is_array() && value.as_array().size() == 1U)
+        document.emplace_back("tree", value.as_array().front());
+      else if (name == "api_version" || name == "program_profile" || name == "catalog" || name == "compatibility" ||
+               name == "scene" || name == "parameters" || name == "blackboard" || name == "execution_groups")
+        document.emplace_back(name, value);
+    }
+    flatbuffers::FlatBufferBuilder builder;
+    builder.Finish(jv::FromJson(builder, jv::TableIndex("ProgramDocument"), CanonicalValue(std::move(document))));
+    bytes_.assign(builder.GetBufferPointer(), builder.GetBufferPointer() + builder.GetSize());
+  }
+  [[nodiscard]] const link::ProgramDocument &get() const {
+    return *flatbuffers::GetRoot<link::ProgramDocument>(bytes_.data());
+  }
+
+ private:
+  std::vector<std::uint8_t> bytes_;
+};
+
+/// The document's nodes by instance id.
+using DocumentNodes = std::map<std::string, const link::ProgramNode *, std::less<>>;
+
+/// The authored forest node as the tree takes it; each leaf's attempt
+/// request captured from the document's node as a run start captures it
+/// (CaptureAttemptInputs), the robots whose Active TCP key a leaf reads
+/// recorded for the host's F7.
+NodeSpec ReadForestNode(const CanonicalValue &node, const DocumentNodes &nodes, const link::ProgramDocument &document,
+                        HarnessProgram &program) {
   const auto text = [&node](const std::string_view name) {
     const CanonicalValue *member = node.find_object_member(name);
     return member != nullptr && member->is_string() ? member->as_string() : std::string();
@@ -224,54 +259,39 @@ NodeSpec ReadForestNode(const CanonicalValue &node, HarnessProgram &program) {
   NodeSpec spec;
   spec.node_instance_id = text("instance_id");
   spec.node_id = text("node_id");
-  const CanonicalValue *parameters = node.find_object_member("parameters");
-  const Object authored = parameters != nullptr && parameters->is_object() ? parameters->as_object() : Object{};
   if (const auto kind = CompositeKind(spec.node_id)) {
     spec.kind = *kind;
-    const std::string_view parameter = CompositeParameter(*kind);
-    for (const auto &[name, value] : authored)
-      if (name == parameter)
-        spec.fixed_parameter = value;
+    const CanonicalValue *parameters = node.find_object_member("parameters");
+    if (parameters != nullptr && parameters->is_object())
+      for (const auto &[name, value] : parameters->as_object())
+        if (name == CompositeParameter(*kind))
+          spec.fixed_parameter = value;
     if (const CanonicalValue *children = node.find_object_member("children"); children != nullptr)
       for (const auto &child : children->as_array())
-        spec.children.push_back(ReadForestNode(child, program));
+        spec.children.push_back(ReadForestNode(child, nodes, document, program));
     return spec;
   }
   spec.kind = NodeKind::kLeaf;
-  LeafDecl leaf;
-  leaf.node_id = spec.node_id;
-  leaf.parameters = authored;
-  if (const CanonicalValue *sources = node.find_object_member("value_sources");
-      sources != nullptr && sources->is_object())
-    for (const auto &[path, source] : sources->as_object()) {
-      ValueSourceSpec spec_source;
-      for (const auto &[name, value] : source.as_object()) {
-        if (name == "kind")
-          spec_source.kind = value.as_string();
-        else if (name == "reference")
-          spec_source.reference = value.as_string();
-        else if (name == "field")
-          spec_source.field = value.as_string();
-        else if (name == "expression")
-          spec_source.expression = value.as_string();
-      }
-      leaf.sources.emplace_back(path, std::move(spec_source));
-    }
-  // run_starter.cpp DerivedActiveTcpKey: a motion with `tcp_endpoint:
-  // current` (or none) reads its robot's Active TCP key.
-  if (spec.node_id.rfind("motion.", 0U) == 0U) {
-    const CanonicalValue *endpoint = parameters != nullptr ? parameters->find_object_member("tcp_endpoint") : nullptr;
-    const CanonicalValue *kind = endpoint != nullptr ? endpoint->find_object_member("kind") : nullptr;
-    const CanonicalValue *target = parameters != nullptr ? parameters->find_object_member("target") : nullptr;
-    if ((kind == nullptr || (kind->is_string() && kind->as_string() == "current")) && target != nullptr) {
-      const std::string component = target->find_object_member("component_id")->as_string();
-      const std::string command = target->find_object_member("command_target_id")->as_string();
-      leaf.derived_active_tcp_key = ActiveTcpKey(component, command);
-      const auto robot = std::make_pair(component, command);
-      if (std::find(program.active_tcp_targets.begin(), program.active_tcp_targets.end(), robot) ==
-          program.active_tcp_targets.end())
-        program.active_tcp_targets.push_back(robot);
-    }
+  const auto found = nodes.find(spec.node_instance_id);
+  if (found == nodes.end()) {
+    ADD_FAILURE() << spec.node_instance_id << " is not in the document";
+    return spec;
+  }
+  auto inputs = CaptureAttemptInputs(*found->second, document);
+  if (const auto *refused = std::get_if<TypedError>(&inputs)) {
+    ADD_FAILURE() << spec.node_instance_id << " was not captured: " << refused->code();
+    return spec;
+  }
+  LeafDecl leaf{std::get<AttemptInputRequest>(std::move(inputs))};
+  // The capture's derived Active TCP key (a motion with `tcp_endpoint:
+  // current`, or none): `active_tcp/<component>/<command target>`.
+  if (const auto &key = leaf.inputs.derived_active_tcp_key; key.has_value()) {
+    const std::string_view rest = std::string_view(*key).substr(std::string_view("active_tcp/").size());
+    const auto robot =
+        std::make_pair(std::string(rest.substr(0U, rest.find('/'))), std::string(rest.substr(rest.find('/') + 1U)));
+    if (std::find(program.active_tcp_targets.begin(), program.active_tcp_targets.end(), robot) ==
+        program.active_tcp_targets.end())
+      program.active_tcp_targets.push_back(robot);
   }
   program.leaves[spec.node_instance_id] = std::move(leaf);
   return spec;
@@ -284,21 +304,24 @@ NodeSpec ReadForestNode(const CanonicalValue &node, HarnessProgram &program) {
 HarnessProgram DualArmExample() {
   HarnessProgram program;
   program.name = "example_mock_dual_arm_workbench";
-  const CanonicalValue document =
+  const CanonicalValue authored =
       ReadJson(std::filesystem::path(MANYFORGE_EXAMPLES_DIR) / "mock_dual_arm_workbench.scenario" / "program.yaml");
-  auto values = ReadProgramValues(document, nullptr);
-  if (!std::holds_alternative<ProgramValuesInput>(values)) {
-    ADD_FAILURE() << "the example's values were refused: " << std::get<TypedError>(values).message;
-    return program;
-  }
-  program.keys = std::get<ProgramValuesInput>(values).keys;
-  program.parameters = std::get<ProgramValuesInput>(values).parameters;
-  const CanonicalValue *forest = document.find_object_member("forest");
+  const CanonicalValue *forest = authored.find_object_member("forest");
   if (forest == nullptr || !forest->is_array() || forest->as_array().size() != 1U) {
     ADD_FAILURE() << "the example has no single-root forest";
     return program;
   }
-  program.root = ReadForestNode(forest->as_array().front(), program);
+  const ProgramDocumentBytes document(authored);
+  auto values = ReadProgramValues(document.get(), &CatalogParameterRules::Build());
+  if (!std::holds_alternative<ProgramValuesInput>(values)) {
+    ADD_FAILURE() << "the example's values were refused: " << std::get<TypedError>(values).message();
+    return program;
+  }
+  program.keys = std::get<ProgramValuesInput>(values).keys;
+  program.parameters = std::get<ProgramValuesInput>(values).parameters;
+  DocumentNodes nodes;
+  ForEachProgramNode(document.get(), [&nodes](const link::ProgramNode &node) { nodes[node.instance_id()->str()] = &node; });
+  program.root = ReadForestNode(forest->as_array().front(), nodes, document.get(), program);
   program.expected_entries["root/paired_joint_motion[0]"] = {"lite6_joint_motion", "lite6_joint_motion_2"};
   program.expected_entries["root/paired_joint_motion[1]"] = {"ur5e_joint_motion", "ur5e_joint_motion_2"};
   program.expect_interleaving = true;

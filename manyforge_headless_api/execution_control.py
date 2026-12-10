@@ -19,6 +19,7 @@ from typing import Any, Callable, Literal, Mapping, Protocol, TypeVar
 
 from .control_protocol import (
     ControlFreshnessAuthority,
+    ControlFreshnessContextDTO,
     ExecutionCommandReceiptDTO,
     ExecutionCommandRequestDTO,
     ExecutionIngressResult,
@@ -29,11 +30,21 @@ from .control_protocol import (
 
 T = TypeVar("T")
 
+# A named REST route's ordinary command before its envelope: it forms the
+# request from the one freshness context issued, in its lane job, from the
+# command's one Program status read (decision 129).
+CommandFormer = Callable[[ControlFreshnessContextDTO], ExecutionCommandRequestDTO]
+
 
 class ExecutionControlProjectionPort(Protocol):
-    """The Program cycle's current execution-control revision."""
+    """The Program cycle status, carrying its ``execution_control_revision``.
 
-    def __call__(self) -> int: ...
+    One read per ordinary command (W5, OD-470 (z); decision 129), in its lane
+    job and without a time limit (decision 120): its freshness and the
+    dispatch's availability checks are judged on the same snapshot.
+    """
+
+    def __call__(self) -> Mapping[str, Any]: ...
 
 
 class ExecutionControlDispatchPort(Protocol):
@@ -41,6 +52,7 @@ class ExecutionControlDispatchPort(Protocol):
         self,
         request: ExecutionCommandRequestDTO,
         stamp: ExecutionIngressStamp,
+        cycle: Mapping[str, Any] | None,
     ) -> tuple[ExecutionIngressResult, Mapping[str, Any] | None]: ...
 
 
@@ -306,7 +318,7 @@ class ExecutionControlIngress:
             self._active_control_sessions -= 1
 
     def current_freshness(self):
-        return self.freshness_for(self._projection())
+        return self.freshness_for(self._projection()["execution_control_revision"])
 
     def freshness_for(self, control_revision: int):
         """Issue from an already-cached exact owner projection (heartbeat path)."""
@@ -320,21 +332,35 @@ class ExecutionControlIngress:
 
     def _submit_sync(
         self,
-        request: ExecutionCommandRequestDTO,
+        request: ExecutionCommandRequestDTO | CommandFormer,
         stamp: ExecutionIngressStamp,
         received_at_ns: int,
     ) -> ExecutionControlSubmission:
+        cycle: Mapping[str, Any] | None = None
+        if not isinstance(request, ExecutionCommandRequestDTO):
+            # A named REST route's command (decision 129): its one Program
+            # status read, then its one freshness context issued from it and
+            # its envelope formed with it, aged from that issue.
+            cycle = self._projection()
+            revision = cycle["execution_control_revision"]
+            freshness = self.freshness_for(revision)
+            request = request(freshness)
+            received_at_ns = self._clock_ns()
+        elif not is_stop_command(request.command_envelope.command_kind):
+            # The command's one Program status read (W5, decision 129), after
+            # the lane wait and without a time limit (decision 120).
+            cycle = self._projection()
         envelope = request.command_envelope
-        if not is_stop_command(envelope.command_kind):
+        if cycle is not None:
             valid_until_ns = self._authority.validate(
                 envelope.freshness,
-                current_control_revision=self._projection(),
+                current_control_revision=cycle["execution_control_revision"],
                 received_at_ns=received_at_ns,
             )
             # The envelope DTO already pins expected_* to the token fields, and
-            # validate() rejected any token not matching this same projection.
+            # validate() rejected any token not matching this same read.
             stamp = replace(stamp, valid_until_monotonic_ns=valid_until_ns)
-        disposition, result = self._dispatch(request, stamp)
+        disposition, result = self._dispatch(request, stamp, cycle)
         receipt = ExecutionCommandReceiptDTO(
             schema_version="manyforge.execution_command_receipt.v3",
             control_session_number=envelope.control_session_number,
@@ -362,7 +388,7 @@ class ExecutionControlIngress:
         """Project a failed ingress decision without retaining a receipt."""
 
         control_revision = (
-            self._projection()
+            self._projection()["execution_control_revision"]
             if execution_control_revision is None
             else execution_control_revision
         )
@@ -381,7 +407,7 @@ class ExecutionControlIngress:
 
     async def submit(
         self,
-        request: ExecutionCommandRequestDTO,
+        request: ExecutionCommandRequestDTO | CommandFormer,
         *,
         transport_kind: Literal["rest", "websocket", "ros2", "local"],
         trusted_principal_id: str | None = None,
@@ -390,7 +416,8 @@ class ExecutionControlIngress:
     ) -> ExecutionControlSubmission:
         """``received_monotonic_ns``: when Composer received a command it
         forwards, on the shared monotonic clock; freshness is aged to that
-        moment instead of this ingress's own receipt."""
+        moment instead of this ingress's own receipt. ``request`` is a
+        :data:`CommandFormer` for a named REST route's ordinary command."""
 
         return await asyncio.shield(
             self._start_submission(
@@ -404,7 +431,7 @@ class ExecutionControlIngress:
 
     def _start_submission(
         self,
-        request: ExecutionCommandRequestDTO,
+        request: ExecutionCommandRequestDTO | CommandFormer,
         *,
         transport_kind: Literal["rest", "websocket", "ros2", "local"],
         trusted_principal_id: str | None,
@@ -438,7 +465,8 @@ class ExecutionControlIngress:
 
         lane = (
             ExecutionControlLane.STOP
-            if is_stop_command(request.command_envelope.command_kind)
+            if isinstance(request, ExecutionCommandRequestDTO)
+            and is_stop_command(request.command_envelope.command_kind)
             else ExecutionControlLane.ORDINARY
         )
         return self._lanes.start(

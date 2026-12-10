@@ -35,11 +35,13 @@ inline constexpr std::string_view kOperatorAlarmMetricsApiVersion =
 /// moves and a Reset's move back, which other interlocks leave available.
 inline constexpr std::string_view kDiskCannotKeepRecordsAlarm =
     "manyforge.runtime.disk_cannot_keep_records";
+/// OD-529: the Manager's command listener met a full descriptor table, a
+/// defect; raised once from the Manager section's `fault`.
+inline constexpr std::string_view kManagerDescriptorsExhaustedAlarm =
+    "manyforge.runtime.manager_descriptors_exhausted";
 inline constexpr std::size_t kDefaultAlarmConditionCapacity = 8192U;
 inline constexpr std::size_t kDefaultTerminalAlarmRetention = 4096U;
 inline constexpr std::size_t kMaximumLiveAlarmCapacity = 256U;
-inline constexpr std::size_t kDefaultLiveAlarmCapacity =
-    kMaximumLiveAlarmCapacity;
 inline constexpr std::size_t kMaximumAlarmSubjectResources = 16U;
 inline constexpr std::size_t kMaximumAlarmResourceRegistry = 4096U;
 inline constexpr std::size_t kMaximumAlarmSnapshotPage = 128U;
@@ -396,7 +398,7 @@ public:
                                                 "scene"},
       std::size_t terminal_retention = kDefaultTerminalAlarmRetention,
       std::size_t condition_capacity = kDefaultAlarmConditionCapacity,
-      std::size_t live_alarm_capacity = kDefaultLiveAlarmCapacity);
+      std::size_t live_alarm_capacity = kMaximumLiveAlarmCapacity);
 
   void RegisterSource(std::string domain, std::string source_id,
                       std::string adapter_id, std::string source_epoch,

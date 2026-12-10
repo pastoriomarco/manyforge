@@ -7,6 +7,21 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# The link schemas (OD-470 (b)): the host channels' frames (host_management,
+# host_liveness). Added before this package's compile options, as
+# manyforge_private_stream does (whichever package comes first adds it).
+set(
+  MANYFORGE_LINK_SCHEMA_SOURCE_DIR
+  "${CMAKE_CURRENT_SOURCE_DIR}/../manyforge_link_schema"
+  CACHE PATH
+  "Path to the link schema package")
+if(NOT TARGET manyforge::link_schema)
+  add_subdirectory(
+    "${MANYFORGE_LINK_SCHEMA_SOURCE_DIR}"
+    "${CMAKE_CURRENT_BINARY_DIR}/manyforge_link_schema"
+    EXCLUDE_FROM_ALL)
+endif()
+
 add_compile_options(-Wall -Wextra -Werror -pedantic)
 
 find_package(OpenSSL REQUIRED)
@@ -234,10 +249,14 @@ target_link_libraries(manyforge_component_manager PRIVATE
   manyforge::deployment_admission
   manyforge::persistence
   manyforge::scene_value_codec
+  # The typed error's details as core::ErrorDTO text (ReadExecutionError).
+  manyforge::link_schema_canonical
   manyforge_core
 )
 target_link_libraries(manyforge_component_manager PUBLIC
-  manyforge::deployment_verification_core)
+  manyforge::deployment_verification_core
+  # Its internal headers include the generated readers (host channels).
+  manyforge::link_schema)
 get_target_property(
   MANYFORGE_COMPONENT_MANAGER_DIRECT_LINKS
   manyforge_component_manager

@@ -23,8 +23,8 @@
 // - Reconcile: the register follows the committed Apply; the reply names the
 //   outcome and every dropped row.
 // A completed request key is never applied again
-// (`persistent_key_request_replayed`, the cycle journal's completed
-// persistent requests).
+// (`persistent_key_request_replayed`, the cycle owner's completed
+// stored-value requests).
 //
 // An edit without a live run is mirrored by the cycle owner into the
 // between-runs value source (cell_value_source.hpp,
@@ -36,6 +36,7 @@
 
 #include "manyforge_program_engine/applied_reads.hpp"
 #include "manyforge_program_engine/event_loop.hpp"
+#include "manyforge_program_engine/operator_command.hpp"
 #include "manyforge_program_engine/persistent_register.hpp"
 #include "manyforge_program_engine/run_owner.hpp"
 #include "manyforge_program_engine/types.hpp"
@@ -67,10 +68,10 @@ struct AppliedValues {
 class AppliedValueSource {
  public:
   virtual ~AppliedValueSource() = default;
-  /// `applied`: the `applied_selection` read's value. A Scenario without a
-  /// Program is `persistent_key_program_unavailable`.
-  [[nodiscard]] virtual std::variant<AppliedValues, TypedError> FromApplied(
-      const CanonicalValue::Object &applied) = 0;
+  /// `applied`: the Applied Program read on L2 (its selection and
+  /// artifacts, typed). A Scenario without a Program is
+  /// `persistent_key_program_unavailable`.
+  [[nodiscard]] virtual std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &applied) = 0;
 };
 
 class StoredValueCommand final : public OwnerAnswerSink {
@@ -86,8 +87,8 @@ class StoredValueCommand final : public OwnerAnswerSink {
   };
   /// The edit for the live run's owner (a RunCommand's kind and members).
   struct ToRun {
-    std::string kind;
-    CanonicalValue::Object members;
+    RunCommandKind kind;
+    RunRequest request;
   };
   /// The end: a refusal, done with the reply's result, or the run's edit.
   using Outcome = std::variant<TypedError, CanonicalValue::Object, ToRun>;
@@ -97,7 +98,7 @@ class StoredValueCommand final : public OwnerAnswerSink {
   [[nodiscard]] static std::optional<Action> ActionOf(std::string_view command);
 
   StoredValueCommand(OwnerRequests &requests, PersistentRegister *stored,
-                     AppliedValueSource &applied, Action action, CanonicalValue::Object members,
+                     AppliedValueSource &applied, Action action, PersistentEditRequest request,
                      std::optional<LiveRun> live, Done done);
   ~StoredValueCommand() override = default;
   StoredValueCommand(const StoredValueCommand &) = delete;
@@ -113,12 +114,12 @@ class StoredValueCommand final : public OwnerAnswerSink {
   }
   [[nodiscard]] Action action() const noexcept { return action_; }
   /// The command's request members (an idle edit's key and value).
-  [[nodiscard]] const CanonicalValue::Object &members() const noexcept { return members_; }
+  [[nodiscard]] const PersistentEditRequest &request() const noexcept { return request_; }
   /// What the command does with the Applied Program read (tests call it).
-  [[nodiscard]] Outcome Decide(const CanonicalValue::Object &applied);
+  [[nodiscard]] Outcome Decide(const AppliedProgram &applied);
 
   // --- OwnerAnswerSink. ---
-  void OnAnswer(RequestRef request, const ReceiverAnswer &frame) override;
+  void OnAnswer(RequestRef request, const LinkFrame &frame) override;
   void OnLinkLost(RequestRef request, const LinkLost &lost) override;
 
  private:
@@ -132,7 +133,7 @@ class StoredValueCommand final : public OwnerAnswerSink {
   PersistentRegister *const register_;
   AppliedValueSource &applied_;
   const Action action_;
-  const CanonicalValue::Object members_;
+  const PersistentEditRequest request_;
   const std::optional<LiveRun> live_;
   Done done_;
   AppliedReads reads_;

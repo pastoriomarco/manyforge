@@ -6,11 +6,13 @@
 
 #include "engine_test_support.hpp"
 #include "node_action_test_support.hpp"
+#include "typed_values_support.hpp"
 
 #include "manyforge_program_engine/captured_program.hpp"
 #include "manyforge_program_engine/look_ahead.hpp"
 #include "manyforge_program_engine/run_owner.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <string>
 #include <vector>
@@ -22,48 +24,8 @@ using Object = CanonicalValue::Object;
 using Ids = std::vector<std::string>;
 using EngineRun = ::manyforge::program_engine::Run;
 
-// --- The catalog and Program fixtures (catalog v4, Program v5). ---
-
-[[nodiscard]] CanonicalValue Timing(std::initializer_list<const char *> accepted, const char *fallback) {
-  CanonicalValue::Array values;
-  for (const char *value : accepted)
-    values.push_back(Text(value));
-  return Obj({{"accepted", Arr(std::move(values))}, {"default", Text(fallback)}});
-}
-
-[[nodiscard]] CanonicalValue Entry(const char *id, const char *owner_api,
-                                   std::optional<CanonicalValue> timing = std::nullopt,
-                                   const char *later_motions_depend = nullptr) {
-  Object execution{{"awaits_result", Flag(true)}, {"cancellable", Flag(true)}, {"owner_api", Text(owner_api)}};
-  if (timing.has_value())
-    execution.emplace_back("timing", std::move(*timing));
-  if (later_motions_depend != nullptr)
-    execution.emplace_back("later_motions_depend", Text(later_motions_depend));
-  return Obj({{"id", Text(id)}, {"parameters", Arr({})}, {"execution", Obj(std::move(execution))}});
-}
-
-// The kinds' values and defaults are spec 410 §4.11's.
-[[nodiscard]] std::shared_ptr<const CatalogParameterRules> Rules() {
-  const auto effects = Timing({"blocking", "in_flow"}, "blocking");
-  const auto decisions = {"stop_here", "decide_ahead", "confirm_at_blend"};
-  const CanonicalValue catalog = Obj(
-      {{"api_version", Text("manyforge.node_catalog.v4")},
-       {"entries",
-        Arr({Entry("sequence", "orchestration.control_flow"), Entry("fallback", "orchestration.control_flow"),
-             Entry("parallel", "orchestration.control_flow"), Entry("repeat", "orchestration.control_flow"),
-             Entry("retry", "orchestration.control_flow"), Entry("inverter", "orchestration.control_flow"),
-             Entry("motion.move_to_pose", "kernel.operation"),
-             Entry("motion.move_until_signal", "kernel.operation", std::nullopt, "end_position"),
-             Entry("io.set_output", "kernel.command_target", effects),
-             Entry("logic.set_value", "orchestration.blackboard", Timing({"blocking", "in_flow"}, "in_flow")),
-             Entry("scene.add_object", "kernel.scene", effects, "tool_or_scene"),
-             Entry("timer", "orchestration.timer", Timing({"stop_here"}, "stop_here")),
-             Entry("logic.check_value", "orchestration.blackboard", Timing(decisions, "confirm_at_blend")),
-             Entry("io.check_input", "kernel.command_target", Timing(decisions, "stop_here"))})}});
-  auto read = CatalogParameterRules::FromCatalog(catalog);
-  EXPECT_TRUE(std::holds_alternative<std::shared_ptr<const CatalogParameterRules>>(read));
-  return std::get<std::shared_ptr<const CatalogParameterRules>>(read);
-}
+// --- The Program fixtures (Program v5, the build's catalog: its kinds'
+// timings and defaults are spec 410 §4.11's). ---
 
 [[nodiscard]] CanonicalValue Node(const std::string &id, const std::string &kind, CanonicalValue::Array children = {},
                                   Object parameters = {}, Object extra = {}) {
@@ -96,16 +58,23 @@ using EngineRun = ::manyforge::program_engine::Run;
   return Obj({{"api_version", Text("manyforge.program.v5")},
               {"program_revision", Text("sha256:" + std::string(64, '0'))},
               {"program_profile", Text("manyforge-cell-v1")},
-              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.1.0")}})},
+              {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")}, {"content_version", Text("5.2.0")}})},
               {"look_ahead_motions", Num(static_cast<double>(look_ahead))},
               {"tree", tree}});
 }
 
+/// The Program compiled as the run start compiles its Applied artifact (the
+/// L2 ProgramDocument, here built from its canonical JSON) against the
+/// build's catalog (OD-493).
 [[nodiscard]] CapturedProgram Compiled(const CanonicalValue &tree, const std::int64_t look_ahead = 5,
                                        const std::vector<std::string> &deployment_rule_keys = {}) {
-  auto compiled = CompileCapturedProgram(MakeProgram(tree, look_ahead), *Rules(), deployment_rule_keys);
+  namespace jv = link::json_view;
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(jv::FromJson(builder, jv::TableIndex("ProgramDocument"), MakeProgram(tree, look_ahead)));
+  const auto *document = flatbuffers::GetRoot<link::ProgramDocument>(builder.GetBufferPointer());
+  auto compiled = CompileCapturedProgram(*document, CatalogParameterRules::Build(), deployment_rule_keys);
   if (const auto *refused = std::get_if<TypedError>(&compiled))
-    ADD_FAILURE() << refused->code << " " << refused->message;
+    ADD_FAILURE() << refused->code() << " " << refused->message();
   return std::get<CapturedProgram>(std::move(compiled));
 }
 
@@ -201,7 +170,7 @@ TEST(LookAheadStops, AMotionWhoseEndIsItsResultEndsTheWindowAtItself) {
   const auto contact = Compiled(Seq(
       "root", {Move("m1"),
                Move("touch", "arm", "motion.move_to_pose", {},
-                    {{"collision_rules", Arr({Obj({{"contact", Obj({{"object_id", Text("fixture")}})}})})}}),
+                    {{"collision_rules", Arr({Obj({{"rule_id", Text("fixture_contact")}, {"contact", Obj({})}})})}}),
                Move("m3")}));
   const auto at_contact = WalkOne(contact, "m1");
   EXPECT_EQ(at_contact.window, (Ids{"touch"}));
@@ -211,9 +180,9 @@ TEST(LookAheadStops, AMotionWhoseEndIsItsResultEndsTheWindowAtItself) {
 // D38: until the writer/reader graph (S3.4) every key-bound motion parameter
 // stops the walk at that motion; a Program parameter is constant.
 TEST(LookAheadStops, AKeyBoundMotionParameterStopsTheWalkAtThatMotion) {
-  const Object bound{{"value_sources", Obj({{"goal", Obj({{"kind", Text("blackboard_key")}, {"key", Text("goal")}})}})}};
+  const Object bound{{"value_sources", Obj({{"goal", Obj({{"kind", Text("blackboard_key")}, {"reference", Text("goal")}})}})}};
   const Object constant{
-      {"value_sources", Obj({{"goal", Obj({{"kind", Text("program_parameter")}, {"name", Text("goal")}})}})}};
+      {"value_sources", Obj({{"goal", Obj({{"kind", Text("program_parameter")}, {"reference", Text("goal")}})}})}};
   const auto entry = WalkOne(
       Compiled(Seq("root", {Move("m1"), Move("p", "arm", "motion.move_to_pose", constant), Move("k", "arm",
                                                                                                 "motion.move_to_pose",
@@ -359,7 +328,7 @@ TEST(LookAheadCursor, TheEntriesHaveTheRunStatusV7Shape) {
 
 [[nodiscard]] Object MoveParameters() {
   return {{"target", Target()},
-          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+          {"base_frame", Obj({{"component_id", Text("arm")}, {"frame_id", Text("base")}})},
           {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
           {"goal", Pose()},
           {"preempted_result", Text("failure")}};
@@ -405,8 +374,10 @@ struct SequenceRig {
     FillOwnerSetup(*program, setup);
     setup.program = std::move(program);
     setup.store = rig.store.get();
-    owner = std::make_unique<RunOwner>(std::move(setup), requests, progress, sink);
+    owner = std::make_unique<RunOwner>(std::move(setup), requests, rig.keys, progress, sink);
+    owner->ReserveRows(rig.services.capacities);  // as a run start (OD-511)
     rig.services.held = owner.get();
+    rig.services.rows = owner.get();  // OD-513 (14)
     rig.services.after_result = owner.get();
     rig.services.questions = owner.get();
     rig.services.evidence = owner.get();
@@ -433,11 +404,8 @@ struct SequenceRig {
   }
 
   void Succeed(const std::string &node) {
-    el::Result result;
-    result.seq = ++engine.seq;
-    result.request_id = Submit(node);
-    result.outcome = Object{{"outcome", Text("succeeded")}};
-    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    Deliver(engine.loop,
+            CompleteResultFrame(LinkId::kExecutionHost, Submit(node), "robot_submit", {{"outcome", Text("succeeded")}}));
     engine.Settle();
   }
 
@@ -452,6 +420,13 @@ struct SequenceRig {
   StateSink sink;
   std::unique_ptr<RunOwner> owner;
 };
+
+/// Two requests as their link carries them, member for member.
+[[nodiscard]] bool SameRequest(const SentRequest &a, const SentRequest &b) {
+  return a.link == b.link && a.request_id == b.request_id && a.program_run_id == b.program_run_id &&
+         a.node == b.node && a.arm == b.arm && a.element == b.element && a.command == b.command &&
+         a.members == b.members && a.facts_follow_result == b.facts_follow_result;
+}
 
 [[nodiscard]] CanonicalValue Cursor(const std::string &stops_at, const std::string &code) {
   return Arr({Obj({{"robot", Obj({{"component_id", Text("arm")}, {"command_target_id", Text("tcp")}})},
@@ -498,7 +473,7 @@ TEST(LookAheadCursor, TheSameRequestsInTheSameOrderWithLookAheadZeroAndTwo) {
   EXPECT_EQ(off.owner->state(), RunState::kSucceeded);
   EXPECT_EQ(on.owner->state(), RunState::kSucceeded);
   EXPECT_EQ(on.engine.host.sent.size(), off.engine.host.sent.size());
-  EXPECT_EQ(on.engine.host.sent, off.engine.host.sent);
+  EXPECT_TRUE(std::ranges::equal(on.engine.host.sent, off.engine.host.sent, SameRequest));
 }
 
 }  // namespace

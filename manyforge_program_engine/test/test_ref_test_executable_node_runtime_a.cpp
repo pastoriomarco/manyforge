@@ -9,8 +9,12 @@
 #include "engine_test_support.hpp"
 #include "node_action_test_support.hpp"
 #include "real_producer_fixtures.hpp"
+#include "typed_values_support.hpp"
 
+#include "manyforge_program_engine/attempt_inputs.hpp"
 #include "manyforge_program_engine/catalog_rules.hpp"
+
+#include <manyforge_deployment/program_value_path.hpp>
 
 #include <set>
 
@@ -29,7 +33,7 @@ using Object = CanonicalValue::Object;
 
 [[nodiscard]] Object Move() {
   return {{"target", Target()},
-          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+          {"base_frame", Obj({{"component_id", Text("arm")}, {"frame_id", Text("base")}})},
           {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
           {"goal", Pose()},
           {"preempted_result", Text("failure")}};
@@ -39,19 +43,46 @@ using Object = CanonicalValue::Object;
   return {{"target", Target()}, {"tcp", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})}};
 }
 
-[[nodiscard]] ValueSourceSpec FromKey(std::string key) {
-  return ValueSourceSpec{"blackboard_key", std::move(key), std::nullopt, std::nullopt};
+/// A value source of `node_id`'s parameter `path`, compiled as at capture
+/// (CaptureAttemptInputs) with its declared `type`.
+[[nodiscard]] SourcedParameter Sourced(const std::string &node_id, const std::string &path, const SourceKind kind,
+                                       std::string reference, const link::ProgramValueType type) {
+  const auto node_kind = params::KindOf(node_id).value_or(link::NodeParameters::NONE);
+  const auto segments = deployment::parse_value_path(path);
+  SourcedParameter source;
+  source.path = path;
+  if (auto compiled = CompileValuePath(node_kind, segments))
+    source.target = std::move(*compiled);
+  else
+    ADD_FAILURE() << "the path " << path << " names no parameter member";
+  source.parameter = ParameterIndex(node_kind, std::get<std::string>(segments.front())).value_or(0U);
+  source.kind = kind;
+  source.reference = std::move(reference);
+  source.value_type = type;
+  return source;
 }
 
-[[nodiscard]] ValueSourceSpec FromParameter(std::string parameter) {
-  return ValueSourceSpec{"program_parameter", std::move(parameter), std::nullopt, std::nullopt};
+/// A `blackboard_key` source (`key` declared of `type`).
+[[nodiscard]] SourcedParameter FromKey(const std::string &node_id, const std::string &path, std::string key,
+                                       const link::ProgramValueType type) {
+  return Sourced(node_id, path, SourceKind::kBlackboardKey, std::move(key), type);
 }
 
-[[nodiscard]] RunEvent RefusedWith(const RequestRef ref, std::string code, Object details) {
-  el::Result result;
-  result.request_id = ref.request_id;
-  result.outcome = el::LinkError{std::move(code), "refused", std::move(details), "kernel"};
-  return LinkFrame{ref.link, result};
+/// A `program_parameter` source (`parameter` declared of `type`).
+[[nodiscard]] SourcedParameter FromParameter(const std::string &node_id, const std::string &path,
+                                             std::string parameter, const link::ProgramValueType type) {
+  return Sourced(node_id, path, SourceKind::kProgramParameter, std::move(parameter), type);
+}
+
+[[nodiscard]] HeldEvent RefusedWith(const RequestRef ref, std::string code, Object details) {
+  return RefusalFrame(ref.link, ref.request_id, std::move(code), std::move(details));
+}
+
+/// The settled Stop assessment of request 1 (the real producer's sample, C13).
+[[nodiscard]] HeldEvent SettledAssessment() {
+  const auto fixture = test_fixtures::LoadFixtureObject("l1", "operation_assessment_settled");
+  return FactFrameOf(LinkId::kExecutionHost, "operation_assessment", {{"request_id", Int(1)}},
+                     Member(fixture, "value").as_object());
 }
 
 /// Held time per hold scope, set by the test (S2.4's RunOwner keeps it per
@@ -79,7 +110,7 @@ class RecordingRegister final : public PersistentValues {
   std::optional<TypedError> Commit(const KeyDeclaration &declaration, const CanonicalValue &value,
                                    const WriteOrigin &origin) override {
     if (fail)
-      return TypedError{"persistent_key_store_failed", "could not be stored: disk full", {}, {}};
+      return TypedError::Plain("persistent_key_store_failed", "could not be stored: disk full");
     commits.push_back(Change{declaration.key, value, origin});
     return std::nullopt;
   }
@@ -90,43 +121,21 @@ class RecordingRegister final : public PersistentValues {
 };
 
 struct LeafOptions {
-  std::vector<std::pair<std::string, ValueSourceSpec>> sources;
-  std::vector<std::string> reads;
+  std::vector<SourcedParameter> sources;
   std::string hold_scope{"root"};
 };
 
-/// Rig::Make with value sources and a hold scope: the catalog lists the
-/// authored parameters and each sourced parameter.
+/// Rig::Make with value sources and a hold scope.
 std::unique_ptr<LeafAction> MakeLeaf(Rig &rig, const std::string &node_id, Object parameters,
                                      const std::string &id, LeafOptions options = {}) {
-  std::set<std::string> ids;
-  for (const auto &[name, value] : parameters) {
-    static_cast<void>(value);
-    ids.insert(name);
-  }
-  for (const auto &[path, source] : options.sources) {
-    static_cast<void>(source);
-    ids.insert(path.substr(0, path.find_first_of(".[")));
-  }
-  std::vector<CatalogParameter> catalog;
-  for (const auto &name : ids)
-    catalog.push_back(CatalogParameter{name, false, std::nullopt});
-  rig.rules.parameters[node_id] = std::move(catalog);
-  LeafCapture capture;
-  capture.inputs.node_id = node_id;
-  capture.inputs.node_instance_id = id;
-  capture.inputs.parameters = std::move(parameters);
-  capture.inputs.value_sources = std::move(options.sources);
-  capture.inputs.blackboard_read_parameters = std::move(options.reads);
-  capture.hold_scope = std::move(options.hold_scope);
-  rig.captures[id] = capture;
-  rig.factory = std::make_unique<NodeActionFactory>(rig.services, rig.keys, rig.captures);
-  NodeSpec spec;
-  spec.node_instance_id = id;
-  spec.node_id = node_id;
-  auto made = rig.factory->NewAttempt(spec, NodeAttempt{7U, id, ++rig.attempts});
-  EXPECT_TRUE(std::holds_alternative<std::unique_ptr<LeafAction>>(made));
-  return std::get<std::unique_ptr<LeafAction>>(std::move(made));
+  rig.Register(node_id, std::move(parameters), id, std::move(options.sources));
+  rig.captures.at(id).hold_scope = std::move(options.hold_scope);
+  NodeSpec leaf;
+  leaf.node_instance_id = id;
+  leaf.node_id = node_id;
+  leaf.kind = NodeKind::kLeaf;
+  rig.Root(std::move(leaf));
+  return rig.Again(id);
 }
 
 /// Replaces the rig's store (other keys, Program parameters, a register).
@@ -171,19 +180,15 @@ struct TreeRig {
     EXPECT_TRUE(std::holds_alternative<::manyforge::program_engine::Run *>(opened));
     return *std::get<::manyforge::program_engine::Run *>(opened);
   }
+  /// The result of request `request_id` (its arm's value, the members left
+  /// out completed).
   void Answer(const std::uint64_t request_id, Object value) {
-    el::Result result;
-    result.seq = ++engine.seq;
-    result.request_id = request_id;
-    result.outcome = std::move(value);
-    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    const SentRequest *sent = engine.host.Find(request_id);
+    ASSERT_NE(sent, nullptr);
+    Deliver(engine.loop, CompleteResultFrame(LinkId::kExecutionHost, request_id, sent->arm, std::move(value)));
   }
   void Refuse(const std::uint64_t request_id, std::string code) {
-    el::Result result;
-    result.seq = ++engine.seq;
-    result.request_id = request_id;
-    result.outcome = el::LinkError{std::move(code), "refused", {}, "kernel"};
-    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, request_id, std::move(code)));
   }
   [[nodiscard]] std::size_t Count(const std::string &command) const {
     std::size_t count = 0U;
@@ -238,7 +243,7 @@ TEST(RefClosedResolver, RejectsUnknownImplementations) {
   stale.node_id = "stale_implementation";
   auto made = rig.factory->NewAttempt(stale, NodeAttempt{7U, "m", 1U});
   ASSERT_TRUE(std::holds_alternative<NodeFailure>(made));
-  EXPECT_EQ(std::get<NodeFailure>(made).code, codes::kProgramCaptureResolutionFailed);
+  EXPECT_EQ(std::get<NodeFailure>(made).code(), codes::kProgramCaptureResolutionFailed);
 }
 
 // KEEP-AS-REFERENCE test_executable_node_runtime.py::test_recovery_row_uses_the_exact_control_port_and_does_not_retry
@@ -256,7 +261,7 @@ TEST(RefRecoveryNode, UsesTheExactControlRequestAndDoesNotRetry) {
     EXPECT_EQ(context.Last().command, "apply_operation_recovery");
     EXPECT_EQ(Member(context.Last().element, "component_id"), Text("ur5_robot"));
     EXPECT_EQ(Member(context.Last().members, "action"), Text("acknowledge_and_continue"));
-    const LeafStep done = action->Resume(context, ResultOf(context.LastRef(), {{"result", Obj({{"accepted", Flag(accepted)}, {"resulting_assessment", Obj({})}})}}));
+    const LeafStep done = JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"result", Obj({{"accepted", Flag(accepted)}, {"resulting_assessment", Obj({})}})}}));
     EXPECT_EQ(done.succeeded(), accepted);
     EXPECT_EQ(done.failed(), !accepted);
     EXPECT_EQ(context.sent.size(), 1U);
@@ -277,7 +282,7 @@ TEST(RefOwnerTask, AHeldUnstartedTaskIsNotStartedAndAFreshAttemptFollowsTheRelea
   auto context = rig.Context("action");
   ASSERT_TRUE(action->Enter(context).running());
   ASSERT_EQ(context.sent.size(), 1U);
-  const LeafStep held = action->Resume(context, RefusalOf(context.LastRef(), "program_node_stop_fence_active"));
+  const LeafStep held = JudgeAct(*action, context, RefusalOf(context.LastRef(), "program_node_stop_fence_active"));
   EXPECT_TRUE(held.not_started());
   auto again = rig.Again("action");
   auto fresh = rig.Context("action");
@@ -294,12 +299,12 @@ TEST(RefOwnerTask, AFailedTaskFailsTheNodeWithoutACancel) {
   auto action = rig.Make("simulation.reset", {}, "action");
   auto context = rig.Context("action");
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep failed = action->Resume(
-      context, ResultOf(context.LastRef(), {{"outcome", Text("failed")},
+  const LeafStep failed = JudgeAct(*action,
+      context, CompleteResultOf(context, context.LastRef(), {{"outcome", Text("failed")},
                                             {"terminal_error", Obj({{"code", Text("refused")},
-                                                                    {"message", Text("refused")}})}}));
+                                                                    {"message", Text("refused")}, {"details", Obj({})}})}}));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "refused");
+  EXPECT_EQ(failed.failure()->code(), "refused");
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
@@ -312,7 +317,7 @@ TEST(RefAttemptSnapshot, ATopLevelValueSourceIsOneAttemptSnapshot) {
   Rig rig({Key("flag", "bool")});
   ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.store->WriteInput("flag", Flag(true), OperatorOrigin())));
   LeafOptions options;
-  options.sources.emplace_back("condition", FromKey("flag"));
+  options.sources.push_back(FromKey("logic.check_condition", "condition", "flag", link::ProgramValueType::bool_));
   auto action = MakeLeaf(rig, "logic.check_condition", {}, "check_flag", options);
   auto context = rig.Context("check_flag");
   EXPECT_TRUE(action->Enter(context).succeeded());
@@ -331,7 +336,11 @@ TEST(RefWaitForValue, ALogicalGripperFlagWaitObservesUpdatesWithoutAPhysicalOwne
     auto action = rig.Make("logic.wait_for_value",
                            {{"key", Text("gripper_flag")}, {"value", Flag(expected)}}, "wait_for_gripper_flag");
     auto context = rig.Context("wait_for_gripper_flag");
-    ASSERT_TRUE(action->Enter(context).running());
+    const LeafStep entered = action->Enter(context);
+    ASSERT_TRUE(entered.running()) << (entered.failure().has_value()
+                                           ? std::string(entered.failure()->code()) + ": " +
+                                                 std::string(entered.failure()->message())
+                                           : std::string());
     ASSERT_TRUE(std::holds_alternative<InputWrite>(
         rig.store->WriteInput("gripper_flag", Flag(!expected), OperatorOrigin())));
     EXPECT_TRUE(rig.events.Met().empty());
@@ -339,7 +348,7 @@ TEST(RefWaitForValue, ALogicalGripperFlagWaitObservesUpdatesWithoutAPhysicalOwne
         rig.store->WriteInput("gripper_flag", Flag(expected), OperatorOrigin())));
     const auto met = rig.events.Met();
     ASSERT_EQ(met.size(), 1U);
-    EXPECT_TRUE(action->Resume(context, met[0]).succeeded());
+    EXPECT_TRUE(JudgeAct(*action, context, met[0]).succeeded());
     EXPECT_TRUE(context.sent.empty());
   }
 }
@@ -357,8 +366,8 @@ TEST(RefKeyValues, AKeysInitialValueIsTyped) {
     auto opened = ValueStore::Open(Program({Key("value", type, KeyAccess::kReadWrite, initial)}), RunId{7},
                                    nullptr, {}, nullptr, nullptr);
     ASSERT_TRUE(std::holds_alternative<TypedError>(opened)) << type;
-    EXPECT_EQ(std::get<TypedError>(opened).code, codes::kProgramCaptureResolutionFailed);
-    EXPECT_EQ(Member(std::get<TypedError>(opened).details, "key"), Text("value"));
+    EXPECT_EQ(std::get<TypedError>(opened).code(), codes::kProgramCaptureResolutionFailed);
+    EXPECT_EQ(Member(PresentedDetails(std::get<TypedError>(opened)), "key"), Text("value"));
   }
 }
 
@@ -379,7 +388,7 @@ TEST(RefKeyValues, InitialValuesLoadBeforeAnyNodeEvenForReadOnlyKeys) {
   EXPECT_EQ(std::get<ReadFailure>(empty).problem, ReadProblem::kNoValue);
   const auto refused = store->WriteInput("limit", Num(1.0), OperatorOrigin());
   ASSERT_TRUE(std::holds_alternative<TypedError>(refused));
-  EXPECT_NE(std::get<TypedError>(refused).message.find("not writable"), std::string::npos);
+  EXPECT_NE(std::get<TypedError>(refused).message().find("not writable"), std::string_view::npos);
   ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInput("count", Int(4), OperatorOrigin())));
   EXPECT_EQ(ValueOf(*OpenStore(program), "count"), Int(3));
 }
@@ -409,7 +418,7 @@ TEST(RefKeyValues, APersistentKeyRestoresThenCommitsOnlyChangesBeforeVisibility)
   reg.fail = true;
   const auto failed = write(8);
   ASSERT_TRUE(failed.has_value());
-  EXPECT_NE(failed->message.find("could not be stored: disk full"), std::string::npos);
+  EXPECT_NE(failed->message().find("could not be stored: disk full"), std::string_view::npos);
   EXPECT_EQ(ValueOf(*store, "index"), Int(6));
 }
 
@@ -453,8 +462,8 @@ TEST(RefKeyValues, SetValueAndOffsetPoseNameRunNodeAndAttemptInThePersistentEdit
 TEST(RefKeyValues, PersistentKeysRequireTheRegister) {
   auto opened = ValueStore::Open(Program({Persistent("index", "int64")}), RunId{7}, nullptr, {}, nullptr, nullptr);
   ASSERT_TRUE(std::holds_alternative<TypedError>(opened));
-  EXPECT_EQ(std::get<TypedError>(opened).code, codes::kPersistentKeyRegisterUnavailable);
-  EXPECT_NE(std::get<TypedError>(opened).message.find("persistent-key register"), std::string::npos);
+  EXPECT_EQ(std::get<TypedError>(opened).code(), codes::kPersistentKeyRegisterUnavailable);
+  EXPECT_NE(std::get<TypedError>(opened).message().find("persistent-key register"), std::string_view::npos);
 }
 
 // --- Runs: Stop, Retry, presentation of ended leaves. ---
@@ -476,12 +485,7 @@ TEST(RefStoppedRun, AStoppedProgramRunCannotRestartEffects) {
   tree.Answer(1U, {{"outcome", Text("interrupted")}});
   tree.engine.Settle();
   EXPECT_FALSE(run.tree_end().has_value());
-  {
-    auto settled = std::get<el::Fact>(test_fixtures::LoadL1Frame("operation_assessment_settled"));
-    settled.seq = ++tree.engine.seq;
-    settled.subject = {{"request_id", Int(1)}};
-    tree.engine.inbox.PostFrame(LinkId::kExecutionHost, std::move(settled));
-  }
+  Deliver(tree.engine.loop, SettledAssessment());
   tree.engine.Settle();
   ASSERT_EQ(tree.Count("apply_operation_recovery"), 1U);
   tree.Answer(tree.engine.host.sent.back().request_id, {{"result", Obj({{"accepted", Flag(true)}})}});
@@ -507,7 +511,7 @@ TEST(RefStoppedRun, RetryIssuesAFreshAttemptIdentityAndStopCancelsActiveWork) {
     tree.engine.Settle();
     ASSERT_EQ(tree.engine.host.sent.size(), 1U);
     tree.Answer(1U, {{"outcome", Text("failed")},
-                     {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no plan")}})}});
+                     {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no plan")}, {"details", Obj({})}})}});
     tree.engine.Settle();
     ASSERT_EQ(tree.Count("submit"), 2U);
     tree.Answer(tree.engine.host.sent.back().request_id, {{"outcome", Text("succeeded")}});
@@ -549,12 +553,7 @@ TEST(RefStoppedRun, AStoppedRunPresentsRunningCancellableLeavesAsInterrupted) {
   tree.engine.Settle();
   tree.Answer(1U, {{"outcome", Text("interrupted")}});
   tree.engine.Settle();
-  {
-    auto settled = std::get<el::Fact>(test_fixtures::LoadL1Frame("operation_assessment_settled"));
-    settled.seq = ++tree.engine.seq;
-    settled.subject = {{"request_id", Int(1)}};
-    tree.engine.inbox.PostFrame(LinkId::kExecutionHost, std::move(settled));
-  }
+  Deliver(tree.engine.loop, SettledAssessment());
   tree.engine.Settle();
   ASSERT_EQ(tree.Count("apply_operation_recovery"), 1U);
   tree.Answer(tree.engine.host.sent.back().request_id, {{"result", Obj({{"accepted", Flag(true)}})}});
@@ -616,7 +615,7 @@ TEST(RefOwnerTask, StoppingARunningOwnerTaskReportsInterruptedNeverFailure) {
   ASSERT_EQ(context.sent.size(), 2U);
   EXPECT_EQ(context.Last().command, "cancel");
   EXPECT_EQ(Member(context.Last().members, "target_request_id"), Int(static_cast<std::int64_t>(start.request_id)));
-  const LeafStep result = action->Resume(context, ResultOf(start, {{"outcome", Text("interrupted")}}));
+  const LeafStep result = JudgeAct(*action, context, CompleteResultOf(context, start, {{"outcome", Text("interrupted")}}));
   EXPECT_TRUE(result.interrupted());
   EXPECT_FALSE(result.failed());
   auto again = rig.Again("leaf");
@@ -637,7 +636,7 @@ TEST(RefOwnerTask, ANonCancellableRunningLeafNeverReportsInterrupted) {
   const EndResult end = action->End(context);
   ASSERT_FALSE(end.ended());
   EXPECT_EQ(context.sent.size(), 1U);
-  const LeafStep result = action->Resume(context, ResultOf(context.LastRef(), {{"result", Text("stopped")}}));
+  const LeafStep result = JudgeAct(*action, context, ResultOf(context, context.LastRef(), Member(test_fixtures::LoadFixtureObject("l1", "stop_result_contained"), "value").as_object()));
   EXPECT_TRUE(result.succeeded());
   EXPECT_FALSE(result.interrupted());
 }
@@ -658,17 +657,18 @@ TEST(RefSetValue, WritesValuesTypedByTheKeyFromEverySource) {
     auto action = MakeLeaf(rig, "logic.set_value", std::move(parameters), id, std::move(options));
     auto context = rig.Context(id);
     const LeafStep step = action->Enter(context);
-    EXPECT_TRUE(step.succeeded()) << id << " " << (step.failure().has_value() ? step.failure()->message : "");
+    EXPECT_TRUE(step.succeeded()) << id << " " << (step.failure().has_value() ? std::string(step.failure()->message()) : std::string());
   };
   run("set_ready", {{"key", Text("ready")}, {"value", Flag(true)}});
   run("set_speed", {{"key", Text("speed")}, {"value", Int(2)}});
   run("set_label", {{"key", Text("label")}, {"value", Text("slot a")}});
   run("set_place", {{"key", Text("place")}, {"value", Pose(0.2)}});
   LeafOptions from_key;
-  from_key.sources.emplace_back("value", FromKey("limit"));
+  from_key.sources.push_back(FromKey("logic.set_value", "value", "limit", link::ProgramValueType::int64));
   run("count_from_key", {{"key", Text("count")}}, from_key);
   LeafOptions from_parameter;
-  from_parameter.sources.emplace_back("value", FromParameter("pick_velocity_scale"));
+  from_parameter.sources.push_back(
+      FromParameter("logic.set_value", "value", "pick_velocity_scale", link::ProgramValueType::float64));
   run("speed_from_parameter", {{"key", Text("speed")}}, from_parameter);
   EXPECT_EQ(ValueOf(*rig.store, "ready"), Flag(true));
   EXPECT_EQ(ValueOf(*rig.store, "label"), Text("slot a"));
@@ -677,68 +677,53 @@ TEST(RefSetValue, WritesValuesTypedByTheKeyFromEverySource) {
   EXPECT_EQ(ValueOf(*rig.store, "speed"), Num(0.5));
 }
 
-/// The catalog's `logic.set_value` (key, key-typed value), as catalog v4.
-[[nodiscard]] std::shared_ptr<const CatalogParameterRules> SetValueCatalog() {
-  const CanonicalValue catalog = Obj(
-      {{"api_version", Text("manyforge.node_catalog.v4")},
-       {"entries",
-        Arr({Obj({{"id", Text("logic.set_value")},
-                  {"parameters",
-                   Arr({Obj({{"id", Text("key")}, {"required", Flag(true)}, {"schema", Obj({{"type", Text("string")}})}}),
-                        Obj({{"id", Text("value")},
-                             {"required", Flag(true)},
-                             {"schema", Obj({{"type", Text("key_value")},
-                                             {"value_type_from_key", Text("key")},
-                                             {"value_types", Arr({Text("bool"), Text("int64"), Text("float64"),
-                                                                  Text("string"), Text("stored_pose")})}})}})})},
-                  {"execution", Obj({{"awaits_result", Flag(true)},
-                                     {"cancellable", Flag(false)},
-                                     {"owner_api", Text("orchestration.blackboard")}})}})})}});
-  auto read = CatalogParameterRules::FromCatalog(catalog);
-  EXPECT_TRUE(std::holds_alternative<std::shared_ptr<const CatalogParameterRules>>(read));
-  return std::get<std::shared_ptr<const CatalogParameterRules>>(std::move(read));
-}
-
 // KEEP-AS-REFERENCE test_executable_node_runtime.py::test_key_typed_value_is_checked_again_at_node_attempt_time:
 // an attempt's value that is not the key's type is an invalid input named
 // by its path and source; a sourced key without a value is a missing input.
 // (The undeclared-frame part is the Program's KeyValueRules, S2.7.)
 TEST(RefSetValue, AKeyTypedValueIsCheckedAgainAtNodeAttemptTime) {
-  Rig rig({Key("count", "int64"), Key("copy", "stored_pose"), Key("place", "stored_pose")});
-  const auto catalog = SetValueCatalog();
-  rig.services.rules = catalog.get();
-  auto set_count = rig.Make("logic.set_value", {{"key", Text("count")}, {"value", Num(2.5)}}, "set_count");
+  Rig rig({Key("count", "int64"), Key("copy", "stored_pose"), Key("place", "stored_pose"),
+           Key("ratio", "float64", KeyAccess::kReadWrite, Num(2.5))});
+  // OD-493: the rules are the build's own catalog (its `logic.set_value`
+  // types `value` from `key`), as the engine's start reads them; only a
+  // sourced value is checked at the attempt ("no runtime type checks for
+  // literals": a literal of another type is the Program's validation). A
+  // float64 key's value sourced into an int64 key is an invalid input named
+  // by its path and source.
+  LeafOptions from_ratio;
+  from_ratio.sources.push_back(FromKey("logic.set_value", "value", "ratio", link::ProgramValueType::float64));
+  auto set_count = MakeLeaf(rig, "logic.set_value", {{"key", Text("count")}}, "set_count", from_ratio);
   auto set_context = rig.Context("set_count");
   const LeafStep invalid = set_count->Enter(set_context);
   ASSERT_TRUE(invalid.failed());
-  EXPECT_EQ(invalid.failure()->code, codes::kNodeInputUnavailable);
-  EXPECT_EQ(Member(invalid.failure()->details, "input_problem"), Text("invalid"));
-  EXPECT_EQ(Member(invalid.failure()->details, "path"), Text("value"));
-  EXPECT_EQ(Member(invalid.failure()->details, "source_kind"), Text("parameter"));
-  EXPECT_EQ(Member(invalid.failure()->details, "source_reference"), CanonicalValue());
+  EXPECT_EQ(invalid.failure()->code(), codes::kNodeInputUnavailable) << invalid.failure()->message();
+  EXPECT_EQ(Member(PresentedDetails(*invalid.failure()), "input_problem"), Text("invalid"));
+  EXPECT_EQ(Member(PresentedDetails(*invalid.failure()), "path"), Text("value"));
+  EXPECT_EQ(Member(PresentedDetails(*invalid.failure()), "source_kind"), Text("blackboard_key"));
+  EXPECT_EQ(Member(PresentedDetails(*invalid.failure()), "source_reference"), Text("ratio"));
   LeafOptions options;
-  options.sources.emplace_back("value", FromKey("place"));
+  options.sources.push_back(FromKey("logic.set_value", "value", "place", link::ProgramValueType::stored_pose));
   auto copy = MakeLeaf(rig, "logic.set_value", {{"key", Text("copy")}}, "copy_place", options);
   auto copy_context = rig.Context("copy_place");
   const LeafStep missing = copy->Enter(copy_context);
   ASSERT_TRUE(missing.failed());
-  EXPECT_EQ(missing.failure()->code, codes::kNodeInputUnavailable);
-  EXPECT_EQ(missing.failure()->message,
+  EXPECT_EQ(missing.failure()->code(), codes::kNodeInputUnavailable);
+  EXPECT_EQ(missing.failure()->message(),
             "missing input value from blackboard_key 'place': blackboard key 'place' has no value");
-  EXPECT_EQ(Member(missing.failure()->details, "input_problem"), Text("missing"));
-  EXPECT_EQ(Member(missing.failure()->details, "path"), Text("value"));
-  EXPECT_EQ(Member(missing.failure()->details, "source_kind"), Text("blackboard_key"));
-  EXPECT_EQ(Member(missing.failure()->details, "source_reference"), Text("place"));
+  EXPECT_EQ(Member(PresentedDetails(*missing.failure()), "input_problem"), Text("missing"));
+  EXPECT_EQ(Member(PresentedDetails(*missing.failure()), "path"), Text("value"));
+  EXPECT_EQ(Member(PresentedDetails(*missing.failure()), "source_kind"), Text("blackboard_key"));
+  EXPECT_EQ(Member(PresentedDetails(*missing.failure()), "source_reference"), Text("place"));
 }
 
 // KEEP-AS-REFERENCE test_executable_node_runtime.py::test_check_value_fails_on_an_empty_key.
 TEST(RefCheckValue, FailsOnAnEmptyKey) {
   Rig rig({Key("n", "int64")});
-  auto action = rig.Make("logic.check_value", {{"key", Text("n")}, {"value", Int(1)}}, "check", {"key"});
+  auto action = rig.Make("logic.check_value", {{"key", Text("n")}, {"value", Int(1)}}, "check");
   auto context = rig.Context("check");
   const LeafStep failed = action->Enter(context);
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, codes::kNodeInputUnavailable);
+  EXPECT_EQ(failed.failure()->code(), codes::kNodeInputUnavailable);
 }
 
 // --- Wait for value: timeouts on the Program clock and held time. ---
@@ -749,18 +734,18 @@ TEST(RefCheckValue, FailsOnAnEmptyKey) {
 TEST(RefWaitForValue, TimesOutOnTheProgramClockAndARetryIsFresh) {
   Rig rig({Key("count", "int64", KeyAccess::kReadWrite, Int(0)), Key("target", "int64", KeyAccess::kReadWrite, Int(5))});
   LeafOptions options;
-  options.sources.emplace_back("value", FromKey("target"));
+  options.sources.push_back(FromKey("logic.wait_for_value", "value", "target", link::ProgramValueType::int64));
   auto action = MakeLeaf(rig, "logic.wait_for_value",
                          {{"key", Text("count")}, {"operator", Text("==")}, {"timeout_s", Num(2.0)}}, "wait", options);
   auto context = rig.Context("wait");
   context.now = ProgramAt(100);
   ASSERT_TRUE(action->Enter(context).running());
   context.now = ProgramAt(101, 900);
-  EXPECT_TRUE(action->Resume(context, DeadlineReached{context.now}).running());
+  EXPECT_TRUE(JudgeAct(*action, context, DeadlineReached{context.now}).running());
   context.now = ProgramAt(102);
-  const LeafStep timed_out = action->Resume(context, DeadlineReached{context.now});
+  const LeafStep timed_out = JudgeAct(*action, context, DeadlineReached{context.now});
   ASSERT_TRUE(timed_out.failed());
-  EXPECT_EQ(timed_out.failure()->message.rfind("wait_timed_out", 0), 0U);
+  EXPECT_EQ(timed_out.failure()->message().rfind("wait_timed_out", 0), 0U);
   ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.store->WriteInput("target", Int(0), OperatorOrigin())));
   auto retry = rig.Again("wait");
   auto fresh = rig.Context("wait");
@@ -768,7 +753,7 @@ TEST(RefWaitForValue, TimesOutOnTheProgramClockAndARetryIsFresh) {
   ASSERT_TRUE(retry->Enter(fresh).running());
   const auto met = rig.events.Met();
   ASSERT_FALSE(met.empty());
-  EXPECT_TRUE(retry->Resume(fresh, met.back()).succeeded());
+  EXPECT_TRUE(JudgeAct(*retry, fresh, met.back()).succeeded());
 }
 
 // KEEP-AS-REFERENCE test_executable_node_runtime.py::test_wait_for_value_without_timeout_waits_until_the_value_matches.
@@ -782,11 +767,11 @@ TEST(RefWaitForValue, WithoutATimeoutItWaitsUntilTheValueMatches) {
   ASSERT_TRUE(waiting.running());
   EXPECT_FALSE(waiting.wait()->deadline().has_value());
   context.now = ProgramAt(1'000'000'000);
-  EXPECT_TRUE(action->Resume(context, DeadlineReached{context.now}).running());
+  EXPECT_TRUE(JudgeAct(*action, context, DeadlineReached{context.now}).running());
   ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.store->WriteInput("count", Int(5), OperatorOrigin())));
   const auto met = rig.events.Met();
   ASSERT_EQ(met.size(), 1U);
-  EXPECT_TRUE(action->Resume(context, met[0]).succeeded());
+  EXPECT_TRUE(JudgeAct(*action, context, met[0]).succeeded());
 }
 
 /// One timed wait of `count == 5`, `timeout_s: 2`, entered at Program time
@@ -810,7 +795,7 @@ struct HeldWait {
   /// Program time `now`; the deadline wakes the wait.
   LeafStep Wake(const Nanoseconds now) {
     context->now = now;
-    return action->Resume(*context, DeadlineReached{now});
+    return JudgeAct(*action, *context, DeadlineReached{now});
   }
   ScopedHeld held;
   Rig rig;
@@ -830,7 +815,7 @@ TEST(RefWaitForValue, PauseExcludesHeldTimeAndResumesTheRemainder) {
     EXPECT_TRUE(wait.Wake(ProgramAt(106, 400)).running());
     const LeafStep timed_out = wait.Wake(ProgramAt(106, 500));
     ASSERT_TRUE(timed_out.failed());
-    EXPECT_EQ(timed_out.failure()->message.rfind("wait_timed_out", 0), 0U);
+    EXPECT_EQ(timed_out.failure()->message().rfind("wait_timed_out", 0), 0U);
   }
 }
 
@@ -877,7 +862,7 @@ TEST(RefWaitForValue, KeptRunningByContinuePolicyItKeepsCounting) {
     EXPECT_TRUE(wait.Wake(ProgramAt(101, 900)).running());
     const LeafStep timed_out = wait.Wake(ProgramAt(102));
     ASSERT_TRUE(timed_out.failed());
-    EXPECT_EQ(timed_out.failure()->message.rfind("wait_timed_out", 0), 0U);
+    EXPECT_EQ(timed_out.failure()->message().rfind("wait_timed_out", 0), 0U);
   }
 }
 
@@ -889,11 +874,11 @@ TEST(RefSetTcp, APreAdmissionRefusalPreservesTheOwnerCodeAndReason) {
   auto action = rig.Make("motion.set_tcp", SetTcp(), "first");
   auto context = rig.Context("first");
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep failed = action->Resume(
+  const LeafStep failed = JudgeAct(*action,
       context, RefusedWith(context.LastRef(), "execution_rejected", {{"reason", Text("tcp_tool_not_mounted")}}));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "execution_rejected");
-  EXPECT_EQ(Member(failed.failure()->details, "reason"), Text("tcp_tool_not_mounted"));
+  EXPECT_EQ(failed.failure()->code(), "execution_rejected");
+  EXPECT_EQ(Member(PresentedDetails(*failed.failure()), "reason"), Text("tcp_tool_not_mounted"));
 }
 
 // KEEP-AS-REFERENCE test_executable_node_runtime.py::test_set_tcp_rule_holds_refusal_preserves_the_kernel_code.
@@ -903,9 +888,9 @@ TEST(RefSetTcp, ARuleHoldsRefusalPreservesTheKernelCode) {
   auto context = rig.Context("first");
   ASSERT_TRUE(action->Enter(context).running());
   const LeafStep failed =
-      action->Resume(context, RefusedWith(context.LastRef(), "rule_holds", {{"rule_id", Text("rule.1")}}));
+      JudgeAct(*action, context, RefusedWith(context.LastRef(), "rule_holds", {{"rule_id", Text("rule.1")}}));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "rule_holds");
+  EXPECT_EQ(failed.failure()->code(), "rule_holds");
 }
 
 // KEEP-AS-REFERENCE test_executable_node_runtime.py::test_set_tcp_admitted_failure_preserves_owner_code_and_reason.
@@ -914,15 +899,15 @@ TEST(RefSetTcp, AnAdmittedFailurePreservesTheOwnerCodeAndReason) {
   auto action = rig.Make("motion.set_tcp", SetTcp(), "first");
   auto context = rig.Context("first");
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep failed = action->Resume(
-      context, ResultOf(context.LastRef(),
+  const LeafStep failed = JudgeAct(*action,
+      context, CompleteResultOf(context, context.LastRef(),
                         {{"outcome", Text("failed")},
                          {"terminal_error", Obj({{"code", Text("execution_rejected")},
                                                  {"message", Text("controller refused")},
                                                  {"details", Obj({{"reason", Text("tcp_offset_not_applied")}})}})}}));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "execution_rejected");
-  EXPECT_EQ(Member(failed.failure()->details, "reason"), Text("tcp_offset_not_applied"));
+  EXPECT_EQ(failed.failure()->code(), "execution_rejected");
+  EXPECT_EQ(Member(PresentedDetails(*failed.failure()), "reason"), Text("tcp_offset_not_applied"));
 }
 
 [[nodiscard]] TreeRig &TwoSetTcp(TreeRig &tree) {

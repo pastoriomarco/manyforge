@@ -55,7 +55,8 @@ constexpr std::uint32_t kCaptureAge = 10U;
       ContainmentGranularity::kResource,
       StopEvidencePolicyId("policy.fixture"),
       StopEvidencePolicyRevision("policy.revision"),
-      PreparedParticipantStopPlanDTO{ContentDigest("plan.digest"),
+      std::make_shared<const PreparedParticipantStopPlanDTO>(PreparedParticipantStopPlanDTO{
+                                     ContentDigest("plan.digest"),
                                      ResolvedStopBasePlanId("base.plan"),
                                      operation_id,
                                      operation_revision,
@@ -66,9 +67,8 @@ constexpr std::uint32_t kCaptureAge = 10U;
                                      std::nullopt,
                                      ParticipantStopProfilePurposeDTO::kOrdinary,
                                      std::nullopt,
-                                     {}},
-      0U,
-      ContentDigest("scope.digest")});
+                                     {}}),
+      0U});
 }
 
 [[nodiscard]] std::shared_ptr<const RemainingStopBudgetDTO> budget() {

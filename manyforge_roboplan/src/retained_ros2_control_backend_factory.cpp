@@ -128,22 +128,30 @@ void require_decided_lane_inputs(const core::ExecutionPortParticipantConfig &con
   }
 }
 
-/// Waits until `deadline`, a cancellation, or the lane's next controller
-/// sample period, whichever comes first (the participant re-reads the port
-/// after every return).
-[[nodiscard]] core::StopStageWaiter make_sample_period_waiter(
-    std::shared_ptr<core::IClock> clock, const double state_rate_hz) {
-  if (!(state_rate_hz > 0.0)) {
-    throw std::invalid_argument("ros2_control lane has no controller state rate");
-  }
-  const auto period = static_cast<core::Duration>(1e9 / state_rate_hz);
-  return [clock = std::move(clock), period](
-             const core::TimePoint deadline,
-             const std::stop_token &cancellation) {
+/// The arm participant's waits (W10, OD-507 P5): until the controller reports
+/// something after the generation the participant read, `deadline` or a
+/// cancellation; no period. A Stop stage's end raises the same wake.
+/// `deadline` is on the host clock; the wake waits on the steady clock for the
+/// same remaining time (`kNoWaitDeadline`: no time limit).
+[[nodiscard]] core::StopStageWaiter make_controller_report_waiter(
+    std::shared_ptr<core::IClock> clock, std::shared_ptr<core::GenerationWake> changes) {
+  core::StopStageWaiter waiter;
+  waiter.generation = [changes] { return changes->Generation(); };
+  waiter.wait_after = [clock = std::move(clock), changes](const core::WakeGeneration seen,
+                                                          const core::TimePoint deadline,
+                                                          const std::stop_token &cancellation) {
     if (cancellation.stop_requested()) return;
-    const auto wait = std::clamp<core::Duration>(deadline - clock->now(), 0, period);
-    std::this_thread::sleep_for(std::chrono::nanoseconds(wait));
+    if (deadline == core::kNoWaitDeadline) {
+      static_cast<void>(changes->WaitAfter(seen, cancellation));
+      return;
+    }
+    const auto remaining = std::max<core::Duration>(deadline - clock->now(), 0);
+    static_cast<void>(changes->WaitAfter(
+        seen, std::chrono::steady_clock::now() + std::chrono::nanoseconds(remaining),
+        cancellation));
   };
+  waiter.notify = [changes] { changes->Notify(); };
+  return waiter;
 }
 
 } // namespace
@@ -282,7 +290,11 @@ RetainedRuntimeBackendFactory make_retained_ros2_control_backend_factory(
                   *receiver_clock, provider);
             };
         auto resources = transport_factory();
-        const auto state_rate_hz = selected.arm.adapter.lane_facts.state_rate_hz;
+        if (!(selected.arm.adapter.lane_facts.state_rate_hz > 0.0))
+          throw std::invalid_argument("ros2_control lane has no controller state rate");
+        // W10: every epoch's adapter wakes this arm's participant waits.
+        selected.arm.adapter.change_signal = std::make_shared<core::GenerationWake>();
+        const auto change_signal = selected.arm.adapter.change_signal;
         auto participant_config = selected.participant;
         if (const auto trace = selected.arm.adapter.motion_trace) {
           const auto action = selected.arm.adapter.action_name;
@@ -335,7 +347,7 @@ RetainedRuntimeBackendFactory make_retained_ros2_control_backend_factory(
             [&](std::shared_ptr<core::IExecutionPort> port) {
               return std::make_shared<core::ExecutionPortParticipant>(
                   motion_binding, std::move(port), *clock, scheduler,
-                  make_sample_period_waiter(clock, state_rate_hz),
+                  make_controller_report_waiter(clock, change_signal),
                   state_authority, std::move(participant_config));
             },
             nullptr, motion_binding, std::nullopt,

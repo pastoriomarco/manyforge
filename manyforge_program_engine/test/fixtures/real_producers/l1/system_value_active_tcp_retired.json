@@ -1,1 +1,1 @@
-{"api_version":"manyforge.engine_link.v1","fact":"system_value","seq":18,"subject":{"kind":"active_tcp","target":{"component_id":"arm"}},"type":"fact","value":{"entry":null,"registration_generation":7,"sequence":2}}
+{"api_version":"manyforge.engine_link.v1","edge_count":0,"edges":[],"fact":"system_value","subject":{"kind":"active_tcp","target":{"component_id":"arm"}},"type":"fact","value":{"entry":null,"registration_generation":7,"sequence":2}}

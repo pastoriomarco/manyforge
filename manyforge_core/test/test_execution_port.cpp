@@ -304,8 +304,27 @@ TEST(ExecutionPortTest, ReadinessTimingAndLaneFactsAreScripted) {
   EXPECT_EQ(port.ReadLaneFacts().joint_names, (std::vector<std::string>{"j1", "j2"}));
   EXPECT_DOUBLE_EQ(port.ReadLaneFacts().controller_update_rate_hz, 150.0);
 
+  // Not active and bound: refused as the real port refuses it (C13).
+  const auto inactive = port.Submit(Key(1U), Trajectory(1.0));
+  EXPECT_EQ(inactive.dispatch, ExecutionPortDispatch::kNotDispatched);
+  EXPECT_EQ(inactive.refusal, ExecutionPortRefusal::kNotReady);
+  EXPECT_FALSE(port.ReadGoal(Key(1U)).has_value());
+  port.SetReadiness({true, true, true, ExecutionBindingEpoch{4U}});
   ASSERT_EQ(port.Submit(Key(1U), Trajectory(1.0)).dispatch, ExecutionPortDispatch::kDispatched);
   EXPECT_EQ(port.ReadGoal(Key(1U))->binding_epoch, ExecutionBindingEpoch{4U});
+}
+
+// OD-470 (ba), C13: a goal key already used is refused, as the real port
+// refuses it ("Goal key already used"), for a submit and a replacement alike.
+TEST(ExecutionPortTest, AReusedGoalKeyIsRefusedAsStale) {
+  FakeExecutionPort port;
+  ASSERT_EQ(port.Submit(Key(1U), Trajectory(1.0)).dispatch, ExecutionPortDispatch::kDispatched);
+  const auto again = port.Submit(Key(1U), Trajectory(1.0));
+  EXPECT_EQ(again.dispatch, ExecutionPortDispatch::kNotDispatched);
+  EXPECT_EQ(again.refusal, ExecutionPortRefusal::kStaleKey);
+  const auto replaced = port.Replace(Key(1U), Key(1U), Trajectory(1.0));
+  EXPECT_EQ(replaced.refusal, ExecutionPortRefusal::kStaleKey);
+  EXPECT_EQ(port.ReadGoal(Key(1U))->phase, ExecutionGoalPhase::kPending);
 }
 
 // Merge 6 arrival: the one "robot at target" rule needs both facts.

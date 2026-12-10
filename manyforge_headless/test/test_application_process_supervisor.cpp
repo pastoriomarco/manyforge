@@ -13,6 +13,9 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <atomic>
+#include <poll.h>
+#include <sys/eventfd.h>
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -45,16 +48,27 @@ std::filesystem::path TemporaryDirectory() {
   return pattern;
 }
 
+/// OD-497 (20) M15: an exit is an event. The exit fd becomes readable (a
+/// bounded wait, for the test only) and PollExit then finds the exit.
 std::optional<ApplicationProcessExit>
 WaitForExit(ApplicationProcessSupervisor &supervisor) {
-  const auto deadline =
-      std::chrono::steady_clock::now() + std::chrono::seconds(10);
-  while (std::chrono::steady_clock::now() < deadline) {
-    if (auto exit = supervisor.PollExit()) return exit;
-    std::this_thread::sleep_for(std::chrono::milliseconds(10));
-  }
-  return std::nullopt;
+  pollfd ready{supervisor.ExitFd(), POLLIN, 0};
+  if (::poll(&ready, 1, 10000) != 1) return std::nullopt;
+  return supervisor.PollExit();
 }
+
+/// The forced-stop eventfd (the Manager writes it on a second stop request).
+struct ForceSignal final {
+  ForceSignal() : fd(::eventfd(0U, EFD_CLOEXEC | EFD_NONBLOCK)) {}
+  ~ForceSignal() { ::close(fd); }
+  ForceSignal(const ForceSignal &) = delete;
+  ForceSignal &operator=(const ForceSignal &) = delete;
+  void Write() const {
+    const std::uint64_t one = 1U;
+    EXPECT_EQ(::write(fd, &one, sizeof(one)), static_cast<ssize_t>(sizeof(one)));
+  }
+  int fd;
+};
 
 TEST(ApplicationProcessList, DecodesTheThreeRolesInListOrder) {
   const auto specs = ParseApplicationProcessList(Document(
@@ -212,12 +226,40 @@ TEST(ApplicationProcessSupervisor, ReportsAnExitAndStartsAfterBaselineOnlyOnce) 
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
   }
   // A process that ends on SIGTERM is not killed.
-  EXPECT_FALSE(supervisor.StopAll([] { return false; }));
+  EXPECT_FALSE(supervisor.StopAll(-1, {}));
   std::ifstream stream(marker);
   std::stringstream content;
   content << stream.rdbuf();
   EXPECT_EQ(content.str(), "x\n");
   EXPECT_FALSE(supervisor.PollExit().has_value());
+  std::filesystem::remove_all(root);
+}
+
+// OD-497 (20) M15: the exit fd is readable exactly while an exited child
+// waits to be reaped; a running child keeps it quiet.
+TEST(ApplicationProcessSupervisor, TheExitFdWakesOnAnExitOnly) {
+  const auto root = TemporaryDirectory();
+  const auto release = root / "release";
+  ApplicationProcessSupervisor supervisor(
+      {{core::ApplicationRole::kHeadless,
+        {"/bin/sh", "-c",
+         "while [ ! -e " + release.string() + " ]; do sleep 0.01; done; exit 5"},
+        {},
+        false},
+       {core::ApplicationRole::kComposer, {"/bin/sh", "-c", "sleep 30"}, {}, false}},
+      kStartId);
+  supervisor.StartImmediate();
+  pollfd ready{supervisor.ExitFd(), POLLIN, 0};
+  EXPECT_EQ(::poll(&ready, 1, 100), 0);
+  { std::ofstream(release.string()) << ""; }
+  ASSERT_EQ(::poll(&ready, 1, 10000), 1);
+  const auto exit = supervisor.PollExit();
+  ASSERT_TRUE(exit.has_value());
+  EXPECT_EQ(exit->role, core::ApplicationRole::kHeadless);
+  EXPECT_EQ(exit->value, 5);
+  // Reaped: its pidfd left the set; the composer still runs.
+  EXPECT_EQ(::poll(&ready, 1, 50), 0);
+  EXPECT_FALSE(supervisor.StopAll(-1, {}));
   std::filesystem::remove_all(root);
 }
 
@@ -240,13 +282,12 @@ std::string ReadFile(const std::filesystem::path &path) {
 
 // OD-187 (1): no time limit; only a second stop request (the force
 // predicate) kills a process that ignores SIGTERM, with one typed line.
-TEST(ApplicationProcessSupervisor,
-     StopsInReverseListOrderAndKillsOnlyWhenForced) {
+TEST(ApplicationProcessSupervisor, StopsAllInParallelAndKillsOnlyWhenForced) {
   const auto root = TemporaryDirectory();
   const auto order = root / "order";
   const auto headless_ready = root / "headless.ready";
   const auto runner_ready = root / "runner.ready";
-  // The first ignores SIGTERM: it is stopped last and ends only when forced.
+  // The first ignores SIGTERM: it ends only when forced.
   ApplicationProcessSupervisor supervisor(
       {{core::ApplicationRole::kHeadless,
         {"/bin/sh", "-c",
@@ -257,7 +298,7 @@ TEST(ApplicationProcessSupervisor,
        {core::ApplicationRole::kProgramRunner,
         {"/bin/sh", "-c",
          "trap 'echo program_runner >> " + order.string() +
-             "; exit 0' TERM; : > " + runner_ready.string() +
+             "; exit 0' TERM; echo $$ > " + runner_ready.string() +
              "; while :; do sleep 0.05; done"},
         {},
         false}},
@@ -265,13 +306,39 @@ TEST(ApplicationProcessSupervisor,
   supervisor.StartImmediate();
   ASSERT_TRUE(WaitForFile(headless_ready));
   ASSERT_TRUE(WaitForFile(runner_ready));
-  // The second request comes once Headless has seen its SIGTERM and stayed.
+  std::string runner_pid;
+  const auto read_deadline =
+      std::chrono::steady_clock::now() + std::chrono::seconds(10);
+  while ((runner_pid = ReadFile(runner_ready)).empty() ||
+         runner_pid.back() != '\n') {
+    ASSERT_LT(std::chrono::steady_clock::now(), read_deadline);
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  runner_pid.pop_back();
+  // Both get their SIGTERM at once, in either order of arrival. The second
+  // request comes once Headless has seen its SIGTERM and stayed, and the
+  // runner's exit has been reaped (its /proc entry is gone).
+  const auto both_termed = [&] {
+    const auto text = ReadFile(order);
+    return text == "program_runner\nheadless\n" || text == "headless\nprogram_runner\n";
+  };
+  const ForceSignal force;
+  std::atomic<bool> stopped{false};
+  std::thread second_request([&] {
+    while (!stopped.load() &&
+           !(both_termed() && !std::filesystem::exists("/proc/" + runner_pid)))
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    force.Write();
+  });
   testing::internal::CaptureStderr();
-  const bool killed = supervisor.StopAll(
-      [&] { return ReadFile(order) == "program_runner\nheadless\n"; });
+  int forced_calls = 0;
+  const bool killed = supervisor.StopAll(force.fd, [&] { ++forced_calls; });
   const auto log = testing::internal::GetCapturedStderr();
+  stopped.store(true);
+  second_request.join();
   EXPECT_TRUE(killed);
-  EXPECT_EQ(ReadFile(order), "program_runner\nheadless\n");
+  EXPECT_EQ(forced_calls, 1);
+  EXPECT_TRUE(both_termed());
   EXPECT_NE(log.find("application stop: waiting at program_runner: pid="),
             std::string::npos);
   EXPECT_NE(log.find("application stop: program_runner exited pid="),
@@ -283,6 +350,56 @@ TEST(ApplicationProcessSupervisor,
   EXPECT_NE(log.find("application stop: headless exited pid="),
             std::string::npos);
   EXPECT_NE(log.find(" signal=9"), std::string::npos);
+  std::filesystem::remove_all(root);
+}
+
+// OD-470 (z) W4: every process has its SIGTERM before the stop waits for
+// any exit. The runner (signalled first) exits only after Headless has seen
+// its SIGTERM; one after the other, this stop would never end unforced.
+TEST(ApplicationProcessSupervisor, SendsEverySigtermBeforeWaitingForAnExit) {
+  const auto root = TemporaryDirectory();
+  const auto headless_termed = root / "headless.termed";
+  const auto headless_ready = root / "headless.ready";
+  const auto runner_ready = root / "runner.ready";
+  ApplicationProcessSupervisor supervisor(
+      {{core::ApplicationRole::kHeadless,
+        {"/bin/sh", "-c",
+         "trap ': > " + headless_termed.string() + "; exit 0' TERM; : > " +
+             headless_ready.string() + "; while :; do sleep 0.05; done"},
+        {},
+        false},
+       {core::ApplicationRole::kProgramRunner,
+        {"/bin/sh", "-c",
+         "trap 'while [ ! -e " + headless_termed.string() +
+             " ]; do sleep 0.01; done; exit 0' TERM; : > " +
+             runner_ready.string() + "; while :; do sleep 0.05; done"},
+        {},
+        false}},
+      kStartId);
+  supervisor.StartImmediate();
+  ASSERT_TRUE(WaitForFile(headless_ready));
+  ASSERT_TRUE(WaitForFile(runner_ready));
+  // Forces only if the stop is still waiting after 10 s.
+  const ForceSignal force;
+  std::atomic<bool> stopped{false};
+  std::thread second_request([&] {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!stopped.load() && std::chrono::steady_clock::now() < deadline)
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    if (!stopped.load()) force.Write();
+  });
+  testing::internal::CaptureStderr();
+  const bool killed = supervisor.StopAll(force.fd, {});
+  const auto log = testing::internal::GetCapturedStderr();
+  stopped.store(true);
+  second_request.join();
+  EXPECT_FALSE(killed) << log;
+  EXPECT_EQ(log.find("application_process_killed"), std::string::npos) << log;
+  EXPECT_NE(log.find("application stop: program_runner exited pid="),
+            std::string::npos);
+  EXPECT_NE(log.find("application stop: headless exited pid="),
+            std::string::npos);
+  EXPECT_FALSE(supervisor.PollExit().has_value());
   std::filesystem::remove_all(root);
 }
 
@@ -301,7 +418,11 @@ TEST(ApplicationProcessSupervisor, AForcedStopKillsWithoutSigterm) {
       kStartId);
   supervisor.StartImmediate();
   ASSERT_TRUE(WaitForFile(ready));
-  EXPECT_TRUE(supervisor.StopAll([] { return true; }));
+  const ForceSignal force;
+  force.Write();
+  int forced_calls = 0;
+  EXPECT_TRUE(supervisor.StopAll(force.fd, [&] { ++forced_calls; }));
+  EXPECT_EQ(forced_calls, 1);
   EXPECT_FALSE(std::filesystem::exists(order));
   EXPECT_FALSE(supervisor.PollExit().has_value());
   std::filesystem::remove_all(root);

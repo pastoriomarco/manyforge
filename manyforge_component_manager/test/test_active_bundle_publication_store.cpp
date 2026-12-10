@@ -20,6 +20,7 @@
 #include <utility>
 #include <vector>
 
+#include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_persistence/sqlite_record_writer.hpp>
 
 namespace manyforge::component_manager {
@@ -39,8 +40,40 @@ constexpr std::string_view kMaterializationDigest =
     "sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd";
 constexpr std::string_view kOtherDigest =
     "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff";
-constexpr std::string_view kBootstrapPointerGolden =
-    "sha256:72c91b770116284cfe0fee2cd1c90478d445155806f228209794ae5036e20b9c";
+// OD-470 (ag): the bootstrap public pointer's golden digest, built here
+// independently of the store's encoder: the preimage bytes are written by
+// hand from the shared scheme ("manyforge.content-identity.v1" NUL domain NUL
+// api_version NUL RFC 8785 JSON, keys in code-unit order, no whitespace);
+// only the SHA-256 primitive is shared with production.
+std::string SchemeDigest(const std::string_view domain, const std::string_view json) {
+  std::string preimage("manyforge.content-identity.v1");
+  preimage.push_back('\0');
+  preimage.append(domain);
+  preimage.push_back('\0');
+  preimage.append("manyforge.active-bundle-publication-store.v2");
+  preimage.push_back('\0');
+  preimage.append(json);
+  return content_identity::sha256_digest(preimage);
+}
+
+// BootstrapRequest() in cell "cell-a", published as generation 1.
+std::string BootstrapPointerGolden() {
+  const auto request_digest = SchemeDigest(
+      "publication-request",
+      R"({"candidate_graph_revision":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",)"
+      R"("candidate_retained_bundle_id":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",)"
+      R"("candidate_scene_content_hash":"sha256:cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",)"
+      R"("candidate_scene_id":"sha256:abababababababababababababababababababababababababababababababab",)"
+      R"("candidate_scene_revision_id":1,"cell_id":"cell-a",)"
+      R"("expected_previous_publication_generation":0,)"
+      R"("obsolete_managed_command_surfaces_retired_evidence_digest":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",)"
+      R"("private_materialization_content_digest":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",)"
+      R"("projection_stage_generation":0,"transaction_generation":1,)"
+      R"("transaction_id":"bootstrap-1","transaction_kind":"bootstrap"})");
+  return SchemeDigest("public-pointer",
+                      R"({"cell_id":"cell-a","publication_generation":1,"request_digest":")" +
+                          request_digest + R"("})");
+}
 
 class TemporaryDirectory final {
  public:
@@ -324,7 +357,7 @@ TEST(
     EXPECT_TRUE(receipt.valid());
     EXPECT_EQ(
         receipt.durable_public_pointer_content_digest.value(),
-        kBootstrapPointerGolden);
+        BootstrapPointerGolden());
 
     // A second store object on the open file would not see this store's
     // records; the reader capability reads through the store itself.

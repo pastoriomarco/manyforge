@@ -1933,8 +1933,8 @@ export class HeadlessStateSource implements ExecutionObservationReader {
     if (['starting', 'running', 'resetting'].includes(cycle.state)) {
       return true;
     }
-    if (['running', 'intervention_required', 'halting', 'halted', 'stopping',
-      'finalizing'].includes(cycle.run?.state ?? '')) {
+    if (['running', 'intervention_required', 'halting', 'halted', 'stopping']
+      .includes(cycle.run?.state ?? '')) {
       return true;
     }
     return (snapshot.executionControlStatus?.manualOperations ?? [])

@@ -6,6 +6,7 @@
 #include <manyforge_core/testing/request_key_fixture.hpp>
 #include <manyforge_core/testing/heap_resource_addressed_kernel.hpp>
 #include "../src/prepared_command_session_internal.hpp"
+#include "resolved_stop_base_plan_fixture.hpp"
 
 #include <gtest/gtest.h>
 
@@ -1184,7 +1185,7 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
       const ResolvedParticipantStopStageDTO& stage, const RemainingStopBudgetDTO& budget,
       std::stop_token cancellation, IStopStageSpringReturnObserver& observer) override {
     ++takeover_stop_stage_calls;
-    const auto& profile = stage.participant_stop_plan.participant_stop_profile;
+    const auto& profile = stage.participant_stop_plan->participant_stop_profile;
     const auto is_spring = [](const MotionInterruptStopMode mode) {
       return mode == MotionInterruptStopMode::kSpringBackHold ||
              mode == MotionInterruptStopMode::kSpringBackFast;
@@ -1257,7 +1258,7 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
     }
     const auto stop_result = stop_result_for_call ? stop_result_for_call(call) : next_stop_result;
     std::vector<StopEvidenceItemDTO> evidence;
-    const auto& requirements = stage.participant_stop_plan.stage_commands.at(stage.stage_index)
+    const auto& requirements = stage.participant_stop_plan->stage_commands.at(stage.stage_index)
                                    .resolved_stage.evidence_requirements;
     evidence.reserve(requirements.size());
     for (const auto& requirement : requirements) {
@@ -1278,11 +1279,11 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
     }
     ++stop_calls;
     std::optional<MotionControlledStopMode> actual_stop_mode;
-    if (stage.participant_stop_plan.stage_commands.at(stage.stage_index)
+    if (stage.participant_stop_plan->stage_commands.at(stage.stage_index)
             .resolved_stage.containment_command.command_kind ==
         StopContainmentCommandKind::kMotionControlledStop) {
-      actual_stop_mode = stage.participant_stop_plan.participant_stop_profile.has_value() &&
-                                 stage.participant_stop_plan.participant_stop_profile->stop_mode ==
+      actual_stop_mode = stage.participant_stop_plan->participant_stop_profile.has_value() &&
+                                 stage.participant_stop_plan->participant_stop_profile->stop_mode ==
                                      MotionInterruptStopMode::kSpringBackHold
                              ? MotionControlledStopMode::kSpringBackHold
                              : MotionControlledStopMode::kSoftOnPath;
@@ -1484,21 +1485,6 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
     return gripper_status;
   }
 
-  Result<std::uint64_t> stop_gripper(const std::string& gripper_id,
-                                     std::uint64_t expected_command_id,
-                                     std::uint64_t expected_generation) override {
-    ++stop_gripper_calls;
-    Trace("engine:stop_gripper");
-    if (gripper_status.gripper_id != gripper_id ||
-        gripper_status.command_id != expected_command_id ||
-        gripper_status.generation != expected_generation) {
-      return Result<std::uint64_t>::Err(
-          ErrorDTO{"stale_gripper_state", "fake gripper generation is stale", {}});
-    }
-    gripper_status.state = GripperCommandState::kIdle;
-    ++gripper_status.generation;
-    return Result<std::uint64_t>::Ok(gripper_status.generation);
-  }
 
   Result<void> reset_gripper(const std::string& gripper_id, std::uint64_t expected_command_id,
                              std::uint64_t expected_generation) override {
@@ -1754,7 +1740,6 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
   GripperActuationKind configured_gripper_actuation{GripperActuationKind::kPositionCommanded};
   GripperOutputMode configured_gripper_output{GripperOutputMode::kCommanded};
   mutable std::atomic<int> get_gripper_status_calls{};
-  std::atomic<int> stop_gripper_calls{};
   std::atomic<int> reset_gripper_calls{};
   std::atomic<int> stop_calls{};
   std::atomic<int> translate_stop_stage_calls{};
@@ -2043,8 +2028,7 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
           action->preemption_action == InterruptPreemptionAction::kCompleteMoveOnSignal;
       const bool fault = action != authority.interrupt_scope_actions.end() &&
                          action->preemption_action == InterruptPreemptionAction::kPreemptTrajectory;
-      if ((!desired && !fault) || desired != scope.stop_profile.has_value() ||
-          (fault && !authority.ordinary_stop_plan)) {
+      if ((!desired && !fault) || desired != scope.stop_profile.has_value()) {
         return Result<PreparedOperationParticipantDTO>::Err(
             ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
                      "fake prepared scope has no Stop profile",
@@ -2062,17 +2046,17 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
           scope.scope_id,
           scope.node_category};
       auto stop =
-          fault ? Result<PreparedParticipantStopPlanDTO>::Ok(*authority.ordinary_stop_plan)
+          fault ? Result<VerifiedParticipantStopPlan>::Ok(authority.ordinary_stop_plan)
                 : MakePreparedParticipantStopPlan(
                       authority.stop_readiness.value().resolved_stop_base_plan, std::move(context),
                       binding.resources, authority.retained_default_stop_limits);
       if (!stop.ok()) {
         return Result<PreparedOperationParticipantDTO>::Err(stop.error());
       }
-      const auto entry = ResolvePreparedIoRuleStopEntry(stop.value(), action->stop_entry_stage_id);
+      const auto entry = ResolvePreparedIoRuleStopEntry(*stop.value(), action->stop_entry_stage_id);
       if (!entry.ok()) return Result<PreparedOperationParticipantDTO>::Err(entry.error());
       const auto success_through = ResolvePreparedIoRuleSuccessThrough(
-          stop.value(), entry.value(), action->success_through_stage_id);
+          *stop.value(), entry.value(), action->success_through_stage_id);
       if (!success_through.ok())
         return Result<PreparedOperationParticipantDTO>::Err(success_through.error());
       scopes.push_back({MotionInterruptScopeId(scope.scope_id), InterruptPolicyId(scope.policy_id),
@@ -2157,15 +2141,11 @@ class FakeParticipantEngine final : public IResolvedParticipantExecutionEngine,
         binding.runtime_unit_epochs,
         control.stop_evidence_policy_id,
         control.stop_evidence_policy_revision,
-        *authority.ordinary_stop_plan,
+        authority.ordinary_stop_plan,
         std::move(payload),
-        authority.fault_stop_plan
-            ? std::optional<PreparedParticipantStopPlanDTO>{*authority.fault_stop_plan}
-            : std::nullopt};
+        authority.fault_stop_plan};
     return MakePreparedOperationParticipant(std::move(candidate), authority.binding,
-                                            authority.stop_readiness,
-                                            authority.retained_default_stop_limits,
-                                            authority.stop_node_category);
+                                            authority.stop_readiness);
   }
 
   Result<void> CompletePreparation() {
@@ -2650,19 +2630,7 @@ ManagerLivenessRequiredSetDTO EmptyManagerLivenessSet() {
 
 [[nodiscard]] ResolvedStopBasePlanDTO stop_base_plan_for(
     const RuntimeParticipantBinding& participant, const bool qualify_fast_fallback = false) {
-  const auto path =
-      std::filesystem::path(MANYFORGE_CORE_TEST_GOLDEN_DIR) / "resolved_stop_base_plan.v1.json";
-  std::ifstream stream(path, std::ios::binary);
-  std::string bytes{std::istreambuf_iterator<char>(stream), std::istreambuf_iterator<char>()};
-  if (bytes.ends_with('\n')) {
-    bytes.pop_back();
-  }
-  auto decoded = DecodeResolvedStopBasePlan(bytes);
-  if (!decoded.ok()) {
-    throw std::logic_error(decoded.error().message);
-  }
-
-  auto plan = std::move(decoded.value());
+  auto plan = stop_base_plan_fixture::GoldenResolvedStopBasePlan();
   const auto& binding = participant.value();
   const auto& control = *binding.control_path;
   plan.resolved_stop_base_plan_id = ResolvedStopBasePlanId("pending");

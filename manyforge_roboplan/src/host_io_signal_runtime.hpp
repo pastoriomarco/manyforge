@@ -1022,6 +1022,14 @@ public:
   core::Result<void> EvaluateRules() override {
     return signals_->EvaluateRules();
   }
+  core::Result<void>
+  ReserveRuleStates(std::span<const core::InterruptPolicyId> rules) override {
+    return signals_->ReserveRuleStates(rules);
+  }
+  core::Result<void>
+  UpdateRuleStates(std::span<core::IoRuleStateSlotDTO> states) override {
+    return signals_->UpdateRuleStates(states);
+  }
   core::Result<std::optional<core::TimePoint>> NextRuleExpiry() const override {
     return signals_->NextRuleExpiry();
   }

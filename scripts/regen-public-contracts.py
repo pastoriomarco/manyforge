@@ -732,7 +732,7 @@ def gen_headless_rest_api() -> str:
         "interpreted as idle; independently owned native operation and Stop "
         "routes remain available when their owner is configured. No condition "
         "mutation endpoint exists. `/api/health` reports only "
-        "`headless_projection_ready`; robot readiness has no headless owner and is "
+        "`headless_projection_ready` and the `application_start_id`; robot readiness has no headless owner and is "
         "explicitly unavailable. The alarm page defaults to 32 records and is "
         "bounded at 128, history defaults to and is bounded at 32 records, "
         "ordinary request bodies are bounded at 1 MiB, Program Apply at 17 MiB, "

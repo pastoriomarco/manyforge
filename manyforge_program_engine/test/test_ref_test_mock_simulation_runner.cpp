@@ -11,6 +11,7 @@
 
 #include "node_action_test_support.hpp"
 #include "owner_rig_support.hpp"
+#include "typed_values_support.hpp"
 
 namespace manyforge::program_engine::test {
 namespace {
@@ -34,8 +35,10 @@ namespace {
 
 [[nodiscard]] CanonicalValue::Object MotionParameters() {
   // test_ref_test_motion_automatic_retry.cpp `InterruptParameters`, with rows.
+  // Move until signal has no automatic retry and no preempted_result
+  // (node_parameters.fbs MotionMoveUntilSignalParameters).
   return {{"target", Target()},
-          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+          {"base_frame", Obj({{"component_id", Text("arm")}, {"frame_id", Text("base")}})},
           {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
           {"goal", Pose()},
           {"velocity_scale", Num(1.0)},
@@ -46,9 +49,6 @@ namespace {
           {"planning_timeout_s", Num(2.0)},
           {"execution_timeout_s", Num(10.0)},
           {"cache_mode", Text("default")},
-          {"automatic_retries", Num(3.0)},
-          {"automatic_retry_delay_s", Num(1.0)},
-          {"preempted_result", Text("failure")},
           {"stop_mode", Text("soft_on_path")},
           {"mock_simulation", Rows()}};
 }
@@ -61,7 +61,9 @@ struct Kind {
 };
 
 [[nodiscard]] std::vector<Kind> Kinds(const CanonicalValue &rows = Rows()) {
-  return {Kind{"io.get_input", {{"signal", Signal()}, {"mock_simulation", rows}}, "query_target"},
+  // An absent script (null rows) omits the member: `mock_simulation` is
+  // omittable, not nullable (node_parameters.fbs, C20).
+  std::vector<Kind> kinds{Kind{"io.get_input", {{"signal", Signal()}, {"mock_simulation", rows}}, "query_target"},
           Kind{"io.wait_for_input",
                {{"signal", Signal()}, {"expected_value", Flag(true)}, {"mock_simulation", rows}},
                "register_io_watch"},
@@ -74,21 +76,36 @@ struct Kind {
                  return parameters;
                }(),
                "submit"}};
+  if (rows.is_null())
+    for (Kind &kind : kinds)
+      std::erase_if(kind.parameters, [](const auto &member) { return member.first == "mock_simulation"; });
+  return kinds;
 }
 
-[[nodiscard]] const CanonicalValue *ScriptOf(const OutgoingRequest &request) {
+[[nodiscard]] const CanonicalValue *ScriptOf(const SentRequest &request) {
   for (const auto &[name, value] : request.members)
     if (name == "mock_simulation")
       return &value;
   return nullptr;
 }
 
-[[nodiscard]] RunEvent RefusedWith(const RequestRef ref, std::string code, std::string message,
-                                   CanonicalValue::Object details) {
-  el::Result result;
-  result.request_id = ref.request_id;
-  result.outcome = el::LinkError{std::move(code), std::move(message), std::move(details), "kernel"};
-  return LinkFrame{ref.link, result};
+[[nodiscard]] HeldEvent RefusedWith(const RequestRef ref, std::string code, std::string message,
+                                    CanonicalValue::Object details) {
+  return RefusalFrame(ref.link, ref.request_id, std::move(code), std::move(details), std::move(message));
+}
+
+/// The refusal of request `request_id` after its element's START: the START
+/// (`StartAnswer`'s member) rides once on the result frame beside the error,
+/// whatever the code (BATCH-050-ROWS-2 B1, OD-499 (59); l1.fbs L1ResultFrame).
+[[nodiscard]] HeldEvent RefusalAfterStart(const LinkId link, const std::uint64_t request_id, std::string code,
+                                          const CanonicalValue &start, CanonicalValue::Object details = {}) {
+  CanonicalValue::Object error{{"code", Text(std::move(code))}, {"message", Text("refused")},
+                               {"details", Obj(std::move(details))}, {"producer", Text("kernel")}};
+  return FrameOf(link, {{"type", Text("result")},
+                        {"request_id", IntegerValue(static_cast<std::int64_t>(request_id))},
+                        {"ok", CanonicalValue(false)},
+                        {"error", Obj(std::move(error))},
+                        {"mock_simulation", start}});
 }
 
 // KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_one_send_per_attempt_before_the_action
@@ -196,14 +213,14 @@ TEST(MockSimulationReference, AClosedRefusalFailsTheNodeWithoutActing) {
     auto action = rig.Make(kind.node_id, kind.parameters);
     auto context = rig.Context();
     ASSERT_TRUE(action->Enter(context).running());
-    const LeafStep failed = action->Resume(
+    const LeafStep failed = JudgeAct(*action,
         context, RefusedWith(context.LastRef(), "mock_simulation_refused",
                              "mock_simulation_stale: Node Mock simulation start conflicts with its current attempt",
                              {{"reason", Text("mock_simulation_stale")}}));
     ASSERT_TRUE(failed.failed()) << kind.node_id;
-    EXPECT_EQ(failed.failure()->code, "mock_simulation_refused") << kind.node_id;
-    EXPECT_EQ(Member(failed.failure()->details, "reason"), Text("mock_simulation_stale"));
-    EXPECT_NE(failed.failure()->message.find("mock_simulation_stale"), std::string::npos);
+    EXPECT_EQ(failed.failure()->code(), "mock_simulation_refused") << kind.node_id;
+    EXPECT_EQ(Member(PresentedDetails(*failed.failure()), "reason"), Text("mock_simulation_stale"));
+    EXPECT_NE(failed.failure()->message().find("mock_simulation_stale"), std::string::npos);
     EXPECT_EQ(context.sent.size(), 1U) << kind.node_id;
   }
 }
@@ -215,17 +232,16 @@ TEST(MockSimulationReference, AnInterruptMotionHasNoAutomaticRetryAndNoDoubleSen
   auto action = rig.Make("motion.move_until_signal", MotionParameters());
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  ASSERT_TRUE(action
-                  ->Resume(context, FactOf(context.LastRef(), std::string(el::kFactOperationAssessment),
+  ASSERT_TRUE(JudgeAct(*action, context, CompleteFactOf(context.LastRef(), "operation_assessment",
                                            {{"recovery_assessment",
                                              Obj({{"eligible_close", Flag(true)},
                                                   {"retry_eligibility", Obj({{"eligible", Flag(true)},
                                                                              {"cause", Text("planning_no_effect")}})}})}}))
                   .running());
-  const LeafStep failed = action->Resume(
-      context, ResultOf(context.LastRef(), {{"outcome", Text("failed")},
+  const LeafStep failed = JudgeAct(*action,
+      context, CompleteResultOf(context, context.LastRef(), {{"outcome", Text("failed")},
                                             {"terminal_error", Obj({{"code", Text("planning_failed")},
-                                                                    {"message", Text("no plan")}})}}));
+                                                                    {"message", Text("no plan")}, {"details", Obj({})}})}}));
   EXPECT_TRUE(failed.failed());
   ASSERT_EQ(context.sent.size(), 1U);  // one Start, one script
   EXPECT_NE(ScriptOf(context.Last()), nullptr);
@@ -241,10 +257,11 @@ TEST(MockSimulationReference, AWatchRegisteredAgainAfterAHaltKeepsItsScript) {
                          {{"signal", Signal()}, {"expected_value", Flag(true)}, {"mock_simulation", Rows()}});
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(context.LastRef(), {{"registration", Text("watch.1")}})).running());
+  ASSERT_TRUE(JudgeAct(*action, context, CompleteAcceptedOf(context, context.LastRef(),
+                                                            {{"registration", Obj({{"registration_id", Text("1")}})}})).running());
   ASSERT_TRUE(action->ResumeAfterHalt(context).running());
   ASSERT_FALSE(rig.after.requests.empty());
-  const OutgoingRequest &release = rig.after.requests.back();
+  const SentRequest &release = rig.after.requests.back();
   EXPECT_EQ(release.command, "release_io_watch");
   EXPECT_EQ(Member(release.members, "keep_mock_simulation"), Flag(true));
   ASSERT_EQ(context.sent.size(), 2U);
@@ -306,8 +323,12 @@ TEST(MockSimulationReference, TheInitialPauseStatePrecedesTheFirstStart) {
 // the mask is every script node the run holds, sorted; it follows the holds.
 TEST(MockSimulationReference, TheHeldMaskIsEveryScriptNodeTheRunHolds) {
   OwnerRig rig = MockRig();
+  // OD-497 (29c): each pause answered before the next change.
+  rig.AnswerMockPauses();
   rig.Scope({"tool_move"}, {}, 2U);
+  rig.AnswerMockPauses();
   rig.Scope({"arm_move", "tool_move"}, {}, 3U);
+  rig.AnswerMockPauses();
   rig.Scope({}, {}, 4U);
   EXPECT_EQ(Pauses(rig), (std::vector<Pause>{{"1", false, {}},
                                              {"2", false, {"tool_move"}},
@@ -319,10 +340,15 @@ TEST(MockSimulationReference, TheHeldMaskIsEveryScriptNodeTheRunHolds) {
 // one snapshot carries both causes; a Resume while still held keeps the mask.
 TEST(MockSimulationReference, TheSnapshotCarriesTheHeldMaskAndHaltTogether) {
   OwnerRig rig = MockRig();
+  // OD-497 (29c): each pause answered before the next change.
+  rig.AnswerMockPauses();
   rig.Scope({"arm_move"}, {}, 2U);
+  rig.AnswerMockPauses();
   rig.Scope({"arm_move"}, {}, 3U, "halt");
+  rig.AnswerMockPauses();
   rig.Command(1U, "resume_halt", {{"expected_hold_revision", IntegerValue(3)}});
   rig.Scope({"arm_move"}, {}, 4U, "none");
+  rig.AnswerMockPauses();
   rig.Scope({}, {}, 5U, "none");
   EXPECT_EQ(Pauses(rig), (std::vector<Pause>{{"1", false, {}},
                                              {"2", false, {"arm_move"}},
@@ -335,7 +361,9 @@ TEST(MockSimulationReference, TheSnapshotCarriesTheHeldMaskAndHaltTogether) {
 // the run revisions only grow, and an unchanged snapshot is never sent again.
 TEST(MockSimulationReference, PauseRevisionsOnlyGrowAndAnUnchangedSnapshotIsNotResent) {
   OwnerRig rig = MockRig();
+  rig.AnswerMockPauses();  // OD-497 (29c): one in flight
   rig.Scope({}, {}, 2U, "halt");
+  rig.AnswerMockPauses();
   rig.Scope({}, {}, 3U, "halt");  // the same snapshot: nothing sent
   rig.Command(1U, "resume_halt", {{"expected_hold_revision", IntegerValue(3)}});
   rig.Scope({}, {}, 4U, "none");
@@ -363,11 +391,18 @@ TEST(MockSimulationReference, ARunThatNeverStartsAMockScriptMakesNoMockCall) {
 }
 
 /// The host's answer to a START (execution_host_engine_elements.cpp
-/// `StartMock`) as the scripted request's first answer carries it.
+/// `StartMock`) as the scripted request's first answer carries it, with the
+/// START's identity the reply echoes (StartMockIoNodeSimulationReply; the
+/// run owner reads only the index, time and rows, run_owner.cpp
+/// RecordMockStart).
 [[nodiscard]] CanonicalValue::Object StartAnswer() {
   return {{"mock_simulation",
            Obj({{"status", Text("accepted")},
+                {"program_binding_id", Text("binding-1")},
+                {"claim_generation", Int(5)},
+                {"program_run_id", Int(7)},
                 {"node_instance_id", Text("tool_move")},
+                {"node_attempt_id", Int(1)},
                 {"node_start_index", Text("1")},
                 {"started_at_ns", Text("1000000")},
                 {"signals", Arr({Obj({{"signal", Signal("door")}, {"status", Text("inactive")}}),
@@ -392,13 +427,14 @@ TEST(MockSimulationReference, AnAcknowledgedStartIsRecordedOnceWithItsRows) {
   OwnerRig rig = MockRig();
   const std::uint64_t id = rig.Submit("tool_move");
   ASSERT_NE(id, 0U);
-  el::Accepted answer;
-  answer.seq = ++rig.engine.seq;
-  answer.request_id = id;
-  answer.value = {{"operation_id", Int(1)}};  // the request's own acceptance
+  const SentRequest *submit = rig.engine.host.Find(id);
+  ASSERT_NE(submit, nullptr);
+  CanonicalValue::Object answer{{"operation_id", Int(1)}};  // the request's own acceptance
   for (auto &member : StartAnswer())
-    answer.value.push_back(std::move(member));
-  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, answer);
+    answer.push_back(std::move(member));
+  Deliver(rig.engine.loop,
+          AcceptedOf(RequestRef{LinkId::kExecutionHost, id}, submit->arm,
+                     completion::Completed(completion::ArmTable("L1Accepted", submit->arm), std::move(answer))));
   rig.engine.Settle();
   const auto records = MockStartRecords(rig);
   ASSERT_EQ(records.size(), 1U);
@@ -419,7 +455,7 @@ TEST(MockSimulationReference, AnAcknowledgedStartIsRecordedOnceWithItsRows) {
 
 // A refused START (the request's `mock_simulation_refused`, no member)
 // records nothing; a request refused after its START was acknowledged
-// carries the START in its refusal's details: recorded once, and the node's
+// carries the START on its result frame (B1): recorded once, and the node's
 // failure does not carry it.
 TEST(MockSimulationReference, ARefusedStartRecordsNothingARefusedRequestAfterItsStartRecordsOnce) {
   {
@@ -432,11 +468,11 @@ TEST(MockSimulationReference, ARefusedStartRecordsNothingARefusedRequestAfterIts
   OwnerRig rig = MockRig();
   const std::uint64_t id = rig.Submit("tool_move");
   ASSERT_NE(id, 0U);
-  el::Result refused;
-  refused.seq = ++rig.engine.seq;
-  refused.request_id = id;
-  refused.outcome = el::LinkError{"engine_request_not_available", "refused", StartAnswer(), "kernel"};
-  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, refused);
+  const SentRequest *submit = rig.engine.host.Find(id);
+  ASSERT_NE(submit, nullptr);
+  Deliver(rig.engine.loop,
+          RefusalAfterStart(LinkId::kExecutionHost, id, "engine_request_not_available",
+                            Member(StartAnswer(), "mock_simulation")));
   rig.engine.Settle();
   const auto records = MockStartRecords(rig);
   ASSERT_EQ(records.size(), 1U);
@@ -452,27 +488,115 @@ TEST(MockSimulationReference, ARefusalsStartIsNotTheNodesFailureDetail) {
   auto action = rig.Make("io.get_input", {{"signal", Signal()}, {"mock_simulation", Rows()}});
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  CanonicalValue::Object details = StartAnswer();
-  details.emplace_back("reason", Text("engine_request_not_available"));
-  const LeafStep failed =
-      action->Resume(context, RefusedWith(context.LastRef(), "engine_request_not_available", "refused", details));
+  const RequestRef ref = context.LastRef();
+  const LeafStep failed = JudgeAct(
+      *action, context,
+      RefusalAfterStart(ref.link, ref.request_id, "engine_request_not_available",
+                        Member(StartAnswer(), "mock_simulation"),
+                        {{"reason", Text("engine_request_not_available")}}));
   ASSERT_TRUE(failed.failed());
-  for (const auto &[name, value] : failed.failure()->details)
+  for (const auto &[name, value] : PresentedDetails(*failed.failure()))
     EXPECT_NE(name, "mock_simulation");
-  EXPECT_EQ(Member(failed.failure()->details, "reason"), Text("engine_request_not_available"));
+  EXPECT_EQ(Member(PresentedDetails(*failed.failure()), "reason"), Text("engine_request_not_available"));
 }
 
+/// One Mock-lane run of a single `io.get_input` leaf `tool_move` with its
+/// script, under the run owner (test_ref_test_node_attempt_history.cpp
+/// KindRig, without History).
+struct ReadRig {
+  ReadRig() : rig({}), requests(engine.loop) {
+    RunOwnerSetup setup;
+    setup.program_run_id = 7U;
+    setup.node_ids = {"tool_move"};
+    setup.mock_lane = true;
+    setup.claim_generation = 5U;
+    OwnedLeaf leaf;
+    leaf.node_id = "io.get_input";
+    leaf.groups = {"io"};
+    leaf.hold_scope = "tool_move";
+    leaf.mock_script = true;
+    setup.leaves = {{"tool_move", leaf}};
+    setup.groups = {{"io", {"tool_move"}}};
+    setup.store = rig.store.get();
+    setup.clock = &engine.clock;
+    owner = std::make_unique<RunOwner>(std::move(setup), requests, rig.keys, progress, sink);
+    owner->ReserveRows(rig.services.capacities);  // as a run start (OD-511)
+    rig.services.mock_lane = true;
+    rig.services.held = owner.get();
+    rig.services.rows = owner.get();  // OD-513 (14)
+    rig.services.after_result = owner.get();
+    rig.services.questions = owner.get();
+    rig.services.waits = owner.get();
+    rig.services.evidence = owner.get();
+    rig.Register("io.get_input", {{"signal", Signal()}, {"mock_simulation", Rows()}}, "tool_move");
+    NodeSpec root;
+    root.node_instance_id = "tool_move";
+    root.node_id = "io.get_input";
+    root.kind = NodeKind::kLeaf;
+    RunSetup run_setup;
+    run_setup.program_run_id = 7U;
+    run_setup.root = std::move(root);
+    run_setup.leaves = rig.factory.get();
+    run_setup.observer = owner.get();
+    run_setup.holds = owner.get();
+    auto opened = engine.loop.OpenRun(std::move(run_setup));
+    EXPECT_TRUE(std::holds_alternative<EngineRun *>(opened));
+    if (auto *const *run = std::get_if<EngineRun *>(&opened))
+      owner->Attach(**run);
+    engine.Settle();
+  }
+  ~ReadRig() { engine.loop.CloseRun(owner->id()); }
+  ReadRig(const ReadRig &) = delete;
+  ReadRig &operator=(const ReadRig &) = delete;
+
+  [[nodiscard]] const SentRequest *Last(const std::string &command) const {
+    const SentRequest *found = nullptr;
+    for (const auto &request : engine.host.sent)
+      if (request.command == command)
+        found = &request;
+    return found;
+  }
+  [[nodiscard]] std::vector<CanonicalValue::Object> MockStartRecords() const {
+    const auto controls = Member(owner->RuntimeControlsObject(), "runtime_controls").as_object();
+    std::vector<CanonicalValue::Object> records;
+    for (const auto &row : Member(controls, "audit").as_array())
+      if (Member(row.as_object(), "kind") == Text("program_node_mock_simulation"))
+        records.push_back(row.as_object());
+    return records;
+  }
+
+  Rig rig;
+  Engine engine;
+  LoopOwnerRequests requests;
+  Progress progress;
+  StateSink sink;
+  std::unique_ptr<RunOwner> owner;
+};
+
 // A request answered without an acceptance carries the START's answer on
-// its result: recorded the same, once.
+// its result: recorded the same, once. The typed L1 wire carries a START on
+// a result only for an I/O read (`query_target`, IoQueryTargetResult,
+// l1_values.fbs:519-528; run_owner.cpp MockStartOf); a motion `submit` is
+// always accepted first (SubmitAccepted carries its START), so the request
+// here is an `io.get_input`'s read (test-input correction to the schema).
 TEST(MockSimulationReference, AStartAnswerOnTheResultIsRecordedOnce) {
-  OwnerRig rig = MockRig();
-  const std::uint64_t id = rig.Submit("tool_move");
-  ASSERT_NE(id, 0U);
-  CanonicalValue::Object result{{"outcome", Text("succeeded")}};
+  ReadRig read;
+  const SentRequest *query = read.Last("query_target");
+  ASSERT_NE(query, nullptr);
+  ASSERT_NE(ScriptOf(*query), nullptr);
+  // The host's observation echoes the query (test_node_actions.cpp Observed),
+  // with the START's answer beside it.
+  CanonicalValue::Object observation;
+  for (const auto &[name, member] : Member(query->members, "query").as_object())
+    observation.emplace_back(name, name == "schema_version" ? Text("manyforge.target_observation.v3") : member);
+  observation.emplace_back("value", Obj({{"value", Flag(true)}, {"quality", Text("fresh")}}));
+  CanonicalValue::Object result{{"target_observation", CanonicalValue(std::move(observation))}};
   for (auto &member : StartAnswer())
     result.push_back(std::move(member));
-  rig.Result(id, std::move(result));
-  const auto records = MockStartRecords(rig);
+  Deliver(read.engine.loop,
+          CompleteResultFrame(LinkId::kExecutionHost, query->request_id, query->arm, std::move(result)));
+  read.engine.Settle();
+  const auto records = read.MockStartRecords();
   ASSERT_EQ(records.size(), 1U);
   EXPECT_EQ(Member(records[0], "applied"), Arr({Signal("ready")}));
   EXPECT_EQ(Member(records[0], "inactive"), Arr({Signal("door")}));

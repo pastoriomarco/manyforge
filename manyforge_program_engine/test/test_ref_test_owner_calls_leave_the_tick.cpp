@@ -17,6 +17,7 @@
 #include "real_producer_fixtures.hpp"
 #include "engine_test_support.hpp"
 #include "node_action_test_support.hpp"
+#include "typed_values_support.hpp"
 
 namespace manyforge::program_engine::test {
 namespace {
@@ -31,7 +32,7 @@ namespace {
 
 [[nodiscard]] CanonicalValue::Object MoveParameters() {
   return {{"target", Target()},
-          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+          {"base_frame", Obj({{"component_id", Text("arm")}, {"frame_id", Text("base")}})},
           {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
           {"goal", Pose()},
           {"velocity_scale", Num(1.0)},
@@ -49,42 +50,87 @@ namespace {
 
 [[nodiscard]] CanonicalValue::Object BoundsParameters() {
   return {{"pose", Pose(1.0)},
-          {"frame_ref", Obj({{"component_id", Text("robot.1")}, {"frame_id", Text("base")}})},
+          {"frame_ref", Obj({{"kind", Text("target_frame")},
+                             {"frame", Obj({{"component_id", Text("robot.1")}, {"frame_id", Text("base")}})}})},
           {"min_position_m", Arr({Num(0.0), Num(-1.0), Num(-1.0)})},
           {"max_position_m", Arr({Num(0.5), Num(1.0), Num(1.0)})},
           {"inclusive", Flag(true)}};
 }
 
-/// The host's frame transform answer: the pose at x 0.1 in the box frame.
+/// The host's frame transform answer: the pose at x 0.1 in the box frame
+/// (FrameTransformTargetObservation; the members the engine reads, the rest
+/// completed).
 [[nodiscard]] CanonicalValue::Object TransformAnswer() {
   return {{"target_observation",
-           Obj({{"value", Obj({{"position_m", Obj({{"x_m", Num(0.1)}, {"y_m", Num(0.0)}, {"z_m", Num(0.0)}})},
+           Obj({{"kind", Text("frame_transform")},
+                {"source_frame", Obj({{"type", Text("cell_frame")}})},
+                {"target_frame", Obj({{"type", Text("cell_frame")}})},
+                {"value", Obj({{"position_m", Obj({{"x_m", Num(0.1)}, {"y_m", Num(0.0)}, {"z_m", Num(0.0)}})},
                                {"orientation",
                                 Obj({{"x", Num(0.0)}, {"y", Num(0.0)}, {"z", Num(0.0)}, {"w", Num(1.0)}})}})}})}};
 }
 
-/// An I/O read's answer: a fresh boolean.
+/// An I/O read's answer: a fresh boolean of IoSignal(), as the host reports
+/// it (fixtures/real_producers/l1/query_target_io_fresh.json).
 [[nodiscard]] CanonicalValue::Object InputAnswer(const bool value) {
   return {{"target_observation",
-           Obj({{"value", Obj({{"quality", Text("fresh")}, {"value", Flag(value)}})}})}};
+           Obj({{"evaluated_at_ns", Int(110)},
+                {"kind", Text("io_signal")},
+                {"program_binding_id", Text("binding-1")},
+                {"schema_version", Text("manyforge.target_observation.v3")},
+                {"signal", IoSignal()},
+                {"value", Obj({{"continuity_loss_generation", Text("0")},
+                               {"error", CanonicalValue()},
+                               {"liveness", Obj({{"mode", Text("periodic")}, {"warning", CanonicalValue()}})},
+                               {"quality", Text("fresh")},
+                               {"receipt_age_ns", Int(10)},
+                               {"signal_name", Text("di_0")},
+                               {"source_epoch", Text("incarnation.fixture")},
+                               {"source_id", Text("source.fixture")},
+                               {"source_sequence", Text("8")},
+                               {"value", Flag(value)},
+                               {"value_type", Text("bool")}})}})}};
 }
 
 /// F18 for the gripper target("gripper", "jaw"): its state and command scope.
-[[nodiscard]] RunEvent GripperStatus(const std::string &state) {
-  el::Fact fact;
-  fact.fact = "gripper_status";
-  fact.subject = {{"component_id", Text("gripper")}, {"command_target_id", Text("jaw")}};
-  fact.value = {{"active_control_configuration_generation", Int(1)},
-                {"active_control_configuration_id", Text("config")},
-                {"command_id", Int(1)},
-                {"generation", Int(1)},
-                {"grasp_confirmed", CanonicalValue(nullptr)},
-                {"revision", Int(1)},
-                {"source_epoch", Int(1)},
-                {"source_id", Text("jaw_source")},
-                {"source_revision", Int(1)},
-                {"state", Text(state)}};
-  return LinkFrame{LinkId::kExecutionHost, fact};
+[[nodiscard]] HeldEvent GripperStatus(const std::string &state) {
+  return FactFrameOf(LinkId::kExecutionHost, "gripper_status",
+                     {{"component_id", Text("gripper")}, {"command_target_id", Text("jaw")}},
+                     {{"active_control_configuration_generation", Int(1)},
+                      {"active_control_configuration_id", Text("config")},
+                      {"command_id", Int(1)},
+                      {"generation", Int(1)},
+                      {"grasp_confirmed", CanonicalValue(nullptr)},
+                      {"revision", Int(1)},
+                      {"source_epoch", Text("1")},
+                      {"source_id", Text("jaw_source")},
+                      {"source_revision", Text("1")},
+                      {"state", Text(state)}});
+}
+
+/// The `accepted` of a watch `context`'s attempt registered: the
+/// registration `id` names (IoWatchRegistration).
+[[nodiscard]] HeldEvent Registered(const FakeContext &context, const RequestRef watch, const std::string &id) {
+  const NodeAttempt &attempt = context.attempt();
+  return AcceptedOf(
+      context, watch,
+      {{"registration",
+        Obj({{"catalog_generation", Text("1")},
+             {"registration_id", Text(id)},
+             {"scope", Obj({{"program_run_id", Int(static_cast<std::int64_t>(attempt.program_run_id))},
+                            {"node", Obj({{"node_attempt_id", Int(static_cast<std::int64_t>(attempt.node_attempt_id))},
+                                          {"node_instance_id", Text(attempt.node_instance_id)}})}})}})}});
+}
+
+/// The watch's result when the engine's `release_io_watch` released it
+/// (RegisterIoWatchResult).
+[[nodiscard]] CanonicalValue::Object Released() {
+  return {{"released_by", Text("release_io_watch")}, {"outcome", Text("interrupted")}};
+}
+
+/// The registration a `release_io_watch` names.
+[[nodiscard]] const CanonicalValue &ReleasedId(const SentRequest &release) {
+  return Member(Member(release.members, "registration").as_object(), "registration_id");
 }
 
 [[nodiscard]] CanonicalValue::Object GripperWaitParameters(const double timeout_s) {
@@ -94,7 +140,7 @@ namespace {
           {"timeout_while_held", Text("pause")}};
 }
 
-[[nodiscard]] std::size_t Count(const std::vector<std::pair<RequestRef, OutgoingRequest>> &sent,
+[[nodiscard]] std::size_t Count(const std::vector<std::pair<RequestRef, SentRequest>> &sent,
                                 const std::string &command) {
   std::size_t count = 0U;
   for (const auto &[ref, request] : sent)
@@ -103,7 +149,7 @@ namespace {
   return count;
 }
 
-[[nodiscard]] std::size_t Count(const std::vector<OutgoingRequest> &sent, const std::string &command) {
+[[nodiscard]] std::size_t Count(const std::vector<SentRequest> &sent, const std::string &command) {
   std::size_t count = 0U;
   for (const auto &request : sent)
     if (request.command == command)
@@ -153,21 +199,17 @@ struct RunRig {
     }
   }
 
+  /// The result of request `request_id` (its arm's value, the members left
+  /// out completed).
   void Answer(const std::uint64_t request_id, CanonicalValue::Object value) {
-    el::Result result;
-    result.seq = ++engine.seq;
-    result.request_id = request_id;
-    result.outcome = std::move(value);
-    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    const SentRequest *sent = engine.host.Find(request_id);
+    ASSERT_NE(sent, nullptr);
+    Deliver(engine.loop, CompleteResultFrame(LinkId::kExecutionHost, request_id, sent->arm, std::move(value)));
     Settle();
   }
 
   void Refuse(const std::uint64_t request_id, std::string code) {
-    el::Result result;
-    result.seq = ++engine.seq;
-    result.request_id = request_id;
-    result.outcome = el::LinkError{std::move(code), "refused", {}, "kernel"};
-    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    Deliver(engine.loop, RefusalFrame(LinkId::kExecutionHost, request_id, std::move(code)));
     Settle();
   }
 
@@ -243,13 +285,13 @@ TEST(OwnerCallsReference, TheNextAttemptRegistersOnlyAfterTheLastReleaseIsSent) 
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef watch = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, {{"registration", Text("watch.1")}})).running());
+  ASSERT_TRUE(JudgeAct(*action, context, Registered(context, watch, "watch.1")).running());
   const EndResult ending = action->End(context);
   EXPECT_FALSE(ending.ended());
   ASSERT_EQ(context.sent.size(), 2U);
   EXPECT_EQ(context.Last().command, "release_io_watch");
-  EXPECT_EQ(Member(context.Last().members, "registration"), Text("watch.1"));
-  EXPECT_TRUE(action->Resume(context, ResultOf(watch, {{"state", Text("released")}})).interrupted());
+  EXPECT_EQ(ReleasedId(context.Last()), Text("watch.1"));
+  EXPECT_TRUE(JudgeAct(*action, context, ResultOf(context, watch, Released())).interrupted());
   auto next = rig.Again();
   auto next_context = rig.Context();
   ASSERT_TRUE(next->Enter(next_context).running());
@@ -270,11 +312,11 @@ TEST(OwnerCallsReference, ASentRegistrationAnsweredAfterTheTimeoutFailsAndReleas
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef watch = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, {{"registration", Text("watch.1")}})).running());
+  ASSERT_TRUE(JudgeAct(*action, context, Registered(context, watch, "watch.1")).running());
   context.now = kSecond + kSecond / 2;  // the match comes 0.5 s after the deadline
-  const LeafStep late = action->Resume(context, FactOf(watch, std::string(el::kFactWatchMatched)));
+  const LeafStep late = JudgeAct(*action, context, FactOf(watch, "watch_matched", NoSampleMatch()));
   ASSERT_TRUE(late.failed());
-  EXPECT_EQ(late.failure()->code, "io_wait_timeout");
+  EXPECT_EQ(late.failure()->code(), "io_wait_timeout");
   EXPECT_EQ(Count(context.sent, "release_io_watch") + Count(rig.after.requests, "release_io_watch"), 1U);
 }
 
@@ -290,13 +332,13 @@ TEST(OwnerCallsReference, WatchRegistrationReadsAndReleaseLeaveTheTick) {
   ASSERT_EQ(context.sent.size(), 1U);
   EXPECT_EQ(context.Last().command, "register_io_watch");
   const RequestRef watch = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, {{"registration", Text("watch.1")}})).running());
+  ASSERT_TRUE(JudgeAct(*action, context, Registered(context, watch, "watch.1")).running());
   EXPECT_EQ(context.sent.size(), 1U);  // no read
-  EXPECT_TRUE(action->Resume(context, FactOf(watch, std::string(el::kFactWatchMatched))).succeeded());
+  EXPECT_TRUE(JudgeAct(*action, context, FactOf(watch, "watch_matched", NoSampleMatch())).succeeded());
   EXPECT_EQ(context.sent.size(), 1U);
   ASSERT_EQ(rig.after.requests.size(), 1U);
   EXPECT_EQ(rig.after.requests[0].command, "release_io_watch");
-  EXPECT_EQ(Member(rig.after.requests[0].members, "registration"), Text("watch.1"));
+  EXPECT_EQ(ReleasedId(rig.after.requests[0]), Text("watch.1"));
 }
 
 // CHANGED-BY D8/E6 test_owner_calls_leave_the_tick.py::test_a_queued_watch_read_at_the_timeout_is_withdrawn_and_the_watch_released:
@@ -311,15 +353,15 @@ TEST(OwnerCallsReference, AtTheTimeoutTheWatchIsReleasedAndTheWaitFails) {
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef watch = context.LastRef();
-  ASSERT_TRUE(action->Resume(context, AcceptedOf(watch, {{"registration", Text("watch.1")}})).running());
+  ASSERT_TRUE(JudgeAct(*action, context, Registered(context, watch, "watch.1")).running());
   context.now = kSecond;
-  ASSERT_TRUE(action->Resume(context, DeadlineReached{kSecond}).running());
+  ASSERT_TRUE(JudgeAct(*action, context, DeadlineReached{kSecond}).running());
   ASSERT_EQ(context.sent.size(), 2U);
   EXPECT_EQ(context.sent[0].second.command, "register_io_watch");
   EXPECT_EQ(context.sent[1].second.command, "release_io_watch");
-  const LeafStep failed = action->Resume(context, ResultOf(watch, {{"state", Text("released")}}));
+  const LeafStep failed = JudgeAct(*action, context, ResultOf(context, watch, Released()));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "io_wait_timeout");
+  EXPECT_EQ(failed.failure()->code(), "io_wait_timeout");
 }
 
 // CHANGED-BY D9/E4 test_owner_calls_leave_the_tick.py::test_a_halt_withdraws_a_queued_registration_and_execute_sends_it_again
@@ -347,9 +389,9 @@ TEST(OwnerCallsReference, GripperStatusIsJudgedOnEachPushedStatusWithoutReads) {
   auto action = rig.Make("gripper.wait_for_status", GripperWaitParameters(5.0));
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  EXPECT_TRUE(action->Resume(context, GripperStatus("executing")).running());
+  EXPECT_TRUE(JudgeAct(*action, context, GripperStatus("executing")).running());
   context.now = kSecond / 10;
-  EXPECT_TRUE(action->Resume(context, GripperStatus("completed")).succeeded());
+  EXPECT_TRUE(JudgeAct(*action, context, GripperStatus("completed")).succeeded());
   EXPECT_TRUE(context.sent.empty());
 }
 
@@ -361,9 +403,9 @@ TEST(OwnerCallsReference, AtTheDeadlineTheGripperWaitFailsWithoutARead) {
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   context.now = kSecond;
-  const LeafStep failed = action->Resume(context, DeadlineReached{kSecond});
+  const LeafStep failed = JudgeAct(*action, context, DeadlineReached{kSecond});
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "gripper_wait_timeout");
+  EXPECT_EQ(failed.failure()->code(), "gripper_wait_timeout");
   EXPECT_TRUE(context.sent.empty());
 }
 
@@ -376,9 +418,9 @@ TEST(OwnerCallsReference, AStatusReachedAfterTheDeadlineFailsAsLate) {
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   context.now = kSecond + kSecond / 2;
-  const LeafStep late = action->Resume(context, GripperStatus("completed"));
+  const LeafStep late = JudgeAct(*action, context, GripperStatus("completed"));
   ASSERT_TRUE(late.failed());
-  EXPECT_EQ(late.failure()->code, "gripper_wait_timeout");
+  EXPECT_EQ(late.failure()->code(), "gripper_wait_timeout");
 }
 
 // --- Mock simulation START (the node's input script rides with its read, O4). ---
@@ -404,9 +446,9 @@ TEST(OwnerCallsReference, ARefusedMockStartFailsTheNodeAndOneNeverEnteredIsNever
     // The host refuses the script's START as `mock_simulation_refused`, the
     // start's own code (`mock_simulation_invalid`) named in its message
     // (execution_host_engine_elements.cpp `StartMock`).
-    const LeafStep refused = action->Resume(context, RefusalOf(context.LastRef(), "mock_simulation_refused"));
+    const LeafStep refused = JudgeAct(*action, context, RefusalOf(context.LastRef(), "mock_simulation_refused"));
     ASSERT_TRUE(refused.failed());
-    EXPECT_EQ(refused.failure()->code, "mock_simulation_refused");
+    EXPECT_EQ(refused.failure()->code(), "mock_simulation_refused");
   }
   RunRig rig({}, "io.check_input", parameters, nullptr, true);
   rig.run->EndTree();
@@ -427,7 +469,7 @@ TEST(OwnerCallsReference, AFrameTransformLeavesTheTickAndTheExpressionWaitsForIt
   ASSERT_EQ(context.sent.size(), 1U);
   EXPECT_EQ(context.Last().command, "query_target");
   EXPECT_EQ(Member(Member(context.Last().members, "query").as_object(), "kind"), Text("frame_transform"));
-  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), TransformAnswer())).succeeded());
+  EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), TransformAnswer())).succeeded());
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
@@ -453,9 +495,9 @@ TEST(OwnerCallsReference, ProgramControlNodesLeaveTheTick) {
   ASSERT_EQ(context.sent.size(), 1U);
   EXPECT_EQ(context.Last().command, "reset");
   // The host answers at the Reset's end (OD-214): the real producer's sample (C13).
-  auto result = std::get<el::Result>(test_fixtures::LoadL1Frame("robot_reset_succeeded"));
-  result.request_id = context.LastRef().request_id;
-  EXPECT_TRUE(action->Resume(context, LinkFrame{LinkId::kExecutionHost, std::move(result)}).succeeded());
+  const auto fixture = test_fixtures::LoadFixtureObject("l1", "robot_reset_succeeded");
+  EXPECT_TRUE(JudgeAct(*action, context, ResultOf(context, context.LastRef(), Member(fixture, "value").as_object()))
+                  .succeeded());
   EXPECT_EQ(context.sent.size(), 1U);
 }
 
@@ -469,7 +511,7 @@ TEST(OwnerCallsReference, AMotionsPushedResultEndsItWithNothingSentAfter) {
   auto action = rig.Make("motion.move_to_pose", MoveParameters());
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("succeeded")}})).succeeded());
+  EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"outcome", Text("succeeded")}})).succeeded());
   EXPECT_EQ(context.sent.size(), 1U);  // the submit only: no read
   EXPECT_TRUE(rig.after.requests.empty());
 }
@@ -484,20 +526,19 @@ TEST(OwnerCallsReference, AFailedMotionFailsWithItsTerminalCodeAndIsClosedOnce) 
   ASSERT_TRUE(action->Enter(context).running());
   // The failed operation's assessment, pushed (D17): the Kernel lets it
   // close (the reference's `eligible_close`), it is not retry-eligible.
-  ASSERT_TRUE(action
-                  ->Resume(context, FactOf(context.LastRef(), std::string(el::kFactOperationAssessment),
+  ASSERT_TRUE(JudgeAct(*action, context, CompleteFactOf(context.LastRef(), "operation_assessment",
                                            {{"recovery_assessment",
                                              Obj({{"execution_state", Text("Failed")},
                                                   {"status", Text("action_required")},
                                                   {"eligible_close", Flag(true)},
                                                   {"assessment_revision", Int(3)}})}}))
                   .running());
-  const LeafStep failed = action->Resume(
-      context, ResultOf(context.LastRef(), {{"outcome", Text("failed")},
+  const LeafStep failed = JudgeAct(*action,
+      context, CompleteResultOf(context, context.LastRef(), {{"outcome", Text("failed")},
                                             {"terminal_error", Obj({{"code", Text("planning_failed")},
-                                                                    {"message", Text("no")}})}}));
+                                                                    {"message", Text("no")}, {"details", Obj({})}})}}));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "planning_failed");
+  EXPECT_EQ(failed.failure()->code(), "planning_failed");
   EXPECT_EQ(context.sent.size(), 1U);
   EXPECT_EQ(rig.after.requests.size(), 1U);
 }
@@ -510,8 +551,7 @@ struct RetryDue {
     context = std::make_unique<FakeContext>(rig.Context());
     EXPECT_TRUE(action->Enter(*context).running());
     const RequestRef first = context->LastRef();
-    EXPECT_TRUE(action
-                    ->Resume(*context, FactOf(first, std::string(el::kFactOperationAssessment),
+    EXPECT_TRUE(JudgeAct(*action, *context, CompleteFactOf(first, "operation_assessment",
                                               {{"recovery_assessment",
                                                 Obj({{"execution_state", Text("Failed")},
                                                      {"eligible_close", Flag(true)},
@@ -519,18 +559,17 @@ struct RetryDue {
                                                       Obj({{"eligible", Flag(true)},
                                                            {"cause", Text("planning_no_effect")}})}})}}))
                     .running());
-    EXPECT_TRUE(action->Resume(*context, ResultOf(first, {{"outcome", Text("failed")}})).running());
+    EXPECT_TRUE(JudgeAct(*action, *context, CompleteResultOf(*context, first, {{"outcome", Text("failed")}})).running());
     // Its close is sent and accepted (the reference's drained close): the
     // retry then waits its (zero) delay.
     EXPECT_EQ(context->Last().command, "apply_operation_recovery");
-    EXPECT_TRUE(action
-                    ->Resume(*context, ResultOf(context->LastRef(),
+    EXPECT_TRUE(JudgeAct(*action, *context, CompleteResultOf(*context, context->LastRef(),
                                                 {{"result", Obj({{"action", Text("close_operation")},
                                                                  {"accepted", Flag(true)},
                                                                  {"resulting_assessment",
-                                                                  Obj({{"status", Text("closed")}})}})}}))
+                                                                  Obj({{"status", Text("unavailable")}})}})}}))
                     .running());
-    step = action->Resume(*context, DeadlineReached{0});
+    step = JudgeAct(*action, *context, DeadlineReached{0});
   }
   [[nodiscard]] std::size_t Checks() const {
     return Count(context->sent, "check_program_node_motion_attention") +
@@ -559,9 +598,9 @@ TEST(OwnerCallsReference, ARefusedAttentionCheckFailsTheRetryWithItsCode) {
   ASSERT_EQ(Count(retry.context->sent, "check_program_node_motion_attention"), 1U);
   const RequestRef check = retry.context->LastRef();
   const LeafStep refused =
-      retry.action->Resume(*retry.context, RefusalOf(check, "operator_alarm_attention_required"));
+      JudgeAct(*retry.action, *retry.context, RefusalOf(check, "operator_alarm_attention_required"));
   ASSERT_TRUE(refused.failed());
-  EXPECT_EQ(refused.failure()->code, "operator_alarm_attention_required");
+  EXPECT_EQ(refused.failure()->code(), "operator_alarm_attention_required");
   EXPECT_EQ(Count(retry.context->sent, "submit"), 1U);
 }
 

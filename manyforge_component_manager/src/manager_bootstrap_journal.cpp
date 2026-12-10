@@ -2,10 +2,11 @@
 
 #include "embedded_manager_bootstrap_journal_schema.hpp"
 #include "sqlite_store_startup_internal.hpp"
+#include <manyforge_core/types/projection_common.hpp>
 #include <manyforge_persistence/sqlite_read_only_preflight.hpp>
 #include <manyforge_persistence/sqlite_record_writer.hpp>
+#include <manyforge_content_identity/content_identity.hpp>
 
-#include <openssl/evp.h>
 #include <sqlite3.h>
 
 #if SQLITE_VERSION_NUMBER < 3037000
@@ -17,12 +18,10 @@
 #endif
 
 #include <algorithm>
-#include <array>
 #include <chrono>
 #include <limits>
 #include <map>
 #include <mutex>
-#include <span>
 #include <sstream>
 #include <string>
 #include <system_error>
@@ -47,8 +46,8 @@ using manyforge::core::RuntimeUnitId;
 using manyforge::core::SceneId;
 using manyforge::core::SceneRevision;
 
-constexpr std::string_view kDigestPrefix =
-    "manyforge.component-manager-bootstrap-journal.v1";
+constexpr std::string_view kDigestApiVersion =
+    "manyforge.component-manager-bootstrap-journal.v2";
 constexpr int kBusyTimeoutMilliseconds = 10000;
 constexpr std::int64_t kWalCheckpointTargetBytes =
     16LL * 1024LL * 1024LL;
@@ -316,21 +315,10 @@ void ValidateBoundedIdentity(
   }
 }
 
-bool IsSha256Digest(const std::string_view value) {
-  return value.size() == 71U && value.starts_with("sha256:") &&
-      std::all_of(
-             value.begin() + 7,
-             value.end(),
-             [](const char character) {
-               return (character >= '0' && character <= '9') ||
-                   (character >= 'a' && character <= 'f');
-             });
-}
-
 void ValidateDigest(
     const std::string_view value,
     const std::string_view label) {
-  if (!IsSha256Digest(value)) {
+  if (!core::IsExactLowercaseSha256Digest(value)) {
     throw std::invalid_argument(
         std::string(label) + " must be a lowercase sha256 digest");
   }
@@ -350,124 +338,33 @@ std::int64_t CheckedSigned(
   return static_cast<std::int64_t>(value);
 }
 
-std::string Hex(const std::span<const unsigned char> bytes) {
-  constexpr std::array<char, 16> kHex{
-      '0', '1', '2', '3', '4', '5', '6', '7',
-      '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-  };
-  std::string result;
-  result.reserve(bytes.size() * 2U);
-  for (const auto byte : bytes) {
-    result.push_back(kHex[byte >> 4U]);
-    result.push_back(kHex[byte & 0x0FU]);
-  }
-  return result;
-}
+using content_identity::CanonicalValue;
+using content_identity::nonnegative_int64_value;
 
-std::string RawDigest(const std::span<const std::byte> bytes) {
-  std::array<unsigned char, EVP_MAX_MD_SIZE> output{};
-  unsigned int output_length = 0;
-  auto* context = EVP_MD_CTX_new();
-  if (context == nullptr) {
-    throw ManagerBootstrapJournalIntegrityError(
-        "cannot allocate SHA-256 context");
-  }
-  const auto release = [&]() { EVP_MD_CTX_free(context); };
-  if (EVP_DigestInit_ex(context, EVP_sha256(), nullptr) != 1 ||
-      EVP_DigestUpdate(context, bytes.data(), bytes.size()) != 1 ||
-      EVP_DigestFinal_ex(context, output.data(), &output_length) != 1) {
-    release();
-    throw ManagerBootstrapJournalIntegrityError(
-        "SHA-256 computation failed");
-  }
-  release();
-  return "sha256:" +
-      Hex(std::span<const unsigned char>(output.data(), output_length));
-}
-
-std::string RawDigest(const std::string_view value) {
-  return RawDigest(
-      std::span<const std::byte>(
-          reinterpret_cast<const std::byte*>(value.data()), value.size()));
-}
-
-std::string JsonString(const std::string_view value) {
-  std::string result{"\""};
-  result.reserve(value.size() + 2U);
-  for (const char character : value) {
-    if (character == '"' || character == '\\') {
-      result.push_back('\\');
-    }
-    result.push_back(character);
-  }
-  result.push_back('"');
-  return result;
-}
-
-using JsonField = std::pair<std::string, std::string>;
-
-std::string JsonObject(std::vector<JsonField> fields) {
-  std::sort(
-      fields.begin(),
-      fields.end(),
-      [](const auto& lhs, const auto& rhs) {
-        return lhs.first < rhs.first;
-      });
-  std::string result{"{"};
-  for (std::size_t index = 0; index < fields.size(); ++index) {
-    if (index != 0U) {
-      result.push_back(',');
-    }
-    result += JsonString(fields[index].first);
-    result.push_back(':');
-    result += fields[index].second;
-  }
-  result.push_back('}');
-  return result;
-}
-
-JsonField StringField(std::string name, const std::string_view value) {
-  return {std::move(name), JsonString(value)};
-}
-
-JsonField IntegerField(std::string name, const std::int64_t value) {
-  return {std::move(name), std::to_string(value)};
+CanonicalValue Text(const std::string_view value) {
+  return CanonicalValue(std::string(value));
 }
 
 std::string SemanticDigest(
     const std::string_view domain,
-    const std::string_view canonical_payload) {
-  std::string preimage;
-  preimage.reserve(
-      kDigestPrefix.size() + domain.size() + canonical_payload.size() + 2U);
-  preimage.append(kDigestPrefix);
-  preimage.push_back('\0');
-  preimage.append(domain);
-  preimage.push_back('\0');
-  preimage.append(canonical_payload);
-  return RawDigest(preimage);
+    const CanonicalValue& payload) {
+  return content_identity::framed_sha256(domain, kDigestApiVersion, payload);
 }
 
-std::string NativeBindingsProjection(
+CanonicalValue NativeBindingsProjection(
     const std::vector<ProjectionExecutionHostBindingDTO>& bindings) {
-  std::string result{"["};
-  for (std::size_t index = 0U; index < bindings.size(); ++index) {
-    if (index != 0U) {
-      result.push_back(',');
-    }
-    const auto& binding = bindings[index];
-    result += JsonObject({
-        StringField(
-            "provider_binding_id", binding.provider_binding_id.value()),
-        StringField(
-            "provider_binding_revision",
-            binding.provider_binding_revision.value()),
-        StringField("runtime_epoch", binding.runtime_epoch.value()),
-        StringField("runtime_unit_id", binding.runtime_unit_id.value()),
+  CanonicalValue::Array result;
+  result.reserve(bindings.size());
+  for (const auto& binding : bindings) {
+    result.emplace_back(CanonicalValue::Object{
+        {"provider_binding_id", Text(binding.provider_binding_id.value())},
+        {"provider_binding_revision",
+         Text(binding.provider_binding_revision.value())},
+        {"runtime_epoch", Text(binding.runtime_epoch.value())},
+        {"runtime_unit_id", Text(binding.runtime_unit_id.value())},
     });
   }
-  result.push_back(']');
-  return result;
+  return CanonicalValue(std::move(result));
 }
 
 struct EncodedIntent final {
@@ -501,24 +398,20 @@ EncodedIntent EncodeIntent(const ManagerBootstrapIntentDTO& intent) {
   }
   const auto generation =
       CheckedSigned(intent.bootstrap_generation.value(), "bootstrap_generation");
-  const auto bindings_projection =
-      NativeBindingsProjection(intent.execution_host_bindings);
-  const auto bindings_digest =
-      SemanticDigest("execution-host-binding-set", bindings_projection);
-  const auto intent_digest = SemanticDigest(
+  auto bindings_digest = SemanticDigest(
+      "execution-host-binding-set",
+      NativeBindingsProjection(intent.execution_host_bindings));
+  auto intent_digest = SemanticDigest(
       "bootstrap-intent",
-      JsonObject({
-          StringField("bootstrap_id", intent.bootstrap_id.value()),
-          IntegerField("bootstrap_generation", generation),
-          StringField(
-              "canonical_empty_graph_revision",
-              intent.canonical_empty_graph_revision.value()),
-          StringField(
-              "canonical_empty_retained_bundle_id",
-              intent.canonical_empty_retained_bundle_id.value()),
-          StringField("cell_id", intent.cell_id.value()),
-          StringField(
-              "execution_host_binding_set_digest", bindings_digest),
+      CanonicalValue(CanonicalValue::Object{
+          {"bootstrap_id", Text(intent.bootstrap_id.value())},
+          {"bootstrap_generation", nonnegative_int64_value(generation)},
+          {"canonical_empty_graph_revision",
+           Text(intent.canonical_empty_graph_revision.value())},
+          {"canonical_empty_retained_bundle_id",
+           Text(intent.canonical_empty_retained_bundle_id.value())},
+          {"cell_id", Text(intent.cell_id.value())},
+          {"execution_host_binding_set_digest", Text(bindings_digest)},
       }));
   return {
       generation,
@@ -565,30 +458,25 @@ EncodedAcceptedTarget EncodeAcceptedTarget(
       scene_revision_id,
       SemanticDigest(
           "accepted-target",
-          JsonObject({
-              StringField(
-                  "bootstrap_id", accepted_target.bootstrap_id.value()),
-              IntegerField(
-                  "bootstrap_generation", bootstrap_generation),
-              StringField("cell_id", cell_id.value()),
-              StringField(
-                  "candidate_graph_revision",
-                  accepted_target.canonical_empty_target.graph_revision
-                      .value()),
-              StringField(
-                  "candidate_retained_bundle_id",
-                  accepted_target.canonical_empty_target.retained_bundle_id
-                      .value()),
-              StringField(
-                  "candidate_scene_content_hash",
-                  accepted_target.canonical_empty_target.scene_revision
-                      .content_hash.value()),
-              StringField(
-                  "candidate_scene_id",
-                  accepted_target.canonical_empty_target.scene_revision
-                      .scene_id.value()),
-              IntegerField(
-                  "candidate_scene_revision_id", scene_revision_id),
+          CanonicalValue(CanonicalValue::Object{
+              {"bootstrap_id", Text(accepted_target.bootstrap_id.value())},
+              {"bootstrap_generation",
+               nonnegative_int64_value(bootstrap_generation)},
+              {"cell_id", Text(cell_id.value())},
+              {"candidate_graph_revision",
+               Text(accepted_target.canonical_empty_target.graph_revision
+                        .value())},
+              {"candidate_retained_bundle_id",
+               Text(accepted_target.canonical_empty_target.retained_bundle_id
+                        .value())},
+              {"candidate_scene_content_hash",
+               Text(accepted_target.canonical_empty_target.scene_revision
+                        .content_hash.value())},
+              {"candidate_scene_id",
+               Text(accepted_target.canonical_empty_target.scene_revision
+                        .scene_id.value())},
+              {"candidate_scene_revision_id",
+               nonnegative_int64_value(scene_revision_id)},
           })),
   };
 }
@@ -650,7 +538,8 @@ void ValidateBootstrapJournalMetadata(
       row.Text(1) != kManagerBootstrapJournalSchemaId ||
       row.Integer(2) != kManagerBootstrapJournalSchemaVersion ||
       row.Text(3) !=
-          RawDigest(detail::kEmbeddedManagerBootstrapJournalSchema)) {
+          content_identity::sha256_digest(
+              detail::kEmbeddedManagerBootstrapJournalSchema)) {
     throw ManagerBootstrapJournalIntegrityError(
         "bootstrap-journal metadata mismatch");
   }
@@ -1016,7 +905,8 @@ class SqliteManagerBootstrapJournal::Impl final {
       metadata.Bind(1, kManagerBootstrapJournalSchemaId);
       metadata.Bind(2, kManagerBootstrapJournalSchemaVersion);
       metadata.Bind(
-          3, RawDigest(detail::kEmbeddedManagerBootstrapJournalSchema));
+          3, content_identity::sha256_digest(
+              detail::kEmbeddedManagerBootstrapJournalSchema));
       metadata.Bind(4, cell_id_.value());
       metadata.Bind(
           5,
@@ -1388,7 +1278,8 @@ class SqliteManagerBootstrapJournal::Impl final {
         cell_id_,
         std::string(kManagerBootstrapJournalSchemaId),
         kManagerBootstrapJournalSchemaVersion,
-        RawDigest(detail::kEmbeddedManagerBootstrapJournalSchema),
+        content_identity::sha256_digest(
+              detail::kEmbeddedManagerBootstrapJournalSchema),
         intent_count,
         binding_count,
         accepted_count,
@@ -1478,7 +1369,8 @@ class SqliteManagerBootstrapJournal::Impl final {
         cell_id_,
         std::string(kManagerBootstrapJournalSchemaId),
         kManagerBootstrapJournalSchemaVersion,
-        RawDigest(detail::kEmbeddedManagerBootstrapJournalSchema),
+        content_identity::sha256_digest(
+              detail::kEmbeddedManagerBootstrapJournalSchema),
         static_cast<std::int64_t>(held_.size()),
         held_binding_count_,
         held_accepted_count_,

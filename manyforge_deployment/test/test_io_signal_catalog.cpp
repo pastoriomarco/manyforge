@@ -479,9 +479,9 @@ TEST(IoSignalCatalogTest,
   const auto &registry = build_qualified_closed_schema_registry();
   const auto *schema = registry.find_qualified_value_schema(
       SchemaId(std::string(
-          detail::kRos2ControlExecutionRuntimeConfigurationSchemaId)),
+          manyforge::deployment::detail::kRos2ControlExecutionRuntimeConfigurationSchemaId)),
       SchemaRevision(std::string(
-          detail::kRos2ControlExecutionRuntimeConfigurationSchemaRevision)));
+          manyforge::deployment::detail::kRos2ControlExecutionRuntimeConfigurationSchemaRevision)));
   ASSERT_NE(schema, nullptr);
   const auto ordinary =
       ros2_control_execution_runtime_contract::empty_host_configuration();
@@ -717,9 +717,9 @@ TEST(IoSignalCatalogTest,
   const auto &registry = build_qualified_closed_schema_registry();
   const auto *schema = registry.find_qualified_value_schema(
       SchemaId(std::string(
-          detail::kRos2ControlExecutionRuntimeConfigurationSchemaId)),
+          manyforge::deployment::detail::kRos2ControlExecutionRuntimeConfigurationSchemaId)),
       SchemaRevision(std::string(
-          detail::kRos2ControlExecutionRuntimeConfigurationSchemaRevision)));
+          manyforge::deployment::detail::kRos2ControlExecutionRuntimeConfigurationSchemaRevision)));
   ASSERT_NE(schema, nullptr);
   auto configuration =
       ros2_control_execution_runtime_contract::empty_host_configuration()
@@ -757,9 +757,9 @@ TEST(IoSignalCatalogTest,
   const auto &registry = build_qualified_closed_schema_registry();
   const auto *schema = registry.find_qualified_value_schema(
       SchemaId(std::string(
-          detail::kRos2ControlExecutionRuntimeConfigurationSchemaId)),
+          manyforge::deployment::detail::kRos2ControlExecutionRuntimeConfigurationSchemaId)),
       SchemaRevision(std::string(
-          detail::kRos2ControlExecutionRuntimeConfigurationSchemaRevision)));
+          manyforge::deployment::detail::kRos2ControlExecutionRuntimeConfigurationSchemaRevision)));
   ASSERT_NE(schema, nullptr);
   for (const auto *profile : {"ros_bool", "ros2_control_gpio"}) {
     auto configuration =
@@ -1450,9 +1450,9 @@ TEST(IoSignalCatalogTest,
   const auto &registry = build_qualified_closed_schema_registry();
   const auto *schema = registry.find_qualified_value_schema(
       SchemaId(std::string(
-          detail::kRos2ControlExecutionRuntimeConfigurationSchemaId)),
+          manyforge::deployment::detail::kRos2ControlExecutionRuntimeConfigurationSchemaId)),
       SchemaRevision(std::string(
-          detail::kRos2ControlExecutionRuntimeConfigurationSchemaRevision)));
+          manyforge::deployment::detail::kRos2ControlExecutionRuntimeConfigurationSchemaRevision)));
   ASSERT_NE(schema, nullptr);
   auto configuration =
       ros2_control_execution_runtime_contract::empty_host_configuration()

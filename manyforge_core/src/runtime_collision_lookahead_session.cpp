@@ -432,10 +432,6 @@ RuntimeCollisionLookaheadSession::~RuntimeCollisionLookaheadSession() {
   }
 }
 
-bool RuntimeCollisionLookaheadSession::is_worker_thread() const noexcept {
-  return current_lookahead_worker == this;
-}
-
 bool RuntimeCollisionLookaheadSession::in_any_worker_thread() noexcept {
   return current_lookahead_worker != nullptr;
 }

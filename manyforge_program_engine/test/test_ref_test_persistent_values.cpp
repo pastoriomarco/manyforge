@@ -9,9 +9,10 @@
 // parsing into AppliedValues are S2.7's builder); a live run's edit is the
 // command's `ToRun`, applied to the run's store as the run owner applies it.
 // The P1 listing (`read_persistent_values`, the cycle owner's) and the
-// request-key replay (the cycle journal's) are tested where they live.
+// request-key replay (the cycle owner's in-memory dedup set, OD-498 (b)) are tested where they live.
 
 #include "ref_register_support.hpp"
+#include "typed_command_support.hpp"
 
 #include "manyforge_program_engine/stored_value_commands.hpp"
 
@@ -48,12 +49,12 @@ std::shared_ptr<const ProgramValues> CellProgram() {
 
 class NoRequests final : public OwnerRequests {
  public:
-  std::variant<RequestRef, TypedError> Send(RunId, LinkId link, OutgoingRequest request,
+  std::variant<RequestRef, TypedError> Send(RunId, const OutgoingRequest &request,
                                             OwnerAnswerSink &) override {
-    sent.push_back(request.command);
-    return RequestRef{link, sent.size()};
+    sent.push_back(request.frame.index());
+    return RequestRef{request.link(), sent.size()};
   }
-  std::vector<std::string> sent;
+  std::vector<std::size_t> sent;
 };
 
 /// The Manager's committed Applies, as the command reads the current one.
@@ -75,7 +76,7 @@ class Manager final : public AppliedValueSource {
     refusal.reset();
     return current_.activation.record_digest;
   }
-  std::variant<AppliedValues, TypedError> FromApplied(const Object &) override {
+  std::variant<AppliedValues, TypedError> FromApplied(const AppliedProgram &) override {
     if (refusal.has_value())
       return *refusal;
     return current_;
@@ -104,7 +105,7 @@ class PersistentValuesReference : public RegisterDirectory {
 
   StoredValueCommand::Outcome Run(const StoredValueCommand::Action action, Object members,
                                   std::optional<StoredValueCommand::LiveRun> live = std::nullopt) {
-    StoredValueCommand command(requests_, register_.get(), manager_, action, std::move(members),
+    StoredValueCommand command(requests_, register_.get(), manager_, action, TypedEdit(members),
                                std::move(live), [](StoredValueCommand::Outcome) {});
     return command.Decide({});
   }
@@ -148,7 +149,7 @@ class PersistentValuesReference : public RegisterDirectory {
   }
   static std::string Code(const StoredValueCommand::Outcome &outcome) {
     const auto *error = std::get_if<TypedError>(&outcome);
-    return error != nullptr ? error->code : std::string();
+    return error != nullptr ? std::string(error->code()) : std::string();
   }
   static const CanonicalValue &Field(const StoredValueCommand::Outcome &outcome, const std::string_view name) {
     static const CanonicalValue kMissing;
@@ -184,15 +185,17 @@ std::variant<InputWrite, TypedError> ApplyAsTheRunOwner(ValueStore &store, const
   WriteOrigin origin;
   origin.value_source = "runtime_control";
   origin.program_run_id = run;
-  const CanonicalValue members(edit.members);
-  const std::string key = members.find_object_member("key")->as_string();
-  if (const auto *request = members.find_object_member("request_key"); request != nullptr)
-    origin.request_key = request->as_string();
   // As RunOwner::ApplyWrite / ApplyResetValue: the edit through the live run
   // is the run's runtime control's, never the caller's label.
-  if (edit.kind == "write_runtime_blackboard")
-    return store.WriteInput(key, *members.find_object_member("value"), origin);
-  return store.ResetToInitial(key, origin);
+  if (const auto *write = std::get_if<BlackboardWriteRequest>(&edit.request)) {
+    if (!write->request_key.empty())
+      origin.request_key = write->request_key;
+    return store.WriteInput(write->key, write->value, origin);
+  }
+  const auto &reset = std::get<ValueResetRequest>(edit.request);
+  if (!reset.request_key.empty())
+    origin.request_key = reset.request_key;
+  return store.ResetToInitial(reset.key, origin);
 }
 
 // KEEP-AS-REFERENCE test_persistent_values.py::test_values_are_listed_set_reset_and_cleared_without_a_run
@@ -275,7 +278,7 @@ TEST_F(PersistentValuesReference, EditsAreValidatedAndRefusedByName) {
   EXPECT_EQ(Code(Set("layer", 1, 6)), codes::kPersistentKeyScenarioConflict);
   // Clear resets the Applied Program's writable keys, so it needs that Program.
   EXPECT_EQ(Code(Clear(7)), codes::kPersistentKeyScenarioConflict);
-  manager_.refusal = TypedError{std::string(codes::kPersistentKeyActivationUnavailable), "Apply in progress", {}, {}};
+  manager_.refusal = TypedError::Plain(codes::kPersistentKeyActivationUnavailable, "Apply in progress");
   EXPECT_EQ(Code(Run(StoredValueCommand::Action::kReconcile, {})), codes::kPersistentKeyActivationUnavailable);
   // A Scenario applied without a Program declares no keys to edit.
   manager_.Apply(nullptr);
@@ -309,7 +312,7 @@ TEST_F(PersistentValuesReference, ALiveRunOwnsTheValuesAndSerializesOperatorEdit
 
   const auto written = Set("layer", 5, 1, fence(), StoredValueCommand::LiveRun{1U, revision, live.applied_record_digest});
   ASSERT_TRUE(std::holds_alternative<StoredValueCommand::ToRun>(written));
-  EXPECT_EQ(Member(std::get<StoredValueCommand::ToRun>(written).members, "value"), Int(5));
+  EXPECT_EQ(std::get<BlackboardWriteRequest>(std::get<StoredValueCommand::ToRun>(written).request).value, Int(5));
   through_run(written);
   // The run's own store took the write: visible value and register agree.
   EXPECT_EQ(std::get<CanonicalValue>(store->Read("layer")), Int(5));
@@ -358,7 +361,7 @@ TEST_F(PersistentValuesReference, AFailedResetLeavesTheStoredAndVisibleValue) {
       return inner_.Commit(declaration, value, origin);
     }
     std::optional<TypedError> Forget(const KeyDeclaration &, const WriteOrigin &) override {
-      return TypedError{std::string(codes::kPersistentKeyStorageUnavailable), "could not be reset", {}, {}};
+      return TypedError::Plain(codes::kPersistentKeyStorageUnavailable, "could not be reset");
     }
     void Drop(const KeyDeclaration &declaration, const std::string_view reason, std::string detail) override {
       inner_.Drop(declaration, reason, std::move(detail));
@@ -373,17 +376,17 @@ TEST_F(PersistentValuesReference, AFailedResetLeavesTheStoredAndVisibleValue) {
   ASSERT_TRUE(std::holds_alternative<InputWrite>(store->WriteInput("layer", Int(6), OperatorOrigin())));
   const auto refused = store->ResetToInitial("layer", OperatorOrigin());
   ASSERT_TRUE(std::holds_alternative<TypedError>(refused));
-  EXPECT_NE(std::get<TypedError>(refused).message.find("could not be reset"), std::string::npos);
+  EXPECT_NE(std::get<TypedError>(refused).message().find("could not be reset"), std::string::npos);
   EXPECT_EQ(std::get<CanonicalValue>(store->Read("layer")), Int(6));
   EXPECT_EQ(Stored().at("layer"), Int(6));
   const auto run_key = store->ResetToInitial("scratch", OperatorOrigin());
   ASSERT_TRUE(std::holds_alternative<TypedError>(run_key));
-  EXPECT_NE(std::get<TypedError>(run_key).message.find("not persistent"), std::string::npos);
+  EXPECT_NE(std::get<TypedError>(run_key).message().find("not persistent"), std::string::npos);
 }
 
 // KEEP-AS-REFERENCE test_persistent_values.py::test_without_a_run_the_last_edit_wins_and_a_resend_never_applies
 // (the resend's refusal by its request key and the in-flight refusal are
-// the cycle owner's journal: CycleHistory.AStoredValueEditIsARowThatReadsTheAppliedProgramAndIsAppliedOnce).
+// the cycle owner (OD-498 (b): no cycle journal): CycleHistory.AStoredValueEditIsARowThatReadsTheAppliedProgramAndIsAppliedOnce).
 TEST_F(PersistentValuesReference, WithoutARunTheLastEditWins) {
   ASSERT_TRUE(std::holds_alternative<Object>(Set("layer", 3, 1)));
   // Two different requests in sequence: the later one wins.
@@ -431,7 +434,7 @@ TEST_F(PersistentValuesReference, WithoutARunAValueIsWrittenOnlyWhenItChanges) {
 }
 
 // KEEP-AS-REFERENCE test_persistent_values.py::test_a_resend_stays_refused_after_many_node_writes
-// (the refusal of the resend itself is the cycle journal's: its completed
+// (the refusal of the resend itself is the cycle owner's dedup set (OD-498 (b)): its completed
 // requests are kept apart from the register's bounded edit history).
 TEST_F(PersistentValuesReference, ManyNodeWritesPushTheOperatorEditsOutOfTheBoundedHistory) {
   ASSERT_TRUE(std::holds_alternative<Object>(Set("layer", 3, 1)));
@@ -483,7 +486,7 @@ TEST_F(PersistentValuesReference, ARefusedActivationIsRefusedBeforeReconciliatio
   const std::uint64_t sequence = register_->sequence();
   const auto activation = register_->activation();
   manager_.Apply(Program({Key("scratch", "int64")}));
-  manager_.refusal = TypedError{std::string(codes::kPersistentKeyActivationUnavailable), "malformed", {}, {}};
+  manager_.refusal = TypedError::Plain(codes::kPersistentKeyActivationUnavailable, "malformed");
   EXPECT_EQ(Code(Run(StoredValueCommand::Action::kReconcile, {})), codes::kPersistentKeyActivationUnavailable);
   EXPECT_EQ(register_->sequence(), sequence);
   EXPECT_EQ(register_->activation(), activation);

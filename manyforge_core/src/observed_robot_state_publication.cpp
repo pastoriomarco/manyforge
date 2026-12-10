@@ -494,28 +494,6 @@ std::optional<ObservedRobotStateSnapshotDTO> ObservedRobotStatePublication::snap
   return dto;
 }
 
-std::optional<ObservedRobotStateSnapshotDTO> ObservedRobotStatePublication::snapshot_latest()
-    const {
-  auto view = acquire_latest();
-  if (!view) {
-    return std::nullopt;
-  }
-  ObservedRobotStateSnapshotDTO dto;
-  dto.sequence = view.sequence();
-  dto.joint_names.assign(view.joint_names().begin(), view.joint_names().end());
-  dto.positions_rad.assign(view.positions_rad().begin(), view.positions_rad().end());
-  if (view.velocities_complete()) {
-    dto.velocities_rad_s.emplace(view.velocities_rad_s().begin(), view.velocities_rad_s().end());
-  }
-  dto.source_id = std::string(view.source_id());
-  dto.source_kind = view.source_kind();
-  dto.source_timestamp_ns = view.source_timestamp_ns();
-  dto.received_timestamp_ns = view.received_timestamp_ns();
-  dto.authority_profile = std::string(view.authority_profile_id());
-  dto.complete = view.complete();
-  return dto;
-}
-
 std::vector<ObservedRobotStateSourceMetrics> ObservedRobotStatePublication::source_metrics() const {
   std::vector<ObservedRobotStateSourceMetrics> result;
   result.reserve(lanes_.size());
@@ -529,15 +507,6 @@ std::vector<ObservedRobotStateSourceMetrics> ObservedRobotStatePublication::sour
         lane->latest_received_timestamp_ns.load(std::memory_order_relaxed),
         lane->max_interarrival_ns.load(std::memory_order_relaxed),
     });
-  }
-  return result;
-}
-
-std::vector<ObservedRobotStateSourceConfig> ObservedRobotStatePublication::source_configs() const {
-  std::vector<ObservedRobotStateSourceConfig> result;
-  result.reserve(lanes_.size());
-  for (const auto& lane : lanes_) {
-    result.push_back(lane->source);
   }
   return result;
 }

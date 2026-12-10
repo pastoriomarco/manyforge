@@ -1,13 +1,13 @@
 #include "manyforge_component_manager/execution_host_unit_admission.hpp"
+#include "manager_liveness_rpc_internal.hpp"
 #include <manyforge_deployment/execution_runtime_contract.hpp>
 
 #include <algorithm>
-#include <limits>
 #include <manyforge_core/runtime_contract_manifest_codec.hpp>
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_deployment/ros2_control_execution_runtime_contract.hpp>
 #include <manyforge_deployment/runtime_contract_registry.hpp>
-#include <sstream>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <string>
 #include <utility>
 
@@ -20,33 +20,9 @@ namespace ros2_control_contract =
 
 constexpr std::string_view kLaunchApiVersion =
     "manyforge.installed_target_launch.v1";
-constexpr std::string_view kReadyApiVersion =
-    "manyforge.execution-host-ready.v2";
-constexpr std::string_view kStatusApiVersion =
-    "manyforge.execution-host-status.v2";
 
 [[noreturn]] void Fail(const std::string &detail) {
   throw ExecutionHostUnitAdmissionError(detail);
-}
-
-[[nodiscard]] std::uint64_t
-ParseCanonicalUnsigned(const std::string_view value,
-                       const std::string_view label) {
-  if (value.empty() || (value.size() > 1U && value.front() == '0')) {
-    Fail(std::string(label) + " is not a canonical unsigned integer");
-  }
-  std::uint64_t result = 0U;
-  for (const char digit : value) {
-    if (digit < '0' || digit > '9') {
-      Fail(std::string(label) + " is not a canonical unsigned integer");
-    }
-    const auto next = static_cast<std::uint64_t>(digit - '0');
-    if (result > (std::numeric_limits<std::uint64_t>::max() - next) / 10U) {
-      Fail(std::string(label) + " overflows");
-    }
-    result = result * 10U + next;
-  }
-  return result;
 }
 
 [[nodiscard]] const manyforge::deployment::CanonicalValue::Object &
@@ -185,81 +161,71 @@ std::vector<std::string> ExecutionHostUnitAdmission::launch_arguments(
   };
 }
 
-std::string ExecutionHostUnitAdmission::expected_ready_packet(
-    const manyforge::core::RuntimeEpoch &runtime_epoch) const {
+bool ExecutionHostUnitAdmission::ready_matches(
+    const manyforge::core::RuntimeEpoch &runtime_epoch,
+    const manyforge::link::HostReady &ready) const {
   if (runtime_epoch.empty()) {
     throw std::invalid_argument("native execution ready epoch is empty");
   }
-  return std::string(kReadyApiVersion) + " " +
-         product_.runtime_unit_id().value() + " " + runtime_epoch.value() +
-         " " + runtime_contract_offer_digest_ + " " +
-         product_.product_identity().value() + " " +
-         product_.configuration_identity().value();
+  return detail::HelloMatches(*ready.hello(), manyforge::link::Role::execution_host,
+                              runtime_epoch.value(),
+                              manyforge::link::catalog::kHostManagementFrameSchemaVersion) &&
+         ready.runtime_unit_id()->str() == product_.runtime_unit_id().value() &&
+         ready.runtime_contract_offer_digest()->str() ==
+             runtime_contract_offer_digest_ &&
+         ready.product_identity()->str() == product_.product_identity().value() &&
+         ready.configuration_identity()->str() ==
+             product_.configuration_identity().value();
 }
 
-std::string ExecutionHostUnitAdmission::expected_status_packet(
+RuntimeUnitSourceReport ExecutionHostUnitAdmission::read_status(
     const manyforge::core::RuntimeEpoch &runtime_epoch,
-    const std::uint64_t source_report_sequence) const {
-  if (runtime_epoch.empty() || source_report_sequence == 0U) {
+    const manyforge::link::HostStatus &status) const {
+  if (runtime_epoch.empty()) {
     throw std::invalid_argument("native execution status identity is invalid");
   }
-  return std::string(kStatusApiVersion) + " " +
-         product_.runtime_unit_id().value() + " " + runtime_epoch.value() +
-         " " + std::to_string(source_report_sequence) + " 1 serving healthy " +
-         runtime_contract_offer_digest_ + " " +
-         product_.product_identity().value() +
-         " " + product_.configuration_identity().value() + " " +
-         std::string(product_.runtime_role_id()) +
-         " closed_no_active_effect";
-}
-
-RuntimeUnitSourceReport
-ExecutionHostUnitAdmission::parse_status_packet(
-    const manyforge::core::RuntimeEpoch &runtime_epoch,
-    const std::string_view packet) const {
-  std::istringstream stream{std::string(packet)};
-  std::vector<std::string> fields;
-  std::string field;
-  while (stream >> field) {
-    fields.push_back(std::move(field));
-  }
-  if (fields.size() != 12U && fields.size() != 14U) {
-    Fail("native execution child emitted a malformed status field count");
-  }
-  const auto sequence =
-      ParseCanonicalUnsigned(fields[3], "native source-report sequence");
-  if (sequence == 0U) {
+  // The one status value this host serves (host_management.fbs HostStatus):
+  // every member is checked, none defaulted.
+  if (status.source_report_sequence() == 0U ||
+      status.runtime_unit_id()->str() != product_.runtime_unit_id().value() ||
+      status.runtime_epoch()->str() != runtime_epoch.value() ||
+      status.critical_progress_sequence() != 1U ||
+      status.local_phase() != manyforge::link::RuntimeSourcePhase::serving ||
+      status.source_health() != manyforge::link::RuntimeSourceHealth::healthy ||
+      status.runtime_contract_offer_digest()->str() !=
+          runtime_contract_offer_digest_ ||
+      status.product_identity()->str() != product_.product_identity().value() ||
+      status.configuration_identity()->str() !=
+          product_.configuration_identity().value() ||
+      status.ready_runtime_role_id()->str() != product_.runtime_role_id() ||
+      status.command_surface_state() !=
+          manyforge::link::CommandSurfaceState::closed_no_active_effect) {
     Fail("native execution child emitted a malformed or foreign status");
   }
   std::optional<std::uint64_t> lines;
   std::optional<std::uint64_t> bytes;
-  auto expected = expected_status_packet(runtime_epoch, sequence);
-  if (fields.size() == 14U) {
-    constexpr std::string_view line_prefix = "dropped_host_notice_lines=";
-    constexpr std::string_view byte_prefix = "dropped_host_notice_bytes=";
-    if (!fields[12].starts_with(line_prefix) ||
-        !fields[13].starts_with(byte_prefix)) {
-      Fail("execution host notice drop counter pair is malformed");
-    }
-    lines = ParseCanonicalUnsigned(
-        std::string_view(fields[12]).substr(line_prefix.size()),
-        "dropped_host_notice_lines");
-    bytes = ParseCanonicalUnsigned(
-        std::string_view(fields[13]).substr(byte_prefix.size()),
-        "dropped_host_notice_bytes");
-    expected += " " + fields[12] + " " + fields[13];
+  if (const auto *drops = status.notice_drops()) {
+    lines = drops->dropped_host_notice_lines();
+    bytes = drops->dropped_host_notice_bytes();
   }
-  if (packet != expected) {
-    Fail("native execution child emitted a malformed or foreign status");
-  }
+  return source_report(runtime_epoch, status.source_report_sequence(), lines,
+                       bytes);
+}
+
+RuntimeUnitSourceReport ExecutionHostUnitAdmission::source_report(
+    const manyforge::core::RuntimeEpoch &runtime_epoch,
+    const std::uint64_t source_report_sequence,
+    const std::optional<std::uint64_t> dropped_host_notice_lines,
+    const std::optional<std::uint64_t> dropped_host_notice_bytes) const {
   return RuntimeUnitSourceReport(
-      product_.runtime_unit_id().value(), runtime_epoch.value(), sequence, 1U,
-      RuntimeSourcePhase::kServing, RuntimeSourceHealth::kHealthy,
-      product_.product_identity().value(),
+      product_.runtime_unit_id().value(), runtime_epoch.value(),
+      source_report_sequence, 1U, RuntimeSourcePhase::kServing,
+      RuntimeSourceHealth::kHealthy, product_.product_identity().value(),
       product_.configuration_identity().value(),
       {std::string(product_.runtime_role_id())},
       ManagedCommandSurfaceState::kClosedNoActiveEffect, {},
-      runtime_contract_offer_digest_, lines, bytes);
+      runtime_contract_offer_digest_, dropped_host_notice_lines,
+      dropped_host_notice_bytes);
 }
 
 std::optional<ExecutionHostUnitAdmission>

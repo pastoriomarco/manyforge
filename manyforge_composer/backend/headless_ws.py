@@ -42,7 +42,6 @@ _SLOW_SEND_SECONDS = 0.25
 _SEND_LOG = ThrottledLog(min_interval_s=5.0)
 _MESSAGE_KIND = re.compile(r'"message_kind"\s*:\s*"([a-z_]{1,64})"')
 _SESSION_NUMBER = re.compile(r'"control_session_number"\s*:\s*([1-9][0-9]{0,19})')
-_STATE_MESSAGE = re.compile(r'"message_kind"\s*:\s*"(?:snapshot|delta)"')
 _SNAPSHOT_MESSAGE = re.compile(r'"message_kind"\s*:\s*"snapshot"')
 _SERVER_SEQUENCE = re.compile(r'("server_sequence"\s*:\s*")([1-9][0-9]*)(")')
 # Starts, resumes and recovery actions go through Composer's HTTP admission,
@@ -155,14 +154,19 @@ class HeadlessStateSource:
             "snapshot_sequence": self._local_revision,
         }
 
-    def enrich(self, payload: str) -> str:
+    def enrich(self, payload: str) -> tuple[str, dict[str, Any] | None]:
+        """The payload to forward and, for a snapshot, its session header
+        (``schema_version``, ``control_session_number``,
+        ``server_sequence``): every state frame of the session carries the
+        same header, which :meth:`local_delta` copies."""
+
         if len(payload.encode("utf-8")) > CONTROL_MAXIMUM_SNAPSHOT_BYTES:
             raise ValueError("Headless control projection is oversized")
         # Owner deltas are already sparse, validated control-protocol frames.
         # Composer's local Draft identity changes on its own direct wake, so
         # parsing and re-encoding every unrelated owner delta would add no fact.
         if _SNAPSHOT_MESSAGE.search(payload) is None:
-            return payload
+            return payload, None
         value = json.loads(payload)
         if not isinstance(value, dict):
             raise ValueError("Headless control projection is not an object")
@@ -183,20 +187,22 @@ class HeadlessStateSource:
             )
         if len(encoded.encode("utf-8")) > CONTROL_MAXIMUM_SNAPSHOT_BYTES:
             raise ValueError("Composer control projection is oversized")
-        return encoded
+        return encoded, {
+            name: value.get(name)
+            for name in ("schema_version", "control_session_number", "server_sequence")
+        }
 
-    def local_delta(self, template: str) -> str:
-        """Build one tiny latest-only composite workspace identity delta."""
+    def local_delta(self, header: dict[str, Any]) -> str:
+        """Build one tiny latest-only composite workspace identity delta with
+        the session header of the session's snapshot (no state frame is
+        parsed again: workflow item, OD-470 (z))."""
 
-        value = json.loads(template)
-        if not isinstance(value, dict):
-            raise ValueError("Headless control projection is not an object")
         with self._enrich_lock:
             local = {
-                "schema_version": value.get("schema_version"),
+                "schema_version": header.get("schema_version"),
                 "message_kind": "delta",
-                "control_session_number": value.get("control_session_number"),
-                "server_sequence": value.get("server_sequence"),
+                "control_session_number": header.get("control_session_number"),
+                "server_sequence": header.get("server_sequence"),
                 "event_class": "cold",
                 "control": None,
                 "shell": self._local_shell(complete=False),
@@ -253,7 +259,8 @@ async def serve_headless_state(
             close_timeout=0.25,
         ) as upstream:
             downstream_sequence = 0
-            latest_state_payload: str | None = None
+            # The header of the session's snapshot, once it came.
+            state_header: dict[str, Any] | None = None
             session_number = "unknown"
 
             async def send_browser(payload: str) -> None:
@@ -321,7 +328,7 @@ async def serve_headless_state(
                     await upstream.send(message)
 
             async def owner_to_browser() -> None:
-                nonlocal latest_state_payload, session_number
+                nonlocal state_header, session_number
                 iterator = upstream.__aiter__()
                 owner_next = asyncio.create_task(iterator.__anext__())
                 local_next = asyncio.create_task(local_subscription.wake.wait())
@@ -342,25 +349,22 @@ async def serve_headless_state(
                                 found = _SESSION_NUMBER.search(message)
                                 if found is not None:
                                     session_number = found.group(1)
-                            is_state = _STATE_MESSAGE.search(message) is not None
                             # Only the initial snapshot needs Composer-local
                             # enrichment. Owner deltas and control messages stay
                             # byte-for-byte transparent on the hot relay.
-                            payload = (
-                                await asyncio.to_thread(source.enrich, message)
-                                if _SNAPSHOT_MESSAGE.search(message) is not None
-                                else message
-                            )
-                            if is_state:
-                                latest_state_payload = payload
+                            payload = message
+                            if _SNAPSHOT_MESSAGE.search(message) is not None:
+                                payload, state_header = await asyncio.to_thread(
+                                    source.enrich, message
+                                )
                             await send_browser(downstream(payload))
                             owner_next = asyncio.create_task(iterator.__anext__())
                         if local_next in done:
                             local_subscription.wake.clear()
-                            if latest_state_payload is not None:
-                                payload = source.local_delta(latest_state_payload)
-                                await send_browser(downstream(payload))
-                                latest_state_payload = payload
+                            if state_header is not None:
+                                await send_browser(
+                                    downstream(source.local_delta(state_header))
+                                )
                             local_next = asyncio.create_task(
                                 local_subscription.wake.wait()
                             )

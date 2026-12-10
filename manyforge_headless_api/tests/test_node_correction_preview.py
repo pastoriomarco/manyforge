@@ -104,7 +104,6 @@ def _operation() -> dict[str, Any]:
                         "positions_rad": [0.1],
                     },
                     "collision_rules": [],
-                    "planner": None,
                     "per_joint_dynamics_limits": {},
                     "motion_interrupt_scopes": [],
                     "runtime_object_bindings": [],

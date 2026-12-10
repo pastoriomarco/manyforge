@@ -237,6 +237,13 @@ private:
       if (!found->has_declared_initial && !system_initial)
         fail("interrupt_key_initial_required",
              "Interrupt condition key requires a declared initial value");
+      // A node condition reads a global rule's state from the Kernel's rule
+      // table, never as a published Program key (OD-510 (9), OD-515 (A1)).
+      if (in_system_namespace("interrupt_state."))
+        return ResolvedConditionInput{
+            core::IoConditionRuleStateDTO{core::InterruptPolicyId(
+                name.substr(std::string_view("interrupt_state.").size()))},
+            scalar_kind(found->declared_type)};
       return ResolvedConditionInput{core::IoConditionBlackboardKeyDTO{name},
                                     scalar_kind(found->declared_type)};
     }

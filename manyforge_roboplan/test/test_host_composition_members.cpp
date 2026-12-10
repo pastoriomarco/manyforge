@@ -5,6 +5,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <shared_mutex>
 #include <span>
 #include <string>
 #include <vector>
@@ -173,6 +174,40 @@ TEST(ExecutionCompositionAccessTest, ReplaceCurrentInstallsTheCellsStateSources)
     EXPECT_TRUE(removed.empty());
   }
   EXPECT_EQ(access.cell_model_state->Get(), nullptr);
+}
+
+// OD-470 (bg): an exclusive composition hold ends with a mark of every
+// engine-fact kind, posted only once the thread holds neither the composition
+// nor the Apply lock around it (no post under a ManyForge lock).
+TEST(CompositionMutexTest, AnExclusiveHoldMarksEveryKindAfterBothLocksAreReleased) {
+  auto &marks = core::execution_fact_marks();
+  std::vector<core::ExecutionFactMarks::Mark> taken;
+  static_cast<void>(marks.Take(taken));  // Earlier tests' marks.
+  ManagedCompositionMutex apply_lock;
+  CompositionMutex composition;
+  {
+    std::lock_guard outer(apply_lock);
+    {
+      std::unique_lock exclusive(composition);
+    }
+    static_cast<void>(marks.Take(taken));
+    EXPECT_TRUE(taken.empty()) << "posted while the Apply lock was still held";
+  }
+  static_cast<void>(marks.Take(taken));
+  ASSERT_EQ(taken.size(), 1U);
+  EXPECT_EQ(taken.front().kinds, core::kFactMarkAll);
+  // A shared hold posts nothing; an exclusive hold alone posts at its release.
+  {
+    std::shared_lock shared(composition);
+  }
+  static_cast<void>(marks.Take(taken));
+  EXPECT_TRUE(taken.empty());
+  {
+    std::unique_lock exclusive(composition);
+  }
+  static_cast<void>(marks.Take(taken));
+  ASSERT_EQ(taken.size(), 1U);
+  EXPECT_EQ(taken.front().kinds, core::kFactMarkAll);
 }
 
 }  // namespace

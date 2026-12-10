@@ -110,6 +110,7 @@ COPY --from=build /runner/licences/frontend /usr/share/licenses/manyforge-image/
 COPY LICENSE NOTICE THIRD_PARTY_NOTICES.md THIRD_PARTY_NOTICES_MANYFORGE_IMAGE.md \
     /usr/share/licenses/manyforge-image/manyforge/
 USER 1000:1000
-# Bytecode where the entrypoint's PYTHONPYCACHEPREFIX finds it: a first start
-# reaches readiness as fast as later ones.
+# Bytecode where PYTHONPYCACHEPREFIX (set by the entrypoint, and by the
+# launcher for `docker exec`) finds it: a first start reaches readiness as fast
+# as later ones, and no status read recompiles its imports.
 RUN PYTHONPYCACHEPREFIX=/tmp/manyforge-pycache python3 -m compileall -q -j 0 /workspace

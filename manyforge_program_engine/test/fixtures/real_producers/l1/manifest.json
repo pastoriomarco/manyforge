@@ -4,407 +4,409 @@
       "file": "l1/apply_operation_recovery_accepted.json",
       "kind": "apply_operation_recovery_accepted",
       "link": "l1",
-      "producer": "ApplyOperationRecoveryResponseValue/AnswerOf",
-      "sha256": "sha256:99e4abbaa4fd584c6fc7f7da6fcd6da173b99e197d5421ffd5fdc41df73db1d4"
+      "producer": "WriteRecoveryActionResult",
+      "sha256": "sha256:2aa80908d1c1164f9c459e039ca704c1bb5562d4dba6da1d0ff13139bbd61a37"
     },
     {
       "file": "l1/apply_operation_recovery_refused.json",
       "kind": "apply_operation_recovery_refused",
       "link": "l1",
-      "producer": "ApplyOperationRecoveryResponseValue/AnswerOf",
-      "sha256": "sha256:ed029daa08ba848862d14686b620e86f345e75e694290919c7daf2a4024dd24a"
+      "producer": "WriteRecoveryActionResult",
+      "sha256": "sha256:01d99bfe38869db67fc6332ebb87f7e4539f273b82edefbf73cb077c86b0c4af"
     },
     {
       "file": "l1/cell_admission_acquire_claim.json",
       "kind": "cell_admission_acquire_claim",
       "link": "l1",
-      "producer": "CellAdmissionResponseValue/AnswerOf",
-      "sha256": "sha256:c493f1f3ca0550b7006954641538035fe24b7262696daa3b268580f171dc22ce"
+      "producer": "detail::CellAdmissionReply",
+      "sha256": "sha256:10d1422c2828eb9ecc31c935291247bcd3476241e8adf56e0001991f14d0f073"
     },
     {
       "file": "l1/cell_admission_release.json",
       "kind": "cell_admission_release",
       "link": "l1",
-      "producer": "CellAdmissionResponseValue/AnswerOf",
-      "sha256": "sha256:ad3b187aa0988e1c6a62f21b2af012e491e379c4a393753df2929b0652d6c6a0"
+      "producer": "detail::CellAdmissionReply",
+      "sha256": "sha256:a4e4af4cf425a61d11d6ea2c5c2df76b04efeb114669b85d76ad22da892691ae"
     },
     {
       "file": "l1/cell_pending.json",
       "kind": "cell_pending",
       "link": "l1",
-      "producer": "EngineCellFactValue/EngineFactPublisher",
-      "sha256": "sha256:a1931bd95a454aabd1a1e1542251214284b5bb6d82c6f7d97c41b480aab80f14"
+      "producer": "ExecutionCommandSurface::EngineFactCell/EngineFactPublisher",
+      "sha256": "sha256:5a71dfc4c012cd2576243a1e1efa1042bb4af81229d33343402dee78a8293f5d"
     },
     {
       "file": "l1/cell_retired.json",
       "kind": "cell_retired",
       "link": "l1",
-      "producer": "EngineCellFactValue/EngineFactPublisher",
-      "sha256": "sha256:c0dd582bb92d92c335b7ca3cc6c101f4dc043f64566268c3e6691d9398f68ee5"
+      "producer": "ExecutionCommandSurface::EngineFactCell/EngineFactPublisher",
+      "sha256": "sha256:034723e1e30aaea62447ce075a76baa224460826e53831e3a8982bd1e97ed14b"
     },
     {
       "file": "l1/gripper_status_pending.json",
       "kind": "gripper_status_pending",
       "link": "l1",
-      "producer": "GripperStatusFact/EngineFactPublisher",
-      "sha256": "sha256:7e10318151d618b700905e8d26952e65b52078c1640b9480e1dd3812b2c4acfc"
+      "producer": "EngineFactPublisher::PublishGripperStatus",
+      "sha256": "sha256:7aea9d85f9020f456aaca1833f2e5f9619d2a879ef0e66d22615e0871f292c23"
     },
     {
       "file": "l1/gripper_status_retired.json",
       "kind": "gripper_status_retired",
       "link": "l1",
-      "producer": "GripperStatusFact/EngineFactPublisher",
-      "sha256": "sha256:2e98db27b1716e80681c091c3c39e1578db161591a1c10b72dc1f24aa759d032"
+      "producer": "EngineFactPublisher::PublishGripperStatus",
+      "sha256": "sha256:fc24ff3192b18b16096c33fae81f090d996ecc184ce7cc2a730be5cdf5fdd44f"
     },
     {
       "file": "l1/host_refusal.json",
       "kind": "host_refusal",
       "link": "l1",
-      "producer": "HostRefusal",
-      "sha256": "sha256:bb6733cd738c81ae578945d987732f9e1573673e9c4ab6ecfa4c41e233933e4a"
+      "producer": "RefuseKernel/EngineElements/EncodeRefusal",
+      "sha256": "sha256:b62b7d74d1a5ef52ae3cfe17aab0bc95f427eebca5fbca2aa9cd312cd0b2398d"
     },
     {
       "file": "l1/job_pending.json",
       "kind": "job_pending",
       "link": "l1",
-      "producer": "EnginePlanningJobFactValues/EngineFactPublisher",
-      "sha256": "sha256:63e78a1edda69ded9e75f13c717c654e764c42f11a225003a8d0b0a5067bd8b1"
+      "producer": "EngineFactPublisher::PublishJob",
+      "sha256": "sha256:96e448f433da70ed835cf46b5d632d5afa6d22b3c895df89871e07239e4832d7"
     },
     {
       "file": "l1/job_retired.json",
       "kind": "job_retired",
       "link": "l1",
-      "producer": "EnginePlanningJobFactValues/EngineFactPublisher",
-      "sha256": "sha256:6b891721eff5c27095f68bc1d9b2ab3c5cea4767865af6192f5afdd26365c68d"
+      "producer": "EngineFactPublisher::PublishJob",
+      "sha256": "sha256:29da66461d677d1484740764cce039005a82ad40bfd82d53ec83b9bfb9327525"
     },
     {
       "file": "l1/motion_interrupted_resident.json",
       "kind": "motion_interrupted_resident",
       "link": "l1",
-      "producer": "EngineMotionEndValue",
-      "sha256": "sha256:23a785c079cfea702b886f36378399400b367a7ea08b75ad72b701be1b186a6e"
+      "producer": "EngineElements/WriteSubmitResult",
+      "sha256": "sha256:d089760ecacb23374d4021931427c649cec4710079beb72afa647fbca282b660"
     },
     {
       "file": "l1/motion_interrupted_retired.json",
       "kind": "motion_interrupted_retired",
       "link": "l1",
-      "producer": "EngineMotionEndValue",
-      "sha256": "sha256:d2fa7208e017660b325da96ce7d22b56e1cd120c289442250fa47975ab96527b"
+      "producer": "EngineElements/WriteSubmitResult",
+      "sha256": "sha256:ce4b84b2988e819fa3f50509b9a49d2f13bd1398ae46ad31f8a39e5a99a8e1a8"
     },
     {
       "file": "l1/motion_succeeded.json",
       "kind": "motion_succeeded",
       "link": "l1",
-      "producer": "EngineMotionEndValue",
-      "sha256": "sha256:81e528c11541b2b59e0c61907f6fe57cfee67a861293d23625b7a9a20ccc0562"
+      "producer": "EngineElements/WriteSubmitResult",
+      "sha256": "sha256:454cc0995135667638ad6880a67b8445046520bf170de3b6460ee33a3e931da2"
     },
     {
       "file": "l1/open_run_waits_for_scope.json",
       "kind": "open_run_waits_for_scope",
       "link": "l1",
-      "producer": "EngineOpenRunValue",
-      "sha256": "sha256:df094a1eeddd51832628b77d9a786bf68cc9d4b9398441c05c72f9c33973715f"
+      "producer": "EngineElements::OpenRun",
+      "sha256": "sha256:9c5371490ba843833d082688cc0310a7617c0f80d30d8f39b1d73f1a5cb6e43b"
     },
     {
       "file": "l1/open_run_with_scope.json",
       "kind": "open_run_with_scope",
       "link": "l1",
-      "producer": "EngineOpenRunValue",
-      "sha256": "sha256:594a572686a46e5c81c5880c620236f33c5b5277d4daca8a505e21c4934c461d"
+      "producer": "EngineElements::OpenRun/WriteRunScopeValue",
+      "sha256": "sha256:be9b7cd781561892bfa72e8535031282c6470d03f4ee47d35e6a6ed72bb244e0"
     },
     {
       "file": "l1/operation_assessment_pending.json",
       "kind": "operation_assessment_pending",
       "link": "l1",
-      "producer": "EngineOperationAssessmentValue/EngineFactPublisher",
-      "sha256": "sha256:0e9025155386528ac03b5e10b3b99b74af0d9c8cffb29c4e576cc0f72452fe1e"
+      "producer": "EngineFactPublisher::PublishOperation",
+      "sha256": "sha256:6e9ce0e8e7d6b9b4e7da0ef00b22ff62ffe49b252ebd1cae778b19006771fdac"
     },
     {
       "file": "l1/operation_assessment_retired.json",
       "kind": "operation_assessment_retired",
       "link": "l1",
-      "producer": "EngineOperationAssessmentValue/EngineFactPublisher",
-      "sha256": "sha256:02c0112ae9d776a4bd295ffa3ce9a2824319e3bbf5f622de95e3f822548ad0a5"
+      "producer": "EngineFactPublisher::PublishOperation",
+      "sha256": "sha256:e06185f86e947d61e11b9a2e040d9d13c906709d54e432c222bca417242539b4"
     },
     {
       "file": "l1/operation_assessment_settled.json",
       "kind": "operation_assessment_settled",
       "link": "l1",
-      "producer": "EngineOperationAssessmentValue/EngineFactPublisher",
-      "sha256": "sha256:316d2efd0b9b5056755b42091fa29ad1aefe830a005c4a9e7da67a24a3020a8b"
+      "producer": "EngineFactPublisher::PublishOperation",
+      "sha256": "sha256:2dd0915e5382104d799eef47f9522a930eccceb650b90b64e3f9bf375d586a0a"
     },
     {
       "file": "l1/plan_pick_accepted.json",
       "kind": "plan_pick_accepted",
       "link": "l1",
-      "producer": "PlanningJobValue",
-      "sha256": "sha256:d894e2815e078035567cb084e4d655381b63c26ea90d633c267f5f4205e003cd"
+      "producer": "WritePlanningJob/EngineElements::PlanJob",
+      "sha256": "sha256:545f394e297b33ff2013b88c8527b2e1a3586361f3ba414e60b924c9078eeda3"
     },
     {
       "file": "l1/plan_place_failed.json",
       "kind": "plan_place_failed",
       "link": "l1",
-      "producer": "PlanningJobValue",
-      "sha256": "sha256:87c6d73f7149b89f96c085d91be0ef5176a3ea63512ba85040d7cad213d4bd1e"
+      "producer": "WritePlanningJob/EngineElements::PlanJob",
+      "sha256": "sha256:349d20ddf00f6f560bd8b0c8113afe9ca2be2370232ce5e6e38cd8a3360a8ef3"
     },
     {
       "file": "l1/query_target_io_fresh.json",
       "kind": "query_target_io_fresh",
       "link": "l1",
-      "producer": "IoSignalResponseValue/AnswerOf",
-      "sha256": "sha256:21ca5fcbb5567b4e1b50882df4707b8e2142d7005c8ea22aa47e81e550009444"
+      "producer": "WriteIoSignalTargetObservation",
+      "sha256": "sha256:e17ce717c92ae26b3d7a3f4a44a0a090a595bb3de165f97535551e1d38aac6be"
     },
     {
       "file": "l1/query_target_io_stale.json",
       "kind": "query_target_io_stale",
       "link": "l1",
-      "producer": "IoSignalResponseValue/AnswerOf",
-      "sha256": "sha256:5d0deef84d8fd6c28104bd089bbf5801b27e7e49228f3e700a5584f929d52c27"
+      "producer": "WriteIoSignalTargetObservation",
+      "sha256": "sha256:e740832879961ff896e36eda913cbcb4e2d251c48efdffa997c4bbadd775cfc8"
     },
     {
       "file": "l1/read_manual_handover_clear.json",
       "kind": "read_manual_handover_clear",
       "link": "l1",
-      "producer": "ManualHandoverResponseValue/AnswerOf",
-      "sha256": "sha256:2574aa12a3012a3adcb53492c95e52c11f7ccdb12cfe1f1b69fdd8acb324c945"
+      "producer": "WriteReadManualHandoverReply",
+      "sha256": "sha256:a13bb02eb19f4eae728577e96a7d125dc7a272bf1e869cee5801eb836d515279"
     },
     {
       "file": "l1/read_manual_handover_held.json",
       "kind": "read_manual_handover_held",
       "link": "l1",
-      "producer": "ManualHandoverResponseValue/AnswerOf",
-      "sha256": "sha256:ed3984bfda31ee2bcf84e7046897dcf84d733a51e546aea876a8fe31d85c5119"
+      "producer": "WriteReadManualHandoverReply",
+      "sha256": "sha256:a59604b3adfd1b728fcc5f8a6ebd56c0229b2055be8af4799384b10fac52791a"
     },
     {
       "file": "l1/reset_position_capability_pending.json",
       "kind": "reset_position_capability_pending",
       "link": "l1",
-      "producer": "EngineResetPositionCapabilityValue/EngineFactPublisher",
-      "sha256": "sha256:1d33daf572845a2a03c704b735b2ead1caeae4e19e5197ee004889414e927687"
+      "producer": "EngineFactPublisher::PublishResetCapability",
+      "sha256": "sha256:ce8dce2b165c595816bf323aeb2d9543eb33bf853ede83b599b5885d67953b7e"
     },
     {
       "file": "l1/reset_position_capability_retired.json",
       "kind": "reset_position_capability_retired",
       "link": "l1",
-      "producer": "EngineResetPositionCapabilityValue/EngineFactPublisher",
-      "sha256": "sha256:f58ceb9caef7e440df6a6562f4e04cfc64db8991735f7afe8f90ed5d80a39ba4"
+      "producer": "EngineFactPublisher::PublishResetCapability",
+      "sha256": "sha256:30058c38b891657033a702aa62ba722d8f0f3fc67021cf0498a179d1348f34d2"
     },
     {
       "file": "l1/robot_reset_accepted.json",
       "kind": "robot_reset_accepted",
       "link": "l1",
-      "producer": "OperationControlResponseValue/AnswerOf",
-      "sha256": "sha256:35e1e7e0fd4ba9588e9a2391c106b5be8045655df303765a75bc3feffa478b4d"
+      "producer": "WriteOperationControlAccepted/EngineElements",
+      "sha256": "sha256:ae441d07b3b1bf449d272408db85dd33018cbe2a90c405cba1d82e18c66ba703"
     },
     {
       "file": "l1/robot_reset_retained.json",
       "kind": "robot_reset_retained",
       "link": "l1",
-      "producer": "EngineControlEndValue",
-      "sha256": "sha256:7abdab2fc9c28841854204373efc536c4442f387d905e0893cf76210b3644003"
+      "producer": "EngineElements/WriteResetResult",
+      "sha256": "sha256:d08188c4133ddbc1c456fad471b2e45d343237b019cc0d188dbcfc3de49834cf"
     },
     {
       "file": "l1/robot_reset_succeeded.json",
       "kind": "robot_reset_succeeded",
       "link": "l1",
-      "producer": "EngineControlEndValue",
-      "sha256": "sha256:667227159453252a9bb12a10efd1e906a00edcf06af1efe9162f5c21a5774c98"
+      "producer": "EngineElements/WriteResetResult",
+      "sha256": "sha256:2d7d31abb85471ff54aaca574271e0f967c742b7be2e69f8ebac8f07dcdc4a92"
     },
     {
       "file": "l1/robot_reset_superseded.json",
       "kind": "robot_reset_superseded",
       "link": "l1",
-      "producer": "EngineControlEndValue",
-      "sha256": "sha256:c4bdc584710a8bf0c882a193468755ee768319eb421810678f5894536419c9c4"
+      "producer": "EngineElements/WriteResetResult",
+      "sha256": "sha256:dc7311063a520f722924c9d22659c4fae7bff906e031dbdc9bb47c3ac1003665"
     },
     {
       "file": "l1/robot_reset_unknown.json",
       "kind": "robot_reset_unknown",
       "link": "l1",
-      "producer": "EngineControlEndValue",
-      "sha256": "sha256:7ae52064874127880501436cff9a1f52a030404e11f634d60ba1acd2aa6c4730"
+      "producer": "EngineElements/WriteResetResult",
+      "sha256": "sha256:a12a8d42c0fb34897417338b934c993185431caee8dc7b8b60c4fd3b8e5b613a"
     },
     {
       "file": "l1/rule_state_pending.json",
       "kind": "rule_state_pending",
       "link": "l1",
-      "producer": "EngineRuleStateValue/EngineFactPublisher",
-      "sha256": "sha256:e8c2f872fdc2df05d570a6448dac53f5e3e51206525c124782d69f88d68cf6e2"
+      "producer": "EngineFactPublisher::PublishRule",
+      "sha256": "sha256:7e51a4e4757630cd1aa88820a715748fbb9248b16e1ac2ef723471c29bab225e"
     },
     {
       "file": "l1/rule_state_retired.json",
       "kind": "rule_state_retired",
       "link": "l1",
-      "producer": "EngineRuleStateValue/EngineFactPublisher",
-      "sha256": "sha256:b5c9dfe872aa0668c2a1d4ac7626230cd0471ea0d6bccd7eee0cc3a32dba3f7a"
+      "producer": "EngineFactPublisher::PublishRule",
+      "sha256": "sha256:ec81691bd85eacc76405d9893316383976202af32ad23b881e8db09cce3ea56c"
     },
     {
       "file": "l1/run_scope_pending.json",
       "kind": "run_scope_pending",
       "link": "l1",
-      "producer": "EngineRunScopeValue/EngineFactPublisher",
-      "sha256": "sha256:b099c3868c816dbe954e012b491a571669a10a4e3c9dcb2ce24a6e52a5c8fb8a"
+      "producer": "WriteRunScopeValue/EngineFactPublisher",
+      "sha256": "sha256:5a0869699216d0845883f886ac39181ae0a9c6d8cb60c26b9255032a20b6f2e0"
     },
     {
       "file": "l1/run_scope_settled.json",
       "kind": "run_scope_settled",
       "link": "l1",
-      "producer": "EngineRunScopeValue/EngineFactPublisher",
-      "sha256": "sha256:3730efed5fa894e423430674c62189a3773a6671506c0de34b4c069929c07487"
+      "producer": "WriteRunScopeValue/EngineFactPublisher",
+      "sha256": "sha256:bf930a2e56fc0e54fc5959dac693d5183b665afaa24fc0b5591c0c1e282876ed"
     },
     {
       "file": "l1/set_io_output_succeeded.json",
       "kind": "set_io_output_succeeded",
       "link": "l1",
-      "producer": "IoOutputWriteResponseValue/AnswerOf",
-      "sha256": "sha256:68efc0339ca2e7dc4dfa0808ba9f1369226c634e09f9bdced6161863bd2ec027"
+      "producer": "WriteIoOutputWriteResult",
+      "sha256": "sha256:d604246983ea5086d93ec9fe6c5622836785375ec3f062e1887ad713431fcc84"
     },
     {
       "file": "l1/set_io_output_unknown.json",
       "kind": "set_io_output_unknown",
       "link": "l1",
-      "producer": "IoOutputWriteResponseValue/AnswerOf",
-      "sha256": "sha256:f61e2b8811073cb24870c5dffd06161e14ecbd6288c121d5a5c1bafc1896647d"
+      "producer": "WriteIoOutputWriteResult",
+      "sha256": "sha256:57e5f47df289e34e10c48dfd92bae180b1ba212b0716e940da7265d704c4ed6e"
     },
     {
       "file": "l1/simulation_reset_interrupted.json",
       "kind": "simulation_reset_interrupted",
       "link": "l1",
-      "producer": "ServeSimulationRequest",
-      "sha256": "sha256:f3d2d34008166186ddaeeb77d6fd92c6014f9dcd621b135d84fa497cc0104dd7"
+      "producer": "ServeSimulationRequest/EngineElements::Simulate",
+      "sha256": "sha256:38b3a79f54b06cd3aa80a75586b769482c88e1770ce959e0d5bf0bf43eafcf5e"
     },
     {
       "file": "l1/simulation_reset_succeeded.json",
       "kind": "simulation_reset_succeeded",
       "link": "l1",
-      "producer": "ServeSimulationRequest",
-      "sha256": "sha256:bf8c75bb82922fce3c3dd9dab4ede48e7bedd3aeb34fd77e5dd71a2b8e640027"
+      "producer": "ServeSimulationRequest/EngineElements::Simulate",
+      "sha256": "sha256:3c51207ccb63d7cadb9117b8969333885dd60bf86c98b266a221257e83bfdc11"
     },
     {
       "file": "l1/simulation_set_entity_pose_succeeded.json",
       "kind": "simulation_set_entity_pose_succeeded",
       "link": "l1",
-      "producer": "ServeSimulationRequest",
-      "sha256": "sha256:d9c9c80f6e0869b0458062e94abb44422ca304490622723d568d5f8d44d0ca63"
+      "producer": "ServeSimulationRequest/EngineElements::Simulate",
+      "sha256": "sha256:3c51207ccb63d7cadb9117b8969333885dd60bf86c98b266a221257e83bfdc11"
     },
     {
       "file": "l1/simulation_set_state_succeeded.json",
       "kind": "simulation_set_state_succeeded",
       "link": "l1",
-      "producer": "ServeSimulationRequest",
-      "sha256": "sha256:0422bc35f595cb38b02fbdc0d329ce50a104636c1a2c1ad4fcb2348202499125"
+      "producer": "ServeSimulationRequest/EngineElements::Simulate",
+      "sha256": "sha256:3c51207ccb63d7cadb9117b8969333885dd60bf86c98b266a221257e83bfdc11"
     },
     {
       "file": "l1/simulation_step_failed.json",
       "kind": "simulation_step_failed",
       "link": "l1",
-      "producer": "ServeSimulationRequest",
-      "sha256": "sha256:d4b75d1df838694b5678299b6e3fd00cd3bf31f1443ae1115071e1bc1864da8f"
+      "producer": "ServeSimulationRequest/EngineElements::Simulate",
+      "sha256": "sha256:0a13dfb401d25c4781101bf8ac5578767110f58103bab52d7683bd7651c8eab8"
     },
     {
       "file": "l1/simulation_step_succeeded.json",
       "kind": "simulation_step_succeeded",
       "link": "l1",
-      "producer": "ServeSimulationRequest",
-      "sha256": "sha256:84c52bdd9f8ade9cd1424409ab481e65819571bdab659fdd4bf30b88f71ba949"
+      "producer": "ServeSimulationRequest/EngineElements::Simulate",
+      "sha256": "sha256:3c51207ccb63d7cadb9117b8969333885dd60bf86c98b266a221257e83bfdc11"
     },
     {
       "file": "l1/stop_program_selection_accepted.json",
       "kind": "stop_program_selection_accepted",
       "link": "l1",
-      "producer": "ProgramSelectionAcceptedValue",
-      "sha256": "sha256:25e3940d5937afd5ddde806552cb7bdf158df7b6fc1408af4a1949af4d7a70a9"
+      "producer": "WriteProgramSelectionAccepted/EngineElements",
+      "sha256": "sha256:dcc132ff0cc6ffcb7364d367ad0574f5e133df667775c1cc8a004e17965862e3"
     },
     {
       "file": "l1/stop_record_pending.json",
       "kind": "stop_record_pending",
       "link": "l1",
-      "producer": "StopEventStatusValue/EngineFactPublisher",
-      "sha256": "sha256:66eeb8794ff2dc0381a144b8ab7f84c0685b7486fdbb066cc8e57f9942d7520b"
+      "producer": "WriteStopStatus/EngineFactPublisher",
+      "sha256": "sha256:bb30ec8250c474e5dd160659da71dd2e96d4e5b47aa6dccc234b62f184d63e56"
     },
     {
       "file": "l1/stop_record_settled.json",
       "kind": "stop_record_settled",
       "link": "l1",
-      "producer": "StopEventStatusValue/EngineFactPublisher",
-      "sha256": "sha256:7b2cfb3cb92fd9d3ab11e1d8640f58625eb004a0dfa9c4fe070f540e11af548f"
+      "producer": "WriteStopStatus/EngineFactPublisher",
+      "sha256": "sha256:abe889e5c1e3bd7a1df52a946f196a6e7dd0d073be76f6e31303021986c072b9"
     },
     {
       "file": "l1/stop_result_contained.json",
       "kind": "stop_result_contained",
       "link": "l1",
-      "producer": "EngineStopResultValue",
-      "sha256": "sha256:e1185b5caf907b20adc6bbcd62bf321599fedf329b968cf2e5e1819d0bba9626"
+      "producer": "EngineElements/WriteStopResult",
+      "sha256": "sha256:ed11a7a048b91c7acf05da315e9c1731bbc47c08dfa3d0fc2663e22fc7e5c7ca"
     },
     {
       "file": "l1/stop_result_uncontained.json",
       "kind": "stop_result_uncontained",
       "link": "l1",
-      "producer": "EngineStopResultValue",
-      "sha256": "sha256:5205efe029760c21ec2827a04eb2f262f32823904aea38dce106196ec716c416"
+      "producer": "EngineElements/WriteStopResult",
+      "sha256": "sha256:70cc88d852586c7be08b84de39f05ac59f42b407c4dc9078e4071e3197470efb"
     },
     {
       "file": "l1/system_value_active_tcp_pending.json",
       "kind": "system_value_active_tcp_pending",
       "link": "l1",
-      "producer": "EngineActiveTcpFact/EngineGraspLostFact/EngineFactPublisher",
-      "sha256": "sha256:16e716d3b14df5aa557e5dd5266d0abfebc6e8ae3de969856f5b54a5696a2b61"
+      "producer": "EngineFactPublisher::PublishActiveTcp/PublishGraspLost",
+      "sha256": "sha256:09c00782a6810a31baf7c93ba1281278ee788a6029c261d52aa50866a7354f97"
     },
     {
       "file": "l1/system_value_active_tcp_retired.json",
       "kind": "system_value_active_tcp_retired",
       "link": "l1",
-      "producer": "EngineActiveTcpFact/EngineGraspLostFact/EngineFactPublisher",
-      "sha256": "sha256:3b1b47f1d78125409169b7717092c65bcb5c612731e7a12ae76951f863340f96"
+      "producer": "EngineFactPublisher::PublishActiveTcp/PublishGraspLost",
+      "sha256": "sha256:2b933c209911b4dece6604870c75d04bd8be92c3063abf9e570b2224a89fe28b"
     },
     {
       "file": "l1/system_value_grasp_lost_pending.json",
       "kind": "system_value_grasp_lost_pending",
       "link": "l1",
-      "producer": "EngineActiveTcpFact/EngineGraspLostFact/EngineFactPublisher",
-      "sha256": "sha256:0efadb49f09079637beeb0875aa921e5cb92c1dde9a4a090f6845aa5d4ffd7a7"
+      "producer": "EngineFactPublisher::PublishActiveTcp/PublishGraspLost",
+      "sha256": "sha256:e0e4546d62537d157ad85e6631e477ef315d542b08fdbf908acd357872d60c0e"
     },
     {
       "file": "l1/value_source_ready_cell_pending.json",
       "kind": "value_source_ready_cell_pending",
       "link": "l1",
-      "producer": "EngineValueSourceReadyValue/EngineFactPublisher",
-      "sha256": "sha256:3d4e421cc9f856f7a6e5af7052043303b692eb4680441b3aaa6a142c6b342668"
+      "producer": "EngineFactPublisher::PublishReady",
+      "sha256": "sha256:844eaccca62f374171faac9450d3b06056998ea2c68eb46276e2010cab2db312"
     },
     {
       "file": "l1/value_source_ready_run_pending.json",
       "kind": "value_source_ready_run_pending",
       "link": "l1",
-      "producer": "EngineValueSourceReadyValue/EngineFactPublisher",
-      "sha256": "sha256:559d20d934a5756853a11f670f690e42657bf14ed86817c94c9d64ee707d8ec7"
+      "producer": "EngineFactPublisher::PublishReady",
+      "sha256": "sha256:c63059dc82d8e7a1aaf79b734568a5ab13d1873681ced6907c0d775d97da5d4c"
     },
     {
       "file": "l1/watch_matched_io_pending.json",
       "kind": "watch_matched_io_pending",
       "link": "l1",
-      "producer": "EngineIoWatchMatchValue/EngineRuleWatchMatchValue/EngineFactPublisher",
-      "sha256": "sha256:b2a3c4db8864b1ef9bef951e35337012c53bba7b0403fefeab9b81cb6df361b0"
+      "producer": "EngineFactPublisher::PublishWatch",
+      "sha256": "sha256:0851303aedadc1986b8f5b704f7069c7c20e37e4372c304ee662e28859f3f801"
     },
     {
       "file": "l1/watch_matched_rule_pending.json",
       "kind": "watch_matched_rule_pending",
       "link": "l1",
-      "producer": "EngineIoWatchMatchValue/EngineRuleWatchMatchValue/EngineFactPublisher",
-      "sha256": "sha256:4caa6dfe2f2585705b374e5f64aba40e677930f8613ad9d015e92edbcae285b4"
+      "producer": "EngineFactPublisher::PublishWatch",
+      "sha256": "sha256:2c07706fb69660d41e69ab54f071a472f80c897f6f435f5eb803f34c68afba9d"
     }
   ],
   "link": "l1",
   "schema_version": "manyforge.real_producer_fixture_manifest.v1",
   "sources": {
-    "manyforge_private_stream/src/engine_link.cpp": "sha256:9080dd9fcda1e0325bd91a3da5f518ab35420cb23db383ac6906d28349113e33",
-    "manyforge_roboplan/src/cell_admission_command_codec.cpp": "sha256:268540295a8c1edab8860fcbf1685ae38e278014c0a4e48562b6011071040662",
-    "manyforge_roboplan/src/execution_host_engine_elements.cpp": "sha256:23f147d01597b11f64c16c1c4d1ae23d363bf175a7a05e3a7642a01f797ec408",
-    "manyforge_roboplan/src/execution_host_engine_facts.cpp": "sha256:7a8f28dd8b291a3f949b525f5dd2320e59c66b953d63bfa68f4d128db74cfd08",
-    "manyforge_roboplan/src/execution_host_planning_jobs.cpp": "sha256:04829731a17d1e4519c710acab55751f5111a73dce0ed1dc50f4f7b1f8010f0c",
-    "manyforge_roboplan/src/execution_host_responses.cpp": "sha256:49111ab66040129117365d7a916ff540fe3e4b2187c2a48018ec4b10efe14363",
-    "manyforge_roboplan/src/execution_host_simulation_requests.cpp": "sha256:15c955ae23bdc0acf0ac5bed87de05de6c964cc8d5b96c502282ccc37e3084ee",
-    "manyforge_roboplan/src/execution_host_surface.cpp": "sha256:e33a28424f1b2950116ae499e0fc3cf3bb13f1415c50ffff845a7cd391bc5892",
-    "manyforge_roboplan/src/execution_host_surface_engine.cpp": "sha256:0feb0d333a7f6467204e1595cda093d48a2c87a2c68851b309f1a679608aa930",
-    "manyforge_roboplan/test/generate_l1_producer_fixtures.cpp": "sha256:a305a869d22a45c3a6af3670782fbfcffc06ba42e93dc0faaad0d8cbf279bfbf"
+    "manyforge_private_stream/src/engine_link.cpp": "sha256:adc9a2182b7c1d4f05edc9f043bf74119ff0e43397bddc4a7926c63fe92f4c8f",
+    "manyforge_private_stream/src/engine_link_connection.cpp": "sha256:ac1bdec7b619f123b58c793b9ae3310949695d9eb84d730be8a130c5a6e497f9",
+    "manyforge_roboplan/src/cell_admission_command_codec.cpp": "sha256:28bf531649948544c3dd483e3544b2aba72335ced0f548ef9cf32c97fdc6e964",
+    "manyforge_roboplan/src/execution_host_engine_elements.cpp": "sha256:cd44910ef32a42f8f367ba6baf1287908b03ac77bc2adca9ecc7c5c81c0f8250",
+    "manyforge_roboplan/src/execution_host_engine_facts.cpp": "sha256:ef405712710ea29bd406a40b76d1633c4f0fe6fa912ebed4775273d5f7f7d9e1",
+    "manyforge_roboplan/src/execution_host_engine_routing.cpp": "sha256:f20b0aee59ec13dded54311dd54105670efaac1d54407d9c73f16fcbf3f4c82f",
+    "manyforge_roboplan/src/execution_host_planning_jobs.cpp": "sha256:daa135f177c0c0e6f05eb23112b3399a0b36b9f7da51834174a17c2adb90573c",
+    "manyforge_roboplan/src/execution_host_simulation_requests.cpp": "sha256:c9256bbda07590b3d5e0745157acbdf7054341b5a68052eaaefff74975ac3150",
+    "manyforge_roboplan/src/execution_host_surface.cpp": "sha256:7c11e07fc2187e5e097ec646045f4f05cbcf914a6a8c88050cda387afe627dee",
+    "manyforge_roboplan/src/execution_host_surface_engine.cpp": "sha256:759fd1e980dda6859611bd286af4c97085d62f808521b74e99280d059a24546c",
+    "manyforge_roboplan/src/execution_host_typed_values.cpp": "sha256:bea2cae94a35fd1b0c5f36f1ad37abd02539c5e1a988f9204ac442bb8bed841a",
+    "manyforge_roboplan/test/generate_l1_producer_fixtures.cpp": "sha256:cda493adcdcf7b09e7dd3d3b5b309f2bc9b928e856b43e012405d6e4081ab865"
   }
 }

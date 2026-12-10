@@ -191,7 +191,9 @@ std::vector<std::jthread> ComponentCoordinator::SetComponents(
   }
   // The removed actions' stop callbacks run after the lock.
   for (auto& worker : removed) worker.request_stop();
-  Refresh();
+  // The host's reconciliation lane publishes the change on its next pass
+  // (OD-499 (57) F11; OD-510 (1)).
+  NotifyComponentChange();
   return removed;
 }
 
@@ -429,9 +431,11 @@ Result<ComponentActionInProgress> ComponentCoordinator::SubmitRecoveryEnable(
       return Reply::Err(action_error("component_action_refused", "The component action could not start",
                                      component_id, ComponentAction::kEnable));
     }
-    // Joined after Refresh, without the lock.
+    // Joined without the lock.
     auto finished = StoreWorker(component_id, adapter, accepted, std::move(worker));
-    Refresh();
+    // The host's reconciliation lane publishes the change on its next pass
+    // (OD-499 (57) F11; OD-510 (1)).
+    NotifyComponentChange();
     return Reply::Ok(accepted);
   }
 }
@@ -657,9 +661,11 @@ Result<ComponentActionInProgress> ComponentCoordinator::Submit(const std::string
       }
       throw;
     }
-    // Joined after Refresh, without the lock.
+    // Joined without the lock.
     auto finished = StoreWorker(component_id, adapter, accepted, std::move(worker));
-    Refresh();
+    // The host's reconciliation lane publishes the change on its next pass
+    // (OD-499 (57) F11; OD-510 (1)).
+    NotifyComponentChange();
     return Reply::Ok(accepted);
   }
 }
@@ -842,15 +848,16 @@ void ComponentCoordinator::Finish(const std::string& component_id,
     entry->interrupted = false;
     if (result) entry->last_action = std::move(result);
   }
-  Refresh();
+  // The host's reconciliation lane publishes the change on its next pass
+  // (OD-499 (57) F11; OD-510 (1)).
+  NotifyComponentChange();
 }
 
 void ComponentCoordinator::InterruptActions() {
   InterruptActionsOf([](std::string_view) { return true; });
 }
 
-void ComponentCoordinator::Refresh() {
-  std::lock_guard refresh_lock(refresh_mutex_);
+std::optional<std::int64_t> ComponentCoordinator::Refresh() {
   struct Snapshot {
     std::string component_id;
     std::optional<std::string> owner_id;
@@ -880,8 +887,11 @@ void ComponentCoordinator::Refresh() {
   const auto utc_now = utc_now_ns();
   std::vector<ComponentState> states;
   states.reserve(snapshots.size());
+  std::optional<std::int64_t> next_change;
   for (auto& snapshot : snapshots) {
     auto observed = snapshot.adapter->State(now);
+    if (const auto at = snapshot.adapter->NextStateChangeAt(now); at && (!next_change || *at < *next_change))
+      next_change = at;
     observed.component_id = std::move(snapshot.component_id);
     observed.owner_id = std::move(snapshot.owner_id);
     observed.role = std::move(snapshot.role);
@@ -914,7 +924,17 @@ void ComponentCoordinator::Refresh() {
   }
   {
     std::lock_guard lock(mutex_);
-    if (closing_) return;
+    if (closing_) return std::nullopt;
+    // OD-311, OD-510 (1): a pass that read the component set SetComponents
+    // has since replaced publishes nothing; a leaving component's adapter may
+    // have been read while its process stopped. SetComponents raised the wake
+    // after this pass's generation read, so the next pass runs at once with
+    // the new set.
+    if (!std::equal(snapshots.begin(), snapshots.end(), entries_.begin(), entries_.end(),
+                    [](const Snapshot& snapshot, const Entry& entry) {
+                      return snapshot.adapter == entry.adapter;
+                    }))
+      return std::nullopt;
     for (auto& state : states) {
       const auto previous = std::find_if(published_.begin(), published_.end(),
           [&](const auto& row) { return row.component_id == state.component_id; });
@@ -925,7 +945,7 @@ void ComponentCoordinator::Refresh() {
     // (a later mark waits for a read after it).
     const bool forward = std::any_of(snapshots.begin(), snapshots.end(),
                                      [](const Snapshot& snapshot) { return snapshot.forward; });
-    if (!forward && same_states(states, published_)) return;
+    if (!forward && same_states(states, published_)) return next_change;
     published_ = states;
     for (std::size_t index = 0; forward && index < snapshots.size(); ++index) {
       if (!snapshots[index].forward) continue;
@@ -936,6 +956,7 @@ void ComponentCoordinator::Refresh() {
     }
   }
   publish_(states);
+  return next_change;
 }
 
 std::optional<std::string> ComponentCoordinator::ReserveForApply(

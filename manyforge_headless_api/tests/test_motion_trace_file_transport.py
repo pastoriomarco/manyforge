@@ -4,7 +4,6 @@ from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import fcntl
 import hashlib
-import json
 import math
 import os
 from pathlib import Path
@@ -58,7 +57,14 @@ def _normal_trace():
         "schema_version": "manyforge.volatile_motion_trace.v2",
         "application_start_id": "3f9a00000000ffff",
         "volatile": True,
-        "coverage": {"truncated": False, "evicted_goals": 0},
+        # The host's shape (volatile_motion_trace.cpp Snapshot).
+        "retention": {"goal_limit": 64, "goal_byte_limit": 1048576, "sample_limit": 4096,
+                      "sample_byte_limit": 1048576, "scale_event_limit": 256},
+        "coverage": {"truncated": False, "evicted_goals": 0, "omitted_captures": 0,
+                     "omitted_goals": [], "dropped_samples": 0, "omitted_samples": 0,
+                     "evicted_scale_events": 0, "omitted_scale_events": 0,
+                     "capture_failures": 0, "association_missing": 0,
+                     "node_scope_unavailable": 2, "exported_bytes": 0},
         "goals": goals,
         "controller_samples": [{"cursor_s": 0.5, "applied_factor": 0.5,
                                 "reference_v": [0, 0.5]}],
@@ -121,11 +127,11 @@ def test_inline_trace_above_default_send_buffer_crosses_real_seqpacket(monkeypat
     listener's never reaches it) and accepted unchanged by the parser."""
     monkeypatch.delenv("MANYFORGE_MOTION_TRACE_DIR", raising=False)
     trace = _normal_trace()
-    trace["goals"][1]["trajectory"]["points"] *= 3000
-    response = rfc8785.dumps({"api_version": "manyforge.execution_command_response.v7",
-                              "command": "read_volatile_motion_trace", "ok": True,
-                              "trace": trace})
-    assert 212_992 < len(response) < 400_000
+    trace["goals"][1]["trajectory"]["points"] *= 1000
+    response = core.encode_execution_reply({"api_version": "manyforge.execution_command_response.v7",
+                                            "command": "read_volatile_motion_trace", "ok": True,
+                                            "trace": trace})
+    assert 212_992 < len(response) <= core.MAXIMUM_EXECUTION_RESPONSE_BYTES
     endpoint = tmp_path / EXECUTION_SOCKET_FILE
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
         listener.bind(str(endpoint))
@@ -138,7 +144,7 @@ def test_inline_trace_above_default_send_buffer_crosses_real_seqpacket(monkeypat
             with connection:
                 connection.settimeout(3)
                 connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 * 1024 * 1024)
-                command = json.loads(connection.recv(4096))
+                command = core.decode_execution_command(connection.recv(4096))
                 assert connection.send(response) == len(response)
                 return command
 
@@ -161,9 +167,9 @@ def test_large_trace_crosses_real_small_seqpacket_only_as_file_metadata(monkeypa
     payload = rfc8785.dumps(trace)
     assert 212_992 < len(payload) < _MAX_BYTES
     metadata, path = _write_payload(tmp_path, payload)
-    response = rfc8785.dumps({"api_version": "manyforge.execution_command_response.v7",
-                              "ok": True, "command": "read_volatile_motion_trace",
-                              "trace_file": metadata})
+    response = core.encode_execution_reply({"api_version": "manyforge.execution_command_response.v7",
+                                            "ok": True, "command": "read_volatile_motion_trace",
+                                            "trace_file": metadata})
     assert len(response) < 1024
     endpoint = tmp_path / EXECUTION_SOCKET_FILE
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
@@ -177,7 +183,7 @@ def test_large_trace_crosses_real_small_seqpacket_only_as_file_metadata(monkeypa
             with connection:
                 connection.settimeout(3)
                 connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
-                command = json.loads(connection.recv(4096))
+                command = core.decode_execution_command(connection.recv(4096))
                 assert len(payload) > connection.getsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF)
                 assert connection.send(response) == len(response)
                 return command

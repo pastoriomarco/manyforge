@@ -3,6 +3,7 @@
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_deployment/runtime_contract_registry.hpp>
 #include <manyforge_core/types/application_identity.hpp>
+#include <manyforge_private_stream/packet_framing.hpp>
 #include <fcntl.h>
 #include <poll.h>
 #include <sys/file.h>
@@ -649,19 +650,13 @@ ExchangeManagerCommand(const std::filesystem::path &manager_run_root,
   Require(!stop_token.stop_requested(), "Manager scene request cancelled");
   Require(ready > 0 && (inbound.revents & POLLIN) != 0,
           "Manager closed the connection before answering the scene request");
-  std::vector<char> buffer(kMaximumManagerResponseBytes);
-  iovec vector{buffer.data(), buffer.size()};
-  msghdr message{};
-  message.msg_iov = &vector;
-  message.msg_iovlen = 1U;
-  ssize_t received = -1;
-  do {
-    received = ::recvmsg(descriptor.get(), &message, 0);
-  } while (received < 0 && errno == EINTR);
-  Require(received > 0 && (message.msg_flags & MSG_TRUNC) == 0,
-          "Manager scene response is empty or oversized");
-  const std::string_view response_bytes(buffer.data(),
-                                        static_cast<std::size_t>(received));
+  // The reply's marked packets (packet_framing.hpp, OD-470 (bl) 139).
+  std::string response_bytes;
+  bool over = false;
+  const auto read = private_stream::ReadMessage(descriptor.get(), -1, response_bytes,
+                                                kMaximumManagerResponseBytes, over, std::nullopt);
+  Require(read == private_stream::PacketRead::kLast && !over && !response_bytes.empty(),
+          "Manager scene response is empty, malformed or oversized");
   const auto parsed = deployment::parse_strict_json_model_yaml(response_bytes);
   Require(content_identity::canonical_json(parsed.root()) == response_bytes &&
               parsed.root().is_object() &&

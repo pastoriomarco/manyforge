@@ -149,6 +149,11 @@ public:
   void Attach(std::shared_ptr<IIoBankLink> link);
 
   [[nodiscard]] core::ComponentState State(std::int64_t now_ns) const override;
+  /// OD-499 (57) F11: a fresh stream turns stale, and a stale one's
+  /// repeating samples stop counting, one nanosecond after the stale bound.
+  /// A sample that changes what State() reads, and every command change,
+  /// is reported (`NotifyComponentChange`).
+  [[nodiscard]] std::optional<std::int64_t> NextStateChangeAt(std::int64_t now_ns) const override;
   [[nodiscard]] core::ActionResult Run(core::ComponentAction action,
                                        std::stop_token stop) override;
   [[nodiscard]] std::vector<core::Capability> capabilities() const override;
@@ -194,6 +199,11 @@ private:
   };
 
   void NotifyLocked();
+  /// OnState under the mutex.
+  [[nodiscard]] std::vector<core::IoSignalUpdateDTO> OnStateLocked(const IoBankStateSample &sample);
+  /// What State() reads from the samples at `now_ns`: fresh, any output
+  /// unknown, samples still repeating (one bit each).
+  [[nodiscard]] unsigned SampleFactsLocked(std::int64_t now_ns) const;
   void EndLocked(Command &command, std::optional<std::int64_t> decided_at_ns);
   void UnknownLocked(const std::shared_ptr<Command> &command, const std::string &why);
   [[nodiscard]] std::uint32_t NextSeqLocked();

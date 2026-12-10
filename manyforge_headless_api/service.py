@@ -158,7 +158,6 @@ _PROGRAM_RUN_STATES = frozenset(
         "halting",
         "halted",
         "stopping",
-        "finalizing",
         "stopped",
         "succeeded",
         "failed",
@@ -171,7 +170,6 @@ _ACTIVE_PROGRAM_RUN_STATES = frozenset(
         "halting",
         "halted",
         "stopping",
-        "finalizing",
     }
 )
 
@@ -708,7 +706,8 @@ class HeadlessService:
         self._apply_scene_stop = Event()
         # OD-293: a leaf lock; the Manager status follower bumps the counter
         # on each change it applies to the mirror (and on liveness changes),
-        # waking scene commits that wait for their publication, and counts
+        # waking scene commits that wait for their publication and the Apply
+        # follower's next read (W2), and counts
         # the ends of its subscription (the Manager gone).
         self._manager_status = Condition(Lock())
         self._manager_status_changes = 0
@@ -752,6 +751,8 @@ class HeadlessService:
                 ),
                 committed_activation=lambda: self.committed_scenario_activation(),
                 wake=lambda: self.notify_committed_apply(),
+                status_changed=self._manager_status,
+                status_changes=lambda: self._manager_status_changes,
             )
         )
 
@@ -2330,7 +2331,12 @@ class HeadlessService:
         projection: dict[str, Any],
         *,
         expected_program_run_id: int | None = None,
+        node_policy_digest: str | None = None,
     ) -> dict[str, Any]:
+        """``node_policy_digest``: the digest of these exact node policies,
+        computed by an earlier validation of an identical value (the run's
+        capture does not change while it runs); else it is computed here."""
+
         expected_fields = {
             "active_operation_count",
             "capture",
@@ -2354,6 +2360,8 @@ class HeadlessService:
             "schema_version",
             "state",
             "tree_status",
+            # The run's Program values revision (OD-470 (ao), W13).
+            "values_revision",
         }
         capture_fields = {
             "applied_record_digest",
@@ -2384,7 +2392,9 @@ class HeadlessService:
         )
         try:
             calculated_policy_digest = (
-                "sha256:" + hashlib.sha256(rfc8785.dumps(node_policies)).hexdigest()
+                node_policy_digest
+                if node_policy_digest is not None
+                else "sha256:" + hashlib.sha256(rfc8785.dumps(node_policies)).hexdigest()
                 if isinstance(node_policies, list)
                 else None
             )
@@ -2409,6 +2419,8 @@ class HeadlessService:
             not in {"invalid", "running", "success", "failure"}
             or type(projection.get("node_status_revision")) is not int
             or not 1 <= projection["node_status_revision"] <= 9_007_199_254_740_991
+            or type(projection.get("values_revision")) is not int
+            or not 0 <= projection["values_revision"] <= 9_007_199_254_740_991
             or not isinstance(node_statuses, dict)
             or len(node_statuses) > 100_000
             or any(
@@ -3923,6 +3935,9 @@ class HeadlessService:
         )
         return {
             "schema_version": "manyforge.headless_health.v1",
+            # This application start (OD-516 (1)): the launcher's and
+            # dev-workbench's Program-runner probes name it in their Hello.
+            "application_start_id": self.admission.application_start_id,
             "status_scope": "headless_projection",
             "status": "ready" if projection_ready else "degraded",
             "headless_projection_ready": projection_ready,

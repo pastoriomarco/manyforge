@@ -1,6 +1,7 @@
 #include <manyforge_core/types/application_identity.hpp>
 #include "../src/program_runner_publisher_fault_internal.hpp"
 #include "../src/manager_reference_diagnostics_internal.hpp"
+#include "../src/manager_local_exchange_internal.hpp"
 #include <fcntl.h>
 #include <gtest/gtest.h>
 #include <poll.h>
@@ -52,11 +53,19 @@
 #include <thread>
 #include <variant>
 #include <vector>
+#include <manyforge_link_schema/l2_link_generated.h>
+#include <manyforge_link_schema/execution_command_generated.h>
+#include <manyforge_link_schema/execution_reply_generated.h>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
 #include <manyforge_private_stream/engine_link.hpp>
 #include <manyforge_private_stream/engine_link_connection.hpp>
+#include <manyforge_private_stream/packet_framing.hpp>
 #include <manyforge_private_stream/private_stream_server.hpp>
+// The test-only reader of the link schemas' canonical-JSON view.
+#include "json_view.hpp"
 
 #include "manyforge_headless/cell_admission_readiness_reducer.hpp"
+#include "manyforge_headless/gateway_core.hpp"
 #include <functional>
 #if defined(MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST)
 // The engine's own liveness answers (the scene element table).
@@ -64,6 +73,13 @@
 #include <manyforge_program_engine/cycle_owner.hpp>
 #include <manyforge_program_engine/engine_liveness.hpp>
 #include <manyforge_program_engine/engine_surface.hpp>
+#include <manyforge_program_engine/clock.hpp>
+#include <manyforge_program_engine/event_loop.hpp>
+#include <manyforge_program_engine/eventfd_waiter.hpp>
+#include <manyforge_program_engine/program_command_port.hpp>
+#include <manyforge_program_engine/records_writer.hpp>
+#include <manyforge_program_engine/run_owner.hpp>
+#include <manyforge_program_engine/run_starter.hpp>
 #endif
 
 namespace manyforge::headless {
@@ -200,64 +216,58 @@ TEST(ManagerCellAdmissionReadinessReducer,
   EXPECT_EQ(bounded->message.size(), 1024U);
 }
 
+/// A P3RunnerFault (p3.fbs) in its own buffer, as the heartbeat
+/// acknowledgement carries it (test-only builder).
+class RunnerFaultBuffer final {
+ public:
+  RunnerFaultBuffer(const manyforge::link::P3RunnerFaultCode code,
+                    const std::string_view message) {
+    const auto text = builder_.CreateString(message.data(), message.size());
+    const auto details = manyforge::link::CreateP3FaultDetails(builder_);
+    builder_.Finish(manyforge::link::CreateP3RunnerFault(builder_, code, text, details));
+  }
+  [[nodiscard]] const manyforge::link::P3RunnerFault *get() const {
+    return flatbuffers::GetRoot<manyforge::link::P3RunnerFault>(
+        builder_.GetBufferPointer());
+  }
+
+ private:
+  flatbuffers::FlatBufferBuilder builder_;
+};
+
 TEST(ManagerProgramRunnerFault, NullableTypedErrorIsClosedAndBounded) {
-  using content_identity::CanonicalValue;
-  const auto fault = [](std::string message =
-                            "final key write was not acknowledged",
-                        std::string code = "program_bbkey_publication_failed") {
-    return CanonicalValue(CanonicalValue::Object{
-        {"code", CanonicalValue(std::move(code))},
-        {"message", CanonicalValue(std::move(message))},
-        {"details", CanonicalValue(CanonicalValue::Object{})}});
-  };
-  EXPECT_FALSE(detail::DecodeProgramRunnerFault(CanonicalValue(nullptr)));
-  // OD-267: the closed set of Runner-fault codes.
-  for (const auto code :
-       {"program_bbkey_publication_failed", "program_engine_internal_error"}) {
-    const auto decoded = detail::DecodeProgramRunnerFault(
-        fault("final key write was not acknowledged", code));
+  using manyforge::link::P3RunnerFaultCode;
+  EXPECT_FALSE(detail::DecodeProgramRunnerFault(nullptr));
+  // OD-267, OD-470 (bd) 99: the closed set of Runner-fault codes (the typed
+  // enum P3RunnerFaultCode), including the link-lost codes.
+  for (const auto &[code, text] :
+       {std::pair{P3RunnerFaultCode::program_bbkey_publication_failed,
+                  "program_bbkey_publication_failed"},
+        std::pair{P3RunnerFaultCode::program_engine_internal_error,
+                  "program_engine_internal_error"},
+        std::pair{P3RunnerFaultCode::execution_owner_connection_lost,
+                  "execution_owner_connection_lost"},
+        std::pair{P3RunnerFaultCode::manager_connection_lost, "manager_connection_lost"},
+        std::pair{P3RunnerFaultCode::model_receiver_connection_lost,
+                  "model_receiver_connection_lost"}}) {
+    const RunnerFaultBuffer fault(code, "final key write was not acknowledged");
+    const auto decoded = detail::DecodeProgramRunnerFault(fault.get());
     ASSERT_TRUE(decoded);
-    EXPECT_EQ(decoded->code, code);
+    EXPECT_EQ(decoded->code, text);
     EXPECT_EQ(decoded->message, "final key write was not acknowledged");
     EXPECT_TRUE(decoded->details.empty());
   }
-  for (const auto &invalid :
-       {CanonicalValue(false),
-        CanonicalValue(CanonicalValue::Object{
-            {"code", CanonicalValue("program_bbkey_publication_failed")}}),
-        CanonicalValue(CanonicalValue::Object{
-            {"code", CanonicalValue("program_runner_liveness_probe")},
-            {"message", CanonicalValue("alive")},
-            {"details", CanonicalValue(CanonicalValue::Object{})}}),
-        fault("failed", "program_run_scheduling_failed"),
-        fault("failed", "program_runner_fault"),
-        CanonicalValue(CanonicalValue::Object{
-            {"code", CanonicalValue("program_bbkey_publication_failed")},
-            {"message", CanonicalValue("failed")},
-            {"details",
-             CanonicalValue(CanonicalValue::Object{
-                 {"failure_predicate", CanonicalValue("caller.asserted")}})}}),
-        fault(std::string(1025U, 'x'))}) {
-    EXPECT_THROW(
-        static_cast<void>(detail::DecodeProgramRunnerFault(invalid)),
-        std::invalid_argument);
-  }
-  // Invalid UTF-8 never reaches the decoder: no CanonicalValue can hold it.
-  EXPECT_THROW(static_cast<void>(
-                   fault(std::string("bad") + static_cast<char>(0xff))),
-               content_identity::CanonicalValueError);
-}
-
-TEST(ManagerProgramRunnerFault,
-     RawStateIsClosedBeforeDigestAndFaultClassification) {
-  EXPECT_EQ(detail::DecodeProgramRunnerManagerState("current"),
-            core::ManagerLivenessStateDTO::kCurrent);
-  EXPECT_EQ(detail::DecodeProgramRunnerManagerState("unreconciled"),
-            core::ManagerLivenessStateDTO::kUnreconciled);
-  for (const auto state : {"garbage", "expired", "", "Current"}) {
-    EXPECT_THROW(
-        static_cast<void>(detail::DecodeProgramRunnerManagerState(state)),
-        std::invalid_argument);
+  // A code outside the enum (the verifier does not check enum ranges), a
+  // message over 1024 bytes, and text that is not UTF-8 NFC are refused.
+  for (const auto &[code, message] :
+       {std::pair{static_cast<P3RunnerFaultCode>(200U), std::string("failed")},
+        std::pair{P3RunnerFaultCode::program_bbkey_publication_failed,
+                  std::string(1025U, 'x')},
+        std::pair{P3RunnerFaultCode::program_bbkey_publication_failed,
+                  std::string("bad") + static_cast<char>(0xff)}}) {
+    const RunnerFaultBuffer fault(code, message);
+    EXPECT_THROW(static_cast<void>(detail::DecodeProgramRunnerFault(fault.get())),
+                 std::invalid_argument);
   }
 }
 
@@ -267,15 +277,10 @@ TEST(ManagerProgramRunnerFault,
   cycle.state = core::ProgramCycleStateDTO::kRunning;
   cycle.program_run_id = core::ProgramRunNumber(107U);
   cycle.cycle_claim_generation = core::CellAdmissionClaimGeneration(9U);
-  const auto fault =
-      content_identity::CanonicalValue(content_identity::CanonicalValue::Object{
-          {"code", content_identity::CanonicalValue(
-                       "program_bbkey_publication_failed")},
-          {"message", content_identity::CanonicalValue("key ACK missing")},
-          {"details", content_identity::CanonicalValue(
-                          content_identity::CanonicalValue::Object{})}});
-  EXPECT_NO_THROW(detail::CheckProgramRunnerHealth(
-      content_identity::CanonicalValue(nullptr), cycle, false));
+  const RunnerFaultBuffer buffer(
+      manyforge::link::P3RunnerFaultCode::program_bbkey_publication_failed, "key ACK missing");
+  const auto *fault = buffer.get();
+  EXPECT_NO_THROW(detail::CheckProgramRunnerHealth(nullptr, cycle, false));
   EXPECT_THROW(detail::CheckProgramRunnerHealth(fault, cycle, false),
                std::invalid_argument);
   try {
@@ -300,18 +305,12 @@ TEST(ManagerProgramRunnerFault,
 
 TEST(ManagerProgramRunnerFault, FencedEngineInternalErrorIsTyped) {
   auto cycle = IdleCycleStatus();
-  // liveness v3: the tick-worker fault is gone; the engine's internal error
-  // (OD-411 R19) is a fault like it.
-  EXPECT_FALSE(detail::IsProgramRunnerFaultCode("program_tick_worker_failed"));
-  const auto fault =
-      content_identity::CanonicalValue(content_identity::CanonicalValue::Object{
-          {"code",
-           content_identity::CanonicalValue("program_engine_internal_error")},
-          {"message", content_identity::CanonicalValue("RuntimeError: boom")},
-          {"details", content_identity::CanonicalValue(
-                          content_identity::CanonicalValue::Object{})}});
+  // liveness v3: the tick-worker fault is gone (not in P3RunnerFaultCode);
+  // the engine's internal error (OD-411 R19) is a fault like it.
+  const RunnerFaultBuffer fault(
+      manyforge::link::P3RunnerFaultCode::program_engine_internal_error, "RuntimeError: boom");
   try {
-    detail::CheckProgramRunnerHealth(fault, cycle, true);
+    detail::CheckProgramRunnerHealth(fault.get(), cycle, true);
     FAIL() << "the engine's internal error did not stop normal renewal progression";
   } catch (const detail::ProgramRunnerFault &error) {
     EXPECT_EQ(error.cycle(), cycle);
@@ -451,6 +450,7 @@ RequiredMember(const content_identity::CanonicalValue &value,
   return *member;
 }
 
+#if defined(MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST)
 /// Whether one Manager source value pairs its active publication with Apply
 /// records of the same generation: the Apply that installed the active
 /// configuration is among the (at most three) records, and no record names a
@@ -484,6 +484,7 @@ bool ManagerSourceHistoryIsOneGeneration(
   }
   return installer;
 }
+#endif
 
 const std::string &RequiredText(const content_identity::CanonicalValue &value,
                                 const std::string_view name) {
@@ -621,9 +622,6 @@ public:
   }
   [[nodiscard]] std::filesystem::path manager_run_root() const {
     return root_ / "manager-run";
-  }
-  [[nodiscard]] std::filesystem::path program_cycle_journal() const {
-    return root_ / "program-cycle.sqlite3";
   }
   [[nodiscard]] std::filesystem::path socket_path() const {
     return manager_run_root() / "manager-command.sock";
@@ -1055,7 +1053,6 @@ public:
     const auto application_start_id = ApplicationStartIdOf(directory_);
     const auto execution_run_root = directory_.execution_run_root().string();
     const auto manager_run_root = directory_.manager_run_root().string();
-    const auto journal = directory_.program_cycle_journal().string();
     const auto socket = socket_path_.string();
     const auto log = log_path_.string();
     pid_ = ::fork();
@@ -1074,8 +1071,7 @@ public:
       ::execl(MANYFORGE_HEADLESS_TEST_PROGRAM_ENGINE,
               MANYFORGE_HEADLESS_TEST_PROGRAM_ENGINE, "--manager-run-root",
               manager_run_root.c_str(), "--execution-run-root",
-              execution_run_root.c_str(), "--cycle-journal-path",
-              journal.c_str(), "--manager-liveness-socket", socket.c_str(),
+              execution_run_root.c_str(), "--manager-liveness-socket", socket.c_str(),
               "--cell-id", cell_id_.c_str(), "--application-start-id",
               application_start_id.c_str(), static_cast<char *>(nullptr));
       ::_exit(127);
@@ -1332,8 +1328,91 @@ pid_t WaitForSoleManagedChild(const pid_t manager,
 }
 #endif
 
+/// The execution host's sockets (`execution-*.sock`) carry typed frames
+/// (OD-470 (b), (s)): a command is its ExecutionCommand frame, built from the
+/// command's JSON through the schema's JSON view (the root `schema_version`
+/// added, OD-470 (j)), and the reply is one ExecutionReply packet, read back
+/// as its JSON view. The Manager's sockets carry the JSON as it is.
+[[nodiscard]] bool IsExecutionHostSocket(const std::filesystem::path &path) {
+  return path.filename().string().starts_with("execution-");
+}
+
+[[nodiscard]] std::string ExecutionCommandFrame(const std::string &json) {
+  auto members = deployment::parse_strict_json_model_yaml(json).root().as_object();
+  members.emplace_back("schema_version",
+                       content_identity::CanonicalValue(static_cast<double>(link::catalog::kExecutionCommandSchemaVersion)));
+  const auto frame = link::json_view::MessageFromJson(
+      "ExecutionCommand", content_identity::canonical_json(content_identity::CanonicalValue(std::move(members))));
+  return {reinterpret_cast<const char *>(frame.data()), frame.size()};
+}
+
+/// One ExecutionReply packet, verified, as its JSON view.
+[[nodiscard]] std::string ExecutionReplyJson(const std::string &bytes) {
+  flatbuffers::Verifier verifier(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size());
+  if (!link::ExecutionReplyBufferHasIdentifier(bytes.data()) ||
+      !link::VerifyExecutionReplyBuffer(verifier))
+    throw std::runtime_error("execution host reply is not a verified frame");
+  return link::json_view::MessageToJson("ExecutionReply",
+                                        reinterpret_cast<const std::uint8_t *>(bytes.data()));
+}
+
+[[nodiscard]] std::string ExecutionReplyText(const int client) {
+  std::string bytes(core::kMaximumCellAdmissionJsonResponseBytes, '\0');
+  const auto count = ::recv(client, bytes.data(), bytes.size(), MSG_TRUNC);
+  if (count <= 0 || static_cast<std::size_t>(count) > bytes.size())
+    throw std::runtime_error("execution host reply is absent or oversized");
+  bytes.resize(static_cast<std::size_t>(count));
+  return ExecutionReplyJson(bytes);
+}
+
+/// A host stand-in's reply frame: the reply's JSON through the schema's view
+/// with the root `schema_version` (OD-470 (b), (j)), the one ExecutionReply
+/// packet the host sends (C13).
+[[nodiscard]] std::string ExecutionReplyFrame(const std::string &json) {
+  auto members = deployment::parse_strict_json_model_yaml(json).root().as_object();
+  members.emplace_back("schema_version",
+                       content_identity::CanonicalValue(static_cast<double>(link::catalog::kExecutionReplySchemaVersion)));
+  const auto frame = link::json_view::MessageFromJson(
+      "ExecutionReply", content_identity::canonical_json(content_identity::CanonicalValue(std::move(members))));
+  return {reinterpret_cast<const char *>(frame.data()), frame.size()};
+}
+
+/// The command of the one request frame a host stand-in received on
+/// `client`, verified with the host's bounds (VerifiedExecutionCommand).
+[[nodiscard]] link::Command ExecutionCommandReceived(const int client) {
+  std::string bytes(gateway::kMaximumExecutionPacketBytes, '\0');
+  const auto count = ::recv(client, bytes.data(), bytes.size(), MSG_TRUNC);
+  if (count <= 0 || static_cast<std::size_t>(count) > bytes.size())
+    throw std::runtime_error("execution command is absent or oversized");
+  flatbuffers::Verifier::Options options;
+  options.max_depth = link::catalog::kExecutionCommandVerifierMaxDepth;
+  options.max_tables = link::catalog::kExecutionCommandVerifierMaxTables;
+  flatbuffers::Verifier verifier(reinterpret_cast<const std::uint8_t *>(bytes.data()),
+                                 static_cast<std::size_t>(count), options);
+  if (!link::VerifyExecutionCommandBuffer(verifier))
+    throw std::runtime_error("execution command is not a verified frame");
+  const auto *command = link::GetExecutionCommand(bytes.data());
+  if (command->schema_version() != link::catalog::kExecutionCommandSchemaVersion)
+    throw std::runtime_error("execution command names another schema version");
+  return command->command_type();
+}
+
+/// The host's answers the run readiness read waits for (execution_reply.fbs
+/// ReadComponentModelReply, ControlStateReply): an empty component model and
+/// a control state with no manual operation.
+[[nodiscard]] std::string ComponentModelReply() {
+  return ExecutionReplyFrame(
+      R"({"api_version":"manyforge.execution_command_response.v7","cell_latch":{"causes":[],"latched":false},"command":"read_component_model","component_states":[],"execution_blocks":[],"ok":true,"program_motion_component_ids":[],"required_signal_ids":[],"rule_holds":[],"signal_samples":[]})");
+}
+[[nodiscard]] std::string ControlStateReply() {
+  return ExecutionReplyFrame(
+      R"({"api_version":"manyforge.execution_command_response.v7","command":"control_state","control_state":{"cell_stop_action":{"available":true,"last_completed":null,"last_event_id":null,"unavailable_reason":null},"manual_operations":[],"observed_targets":[],"runtime_scale_control":null,"schema_version":"manyforge.execution_control_state.v8"},"identity":{"active_publication_generation":1,"application_start_id":"0000000000000001","cell_id":"cell.test","control_management_mode":"component_lifecycle","graph_revision":"graph.test","retained_bundle_id":"bundle.test","schema_version":"manyforge.execution_identity.v5"},"ok":true})");
+}
+
 std::string SendCommand(const std::filesystem::path &path,
-                        const std::string &request) {
+                        const std::string &json_request) {
+  const bool host = IsExecutionHostSocket(path);
+  const std::string request = host ? ExecutionCommandFrame(json_request) : json_request;
   const int client = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
   if (client < 0) {
     throw std::runtime_error("Manager command client socket failed");
@@ -1357,25 +1436,26 @@ std::string SendCommand(const std::filesystem::path &path,
     static_cast<void>(::close(client));
     throw std::runtime_error("Manager command send failed");
   }
-  char probe{};
-  ssize_t response_size = -1;
-  do {
-    response_size = ::recv(client, &probe, 1U, MSG_PEEK | MSG_TRUNC);
-  } while (response_size < 0 && errno == EINTR);
-  if (response_size <= 0 ||
-      static_cast<std::size_t>(response_size) >
-          core::kMaximumCellAdmissionJsonResponseBytes) {
+  if (host) {
+    std::string reply;
+    try {
+      reply = ExecutionReplyText(client);
+    } catch (...) {
+      static_cast<void>(::close(client));
+      throw;
+    }
     static_cast<void>(::close(client));
-    throw std::runtime_error("Manager command response is invalid");
+    return reply;
   }
-  std::string response(static_cast<std::size_t>(response_size), '\0');
-  ssize_t received = -1;
-  do {
-    received = ::recv(client, response.data(), response.size(), 0);
-  } while (received < 0 && errno == EINTR);
+  // The reply's marked packets (packet_framing.hpp).
+  std::string response;
+  bool over = false;
+  const auto read = private_stream::ReadMessage(
+      client, -1, response, core::kMaximumCellAdmissionJsonResponseBytes, over,
+      std::nullopt);
   static_cast<void>(::close(client));
-  if (received != response_size) {
-    throw std::runtime_error("Manager command response changed during read");
+  if (read != private_stream::PacketRead::kLast || over || response.empty()) {
+    throw std::runtime_error("Manager command response is invalid");
   }
   return response;
 }
@@ -1589,7 +1669,11 @@ content_identity::CanonicalValue PublishTestPreparedActivation(
 /// Apply of the empty intent) applied without a Program, and return its id.
 std::string PublishTestCloseWithoutProgram(
     const DaemonDirectory &directory,
-    const ManagerApplyFixtureMetadata &fixture) {
+    const ManagerApplyFixtureMetadata &fixture,
+    // Another captured input makes another prepared activation of the Close.
+    const std::string_view captured_input_digest =
+        "sha256:2121212121212121212121212121212121212121212121"
+        "212121212121212121") {
   const auto package_root = directory.apply_package_root();
   const auto close =
       deployment::FilesystemVerifiedRetainedBundleSource(package_root)
@@ -1613,9 +1697,7 @@ std::string PublishTestCloseWithoutProgram(
                "sha256:1515151515151515151515151515151515151515151515"
                "151515151515151515"),
            "/fixtures/scenario.close.scenario"},
-       core::ContentDigest(
-           "sha256:2121212121212121212121212121212121212121212121"
-           "212121212121212121"),
+       core::ContentDigest(std::string(captured_input_digest)),
        "optional"},
       *close, model_map, raw_artifacts);
   PublishPreparedActivationClosure(directory, prepared);
@@ -2169,16 +2251,19 @@ TEST(ManagerDaemonProcess, OneStoreWriterDrainsBeforeTheStoresClose) {
            "/proc/" + std::to_string(manager.pid()) + "/task")) {
     ++threads;
   }
-  // The main thread, the command lane (OD-298), the Apply lane, the one store
+  // The main thread, the command lane (OD-298), the scene lane (OD-498 (i):
+  // the scene element, the one-shot intake and `scene_runtime_observe`), the
+  // Apply lane, the one store
   // writer and the status stream's acceptor (OD-216; no status reader is
   // connected and no liveness socket is configured here), and Headless's run
-  // path to the Program engine (S1.10, OD-416 M1 and M2): the run relay's
-  // listener and intake, the run-status relay's acceptor and relay, and the
-  // run-readiness worker (S2.9: a run's `run_readiness` read is served off
-  // the command lane, since it reads the execution host, whose scene lane
-  // reads the command lane). No History directory is configured here
+  // path to the Program engine (S1.10, OD-416 M1 and M2): the run relay's one
+  // event loop (P1, P2, M1 and M2; OD-497 (21)), and the run-start worker (S2.9: Headless's run-start reads are served off the
+  // command lane; run readiness reads the execution host, whose scene lane
+  // reads the command lane), and the engine link thread (OD-470 (bh) 113:
+  // L2 is read on its own thread; no engine is connected here, so its writer
+  // has not started). No History directory is configured here
   // (S1.10b: no History threads).
-  EXPECT_EQ(threads, 10U);
+  EXPECT_EQ(threads, 9U);
   const auto stopped = manager.Stop(SIGTERM);
   ASSERT_TRUE(WIFEXITED(stopped));
   EXPECT_EQ(WEXITSTATUS(stopped), 0);
@@ -3372,6 +3457,79 @@ TEST(ManagerDaemonProcess, SceneMeshObjectsRequireCapturedContent) {
 }
 
 #if defined(MANYFORGE_HEADLESS_TEST_ROS_EXECUTION_HOST)
+/// The engine's P1, P2 and P3 surfaces, by the engine's own code, in
+/// process (C13; main.cpp Serve without its links): the event loop with its
+/// cycle owner, the StatusPort on program-status.sock (P2, the Manager's P2
+/// state: OD-470 (ay) "the Manager answers P3 from its P2 state"), the
+/// ProgramCommandPort on program-command.sock (P1, whose Hello opens the
+/// Manager's link with P2's snapshot) and the EngineLiveness behind the
+/// gateway's ProgramLivenessServer (P3). The loop runs on its own thread and
+/// ends on the destructor's stop.
+class EngineProgramSurfaces final {
+public:
+  EngineProgramSurfaces(const DaemonDirectory &directory, const std::string &cell_id)
+      : start_(ApplicationStartIdOf(directory)),
+        log_(start_, nullptr,
+             [](core::LogSeverity, std::string_view, std::string_view) {},
+             [] { return std::int64_t{0}; }),
+        liveness_(program_engine::LivenessIdentity{
+                      cell_id, std::string(program_engine::kEngineOwnerId), start_},
+                  progress_, log_, true),
+        loop_(clock_, log_),
+        status_socket_(directory.manager_run_root(), gateway::kProgramStatusSocketName),
+        status_(status_socket_.fd(), loop_, liveness_, start_, log_),
+        command_socket_(directory.manager_run_root(), gateway::kProgramCommandSocketName),
+        commands_(command_socket_.fd(), loop_, liveness_, liveness_, status_,
+                  program_engine::SurfaceFacts{start_,
+                                               [this] { return log_.AttemptHealth(); },
+                                               [this] { return log_.RecordHealth(); }},
+                  [this] { return owner_.CurrentValues(); }, log_),
+        requests_(loop_),
+        starter_(program_engine::RunStarterConfig{start_, nullptr, true}),
+        owner_(clock_, loop_, requests_, starter_, commands_, status_, scene_targets_),
+        liveness_server_(directory.program_runner_liveness_socket_path(),
+                         [this](const std::string_view packet) { return liveness_.Handle(packet); }) {
+    status_.Attach(owner_);
+    owner_.SetFaultLatch(&liveness_);
+    loop_.SetWakeFd(wake_.fd());
+    thread_ = std::thread([this] { loop_.RunUntil(stop_, progress_, [](std::string) {}); });
+    liveness_server_.Start();
+  }
+  ~EngineProgramSurfaces() {
+    liveness_server_.Close();
+    stop_.store(true, std::memory_order_release);
+    wake_.Signal();
+    thread_.join();
+    commands_.Close();
+    status_.Close();
+  }
+  EngineProgramSurfaces(const EngineProgramSurfaces &) = delete;
+  EngineProgramSurfaces &operator=(const EngineProgramSurfaces &) = delete;
+
+  /// The engine's fault latch, as its publishers and run owner call it.
+  [[nodiscard]] program_engine::EngineLiveness &liveness() noexcept { return liveness_; }
+
+private:
+  std::string start_;
+  program_engine::SteadyMonotonicClock clock_;
+  program_engine::EventFdWaiter wake_;
+  program_engine::LoopProgress progress_;
+  program_engine::RecordsWriter log_;
+  program_engine::EngineLiveness liveness_;
+  program_engine::EventLoop loop_;
+  gateway::ProgramSocket status_socket_;
+  program_engine::StatusPort status_;
+  gateway::ProgramSocket command_socket_;
+  program_engine::ProgramCommandPort commands_;
+  program_engine::LoopOwnerRequests requests_;
+  program_engine::ProgramRunStarter starter_;
+  program_engine::AppliedSceneTargets scene_targets_;
+  program_engine::CycleOwner owner_;
+  gateway::ProgramLivenessServer liveness_server_;
+  std::atomic<bool> stop_{false};
+  std::thread thread_;
+};
+
 TEST(ManagerDaemonProcess,
      NativeLivenessWarningsNameTheirScopeAndRearmAfterActualSuccess) {
   const auto fixture = ReadManagerApplyFixtureMetadata();
@@ -3449,26 +3607,56 @@ TEST(ManagerDaemonProcess,
   expect_unchanged_over_heartbeats(2U);
   std::filesystem::remove(socket);
 
-  ProgramRunnerProcess runner(directory, fixture.cell_id);
-  runner.Start();
+  // The engine's own P1, P2 and P3 code in process (EngineProgramSurfaces),
+  // so its fault latch can be driven through its production entry points.
+  EngineProgramSurfaces engine(directory, fixture.cell_id);
   // Owner-issued admission proves the complete validated renewal/readiness
   // path succeeded; a probe alone is not recovery.
   EXPECT_TRUE(WaitForAuthoringAdmission(directory).authoring_allowed);
   const auto recovered_warnings = warning_count();
   expect_unchanged_over_heartbeats(recovered_warnings);
-  const auto saved_socket = socket.string() + ".saved";
-  std::filesystem::rename(socket, saved_socket);
+  // After recovery, a failure the real engine raises while the application
+  // runs: a lost value publication latches `program_bbkey_publication_failed`
+  // (ValuePublisher::Latch -> CellValueSource/RunOwner::OnPublicationFault ->
+  // EngineLiveness::LatchPublicationFault); the heartbeat ack carries it as
+  // its runner fault. The same fault twice gives the same warning text (same
+  // cell, bundle, predicate and cause), so only the success-edge reset lets
+  // the second one through.
+  const std::string lost =
+      "BB publication 2 was not acknowledged: code=bb_source_lost reason=source_lost: "
+      "the value source was lost";
+  auto reference = engine.liveness().LatchPublicationFault(lost);
+  ASSERT_TRUE(reference.has_value());
   wait_for_warning(recovered_warnings + 1U);
+  EXPECT_NE(ReadStartupStderr(directory).find(
+                "predicate=program_runner_fault scope=cell-role:program_runner "
+                "cause=program_bbkey_publication_failed"),
+            std::string::npos)
+      << ReadStartupStderr(directory);
   EXPECT_FALSE(ReadAuthoringAdmissionProjection(directory).authoring_allowed);
-  // Restore promptly. No changed intermediate cause may disguise a missing
-  // success-edge reset.
-  std::filesystem::rename(saved_socket, socket);
+  // The deduplicated warning does not repeat while the fault lasts.
+  expect_unchanged_over_heartbeats(recovered_warnings + 1U);
+  // A host-confirmed loss settles it (CellValueSource::Settle /
+  // RunOwner::OnLossSettled -> ClearPublicationFault): a real success.
+  ASSERT_TRUE(engine.liveness().ClearPublicationFault(*reference));
   EXPECT_TRUE(WaitForAuthoringAdmission(directory).authoring_allowed);
   expect_unchanged_over_heartbeats(recovered_warnings + 1U);
-  std::filesystem::rename(socket, saved_socket);
+  // The same fault again: the success reset the dedupe, so it warns again.
+  reference = engine.liveness().LatchPublicationFault(lost);
+  ASSERT_TRUE(reference.has_value());
   wait_for_warning(recovered_warnings + 2U);
   EXPECT_FALSE(ReadAuthoringAdmissionProjection(directory).authoring_allowed);
-  std::filesystem::rename(saved_socket, socket);
+  const auto text = ReadStartupStderr(directory);
+  const auto first = text.find("cause=program_bbkey_publication_failed");
+  ASSERT_NE(first, std::string::npos);
+  const auto line_of = [&](const std::size_t at) {
+    const auto begin = text.rfind(prefix, at);
+    return text.substr(begin, text.find('"', at) - begin);
+  };
+  const auto second = text.find("cause=program_bbkey_publication_failed", first + 1U);
+  ASSERT_NE(second, std::string::npos);
+  EXPECT_EQ(line_of(first), line_of(second));
+  ASSERT_TRUE(engine.liveness().ClearPublicationFault(*reference));
   const auto stopped = manager.Stop(SIGTERM);
   EXPECT_TRUE(WIFEXITED(stopped));
 }
@@ -3673,6 +3861,143 @@ TEST(ManagerDaemonProcess,
   ASSERT_TRUE(WIFEXITED(status));
   EXPECT_EQ(WEXITSTATUS(status), 0);
   EXPECT_EQ(count(shutdown_requested), 1U) << ReadStartupStderr(directory);
+}
+
+// C13: the Manager's three one-packet exchanges against their real peers.
+// packet_framing.hpp's marked framing is not theirs: P3 (the engine's
+// ProgramLivenessServer) and the execution host's sockets (one typed
+// ExecutionCommand / ExecutionReply packet each way, OD-470 (b), (s)) take
+// one raw packet. A Manager that marked its packets met them nowhere: the
+// engine dropped the liveness probe ("packet is not a P3 frame"), the host
+// refused the Halt and the carrier Stop as not matching their schema. Each
+// site is driven here by the Manager's own code against the real peer:
+//   P3            the real engine process opens the authoring admission
+//                 only when the Manager's liveness exchange succeeds;
+//   carrier Stop  the Manager's send and read (detail::SendLocalRequest and
+//                 detail::ReadLocalReply, which SendLocalPacketWithoutWaiting
+//                 and SettleCarrierStops use) carry the typed `stop` and
+//                 `set_carried_object_lost` frames on the real host's
+//                 execution-control.sock, and its typed answer comes back;
+//                 the marked spelling of the same frame is refused, so the
+//                 check tells the two apart;
+//   exec control  the application stop's Halt completes on the real host.
+TEST(ManagerDaemonProcess, TheManagersOnePacketExchangesMeetTheirRealPeers) {
+  const auto fixture = ReadManagerApplyFixtureMetadata();
+  DaemonDirectory directory;
+  std::filesystem::copy(MANYFORGE_HEADLESS_TEST_MANAGER_APPLY_PACKAGE_ROOT,
+                        directory.apply_package_root(),
+                        std::filesystem::copy_options::recursive);
+  const auto installed_manager = PrepareManagerApplyInstalledTargets(directory);
+  const auto socket = directory.program_runner_liveness_socket_path();
+  ManagerProcess manager(directory, directory.apply_package_root().string(),
+                         fixture.admission_filename, installed_manager.string(),
+                         socket.string());
+  manager.WaitReady(directory);
+  ProgramRunnerProcess runner(directory, fixture.cell_id);
+  runner.Start();
+
+  // P3.
+  ASSERT_TRUE(WaitForAuthoringAdmission(directory).authoring_allowed)
+      << ReadStartupStderr(directory);
+  EXPECT_EQ(ReadStartupStderr(directory).find("Program Runner liveness acknowledgement"),
+            std::string::npos)
+      << ReadStartupStderr(directory);
+  static_cast<void>(WaitForSoleManagedChild(manager.pid(), "before the carrier Stop"));
+
+  // Carrier Stop.
+  using content_identity::CanonicalValue;
+  const auto attribution = CanonicalValue(CanonicalValue::Object{
+      {"assurance", CanonicalValue("unverified")},
+      {"principal_id", CanonicalValue(nullptr)},
+      {"transport", CanonicalValue("internal")}});
+  const auto frame_of = [&](const std::string_view command, CanonicalValue request) {
+    return ExecutionCommandFrame(content_identity::canonical_json(
+        CanonicalValue(CanonicalValue::Object{
+            {"api_version", CanonicalValue("manyforge.execution_command.v5")},
+            {"attribution", attribution},
+            {"command", CanonicalValue(std::string(command))},
+            {"request", std::move(request)}})));
+  };
+  const auto stop = frame_of(
+      "stop",
+      CanonicalValue(CanonicalValue::Object{
+          {"components",
+           CanonicalValue(CanonicalValue::Array{CanonicalValue(CanonicalValue::Object{
+               {"controllable_component_id", CanonicalValue("regression-arm")},
+               {"expected_component_lifecycle_generation", CanonicalValue(1.0)},
+               {"expected_graph_revision", CanonicalValue("regression-graph")}})})},
+          {"reason", CanonicalValue("carried_object_lost")},
+          {"request_context",
+           CanonicalValue(CanonicalValue::Object{
+               {"request_key", CanonicalValue(TestRequestKeyText("carrier-stop-framing"))},
+               {"source_label", CanonicalValue("manager.carried_object_lost")}})}}));
+  const auto signal = frame_of(
+      "set_carried_object_lost",
+      CanonicalValue(CanonicalValue::Object{
+          {"carried_object_attachment_id", CanonicalValue(nullptr)},
+          {"command_target_id", CanonicalValue("regression-gripper")},
+          {"controllable_component_id", CanonicalValue("regression-arm")},
+          {"level", CanonicalValue(true)},
+          {"loss_event_id", CanonicalValue(nullptr)},
+          {"scene_resource_id", CanonicalValue(nullptr)},
+          {"set_key", CanonicalValue(nullptr)}}));
+  const auto control = directory.execution_run_root() / "execution-control.sock";
+  // One exchange as the Manager makes it: its send, then its read.
+  const auto exchange = [&](const std::string &request) {
+    const int connection = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    if (connection < 0) throw std::runtime_error("control client socket failed");
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    const auto spelling = control.string();
+    std::copy(spelling.begin(), spelling.end(), address.sun_path);
+    std::string reply;
+    try {
+      if (::connect(connection, reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0)
+        throw std::runtime_error("control client connect failed");
+      if (!detail::SendLocalRequest(connection, request, "Kernel Stop control",
+                                    core::kMaximumCellAdmissionJsonResponseBytes,
+                                    [] { return false; }))
+        throw std::runtime_error("the host closed before the request");
+      for (;;) {
+        if (detail::WaitForLocalPeer(connection, POLLIN, -1) !=
+            detail::LocalPeerWaitEnd::kReady)
+          throw std::runtime_error("the host closed before the reply");
+        const auto read = detail::ReadLocalReply(
+            connection, core::kMaximumCellAdmissionJsonResponseBytes, reply);
+        if (read == detail::LocalReplyRead::kReply) break;
+        if (read != detail::LocalReplyRead::kNotYet)
+          throw std::runtime_error("the host's reply is absent or oversized");
+      }
+    } catch (...) {
+      static_cast<void>(::close(connection));
+      throw;
+    }
+    static_cast<void>(::close(connection));
+    return ExecutionReplyJson(reply);
+  };
+  constexpr std::string_view not_its_schema = "execution command does not match its schema";
+  constexpr std::string_view not_one_packet = "execution command packet is empty or oversized";
+  for (const auto *request : {&stop, &signal}) {
+    const auto answer = exchange(*request);
+    EXPECT_EQ(answer.find(not_its_schema), std::string::npos) << answer;
+    EXPECT_EQ(answer.find(not_one_packet), std::string::npos) << answer;
+    // The marked spelling (packet_framing.hpp's last-packet marker before
+    // the frame) is what the host refuses.
+    const auto marked = exchange(std::string(1U, '\x02') + *request);
+    EXPECT_NE(marked.find(not_its_schema), std::string::npos) << marked;
+  }
+
+  // Exec control: the application stop's Halt.
+  const auto shutdown = SendCommand(
+      directory.socket_path(),
+      R"({"api_version":"manyforge.manager_command.v5","command":"shutdown_runtime"})");
+  EXPECT_NE(shutdown.find("\"ok\":true"), std::string::npos) << shutdown;
+  const auto status = manager.Wait();
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0) << ReadStartupStderr(directory);
+  const auto log = ReadStartupStderr(directory);
+  EXPECT_NE(log.find("application stop: halt complete"), std::string::npos) << log;
+  EXPECT_EQ(log.find("application stop: halt not confirmed"), std::string::npos) << log;
 }
 
 TEST(ManagerDaemonProcess,
@@ -3987,6 +4312,94 @@ TEST(ManagerDaemonProcess,
   // Error responses always carry details; this refusal carries no effect.
   EXPECT_EQ(RequiredMember(replay_error, "details").find_object_member("effect"), nullptr)
       << content_identity::canonical_json(replay);
+}
+
+// OD-507 (P2): the receipt table is the one owner of the stored prepared
+// activations. Ten abandoned previews after an Apply keep their prepared
+// activations and the applied one (the store had a count bound of 8 before),
+// and a Manager restarted on the same activation root bootstraps with them
+// stored: no special case.
+TEST(ManagerDaemonProcess,
+     TheTrimKeepsTheAppliedAndHeldActivationsAndARestartStillBootstraps) {
+  const auto fixture = ReadManagerApplyFixtureMetadata();
+  DaemonDirectory directory;
+  std::filesystem::copy(MANYFORGE_HEADLESS_TEST_MANAGER_APPLY_PACKAGE_ROOT,
+                        directory.apply_package_root(),
+                        std::filesystem::copy_options::recursive);
+  const auto package_root = directory.apply_package_root().string();
+  const auto installed_manager = PrepareManagerApplyInstalledTargets(directory);
+  const auto stored = [&](const std::string_view prepared_activation_id) {
+    return std::filesystem::exists(
+        directory.activation_root() / "prepared-activations" /
+        (std::string(prepared_activation_id.substr(7U)) + ".json"));
+  };
+  std::string applied_id;
+  std::vector<std::string> previewed;
+  {
+    ProgramRunnerProcess program_runner(directory, fixture.cell_id);
+    ManagerProcess manager(directory, package_root, fixture.admission_filename,
+                           installed_manager.string(),
+                           program_runner.socket_path().string());
+    manager.WaitReady(directory);
+    program_runner.Start();
+    const auto request = ApplyRequest(
+        directory, WaitForAuthoringAdmission(directory).admission_generation,
+        fixture.physical_deployment_revision, fixture.predecessor_graph_revision,
+        fixture.predecessor_retained_bundle_id, "trim-physical-apply.1");
+    applied_id = RequiredText(
+        RequiredMember(deployment::parse_strict_json_model_yaml(request).root(),
+                       "prepared_activation"),
+        "prepared_activation_id");
+    const auto submitted = SendCommand(directory.socket_path(), request);
+    const auto status_request = ApplyStatusRequest(submitted);
+    auto applied = submitted;
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(20);
+    while (applied.find("\"state\":\"succeeded\"") == std::string::npos &&
+           std::chrono::steady_clock::now() < deadline) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      applied = SendCommand(directory.socket_path(), status_request);
+    }
+    ASSERT_NE(applied.find("\"state\":\"succeeded\""), std::string::npos)
+        << applied << "\nmanager stderr:\n" << ReadStartupStderr(directory);
+    const auto physical =
+        deployment::FilesystemVerifiedRetainedBundleSource(
+            directory.apply_package_root())
+            .get_verified(core::RetainedBundleId(
+                fixture.physical_candidate_retained_bundle_id));
+    ASSERT_NE(physical, nullptr);
+    const auto admission =
+        WaitForAuthoringAdmission(directory).admission_generation;
+    // Ten previews of ten prepared Closes, none applied.
+    for (std::size_t index = 0U; index < 10U; ++index) {
+      auto digest = std::string("sha256:") + std::string(64U, 'c');
+      digest.back() = static_cast<char>('0' + index);
+      previewed.push_back(PublishTestCloseWithoutProgram(directory, fixture, digest));
+      static_cast<void>(ApplyRequest(
+          directory, admission, fixture.close_deployment_revision,
+          physical->value().cell_graph.graph_revision.value(),
+          fixture.physical_candidate_retained_bundle_id,
+          "trim-abandoned." + std::to_string(index), false, "receipt",
+          previewed.back()));
+    }
+    EXPECT_TRUE(stored(applied_id));
+    for (const auto &id : previewed) EXPECT_TRUE(stored(id)) << id;
+    const auto stopped = manager.Stop(SIGTERM);
+    EXPECT_TRUE(WIFEXITED(stopped)) << stopped;
+  }
+  // A restart: a new Manager state folder, the same activation root.
+  for (const auto &root :
+       {directory.manager_root(), directory.manager_run_root(),
+        directory.execution_state_root(), directory.execution_run_root()}) {
+    std::filesystem::remove_all(root);
+    std::filesystem::create_directory(root);
+  }
+  ManagerProcess restarted(directory, package_root, fixture.admission_filename,
+                           installed_manager.string());
+  EXPECT_NO_THROW(restarted.WaitReady(directory))
+      << ReadStartupStderr(directory);
+  EXPECT_TRUE(stored(applied_id));
+  for (const auto &id : previewed) EXPECT_TRUE(stored(id)) << id;
 }
 
 TEST(ManagerDaemonProcess,
@@ -4361,6 +4774,31 @@ TEST(ManagerDaemonProcess,
     EXPECT_NE(stderr_text.find("execution_host exited with signal 9"),
               std::string::npos)
         << stderr_text;
+    // The killed host closes its event stream as it exits: whichever the
+    // Manager observes first ends the application (OD-470 (bj) 127). A
+    // stream loss seen before the exit stays the end, and the exit its stop
+    // reaped is logged (the line above) and kept as the end's process
+    // (OD-518, G-10); an exit seen first is the end itself. Either way the
+    // process is the host's SIGKILL.
+    std::ifstream end_file(directory.manager_run_root() / "application-end.json",
+                           std::ios::binary);
+    const std::string end_text{std::istreambuf_iterator<char>(end_file),
+                               std::istreambuf_iterator<char>()};
+    const auto end = content_identity::parse_canonical_json(end_text.substr(
+        0, end_text.find_last_not_of('\n') + 1U));
+    const auto &ended_by = RequiredMember(end, "ended_by").as_string();
+    const auto &process = RequiredMember(end, "process");
+    if (ended_by == "execution_host_stream_lost") {
+      EXPECT_NE(stderr_text.find("execution_host event stream lost"), std::string::npos)
+          << stderr_text;
+    } else {
+      EXPECT_EQ(ended_by, "process_exit") << end_text;
+    }
+    ASSERT_TRUE(process.is_object()) << end_text;
+    EXPECT_EQ(RequiredMember(process, "role").as_string(), "execution_host") << end_text;
+    EXPECT_EQ(RequiredMember(process, "pid").as_number(), static_cast<double>(first_child))
+        << end_text;
+    EXPECT_EQ(RequiredMember(process, "signal").as_number(), 9.0) << end_text;
   }
 
   ManagerProcess replacement(
@@ -5631,13 +6069,15 @@ std::optional<std::string> SendCommandWithin(const std::filesystem::path &path,
   std::optional<std::string> reply;
   if (::send(client, request.data(), request.size(), MSG_NOSIGNAL) ==
       static_cast<ssize_t>(request.size())) {
-    pollfd ready{client, POLLIN, 0};
-    if (::poll(&ready, 1,
-               static_cast<int>(std::chrono::milliseconds(kLaneBound).count())) == 1) {
-      std::string bytes(core::kMaximumCellAdmissionJsonResponseBytes, '\0');
-      const auto count = ::recv(client, bytes.data(), bytes.size(), 0);
-      if (count > 0) reply = bytes.substr(0U, static_cast<std::size_t>(count));
-    }
+    // The reply's marked packets (packet_framing.hpp).
+    std::string bytes;
+    bool over = false;
+    if (private_stream::ReadMessage(client, -1, bytes,
+                                    core::kMaximumCellAdmissionJsonResponseBytes, over,
+                                    private_stream::FramingClock::now() + kLaneBound) ==
+            private_stream::PacketRead::kLast &&
+        !over)
+      reply = std::move(bytes);
   }
   static_cast<void>(::close(client));
   return reply;
@@ -5648,63 +6088,203 @@ std::string ApplicationStartIdOf(const DaemonDirectory &directory) {
   return ReadStatusStreamState(connection).application_start_id;
 }
 
-/// The engine's end of L2 (`manager-engine.sock`), as the engine holds it.
+/// The engine's L2 frames as the engine reads them: the typed frame, its
+/// tables shown in today's canonical-JSON view (the production writer,
+/// schema_json; OD-470 (ab)).
+namespace l2 {
+inline constexpr std::string_view kSceneRevision = "scene_revision";
+struct Error {
+  std::string code;
+  std::string message;
+  CanonicalValue::Object details;
+  std::string producer;
+};
+struct Result {
+  std::uint64_t request_id{};
+  std::variant<CanonicalValue::Object, Error> outcome;
+  [[nodiscard]] bool ok() const noexcept { return outcome.index() == 0U; }
+};
+struct Fact {
+  std::string fact;
+  CanonicalValue::Object subject;
+  CanonicalValue::Object value;
+};
+/// The Manager's error frame: the link ends after it.
+struct ErrorFrame {
+  Error error;
+};
+using Frame = std::variant<Result, Fact, ErrorFrame>;
+
+namespace sj = link::schema_json;
+
+const CanonicalValue &Field(const CanonicalValue::Object &object, const std::string_view name) {
+  for (const auto &[member, value] : object)
+    if (member == name) return value;
+  throw std::runtime_error("an L2 frame lacks " + std::string(name));
+}
+/// The union value `type` of union `name`.
+const sj::EnumValueDesc &UnionValue(const std::string_view name, const std::uint8_t type) {
+  const auto &values = sj::EnumAt(sj::EnumIndex(name));
+  for (std::size_t i = 0U; i < values.count; ++i)
+    if (values.values[i].value == type) return values.values[i];
+  throw std::runtime_error("an L2 frame names an unknown " + std::string(name));
+}
+CanonicalValue::Object TableJson(const void *table, const int index) {
+  return sj::ToCanonicalValue(reinterpret_cast<const flatbuffers::Table *>(table), index)
+      .as_object();
+}
+Error ErrorOf(const link::LinkError &error) {
+  const auto json = TableJson(&error, sj::TableIndex("LinkError"));
+  const auto *producer = sj::FindMember(json, "producer");
+  return Error{Field(json, "code").as_string(), Field(json, "message").as_string(),
+               Field(json, "details").as_object(),
+               producer != nullptr && producer->is_string() ? producer->as_string() : ""};
+}
+Frame FrameOf(const link::L2Frame &frame) {
+  if (const auto *result = frame.message_as_result()) {
+    Result out{result->request_id(), {}};
+    if (result->error() != nullptr) {
+      out.outcome = ErrorOf(*result->error());
+    } else {
+      const auto &arm =
+          UnionValue("L2Result", static_cast<std::uint8_t>(result->value_type()));
+      out.outcome = TableJson(result->value(), arm.table);
+    }
+    return out;
+  }
+  if (const auto *fact = frame.message_as_fact()) {
+    const auto &arm = UnionValue("L2Fact", static_cast<std::uint8_t>(fact->fact_type()));
+    const auto json = TableJson(fact->fact(), arm.table);
+    return Fact{arm.json, Field(json, "subject").as_object(), Field(json, "value").as_object()};
+  }
+  if (const auto *error = frame.message_as_error())
+    return ErrorFrame{ErrorOf(*error->error())};
+  throw std::runtime_error("an L2 frame the engine does not take");
+}
+}  // namespace l2
+
+/// The engine's end of L2 (`manager-engine.sock`), as the engine holds it:
+/// its hello (with its owner-route bound, kOwnerRoutes), typed requests whose
+/// body is built from today's JSON form of its members (the production
+/// reader: a request outside the catalog's rows or the schema cannot be
+/// built, ViewError), and the Manager's frames read on this thread with a
+/// bounded wait.
 class EngineOnManager final {
 public:
   EngineOnManager(const DaemonDirectory &directory,
                   const std::string &application_start_id)
-      : link_(ConnectSeqpacket(directory.manager_run_root() /
-                               std::string(el::kManagerEngineSocketName)),
-              el::kManagerLink, application_start_id,
-              el::EngineLink::Handlers{
-                  [this](el::ReceiverFrame frame) { Push(std::move(frame)); },
-                  [](el::LinkClosed) {}}) {}
+      : start_(application_start_id),
+        fd_(ConnectSeqpacket(directory.manager_run_root() /
+                             std::string(el::kManagerEngineSocketName))) {
+    if (fd_.get() < 0) throw std::runtime_error("cannot connect to manager-engine.sock");
+    Write(el::EncodeHello(el::Link::kL2, el::Role::program_runner, start_, kOwnerRoutes));
+  }
 
-  /// Sends one scene-element request; returns its request id.
+  /// The engine's owner-route bound in its hello: the receiver's frame
+  /// slots (routes x 2) for this test's outstanding requests.
+  static constexpr std::uint32_t kOwnerRoutes = 64U;
+
+  /// Sends one request of `element` (default: the scene element); returns its
+  /// request id.
   std::uint64_t Send(std::string command, CanonicalValue::Object members,
                      CanonicalValue::Object element = {
                          {"kind", CanonicalValue("scene")}}) {
-    const auto sent = link_.Send(el::Request{0U, std::nullopt, std::nullopt,
-                                             std::move(element), std::move(command),
-                                             std::move(members)});
-    if (sent.index() != 0U)
-      throw std::runtime_error("engine link refused the request: " +
-                               std::get<el::LinkError>(sent).code);
-    return std::get<std::uint64_t>(sent);
+    // The element names the catalog row; nothing else is an element member.
+    if (element.size() != 1U || element.front().first != "kind" ||
+        !element.front().second.is_string())
+      throw link::json_view::ViewError("an L2 element is its kind only");
+    const auto &requests = link::json_view::EnumAt(link::json_view::EnumIndex("L2Request"));
+    const link::json_view::EnumValueDesc *row = nullptr;
+    for (std::size_t i = 0U; i < requests.count; ++i)
+      if (requests.values[i].element != nullptr &&
+          requests.values[i].element == element.front().second.as_string() &&
+          requests.values[i].command == command)
+        row = &requests.values[i];
+    if (row == nullptr) throw link::json_view::ViewError("no L2 request row " + command);
+    flatbuffers::FlatBufferBuilder fbb;
+    const auto body =
+        link::json_view::FromJson(fbb, row->table, CanonicalValue(std::move(members)));
+    const auto request = link::CreateL2RequestFrame(
+        fbb, next_id_, flatbuffers::nullopt, 0, link::CreateL2Element(fbb),
+        static_cast<link::L2Request>(row->value), body);
+    fbb.Finish(link::CreateL2Frame(fbb, link::L2Message::request, request.Union()),
+               link::L2FrameIdentifier());
+    Write(std::string(reinterpret_cast<const char *>(fbb.GetBufferPointer()), fbb.GetSize()));
+    return next_id_++;
   }
 
+  /// Sends bytes as one engine message (a frame the schema does not allow).
+  void SendRaw(const std::string &bytes) { Write(bytes); }
+
   /// The next frame from the Manager within kLaneBound.
-  std::optional<el::ReceiverFrame> Next() {
-    std::unique_lock lock(mutex_);
-    if (!ready_.wait_for(lock, kLaneBound, [this] { return !frames_.empty(); }))
-      return std::nullopt;
-    auto frame = std::move(frames_.front());
-    frames_.pop_front();
-    return frame;
+  std::optional<l2::Frame> Next() {
+    if (!pending_.empty()) {
+      auto frame = std::move(pending_.front());
+      pending_.pop_front();
+      return frame;
+    }
+    return Read(std::chrono::steady_clock::now() + kLaneBound);
+  }
+
+  /// True when no result frame arrived within `window` (facts may arrive;
+  /// frames stay for Next).
+  bool NoResultWithin(const std::chrono::milliseconds window) {
+    const auto deadline = std::chrono::steady_clock::now() + window;
+    if (std::any_of(pending_.begin(), pending_.end(), [](const l2::Frame &frame) {
+          return std::holds_alternative<l2::Result>(frame);
+        }))
+      return false;
+    for (;;) {
+      auto frame = Read(deadline);
+      if (!frame.has_value()) return true;
+      const bool result = std::holds_alternative<l2::Result>(*frame);
+      pending_.push_back(std::move(*frame));
+      if (result) return false;
+    }
   }
 
   /// The next result frame, skipping scene revision facts.
-  std::optional<el::Result> NextResult() {
+  std::optional<l2::Result> NextResult() {
     for (;;) {
       auto frame = Next();
       if (!frame.has_value()) return std::nullopt;
-      if (auto *result = std::get_if<el::Result>(&*frame)) return std::move(*result);
+      if (auto *result = std::get_if<l2::Result>(&*frame)) return std::move(*result);
     }
   }
 
 private:
-  void Push(el::ReceiverFrame frame) {
-    {
-      const std::lock_guard lock(mutex_);
-      frames_.push_back(std::move(frame));
-    }
-    ready_.notify_all();
+  void Write(const std::string &bytes) {
+    if (private_stream::SendMessage(fd_.get(), -1, bytes, el::kMaximumEngineFrameBytes,
+                                    private_stream::FramingClock::now() + kLaneBound) !=
+        private_stream::MessageSent::kSent)
+      throw std::runtime_error("the engine's frame could not be sent on L2");
   }
 
-  std::mutex mutex_;
-  std::condition_variable ready_;
-  std::deque<el::ReceiverFrame> frames_;
-  el::EngineLink link_;
+  /// One frame of the Manager by `deadline` (its hello checked and skipped),
+  /// or nullopt (none by then, or the link closed).
+  std::optional<l2::Frame> Read(const std::chrono::steady_clock::time_point deadline) {
+    for (;;) {
+      std::string message;
+      bool over = false;
+      if (private_stream::ReadMessage(fd_.get(), -1, message, el::kMaximumManagerFrameBytes,
+                                      over, deadline) != private_stream::PacketRead::kLast)
+        return std::nullopt;
+      if (over || !el::Verify(el::Link::kL2, message))
+        throw std::runtime_error("the Manager sent an L2 frame that does not verify");
+      if (const auto *hello = el::HelloOf(el::Link::kL2, message)) {
+        if (el::CheckHello(el::Link::kL2, *hello, el::Role::manager, start_) !=
+            el::HelloCheck::kAccepted)
+          throw std::runtime_error("the Manager's hello does not name this start");
+        continue;
+      }
+      return l2::FrameOf(*link::GetL2Frame(message.data()));
+    }
+  }
+
+  std::string start_;
+  private_stream::Fd fd_;
+  std::uint64_t next_id_{1U};
+  std::deque<l2::Frame> pending_;
 };
 
 /// The `members` of one one-shot command: the command without its envelope.
@@ -5716,26 +6296,19 @@ CanonicalValue::Object MembersOf(const std::string &command) {
   return members;
 }
 
-const CanonicalValue *ValueMember(const el::Result &result, const std::string_view name) {
+const CanonicalValue *ValueMember(const l2::Result &result, const std::string_view name) {
   if (!result.ok()) return nullptr;
   for (const auto &[member, value] : std::get<CanonicalValue::Object>(result.outcome))
     if (member == name) return &value;
   return nullptr;
 }
 
-std::string RefusalCode(const el::Result &result) {
+std::string RefusalCode(const l2::Result &result) {
   return result.ok() ? std::string("ok")
-                     : std::get<el::LinkError>(result.outcome).code;
+                     : std::get<l2::Error>(result.outcome).code;
 }
 
-std::string RefusedField(const el::Result &result) {
-  if (result.ok()) return {};
-  for (const auto &[name, value] : std::get<el::LinkError>(result.outcome).details)
-    if (value.is_string() && value.as_string() == "invalid") return name;
-  return {};
-}
-
-const CanonicalValue &FactValue(const el::Fact &fact, const std::string_view name) {
+const CanonicalValue &FactValue(const l2::Fact &fact, const std::string_view name) {
   for (const auto &[member, value] : fact.value)
     if (member == name) return value;
   throw std::runtime_error("fact lacks " + std::string(name));
@@ -5812,11 +6385,28 @@ TEST(ManagerDaemonProcess, TheRunStartReadsAreServedOnBothManagerSurfaces) {
   const auto *read = ValueMember(*result, "read");
   ASSERT_NE(read, nullptr);
   EXPECT_EQ(read->as_string(), "manager_status");
-  static_cast<void>(engine.Send("scene_commit", {}, manager_element));
-  const auto refused = engine.NextResult();
-  ASSERT_TRUE(refused.has_value());
-  EXPECT_FALSE(refused->ok());
-  EXPECT_EQ(RefusedField(*refused), "command");
+  // OD-470 (s): a command the manager element does not serve has no schema
+  // row; the engine cannot build it (was: refused `invalid_request` naming
+  // `command`).
+  EXPECT_THROW(static_cast<void>(engine.Send("scene_commit", {}, manager_element)),
+               link::json_view::ViewError);
+  // OD-470 (x)/(y): the frame facts read replaces the model-map read.
+  const auto digest = CanonicalValue("sha256:" + std::string(64U, '1'));
+  const auto facts = engine.Send("program_frame_facts",
+                                 {{"graph_revision", digest},
+                                  {"program_binding_id", digest},
+                                  {"program_revision", digest},
+                                  {"record_digest", digest},
+                                  {"retained_bundle_id", digest}},
+                                 manager_element);
+  const auto facts_result = engine.NextResult();
+  ASSERT_TRUE(facts_result.has_value());
+  EXPECT_EQ(facts_result->request_id, facts);
+  EXPECT_EQ(RefusalCode(*facts_result), "node_environment_projection_unavailable");
+  // The removed model-map read has no row either (OD-470 (y), (s)).
+  EXPECT_THROW(static_cast<void>(engine.Send("retained_model_map",
+                                             {{"retained_bundle_id", digest}}, manager_element)),
+               link::json_view::ViewError);
 
   EXPECT_TRUE(std::filesystem::exists(directory.manager_run_root() / "manager-run.sock"));
   EXPECT_TRUE(
@@ -5852,15 +6442,10 @@ TEST(ManagerDaemonProcess, RunReadinessLetsTheHostReadTheSceneBeforeAnswering) {
                   static_cast<int>(std::chrono::milliseconds(kLaneBound).count())) == 1 &&
            (poll_fd.revents & POLLIN) != 0;
   };
-  const auto expect_command = [&](const int client, const std::string_view command) {
+  const auto expect_command = [&](const int client, const link::Command command) {
     ASSERT_GE(client, 0);
-    ASSERT_TRUE(readable(client)) << command;
-    std::string bytes(4096U, '\0');
-    const auto count = ::recv(client, bytes.data(), bytes.size(), 0);
-    ASSERT_GT(count, 0);
-    bytes.resize(static_cast<std::size_t>(count));
-    const auto request = deployment::parse_strict_json_model_yaml(bytes).root();
-    ASSERT_EQ(RequiredMember(request, "command").as_string(), command);
+    ASSERT_TRUE(readable(client)) << link::EnumNameCommand(command);
+    ASSERT_EQ(ExecutionCommandReceived(client), command);
   };
   const auto send = [](const int client, const std::string_view reply) {
     return ::send(client, reply.data(), reply.size(), MSG_NOSIGNAL);
@@ -5874,22 +6459,23 @@ TEST(ManagerDaemonProcess, RunReadinessLetsTheHostReadTheSceneBeforeAnswering) {
 
   ASSERT_TRUE(readable(component.get()));
   Fd model_client(::accept4(component.get(), nullptr, nullptr, SOCK_CLOEXEC));
-  ASSERT_NO_FATAL_FAILURE(expect_command(model_client.get(), "read_component_model"));
-  constexpr std::string_view model_reply =
-      R"({"api_version":"manyforge.execution_command_response.v7","cell_latch":{"causes":[],"latched":false},"command":"read_component_model","component_states":[],"ok":true,"rule_holds":[],"signal_samples":[]})";
-  ASSERT_EQ(send(model_client.get(), model_reply), static_cast<ssize_t>(model_reply.size()));
+  ASSERT_NO_FATAL_FAILURE(
+      expect_command(model_client.get(), link::Command::read_component_model));
+  const auto model_reply = ComponentModelReply();
+  ASSERT_EQ(send(model_client.get(), model_reply),
+            static_cast<ssize_t>(model_reply.size()));
 
   ASSERT_TRUE(readable(control.get()));
   Fd control_client(::accept4(control.get(), nullptr, nullptr, SOCK_CLOEXEC));
-  ASSERT_NO_FATAL_FAILURE(expect_command(control_client.get(), "control_state"));
+  ASSERT_NO_FATAL_FAILURE(expect_command(control_client.get(), link::Command::control_state));
   const auto scene = SendCommandWithin(directory.socket_path(), std::string(kSceneOwnerReadV5));
   ASSERT_TRUE(scene.has_value()) << "run readiness blocked the host's Scene read";
   const auto scene_value = deployment::parse_strict_json_model_yaml(*scene).root();
   ASSERT_TRUE(RequiredMember(scene_value, "ok").as_bool()) << *scene;
 
-  constexpr std::string_view control_reply =
-      R"({"api_version":"manyforge.execution_command_response.v7","command":"control_state","control_state":{"manual_operations":[]},"ok":true})";
-  ASSERT_EQ(send(control_client.get(), control_reply), static_cast<ssize_t>(control_reply.size()));
+  const auto control_reply = ControlStateReply();
+  ASSERT_EQ(send(control_client.get(), control_reply),
+            static_cast<ssize_t>(control_reply.size()));
   const auto readiness = engine.NextResult();
   ASSERT_TRUE(readiness.has_value());
   EXPECT_EQ(readiness->request_id, id);
@@ -5899,11 +6485,221 @@ TEST(ManagerDaemonProcess, RunReadinessLetsTheHostReadTheSceneBeforeAnswering) {
   EXPECT_EQ(read->as_string(), "run_readiness");
 }
 
+// OD-470 (r) (E5): the `manager` element answers in arrival order. Before:
+// `run_readiness` was served off the lane and a later memory read
+// (`manager_status`) was answered first. After: every run-start read is
+// served by the run-start worker in arrival order, so the later read waits
+// for the earlier readiness answer.
+TEST(ManagerDaemonProcess, TheManagerElementAnswersRunStartReadsInArrivalOrder) {
+  using private_stream::Fd;
+  DaemonDirectory directory;
+  ManagerProcess manager(directory);
+  manager.WaitReady(directory);
+  const auto listen_at = [](const std::filesystem::path &path) {
+    Fd listener(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    const auto name = path.string();
+    if (listener.get() < 0 || name.size() >= sizeof(address.sun_path))
+      throw std::runtime_error("cannot create the host stand-in listener");
+    std::copy(name.begin(), name.end(), address.sun_path);
+    if (::bind(listener.get(), reinterpret_cast<sockaddr *>(&address), sizeof(address)) != 0 ||
+        ::chmod(path.c_str(), S_IRUSR | S_IWUSR) != 0 ||
+        ::listen(listener.get(), 1) != 0)
+      throw std::runtime_error("cannot open the host stand-in listener " + name);
+    return listener;
+  };
+  const auto readable = [](const int fd) {
+    pollfd poll_fd{fd, POLLIN, 0};
+    return ::poll(&poll_fd, 1,
+                  static_cast<int>(std::chrono::milliseconds(kLaneBound).count())) == 1 &&
+           (poll_fd.revents & POLLIN) != 0;
+  };
+  const auto send = [](const int client, const std::string_view reply) {
+    return ::send(client, reply.data(), reply.size(), MSG_NOSIGNAL);
+  };
+  const auto drain = [&](const int client) {
+    ASSERT_TRUE(readable(client));
+    static_cast<void>(ExecutionCommandReceived(client));
+  };
+
+  const auto component = listen_at(directory.execution_run_root() / "execution-component.sock");
+  const auto control = listen_at(directory.execution_socket_path());
+  EngineOnManager engine(directory, ApplicationStartIdOf(directory));
+  const auto readiness_id = engine.Send(
+      "run_readiness", {}, {{"kind", CanonicalValue("manager")}});
+  // The readiness read waits on the host's component model.
+  ASSERT_TRUE(readable(component.get()));
+  Fd model_client(::accept4(component.get(), nullptr, nullptr, SOCK_CLOEXEC));
+  ASSERT_NO_FATAL_FAILURE(drain(model_client.get()));
+  const auto status_id = engine.Send(
+      "manager_status", {}, {{"kind", CanonicalValue("manager")}});
+  // The readiness answer is held by the host stand-in: no answer, the later
+  // memory read's included, reaches the engine before the host replies.
+  EXPECT_TRUE(engine.NoResultWithin(std::chrono::milliseconds(300)))
+      << "a run-start answer arrived before the host stand-in replied";
+
+  const auto model_reply = ComponentModelReply();
+  ASSERT_EQ(send(model_client.get(), model_reply),
+            static_cast<ssize_t>(model_reply.size()));
+  ASSERT_TRUE(readable(control.get()));
+  Fd control_client(::accept4(control.get(), nullptr, nullptr, SOCK_CLOEXEC));
+  ASSERT_NO_FATAL_FAILURE(drain(control_client.get()));
+  const auto control_reply = ControlStateReply();
+  ASSERT_EQ(send(control_client.get(), control_reply),
+            static_cast<ssize_t>(control_reply.size()));
+
+  const auto first = engine.NextResult();
+  ASSERT_TRUE(first.has_value());
+  EXPECT_EQ(first->request_id, readiness_id);
+  EXPECT_TRUE(first->ok()) << RefusalCode(*first);
+  const auto second = engine.NextResult();
+  ASSERT_TRUE(second.has_value());
+  EXPECT_EQ(second->request_id, status_id);
+  EXPECT_TRUE(second->ok()) << RefusalCode(*second);
+}
+
+// OD-470 (bh) 113: the engine's manager-element reads are answered on the
+// engine link thread. Before: a Headless one-shot run_readiness blocked on
+// the host held up the engine's later memory read (one run-start queue).
+// After: the engine's read is answered while Headless's read still waits.
+TEST(ManagerDaemonProcess, AHeadlessReadinessReadDoesNotHoldUpTheEnginesManagerReads) {
+  using private_stream::Fd;
+  DaemonDirectory directory;
+  ManagerProcess manager(directory);
+  manager.WaitReady(directory);
+  const auto component_path = directory.execution_run_root() / "execution-component.sock";
+  Fd component(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  const auto name = component_path.string();
+  ASSERT_GE(component.get(), 0);
+  ASSERT_LT(name.size(), sizeof(address.sun_path));
+  std::copy(name.begin(), name.end(), address.sun_path);
+  ASSERT_EQ(::bind(component.get(), reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+  ASSERT_EQ(::chmod(component_path.c_str(), S_IRUSR | S_IWUSR), 0);
+  ASSERT_EQ(::listen(component.get(), 1), 0);
+
+  // Headless's readiness read reaches the host, which does not answer.
+  const Fd headless(ConnectSeqpacket(directory.socket_path()));
+  ASSERT_GE(headless.get(), 0);
+  constexpr std::string_view readiness_request =
+      R"({"api_version":"manyforge.manager_command.v5","command":"run_readiness"})";
+  ASSERT_EQ(::send(headless.get(), readiness_request.data(), readiness_request.size(),
+                   MSG_NOSIGNAL),
+            static_cast<ssize_t>(readiness_request.size()));
+  pollfd waiting{component.get(), POLLIN, 0};
+  ASSERT_EQ(::poll(&waiting, 1,
+                   static_cast<int>(std::chrono::milliseconds(kLaneBound).count())),
+            1);
+  Fd silent_host(::accept4(component.get(), nullptr, nullptr, SOCK_CLOEXEC));
+  ASSERT_GE(silent_host.get(), 0);
+
+  EngineOnManager engine(directory, ApplicationStartIdOf(directory));
+  const auto id = engine.Send("manager_status", {}, {{"kind", CanonicalValue("manager")}});
+  const auto answer = engine.NextResult();
+  ASSERT_TRUE(answer.has_value()) << "the engine's read waited behind Headless's";
+  EXPECT_EQ(answer->request_id, id);
+  EXPECT_TRUE(answer->ok()) << RefusalCode(*answer);
+  // Headless's read still waits for the host.
+  pollfd reply_ready{headless.get(), POLLIN, 0};
+  EXPECT_EQ(::poll(&reply_ready, 1, 0), 0);
+}
+
+// V-M1, V-M2 (OD-470 (q), (ay)): a stop request while a run-start read waits
+// on a host that does not answer, with a Headless one-shot run_readiness and
+// a second engine read queued behind it. Before: the reads stayed unanswered
+// (the host read had no stop fd and the queue was not answered after the
+// lane stopped) until a second stop request. After: the abandon signal ends
+// each host read with the typed `application_stopping`, every queued read is
+// answered in arrival order, and the Manager exits after the one SIGTERM.
+TEST(ManagerDaemonProcess, AStopAnswersAWaitingRunStartReadApplicationStopping) {
+  using private_stream::Fd;
+  DaemonDirectory directory;
+  ManagerProcess manager(directory);
+  manager.WaitReady(directory);
+  const auto component_path = directory.execution_run_root() / "execution-component.sock";
+  Fd component(::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0));
+  sockaddr_un address{};
+  address.sun_family = AF_UNIX;
+  const auto name = component_path.string();
+  ASSERT_GE(component.get(), 0);
+  ASSERT_LT(name.size(), sizeof(address.sun_path));
+  std::copy(name.begin(), name.end(), address.sun_path);
+  ASSERT_EQ(::bind(component.get(), reinterpret_cast<sockaddr *>(&address), sizeof(address)), 0);
+  ASSERT_EQ(::chmod(component_path.c_str(), S_IRUSR | S_IWUSR), 0);
+  ASSERT_EQ(::listen(component.get(), 1), 0);
+
+  EngineOnManager engine(directory, ApplicationStartIdOf(directory));
+  const auto id = engine.Send("cell_latch", {}, {{"kind", CanonicalValue("manager")}});
+  pollfd waiting{component.get(), POLLIN, 0};
+  ASSERT_EQ(::poll(&waiting, 1,
+                   static_cast<int>(std::chrono::milliseconds(kLaneBound).count())), 1);
+  // The host accepts the read and never answers.
+  Fd silent_host(::accept4(component.get(), nullptr, nullptr, SOCK_CLOEXEC));
+  ASSERT_GE(silent_host.get(), 0);
+
+  // Headless's one-shot run_readiness reads the host on the run-start
+  // worker (113: not behind the engine's read) and waits too, then a second
+  // one-shot read queues behind it on that worker.
+  const Fd headless(ConnectSeqpacket(directory.socket_path()));
+  ASSERT_GE(headless.get(), 0);
+  constexpr std::string_view readiness_request =
+      R"({"api_version":"manyforge.manager_command.v5","command":"run_readiness"})";
+  ASSERT_EQ(::send(headless.get(), readiness_request.data(), readiness_request.size(),
+                   MSG_NOSIGNAL),
+            static_cast<ssize_t>(readiness_request.size()));
+  const Fd second_headless(ConnectSeqpacket(directory.socket_path()));
+  ASSERT_GE(second_headless.get(), 0);
+  constexpr std::string_view status_request =
+      R"({"api_version":"manyforge.manager_command.v5","command":"manager_status"})";
+  ASSERT_EQ(::send(second_headless.get(), status_request.data(), status_request.size(),
+                   MSG_NOSIGNAL),
+            static_cast<ssize_t>(status_request.size()));
+  // The lane takes the one-shot requests in its next turns (no observable
+  // hand-over to wait on); nothing may be answered yet.
+  EXPECT_TRUE(engine.NoResultWithin(std::chrono::milliseconds(300)));
+  pollfd early{second_headless.get(), POLLIN, 0};
+  EXPECT_EQ(::poll(&early, 1, 0), 0) << "the queued read overtook the blocked one";
+
+  ASSERT_EQ(::kill(manager.pid(), SIGTERM), 0);
+  const auto answer = engine.NextResult();
+  ASSERT_TRUE(answer.has_value()) << "the stop left the run-start read unanswered";
+  EXPECT_EQ(answer->request_id, id);
+  EXPECT_EQ(RefusalCode(*answer), "application_stopping");
+  pollfd second_ready{second_headless.get(), POLLIN, 0};
+  ASSERT_EQ(::poll(&second_ready, 1,
+                   static_cast<int>(std::chrono::milliseconds(kLaneBound).count())),
+            1);
+  std::string second(64U * 1024U, '\0');
+  const auto second_count = ::recv(second_headless.get(), second.data(), second.size(), 0);
+  ASSERT_GT(second_count, 0) << "the queued one-shot read got no answer";
+  second.resize(static_cast<std::size_t>(second_count));
+  EXPECT_NE(second.find("\"ok\":true"), std::string::npos) << second;
+
+  pollfd reply_ready{headless.get(), POLLIN, 0};
+  ASSERT_EQ(::poll(&reply_ready, 1,
+                   static_cast<int>(std::chrono::milliseconds(kLaneBound).count())),
+            1);
+  std::string reply(64U * 1024U, '\0');
+  const auto count = ::recv(headless.get(), reply.data(), reply.size(), 0);
+  ASSERT_GT(count, 0) << "the one-shot run_readiness got no answer";
+  reply.resize(static_cast<std::size_t>(count));
+  EXPECT_NE(reply.find("\"ok\":false"), std::string::npos) << reply;
+  EXPECT_NE(reply.find("application_stopping"), std::string::npos) << reply;
+
+  // One SIGTERM is enough: the Manager exits by itself.
+  const auto status = manager.Wait();
+  ASSERT_TRUE(WIFEXITED(status));
+  EXPECT_EQ(WEXITSTATUS(status), 0);
+}
+
 // The scene element on L2: the scene revision (F17) precedes the first
 // answer; reads are the Manager's scene reads, answered as their value
-// without the envelope; a commit is refused typed like its one-shot command
-// (the canonical-empty cell has no authoring admission) and changes no
-// revision, so no F17 follows it; a read after it is answered after it (R8).
+// without the envelope; a commit the scene refuses (the canonical-empty cell
+// has no authoring admission) is answered with its typed commit result
+// carrying the typed error (OD-499 (47)) and changes no revision, so no F17
+// follows it; a read after it is answered after it (R8).
 TEST(ManagerDaemonProcess, TheEngineLinkServesTheSceneElementInArrivalOrder) {
   DaemonDirectory directory;
   ManagerProcess manager(directory);
@@ -5925,9 +6721,9 @@ TEST(ManagerDaemonProcess, TheEngineLinkServesTheSceneElementInArrivalOrder) {
 
   const auto fact = engine.Next();
   ASSERT_TRUE(fact.has_value());
-  const auto *revision = std::get_if<el::Fact>(&*fact);
+  const auto *revision = std::get_if<l2::Fact>(&*fact);
   ASSERT_NE(revision, nullptr) << "F17 must precede the first answer";
-  EXPECT_EQ(revision->fact, el::kFactSceneRevision);
+  EXPECT_EQ(revision->fact, l2::kSceneRevision);
   EXPECT_TRUE(revision->subject.empty());
   EXPECT_EQ(FactValue(*revision, "scene_revision_id").as_number(), initial_revision);
   EXPECT_EQ(FactValue(*revision, "projection_revision"),
@@ -5935,11 +6731,11 @@ TEST(ManagerDaemonProcess, TheEngineLinkServesTheSceneElementInArrivalOrder) {
                            "active_projection"));
 
   std::vector<std::uint64_t> order;
-  std::vector<el::Result> results;
+  std::vector<l2::Result> results;
   for (int index = 0; index < 3; ++index) {
     const auto frame = engine.Next();
     ASSERT_TRUE(frame.has_value());
-    const auto *result = std::get_if<el::Result>(&*frame);
+    const auto *result = std::get_if<l2::Result>(&*frame);
     ASSERT_NE(result, nullptr) << "an unchanged scene pushes no second F17";
     order.push_back(result->request_id);
     results.push_back(*result);
@@ -5949,60 +6745,66 @@ TEST(ManagerDaemonProcess, TheEngineLinkServesTheSceneElementInArrivalOrder) {
   EXPECT_NE(ValueMember(results[0], "logical_scene"), nullptr);
   EXPECT_NE(ValueMember(results[0], "projection_revision"), nullptr);
   EXPECT_EQ(ValueMember(results[0], "api_version"), nullptr);
-  EXPECT_EQ(RefusalCode(results[1]), "authoring_not_ready");
+  ASSERT_TRUE(results[1].ok()) << RefusalCode(results[1]);
+  const auto *commit_error = ValueMember(results[1], "error");
+  ASSERT_NE(commit_error, nullptr);
+  EXPECT_EQ(RequiredMember(*commit_error, "code").as_string(), "authoring_not_ready");
+  const auto *committed = ValueMember(results[1], "committed_projection_revision");
+  EXPECT_TRUE(committed == nullptr || committed->is_null());
   EXPECT_TRUE(results[2].ok()) << RefusalCode(results[2]);
 }
 
-// The scene element serves only the scene element's commands; anything else
-// is refused as the Manager refuses a command it does not decode, and the
-// link and the Manager keep serving.
+// The scene element serves only the scene element's commands. OD-470 (s):
+// anything else has no schema row, so the engine cannot build it (was: each
+// refused `invalid_request` naming the field); a frame that does not verify
+// ends the link with the Manager's typed error frame, and the Manager keeps
+// serving its command socket.
 TEST(ManagerDaemonProcess, TheSceneElementRefusesWhatItDoesNotServe) {
   DaemonDirectory directory;
   ManagerProcess manager(directory);
   manager.WaitReady(directory);
   EngineOnManager engine(directory, ApplicationStartIdOf(directory));
-  const auto robot = engine.Send("scene_owner_read", {},
-                                 {{"kind", CanonicalValue("robot")}});
-  const auto apply = engine.Send("apply", {});
-  const auto shutdown = engine.Send("shutdown_runtime", {});
-  const auto repeated = engine.Send(
-      "scene_owner_read",
-      {{"command", CanonicalValue("scene_owner_read")}});
-  const auto unknown = engine.Send("scene_owner_read",
-                                   {{"unknown", CanonicalValue(true)}});
-  for (const auto &[id, field] :
-       std::vector<std::pair<std::uint64_t, std::string>>{
-           {robot, "element"}, {apply, "command"}, {shutdown, "command"},
-           {repeated, "members"}, {unknown, "command"}}) {
-    const auto result = engine.NextResult();
-    ASSERT_TRUE(result.has_value());
-    EXPECT_EQ(result->request_id, id);
-    EXPECT_EQ(RefusalCode(*result), "invalid_request");
-    EXPECT_EQ(RefusedField(*result), field);
-  }
+  EXPECT_THROW(static_cast<void>(engine.Send("scene_owner_read", {},
+                                             {{"kind", CanonicalValue("robot")}})),
+               link::json_view::ViewError);
+  EXPECT_THROW(static_cast<void>(engine.Send("apply", {})), link::json_view::ViewError);
+  EXPECT_THROW(static_cast<void>(engine.Send("shutdown_runtime", {})),
+               link::json_view::ViewError);
+  EXPECT_THROW(static_cast<void>(engine.Send(
+                   "scene_owner_read", {{"command", CanonicalValue("scene_owner_read")}})),
+               link::json_view::ViewError);
+  EXPECT_THROW(static_cast<void>(engine.Send("scene_owner_read",
+                                             {{"unknown", CanonicalValue(true)}})),
+               link::json_view::ViewError);
+
+  engine.SendRaw(std::string("{\"api_version\":\"manyforge.engine_link.v1\",\"type\":\"request\"}"));
+  std::optional<l2::Frame> frame;
+  do {
+    frame = engine.Next();
+  } while (frame.has_value() && std::holds_alternative<l2::Fact>(*frame));
+  ASSERT_TRUE(frame.has_value()) << "the Manager sent no error frame";
+  const auto *error = std::get_if<l2::ErrorFrame>(&*frame);
+  ASSERT_NE(error, nullptr);
+  EXPECT_EQ(error->error.code, "invalid_request");
+  EXPECT_EQ(error->error.producer, "component_manager");
+
   const auto read = SendCommandWithin(directory.socket_path(),
                                       std::string(kSceneOwnerReadV5));
-  ASSERT_TRUE(read.has_value()) << "shutdown_runtime on L2 must not stop the Manager";
+  ASSERT_TRUE(read.has_value()) << "a broken L2 frame must not stop the Manager";
   EXPECT_NE(read->find("\"ok\":true"), std::string::npos) << *read;
 }
 
-// Contract §3.2: the cycle Reset's `close_run` on the scene element is answered
-// (nothing run-scoped is held there); a malformed one is refused.
-TEST(ManagerDaemonProcess, TheSceneElementAnswersCloseRun) {
+// OD-470 (z) W16: the scene element does not serve the cycle Reset's
+// `close_run` (it held nothing run-scoped): L2 has no such row, so the
+// engine cannot send it (OD-470 (s); was: refused `invalid_request`).
+TEST(ManagerDaemonProcess, TheSceneElementDoesNotServeCloseRun) {
   DaemonDirectory directory;
   ManagerProcess manager(directory);
   manager.WaitReady(directory);
   EngineOnManager engine(directory, ApplicationStartIdOf(directory));
-  const auto closed = engine.Send("close_run", {{"program_run_id", CanonicalValue(1.0)}});
-  const auto malformed = engine.Send("close_run", {});
-  std::map<std::uint64_t, el::Result> results;
-  while (results.size() < 2U) {
-    const auto result = engine.NextResult();
-    ASSERT_TRUE(result.has_value());
-    results.emplace(result->request_id, *result);
-  }
-  EXPECT_TRUE(results.at(closed).ok()) << RefusalCode(results.at(closed));
-  EXPECT_EQ(RefusalCode(results.at(malformed)), "invalid_request");
+  EXPECT_THROW(static_cast<void>(
+                   engine.Send("close_run", {{"program_run_id", CanonicalValue(1.0)}})),
+               link::json_view::ViewError);
 }
 
 // manager_command v5 (OD-416 D6): a v4 command is refused, and the removed
@@ -6019,6 +6821,42 @@ TEST(ManagerDaemonProcess, AnOlderManagerCommandAndTheRemovedLookupAreRefused) {
     EXPECT_NE(refused->find("\"code\":\"invalid_request\""), std::string::npos)
         << request << ": " << *refused;
   }
+}
+
+// OD-507 (P7): the Manager command's identity members are
+// `capacity: "identity"` (128 B, one bound with the links, OD-487 item 27); a
+// longer id is refused typed at intake, before any command effect.
+TEST(ManagerDaemonProcess, AnIdentityAboveItsCapacityIsRefusedAtIntake) {
+  DaemonDirectory directory;
+  ManagerProcess manager(directory);
+  manager.WaitReady(directory);
+  const std::string digest = "sha256:" + std::string(64U, 'a');
+  const auto preview = [&](const std::size_t identity_bytes) {
+    const auto request =
+        std::string(R"({"api_version":"manyforge.manager_command.v5",)"
+                    R"("candidate_graph_revision":"graph",)"
+                    R"("candidate_retained_bundle_id":"bundle",)"
+                    R"("command":"deployment_candidate_preview",)"
+                    R"("deployment_revision":")") +
+        digest +
+        R"(","expected_admission_generation":1,"expected_current":)"
+        R"({"graph_revision":"graph","retained_bundle_id":")" +
+        std::string(identity_bytes, 'r') + R"("},"prepared_activation_id":")" +
+        digest + R"("})";
+    const auto answer = SendCommandWithin(directory.socket_path(), request);
+    if (!answer.has_value())
+      throw std::runtime_error("Manager gave no answer to the preview");
+    return *answer;
+  };
+  const auto refused = preview(129U);
+  EXPECT_NE(refused.find("\"code\":\"invalid_request\""), std::string::npos)
+      << refused;
+  // At the capacity the id passes intake (the preview is refused later, for
+  // its unknown Deployment, not as an invalid request).
+  const auto admitted = preview(128U);
+  EXPECT_EQ(admitted.find("\"code\":\"invalid_request\""), std::string::npos)
+      << admitted;
+  EXPECT_NE(admitted.find("\"ok\":false"), std::string::npos) << admitted;
 }
 
 // DX-4322: once EndApplication() calls StopCommandLane(), manager-command.sock
@@ -6079,59 +6917,16 @@ TEST(ManagerDaemonProcess, CommandSocketClosesImmediatelyWhenApplicationStopBegi
 // send them (node_actions.cpp SceneAction).
 //
 // The authoring admission opens only while the Program engine answers its
-// liveness (P3). The real engine would hold L2 itself (one link per Manager
-// lifetime), so the engine's own P3 code answers in process instead:
-// EngineLiveness behind the gateway's ProgramLivenessServer (C13: the
-// producer's own code, no hand-written replies).
+// liveness (P3), from the Manager's P2 state (OD-470 (ay)). The real engine
+// would hold L2 itself (one link per Manager lifetime), so the engine's own
+// P1, P2 and P3 code answers in process instead (EngineProgramSurfaces; C13:
+// the producer's own code, no hand-written replies).
 //
 // Outcomes are written as the engine sees them on L2, in arrival order:
 //   "F17"              a `scene_revision` fact
 //   "result:ok"        a request's result
 //   "refused:<code>"   its typed refusal
 // joined with " | ". A row the contract leaves open is a TODO naming why.
-
-/// The engine's liveness answers (P3), by the engine's own code.
-class EngineLivenessAnswers final {
-public:
-  EngineLivenessAnswers(const DaemonDirectory &directory, const std::string &cell_id)
-      : liveness_(program_engine::LivenessIdentity{
-                      cell_id, std::string(program_engine::kEngineOwnerId),
-                      ApplicationStartIdOf(directory)},
-                  surface_, progress_, log_, true),
-        server_(directory.program_runner_liveness_socket_path(),
-                [this](const std::string_view packet) { return liveness_.Handle(packet); }) {
-    // The engine's first publication at its start: the idle cycle of a new
-    // journal (cycle_journal.cpp, generation 1), as main.cpp publishes it
-    // before P3 is served.
-    CanonicalValue::Object kernel{
-        {"cycle_generation", CanonicalValue(1.0)},
-        {"state", CanonicalValue("idle_after_reset")},
-        {"program_run_id", CanonicalValue()},
-        {"cycle_claim_generation", CanonicalValue()},
-        {"terminal_or_settlement_reference", CanonicalValue()},
-        {"accepted_reset", CanonicalValue()}};
-    CanonicalValue::Object frame;
-    for (const auto &[name, value] : kernel)
-      if (name != "accepted_reset") frame.emplace_back(name, value);
-    surface_.SetFrame(std::make_shared<const program_engine::CycleFrame>(
-        program_engine::CycleFrame{CanonicalValue(std::move(frame)), kernel}));
-    server_.Start();
-  }
-  ~EngineLivenessAnswers() { server_.Close(); }
-  EngineLivenessAnswers(const EngineLivenessAnswers &) = delete;
-  EngineLivenessAnswers &operator=(const EngineLivenessAnswers &) = delete;
-
-private:
-  class NoLog final : public program_engine::LogSink {
-  public:
-    void Line(core::LogSeverity, std::string_view, std::string) noexcept override {}
-  };
-  program_engine::SurfaceState surface_;
-  program_engine::LoopProgress progress_;
-  NoLog log_;
-  program_engine::EngineLiveness liveness_;
-  gateway::ProgramLivenessServer server_;
-};
 
 /// One Manager with an open authoring admission and the engine's L2.
 class SceneElementBench final {
@@ -6185,11 +6980,11 @@ public:
       auto frame = engine_->Next();
       if (!frame.has_value()) return seen + (seen.empty() ? "" : " | ") + "silent";
       std::string token;
-      if (const auto *fact = std::get_if<el::Fact>(&*frame)) {
-        if (fact->fact != el::kFactSceneRevision) continue;
+      if (const auto *fact = std::get_if<l2::Fact>(&*frame)) {
+        if (fact->fact != l2::kSceneRevision) continue;
         revision_ = FactValue(*fact, "projection_revision");
         token = "F17";
-      } else if (const auto *result = std::get_if<el::Result>(&*frame)) {
+      } else if (const auto *result = std::get_if<l2::Result>(&*frame)) {
         if (std::find(ids.begin(), ids.end(), result->request_id) == ids.end()) continue;
         token = result->ok() ? "result:ok" : "refused:" + RefusalCode(*result);
         results_.insert_or_assign(result->request_id, *result);
@@ -6201,7 +6996,7 @@ public:
     }
     return seen;
   }
-  [[nodiscard]] const el::Result &result(const std::uint64_t id) const { return results_.at(id); }
+  [[nodiscard]] const l2::Result &result(const std::uint64_t id) const { return results_.at(id); }
 
   /// The scene revision a read on L2 answers (its `projection_revision`).
   CanonicalValue ReadRevision() {
@@ -6215,12 +7010,12 @@ private:
   DaemonDirectory directory_;
   ManagerApplyFixtureMetadata fixture_;
   std::optional<ManagerProcess> manager_;
-  std::optional<EngineLivenessAnswers> liveness_;
+  std::optional<EngineProgramSurfaces> liveness_;
   std::optional<EngineOnManager> engine_;
   CanonicalValue cell_id_;
   CanonicalValue revision_;
   std::uint64_t generation_{};
-  std::map<std::uint64_t, el::Result> results_;
+  std::map<std::uint64_t, l2::Result> results_;
 };
 
 struct SceneCell {
@@ -6306,16 +7101,24 @@ TEST(ManagerSceneElementTable, EveryStateAndRequestOfContract56) {
       // be `active_native_projection_initialization_pending`, which
       // test_scene_admission_reconciliation.cpp covers at the owner).
       // §5.6 row 5: the Manager carries no Stop (H1; Stops go to the host),
-      // and L2 has no cancel: a Stop-kind request on the scene element is
-      // refused as unserved, and the commit sent before it keeps its real
-      // result.
+      // and L2 has no cancel: the commit sent keeps its real result.
+      // CHANGED-BY C7 (l2.fbs:1513 `union L2Request` has no Stop arm): a
+      // Stop-kind request on the scene element can no longer be sent, so
+      // its former "refused:invalid_request" answer cannot occur; the row
+      // checks that the schema has no such request instead.
       {"Any", "Stop (stop_program_run on the scene element)",
        "§5.6 row 5: never cancels a sent commit",
-       "F17 | result:ok | refused:invalid_request",
+       "F17 | result:ok | no L2 Stop request",
        [](SceneElementBench &b) {
          const auto commit = b.Commit("table-row5", b.revision(), b.generation());
-         const auto stop = b.Send("stop_program_run");
-         return b.Pump({commit, stop});
+         std::string stop;
+         try {
+           static_cast<void>(b.Send("stop_program_run"));
+           stop = " | an L2 Stop request was sent";
+         } catch (const link::json_view::ViewError &) {
+           stop = " | no L2 Stop request";
+         }
+         return b.Pump({commit}) + stop;
        }},
       // §5.6 row 6 (OD-435): a stale admission generation or scene revision
       // is no refusal. The Kernel never compares a claim's expected admission

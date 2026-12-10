@@ -7,7 +7,7 @@ and waits on it. The Manager starts every ``immediate`` entry in list order
 once it has minted the application-start identity, every ``after_baseline``
 entry on its first observation tick after its first converged baseline,
 appends ``--application-start-id <16 hex>`` to each argv, ends the application
-when any of them exits, and stops them in reverse list order.
+when any of them exits, and stops them all in parallel (OD-470 (z) W4).
 """
 
 from __future__ import annotations
@@ -45,6 +45,8 @@ MANAGER_STOP_INCOMPLETE = 74
 _ENVIRONMENT_NAME = re.compile(r"[A-Z_][A-Z0-9_]*\Z")
 _PR_SET_PDEATHSIG = 1
 _SHUTDOWN_COMMAND = b'{"api_version":"manyforge.manager_command.v5","command":"shutdown_runtime"}'
+# packet_framing.hpp kLastPacket: the marker of a message's last packet.
+_LAST_PACKET = 0x02
 
 
 @dataclass(frozen=True, slots=True)
@@ -139,7 +141,12 @@ def request_manager_shutdown(socket_path: Path, *, timeout_seconds: float) -> di
             client.settimeout(timeout_seconds)
             client.connect(str(socket_path))
             client.sendall(_SHUTDOWN_COMMAND)
-            receipt = json.loads(client.recv(64 * 1024))
+            packet = client.recv(64 * 1024)
+            # The Manager's reply is one last-marked packet
+            # (manyforge_private_stream/packet_framing.hpp, kLastPacket 0x02).
+            if not packet or packet[0] != _LAST_PACKET:
+                return None
+            receipt = json.loads(packet[1:])
     except (OSError, ValueError):
         return None
     return receipt if isinstance(receipt, dict) else None

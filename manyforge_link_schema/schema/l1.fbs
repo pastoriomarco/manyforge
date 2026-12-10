@@ -1,0 +1,153 @@
+// L1, the engine link to the execution host (engine-receiver contract §1, §3,
+// §4): the frames, the request catalog and the pushed facts. One union value
+// per served catalog row; its attributes are the row's catalog columns, from
+// which tools/generate_link_schema.py generates the host's catalog, route and
+// cycle-scope tables. A row served by today's execution command carries that
+// command's members (execution_command.fbs); a row the element serves itself
+// carries its own members (l1_values.fbs). Robot and gripper stop, reset and
+// apply_operation_recovery also have the targeted query form (`*_query`,
+// TodayTargetControl, execution_host_engine_elements.cpp) the engine sends.
+// Rows not built yet (`engine_request_not_available`) are not in the schema.
+//
+// `capacity_class` is the router's capacity row (CapacityOf,
+// execution_host_engine_routing.cpp:230-242: robot, gripper and I/O the
+// addressed elements, run the run scope, every other kind any node;
+// `open_run` counted nowhere, :545-546). `attribution` is "internal" where the
+// engine adds the internal attribution (HostCommandTakesAttribution,
+// manyforge_program_engine/src/event_loop.cpp:22-46, by wire command).
+include "l1_values.fbs";
+include "error_details.fbs";
+
+namespace manyforge.link;
+
+union L1Request {
+  robot_submit:SubmitMembers (element: "robot", command: "submit", e4: "opens", serving: "today", host_command: "submit", lane: "planning", disposition: "pool", pool_class: "start", capacity_class: "addressed", attribution: "internal"),
+  robot_cancel:CancelMembers (element: "robot", command: "cancel", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "none"),
+  robot_stop:StopCommand (element: "robot", command: "stop", e4: "completes", serving: "today", host_command: "stop", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "internal"),
+  robot_stop_query:TargetStopMembers (element: "robot", command: "stop", e4: "completes", serving: "today", host_command: "stop", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "internal"),
+  robot_reset:ResetCommand (element: "robot", command: "reset", e4: "completes", serving: "today", host_command: "reset", lane: "planning", disposition: "pool", pool_class: "start", capacity_class: "addressed", attribution: "internal"),
+  robot_reset_query:TargetResetMembers (element: "robot", command: "reset", e4: "completes", serving: "today", host_command: "reset", lane: "planning", disposition: "pool", pool_class: "start", capacity_class: "addressed", attribution: "internal"),
+  robot_apply_operation_recovery:ApplyOperationRecoveryCommand (element: "robot", command: "apply_operation_recovery", e4: "completes", serving: "today", host_command: "apply_operation_recovery", lane: "planning", disposition: "pool", pool_class: "start", capacity_class: "addressed", attribution: "none"),
+  robot_apply_operation_recovery_query:TargetRecoveryMembers (element: "robot", command: "apply_operation_recovery", e4: "completes", serving: "today", host_command: "apply_operation_recovery", lane: "planning", disposition: "pool", pool_class: "start", capacity_class: "addressed", attribution: "none"),
+  gripper_submit:SubmitMembers (element: "gripper", command: "submit", e4: "opens", serving: "today", host_command: "submit", lane: "planning", disposition: "pool", pool_class: "start", capacity_class: "addressed", attribution: "internal"),
+  gripper_reset:ResetCommand (element: "gripper", command: "reset", e4: "completes", serving: "today", host_command: "reset", lane: "planning", disposition: "pool", pool_class: "start", capacity_class: "addressed", attribution: "internal"),
+  gripper_reset_query:TargetResetMembers (element: "gripper", command: "reset", e4: "completes", serving: "today", host_command: "reset", lane: "planning", disposition: "pool", pool_class: "start", capacity_class: "addressed", attribution: "internal"),
+  gripper_apply_operation_recovery:ApplyOperationRecoveryCommand (element: "gripper", command: "apply_operation_recovery", e4: "completes", serving: "today", host_command: "apply_operation_recovery", lane: "planning", disposition: "pool", pool_class: "start", capacity_class: "addressed", attribution: "none"),
+  gripper_apply_operation_recovery_query:TargetRecoveryMembers (element: "gripper", command: "apply_operation_recovery", e4: "completes", serving: "today", host_command: "apply_operation_recovery", lane: "planning", disposition: "pool", pool_class: "start", capacity_class: "addressed", attribution: "none"),
+  gripper_gripper_command:GripperCommandMembers (element: "gripper", command: "gripper_command", e4: "opens", serving: "element", lane: "stable_kernel", disposition: "line", capacity_class: "addressed", attribution: "none"),
+  gripper_stop:StopCommand (element: "gripper", command: "stop", e4: "completes", serving: "today", host_command: "stop", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "internal"),
+  gripper_stop_query:TargetStopMembers (element: "gripper", command: "stop", e4: "completes", serving: "today", host_command: "stop", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "internal"),
+  gripper_cancel:CancelMembers (element: "gripper", command: "cancel", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "none"),
+  gripper_query_target:QueryTargetCommand (element: "gripper", command: "query_target", e4: "completes", serving: "today", host_command: "query_target", lane: "composition", disposition: "at_once", capacity_class: "addressed", attribution: "none"),
+  io_set_io_output:SetIoOutputCommand (element: "io", command: "set_io_output", e4: "completes", serving: "today", host_command: "set_io_output", lane: "stable_kernel", disposition: "line", device_line: "true", capacity_class: "addressed", attribution: "none"),
+  io_set_io_outputs:SetIoOutputsCommand (element: "io", command: "set_io_outputs", e4: "completes", serving: "today", host_command: "set_io_outputs", lane: "stable_kernel", disposition: "line", device_line: "true", capacity_class: "addressed", attribution: "none"),
+  io_query_target:IoQueryTargetMembers (element: "io", command: "query_target", e4: "completes", serving: "today", host_command: "query_target", lane: "composition", disposition: "at_once", capacity_class: "addressed", attribution: "none"),
+  io_register_io_watch:RegisterIoWatchMembers (element: "io", command: "register_io_watch", e4: "opens", serving: "element", host_command: "register_io_watch", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "internal"),
+  io_release_io_watch:ReleaseIoWatchMembers (element: "io", command: "release_io_watch", e4: "completes", serving: "element", host_command: "release_io_watch", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "internal"),
+  io_clear_outside_change:ClearOutsideChangeCommand (element: "io", command: "clear_outside_change", e4: "completes", serving: "today", host_command: "clear_outside_change", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "none"),
+  io_cancel:CancelMembers (element: "io", command: "cancel", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "addressed", attribution: "none"),
+  rules_set_rule_active:SetRuleActiveCommand (element: "rules", command: "set_rule_active", e4: "completes", serving: "today", host_command: "set_rule_active", lane: "stable_kernel", disposition: "at_once", capacity_class: "any_node", attribution: "none"),
+  rules_reset_rule_activation:ResetRuleActivationCommand (element: "rules", command: "reset_rule_activation", e4: "completes", serving: "today", host_command: "reset_rule_activation", lane: "stable_kernel", disposition: "at_once", cycle_scoped: "true", capacity_class: "any_node", attribution: "none"),
+  rules_watch_value:WatchValueMembers (element: "rules", command: "watch_value", e4: "opens", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "any_node", attribution: "none"),
+  rules_cancel:CancelMembers (element: "rules", command: "cancel", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "any_node", attribution: "none"),
+  values_publish_program_bbkeys:PublishProgramBbkeysCommand (element: "values", command: "publish_program_bbkeys", e4: "completes", serving: "today", host_command: "publish_program_bbkeys", lane: "stable_kernel", disposition: "line", capacity_class: "any_node", attribution: "internal"),
+  values_cancel:CancelMembers (element: "values", command: "cancel", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "any_node", attribution: "none"),
+  frames_query_target:QueryTargetCommand (element: "frames", command: "query_target", e4: "completes", serving: "today", host_command: "query_target", lane: "composition", disposition: "at_once", capacity_class: "any_node", attribution: "none"),
+  planner_plan_pick:PlanPickCommand (element: "planner", command: "plan_pick", e4: "opens", serving: "element", host_command: "plan_pick", lane: "planning", disposition: "pool", pool_class: "background", capacity_class: "any_node", attribution: "internal"),
+  planner_plan_place:PlanPlaceCommand (element: "planner", command: "plan_place", e4: "opens", serving: "element", host_command: "plan_place", lane: "planning", disposition: "pool", pool_class: "background", capacity_class: "any_node", attribution: "internal"),
+  planner_release_planning_job:ReleasePlanningJobCommand (element: "planner", command: "release_planning_job", e4: "completes", serving: "today", host_command: "release_planning_job", lane: "stable_kernel", disposition: "at_once", capacity_class: "any_node", attribution: "none"),
+  planner_cancel:CancelMembers (element: "planner", command: "cancel", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "any_node", attribution: "none"),
+  simulator_simulation_reset:SimulationResetMembers (element: "simulator", command: "simulation_reset", e4: "opens", serving: "element", lane: "stable_kernel", disposition: "line", capacity_class: "any_node", attribution: "none"),
+  simulator_simulation_set_state:SimulationSetStateMembers (element: "simulator", command: "simulation_set_state", e4: "opens", serving: "element", lane: "stable_kernel", disposition: "line", capacity_class: "any_node", attribution: "none"),
+  simulator_simulation_step:SimulationStepMembers (element: "simulator", command: "simulation_step", e4: "opens", serving: "element", lane: "stable_kernel", disposition: "line", capacity_class: "any_node", attribution: "none"),
+  simulator_simulation_set_entity_pose:SimulationSetEntityPoseMembers (element: "simulator", command: "simulation_set_entity_pose", e4: "opens", serving: "element", lane: "stable_kernel", disposition: "line", capacity_class: "any_node", attribution: "none"),
+  simulator_cancel:CancelMembers (element: "simulator", command: "cancel", e4: "completes", serving: "element", lane: "stable_kernel", disposition: "at_once", capacity_class: "any_node", attribution: "none"),
+  run_open_run:OpenRunMembers (element: "run", command: "open_run", e4: "completes", serving: "element", host_command: "register_program_run_capture", lane: "composition", disposition: "at_once", capacity_class: "uncounted", attribution: "none"),
+  run_close_run:CloseRunMembers (element: "run", command: "close_run", e4: "completes", serving: "element", lane: "composition", disposition: "line", capacity_class: "run_scope", attribution: "none"),
+  run_start_program_selection:StartProgramSelectionCommand (element: "run", command: "start_program_selection", e4: "completes", serving: "today", host_command: "start_program_selection", lane: "composition", disposition: "at_once", capacity_class: "run_scope", attribution: "internal"),
+  run_release_program_selection:ReleaseProgramSelectionCommand (element: "run", command: "release_program_selection", e4: "completes", serving: "today", host_command: "release_program_selection", lane: "composition", disposition: "at_once", capacity_class: "run_scope", attribution: "internal"),
+  run_read_manual_handover:ReadManualHandoverCommand (element: "run", command: "read_manual_handover", e4: "completes", serving: "today", host_command: "read_manual_handover", lane: "composition", disposition: "at_once", capacity_class: "run_scope", attribution: "internal"),
+  run_release_halt:ReleaseHaltCommand (element: "run", command: "release_halt", e4: "completes", serving: "today", host_command: "release_halt", lane: "composition", disposition: "at_once", capacity_class: "run_scope", attribution: "internal"),
+  run_stop_program_run:StopProgramRunCommand (element: "run", command: "stop_program_run", e4: "completes", serving: "today", host_command: "stop_program_run", lane: "stable_kernel", disposition: "at_once", capacity_class: "run_scope", attribution: "internal"),
+  run_stop_program_selection:StopProgramSelectionCommand (element: "run", command: "stop_program_selection", e4: "completes", serving: "today", host_command: "stop_program_selection", lane: "stable_kernel", disposition: "at_once", capacity_class: "run_scope", attribution: "internal"),
+  run_set_mock_io_run_paused:SetMockIoRunPausedCommand (element: "run", command: "set_mock_io_run_paused", e4: "completes", serving: "today", host_command: "set_mock_io_run_paused", lane: "composition", disposition: "at_once", capacity_class: "run_scope", attribution: "internal"),
+  run_check_program_node_motion_attention:CheckProgramNodeMotionAttentionCommand (element: "run", command: "check_program_node_motion_attention", e4: "completes", serving: "today", host_command: "check_program_node_motion_attention", lane: "composition", disposition: "at_once", capacity_class: "run_scope", attribution: "internal"),
+  run_reset:ResetCommand (element: "run", command: "reset", e4: "completes", serving: "today", host_command: "reset", lane: "composition", disposition: "at_once", capacity_class: "run_scope", attribution: "internal"),
+  run_cell_admission_acquire:CellAdmissionAcquireCommand (element: "run", command: "cell_admission_acquire", e4: "completes", serving: "today", host_command: "cell_admission_acquire", lane: "stable_kernel", disposition: "at_once", cycle_scoped: "true", capacity_class: "run_scope", attribution: "none"),
+  run_cell_admission_release:CellAdmissionReleaseCommand (element: "run", command: "cell_admission_release", e4: "completes", serving: "today", host_command: "cell_admission_release", lane: "stable_kernel", disposition: "at_once", cycle_scoped: "true", capacity_class: "run_scope", attribution: "none"),
+  run_reset_active_tcp:ResetActiveTcpCommand (element: "run", command: "reset_active_tcp", e4: "completes", serving: "today", host_command: "reset_active_tcp", lane: "planning", disposition: "line", cycle_scoped: "true", capacity_class: "run_scope", attribution: "internal"),
+  run_targets:TargetsCommand (element: "run", command: "targets", e4: "completes", serving: "today", host_command: "targets", lane: "composition", disposition: "at_once", cycle_scoped: "true", capacity_class: "run_scope", attribution: "none"),
+  run_reset_robot_position:ResetRobotPositionCommand (element: "run", command: "reset_robot_position", e4: "completes", serving: "today", host_command: "reset_robot_position", lane: "planning", disposition: "pool", pool_class: "start", cycle_scoped: "true", capacity_class: "run_scope", attribution: "none"),
+  cell_cell_stop:CellStopCommand (element: "cell", command: "cell_stop", e4: "completes", serving: "today", host_command: "cell_stop", lane: "stable_kernel", disposition: "at_once", capacity_class: "any_node", attribution: "internal"),
+  // OD-470 (bg) 111: the declared subjects' current values (l1_values.fbs §4),
+  // answered by the fact publisher in sequence with the pushed facts.
+  run_current_facts:CurrentFactsMembers (element: "run", command: "current_facts", e4: "completes", serving: "element", lane: "composition", disposition: "at_once", cycle_scoped: "true", capacity_class: "run_scope", attribution: "none")
+}
+
+/// The element a request names besides its kind (the union value's `element`).
+table Element {
+  component_id:string (omittable);
+  command_target_id:string (omittable);
+}
+
+/// engine -> host.
+table L1RequestFrame {
+  request_id:ulong;
+  /// Null for work outside a run (cycle-scoped rows, OD-429).
+  program_run_id:ulong = null (nullable);
+  /// Null for a request that is no node's own action.
+  node:NodeAddress (nullable);
+  element:Element (required);
+  body:L1Request (required, json_tag: "");
+}
+
+/// host -> engine: a request that opens something is accepted.
+table L1AcceptedFrame {
+  request_id:ulong;
+  value:L1Accepted (required, json_tag: "");
+}
+
+/// host -> engine: a request's one end; `value` (ok) or `error` (refused).
+/// `mock_simulation` (BATCH-050-ROWS-2 B1, OD-499 (59)): with `error`, the
+/// Mock START the element acknowledged before the refusal, once, for every
+/// refusal code (the engine writes its History record).
+table L1ResultFrame {
+  request_id:ulong;
+  value:L1Result (omittable, json_tag: "");
+  error:LinkError (omittable);
+  mock_simulation:StartMockIoNodeSimulationReply (omittable);
+}
+
+/// host -> engine: a pushed fact.
+table L1FactFrame {
+  fact:L1Fact (required, json_tag: "");
+  /// OD-470 (bp) 145, form A (common.fbs FactEdge): catalog::FactEdgeCapacity
+  /// placeholder entries for an "ordered" fact (none otherwise) and
+  /// `edge_count` encoded as ~0; the writer sets the first `edge_count`
+  /// entries and the count in place.
+  edges:[FactEdge] (required);
+  edge_count:uint;
+}
+
+union L1Message {
+  hello:Hello,
+  request:L1RequestFrame,
+  accepted:L1AcceptedFrame,
+  result:L1ResultFrame,
+  fact:L1FactFrame,
+  error:ErrorFrame
+}
+
+/// request_bytes: the engine's frames, kMaximumEngineFrameBytes
+/// (manyforge_private_stream/include/manyforge_private_stream/engine_link.hpp:69);
+/// answer_bytes: the host's frames, kMaximumHostFrameBytes (engine_link.hpp:71).
+/// path "hot": L1 carries Stop, cancel and the pushed facts (robot_stop,
+/// *_cancel, run_stop_program_run at once on the stable_kernel lane, l1.fbs
+/// L1Request; F1-F19).
+table L1Frame (schema_version: "2", json_api_version: "manyforge.engine_link.v1",
+               request_bytes: "1048576", answer_bytes: "4194304", path: "hot") {
+  message:L1Message (required, json_tag: "");
+}
+
+root_type L1Frame;
+file_identifier "MFL1";

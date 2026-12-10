@@ -1,0 +1,648 @@
+# History closed shapes, runtime parts (OD-470 (bh) 117), from the 0.4.1 producers
+# (worktrees/e2e-fix-1203). Paths are relative to that tree unless they start with
+# "schema/" (rebuild-042b/manyforge_link_schema/schema).
+#
+# Abbreviations: SOJ = manyforge_core/src/sqlite_operation_journal.cpp,
+# SEC = manyforge_core/src/stop_event_codec.cpp, IRO = manyforge_core/src/io_rule_outcome_codec.cpp,
+# CRC = manyforge_core/src/collision_rule_codec.cpp, TSC = manyforge_core/src/tcp_selector_codec.cpp,
+# MID = manyforge_core/include/manyforge_core/types/operation_member_id_json.hpp,
+# HAC = manyforge_headless/src/headless_api_core.cpp, CI = manyforge_content_identity/src/canonical_value.cpp.
+#
+# Format extensions beyond the brief (flagged in the hand-back):
+#   ref: <fbs table/union/enum>  the member is exactly that existing table (checked field by field)
+#   shape: <name>                the member is another shape of this file
+#   one_of: {discriminator: <member or "sibling:<member>">, variants: {<token>: {members: ...}}}
+#                                a closed union whose arm is chosen by a token member
+#   integer members written by content_identity::nonnegative_int64_value (CI:20-26) are JSON
+#   numbers up to 2^53-1 and canonical decimal text above (the brief's "integer field" rule);
+#   they carry note "int64_text_above_2^53".
+# Integer = a C++ double written from an integer (Number SOJ:399-403, Integer SEC:25-28,
+# number IRO:75-78, MID:17-30), always <= 2^53-1.
+#
+# 0.4.0: the 0.4.0-labelled trees worktrees/bin-pick-041 and snap-ee1dbc49 have SOJ (2519
+# lines), SEC (221) and IRO (798) of the same length with the same optional members at the
+# same lines; no byte check against the v0.4.0 tag itself (no git run, per the brief).
+
+schema_version: manyforge.history_closed_shapes.v1
+shapes:
+
+  # =========================================================================
+  # 1. journal_payload (ManagerHistoryOperationEventPayload.journal_payload;
+  #    execution_reply.fbs OperationEvent.payload)
+  # =========================================================================
+
+  journal_payload:
+    producers: ["HAC:2568-2571 (copied whole from the host's journal row)", "SOJ:1316-1325", "SEC:127-219", "SOJ:2394-2428", "SOJ:2449-2467"]
+    note: >-
+      HAC:2349-2393 accepts nine record kinds and four payload families, not two:
+      operation_journal_record_v11 (operation_accepted, control_accepted,
+      runtime_scale_accepted, operation_prepared, state_observed), stop_event_v1
+      (stop_event_accepted, stop_event_completed), interrupt_rule_state (no version member;
+      interrupt_rule_state_changed, HAC:2416-2419) and active_tcp_change_v3
+      (active_tcp_changed, HAC:2408-2415). The discriminator is the History payload's
+      sibling member record_kind (HAC:2577); the payloads themselves carry api_version /
+      schema_version except the rule-state one.
+    one_of:
+      discriminator: "sibling:record_kind"
+      variants:
+        operation_accepted: {shape: operation_journal_record_v11}
+        control_accepted: {shape: operation_journal_record_v11}
+        runtime_scale_accepted: {shape: operation_journal_record_v11}
+        operation_prepared: {shape: operation_journal_record_v11}
+        state_observed: {shape: operation_journal_record_v11}
+        stop_event_accepted: {shape: stop_event_v1_accepted}
+        stop_event_completed: {shape: stop_event_v1_completed}
+        interrupt_rule_state_changed: {shape: interrupt_rule_state_v1}
+        active_tcp_changed: {shape: active_tcp_change_v3}
+
+  operation_journal_record_v11:
+    producers: ["SOJ:1316-1325 RecordValue", "callers SOJ:2277-2279, 2294-2296, 2318-2320, 2353-2356"]
+    members:
+      api_version: {type: string, presence: required, enum: ["manyforge.operation_journal_record.v11"], note: "SOJ:1321"}
+      record_kind:
+        type: string
+        presence: required
+        enum: [operation_accepted, control_accepted, runtime_scale_accepted, operation_prepared, state_observed]
+        note: "SOJ:1324; closed by the four writers SOJ:2277, 2294, 2318, 2351-2352"
+      intent:
+        type: object
+        presence: required
+        note: "SOJ:1322; its shape is chosen by record_kind"
+        one_of:
+          discriminator: record_kind
+          variants:
+            operation_accepted: {shape: journal_operation_intent}
+            control_accepted: {shape: journal_control_request}
+            runtime_scale_accepted: {shape: journal_runtime_scale_request}
+            operation_prepared: {shape: journal_state_transition}
+            state_observed: {shape: journal_state_transition}
+      result:
+        type: object
+        presence: nullable
+        note: "SOJ:1325; null exactly for operation_prepared and state_observed (SOJ:2355)"
+        one_of:
+          discriminator: record_kind
+          variants:
+            operation_accepted: {ref: OperationAccepted, note: "execution_reply.fbs:600; SOJ:959-976 writes the same 6 members (accepted_at_ns int64_text_above_2^53)"}
+            control_accepted: {ref: OperationControlAccepted, note: "shared.fbs:1271; SOJ:1217-1230 same 7 members"}
+            runtime_scale_accepted: {shape: journal_runtime_scale_accepted}
+      operation_state: {type: object, presence: required, shape: journal_operation_state, note: "SOJ:1323"}
+      runtime_scale_status:
+        type: object
+        presence: nullable
+        shape: journal_runtime_scale_status
+        note: "SOJ:1259-1262: null when no status; always set for runtime_scale_accepted (SOJ:2320), optional for state rows (SOJ:2356)"
+
+  journal_operation_intent:
+    producers: ["SOJ:916-957 OperationIntentValue"]
+    note: "schema/shared.fbs OperationIntent is close but lacks request_attribution, so not a ref."
+    members:
+      expected_graph_revision: {type: string, presence: required, note: "SOJ:935"}
+      expected_retained_bundle_id: {type: string, presence: required, note: "SOJ:936"}
+      expected_scene_revision: {type: object, presence: nullable, ref: SceneRevision, note: "SOJ:891-900; shared.fbs:1228 same 3 members"}
+      participants: {type: array, presence: required, items: {type: object, shape: journal_intent_participant}, note: "SOJ:917-933"}
+      program_binding_id: {type: string, presence: required, note: "SOJ:939"}
+      program_revision: {type: string, presence: required, note: "SOJ:940"}
+      program_run_id: {type: integer, presence: nullable, note: "SOJ:941 RunValue SOJ:406-408"}
+      request_attribution: {type: object, presence: required, ref: RequestAttribution, note: "SOJ:942, 516-522; shared.fbs:1836 same 3 members (principal_id nullable)"}
+      request_context: {type: object, presence: required, ref: RequestContext, note: "SOJ:943, 487-492"}
+      manual_handover:
+        type: object
+        presence: omittable
+        note: "SOJ:945-955, only when set; same 3 members as shared.fbs ManualProgramHandoverContext"
+        ref: ManualProgramHandoverContext
+
+  journal_intent_participant:
+    producers: ["SOJ:919-932"]
+    members:
+      action_span:
+        type: object
+        presence: nullable
+        note: "SOJ:630-642 ActionSpanValue; shared.fbs ActionSpan is a looser match (its node/attempt ids nullable; the journal always writes text, possibly empty, action_span.hpp:54-60)"
+        members:
+          action_source: {type: string, presence: required, ref: ActionSource, note: "SOJ:635; action_span.hpp:22"}
+          action_span_id: {type: string, presence: required, note: "SOJ:636"}
+          node_attempt_id: {type: string, presence: required, note: "SOJ:637 (decimal text or empty)"}
+          node_instance_id: {type: string, presence: required, note: "SOJ:638"}
+          parent_node_attempt_id: {type: string, presence: required, note: "SOJ:639"}
+          program_run_id: {type: integer, presence: nullable, note: "SOJ:640"}
+      payload:
+        type: object
+        presence: required
+        note: "SOJ:922-925; only these two kinds are written (no set_tcp)"
+        one_of:
+          discriminator: kind
+          variants:
+            motion: {shape: journal_motion_payload}
+            capability_command: {shape: journal_capability_payload}
+      required_capability_id: {type: string, presence: required, note: "SOJ:926"}
+      target: {type: object, presence: required, ref: TargetReference, note: "SOJ:927-929"}
+      execution_scope: {type: object, presence: omittable, ref: NodeAddress, note: "SOJ:902-914 AddExecutionScope: {node_attempt_id integer, node_instance_id}; common.fbs:252"}
+
+  journal_motion_payload:
+    producers: ["SOJ:759-859 MotionPayloadValue"]
+    note: >-
+      schema/shared.fbs MotionPayload is not a ref: there collision_rules is required (the
+      journal omits it when empty, SOJ:830-833), timeouts lacks zero_speed_hold_timeout_s,
+      the reference members are MotionReference tables (the journal writes {id, pose, type})
+      and MotionSpec lacks named_target.
+    members:
+      kind: {type: string, presence: required, enum: [motion], note: "SOJ:788"}
+      base_frame: {type: object, presence: required, ref: FrameReference, note: "SOJ:784-786"}
+      cache_mode: {type: string, presence: required, ref: MotionCacheMode, note: "SOJ:772, 787 (default|disable)"}
+      motion: {type: object, presence: required, shape: journal_motion_spec, note: "SOJ:789"}
+      motion_interrupt_scopes: {type: array, presence: required, items: {type: object, members: {}}, note: "SOJ:760-761, 790: always []"}
+      move_id: {type: string, presence: required, note: "SOJ:791"}
+      offset_reference: {type: object, presence: nullable, shape: journal_reference, note: "SOJ:792"}
+      per_joint_dynamics_limits: {type: object, presence: required, ref: "JointDynamicsLimitEntry (json_map)", note: "SOJ:762-771, 793; 3 nullable numbers per joint"}
+      runtime_object_bindings: {type: array, presence: required, items: {type: object, ref: RuntimeObjectBinding}, note: "SOJ:775-782, 794"}
+      speed_profile: {type: object, presence: required, ref: MotionSpeedProfile, note: "SOJ:795-801"}
+      target_mode: {type: string, presence: required, ref: MotionTargetMode, note: "SOJ:773-774, 802"}
+      target_reference: {type: object, presence: nullable, shape: journal_reference, note: "SOJ:803"}
+      tcp_endpoint: {type: object, presence: required, ref: TcpSelector, note: "SOJ:804; TSC:82-102 current|default_of_target|entry, tag kind"}
+      timeouts:
+        type: object
+        presence: required
+        note: "SOJ:805-817"
+        members:
+          execution_timeout_s: {type: number, presence: required, note: "SOJ:808"}
+          planning_timeout_s: {type: number, presence: required, note: "SOJ:809"}
+          zero_speed_hold_timeout_s: {type: number, presence: omittable, note: "SOJ:812-815 only when set"}
+      tolerances: {type: object, presence: required, ref: MotionTolerances, note: "SOJ:818-823"}
+      goal_frame_reference: {type: object, presence: omittable, shape: journal_reference, note: "SOJ:827-829 only for framed absolute goals (never null when present)"}
+      collision_rules: {type: array, presence: omittable, items: {type: object, ref: CollisionRule}, note: "SOJ:830-833 only when non-empty; CRC:153-170 with the DTO selections CRC:25-59 (= shared.fbs CollisionRuleSelection arms)"}
+      planner: {type: object, presence: omittable, ref: PlannerOverride, note: "SOJ:834-855 only when the move overrides; each member omittable, n/max_nodes integers"}
+
+  journal_motion_spec:
+    producers: ["SOJ:644-723 MotionSpecValue"]
+    note: "shared.fbs CartesianPath is not a ref (its speed_mode is omittable; the journal writes null, SOJ:714-717)."
+    one_of:
+      discriminator: kind
+      variants:
+        joint_goal:
+          members:
+            kind: {type: string, presence: required, enum: [joint_goal]}
+            joint_names: {type: array, presence: required, items: {type: string}, note: "SOJ:660"}
+            positions_rad: {type: array, presence: required, items: {type: number}, note: "SOJ:662"}
+        pose_goal:
+          note: "SOJ:664-686; linear members all present together or all absent; shared.fbs PoseGoal is close but its goal is a Pose table ({orientation:{x,y,z,w}, position_m:{x_m..}}), the journal writes arrays"
+          members:
+            kind: {type: string, presence: required, enum: [pose_goal]}
+            goal: {type: object, presence: required, shape: journal_pose}
+            max_angular_acceleration_rad_s2: {type: number, presence: omittable}
+            max_angular_speed_rad_s: {type: number, presence: omittable}
+            max_linear_acceleration_mps2: {type: number, presence: omittable}
+            max_rotation_step_rad: {type: number, presence: omittable}
+            max_translation_step_m: {type: number, presence: omittable}
+            motion_type: {type: string, presence: omittable, enum: [linear], note: "SOJ:681"}
+            speed_mode: {type: string, presence: absent_or_null, ref: CartesianSpeedMode, note: "SOJ:682-685: absent without the linear block; with it always present, null when unset: three-state presence (generator: Nullable wrapper)"}
+        named_target:
+          members:
+            kind: {type: string, presence: required, enum: [named_target]}
+            name: {type: string, presence: required, note: "SOJ:690"}
+        cartesian_path:
+          members:
+            kind: {type: string, presence: required, enum: [cartesian_path]}
+            blend_radii_m: {type: array, presence: required, items: {type: number}, note: "SOJ:702"}
+            fallback_policy: {type: string, presence: required, ref: CartesianFallbackPolicy, note: "SOJ:703-706"}
+            max_angular_acceleration_rad_s2: {type: number, presence: required}
+            max_angular_speed_rad_s: {type: number, presence: required}
+            max_linear_acceleration_mps2: {type: number, presence: required}
+            max_rotation_step_rad: {type: number, presence: required}
+            max_translation_step_m: {type: number, presence: required}
+            speed_mode: {type: string, presence: nullable, ref: CartesianSpeedMode, note: "SOJ:714-717"}
+            waypoints: {type: array, presence: required, items: {type: object, shape: journal_pose}, note: "SOJ:693-697"}
+
+  journal_pose:
+    producers: ["SOJ:579-593 PoseValue"]
+    note: "Not shared.fbs Pose (that one is objects); arrays here."
+    members:
+      orientation_xyzw: {type: array, presence: required, items: {type: number}, note: "exactly 4, x y z w"}
+      position_m: {type: array, presence: required, items: {type: number}, note: "exactly 3"}
+
+  journal_reference:
+    producers: ["SOJ:595-628 ReferenceValue"]
+    note: "Always the 3 members; not shared.fbs MotionReference (arm tables there)."
+    members:
+      type: {type: string, presence: required, enum: [component_frame, component_body, scene_resource, runtime_object, pose, cell_frame], note: "SOJ:599-620"}
+      id:
+        type: object
+        presence: nullable
+        note: "SOJ:598-623: object for component_frame / component_body, string for scene_resource / runtime_object, null for pose / cell_frame — a member whose JSON type varies with `type`: STOPPED below"
+        one_of:
+          discriminator: type
+          variants:
+            component_frame: {ref: FrameReference}
+            component_body: {members: {component_id: {type: string, presence: required}, collision_body_id: {type: string, presence: required}}}
+            scene_resource: {type: string}
+            runtime_object: {type: string}
+            pose: {type: "null"}
+            cell_frame: {type: "null"}
+      pose: {type: object, presence: nullable, shape: journal_pose, note: "SOJ:626"}
+
+  journal_capability_payload:
+    producers: ["SOJ:861-889 CapabilityPayloadValue"]
+    note: "shared.fbs CapabilityCommandPayload is not a ref: its CoordinatePosition/CoordinateEffort arms are {value_rad}/{value_m}…, the journal writes {kind: angular|linear, value}."
+    members:
+      kind: {type: string, presence: required, enum: [capability_command], note: "SOJ:883"}
+      caller_options: {type: array, presence: required, items: {type: object, ref: CommandOption}, note: "SOJ:867-877 {option_id, value_s|value_bool}"}
+      command_schema_id: {type: string, presence: required, note: "SOJ:880"}
+      command_schema_revision: {type: string, presence: required, note: "SOJ:881"}
+      command_value:
+        type: object
+        presence: required
+        note: "SOJ:862-866"
+        members:
+          kind: {type: string, presence: required, enum: [gripper_position]}
+          max_effort:
+            type: object
+            presence: nullable
+            note: "SOJ:738-753"
+            members:
+              kind: {type: string, presence: required, enum: [angular, linear]}
+              value: {type: number, presence: required, note: "N·m for angular, N for linear"}
+          position:
+            type: object
+            presence: required
+            note: "SOJ:725-736"
+            members:
+              kind: {type: string, presence: required, enum: [angular, linear]}
+              value: {type: number, presence: required, note: "rad for angular, m for linear"}
+      completion_timeout_s: {type: number, presence: required, note: "SOJ:885-887 (Require'd)"}
+
+  journal_control_request:
+    producers: ["SOJ:1204-1215 ControlRequestValue"]
+    members:
+      expected_operation_revision: {type: integer, presence: required}
+      operation_id: {type: integer, presence: required}
+      reason: {type: string, presence: nullable, note: "SOJ:1209 OptionalText"}
+      request_attribution: {type: object, presence: required, ref: RequestAttribution}
+      request_context: {type: object, presence: required, ref: RequestContext}
+      execution_scope: {type: object, presence: omittable, ref: NodeAddress, note: "SOJ:1213"}
+
+  journal_runtime_scale_request:
+    producers: ["SOJ:1232-1244 RuntimeScaleRequestValue"]
+    members:
+      expected_operation_revision: {type: integer, presence: required}
+      expected_runtime_scale_generation: {type: integer, presence: required}
+      operation_id: {type: integer, presence: required}
+      request_attribution: {type: object, presence: required, ref: RequestAttribution}
+      request_context: {type: object, presence: required, ref: RequestContext}
+      scale: {type: number, presence: required}
+
+  journal_runtime_scale_accepted:
+    producers: ["SOJ:1246-1257 RuntimeScaleAcceptedValue"]
+    members:
+      accepted_at_ns: {type: integer, presence: required, note: "int64_text_above_2^53"}
+      operation_id: {type: integer, presence: required}
+      operation_revision: {type: integer, presence: required}
+      replay_status: {type: string, presence: required, ref: RequestReplayStatus}
+      request_key: {type: string, presence: required}
+      requested_scale: {type: number, presence: required}
+      runtime_scale_generation: {type: integer, presence: required}
+
+  journal_state_transition:
+    producers: ["SOJ:2348-2354 WriteOperationState"]
+    members:
+      transition_reason: {type: string, presence: required, note: "SOJ:2349; a non-empty caller text (Require SOJ:2338); callers' const char* literals, not closed in one place — kept string"}
+      prepared_motion_diagnostics:
+        type: array
+        presence: omittable
+        note: "SOJ:2351-2353, exactly for operation_prepared (subordinate_motion_prepared)"
+        items: {type: object, shape: journal_prepared_motion_diagnostic}
+
+  journal_prepared_motion_diagnostic:
+    producers: ["SOJ:1073-1202 PreparedMotionDiagnosticsValue"]
+    members:
+      admitted_tcp_linear_speed_mps: {type: number, presence: required}
+      deployment_maximum_tcp_linear_speed_mps: {type: number, presence: required}
+      joint_names: {type: array, presence: required, items: {type: string}}
+      move_id: {type: string, presence: required}
+      participant_id: {type: object, presence: required, ref: OperationParticipantId}
+      prepared_contract_digest: {type: string, presence: required}
+      requested_tcp_linear_speed_mps: {type: number, presence: nullable, note: "SOJ:1189-1192"}
+      trajectory_metrics:
+        type: object
+        presence: required
+        note: "SOJ:1164-1178"
+        members:
+          peak_abs_joint_acceleration_rad_s2: {type: array, presence: required, items: {type: number}, note: "may be []"}
+          peak_abs_joint_velocity_rad_s: {type: array, presence: required, items: {type: number}}
+          peak_tcp_linear_speed_mps: {type: number, presence: nullable}
+          trajectory_duration_s: {type: number, presence: required}
+          cartesian_fidelity_metrics:
+            type: object
+            presence: omittable
+            note: "SOJ:1146-1163, 1172-1175; 8 numbers"
+            members:
+              certified_max_rotation_error_rad: {type: number, presence: required}
+              certified_max_translation_error_m: {type: number, presence: required}
+              measured_max_rotation_error_rad: {type: number, presence: required}
+              measured_max_translation_error_m: {type: number, presence: required}
+              requested_rotation_tolerance_rad: {type: number, presence: required}
+              requested_translation_tolerance_m: {type: number, presence: required}
+              unsampled_rotation_bound_rad: {type: number, presence: required}
+              unsampled_translation_bound_m: {type: number, presence: required}
+          peak_tcp_linear_speed_frame: {type: string, presence: omittable, note: "SOJ:1176-1178"}
+      speed_check_frame_role_ids: {type: array, presence: omittable, items: {type: string}, note: "SOJ:1194-1198 only when non-empty"}
+
+  journal_operation_state:
+    producers: ["SOJ:996-1071 OperationStateValue"]
+    note: "shared.fbs OperationState is not a ref: it lacks journal_capture_order (and its participants' progress is omittable)."
+    members:
+      operation_id: {type: integer, presence: required}
+      operation_revision: {type: integer, presence: required}
+      participants: {type: array, presence: required, items: {type: object, shape: journal_operation_participant}}
+      program_binding_id: {type: string, presence: required}
+      program_run_id: {type: integer, presence: nullable}
+      runtime_scale_generation: {type: integer, presence: nullable}
+      state: {type: string, presence: required, ref: OperationStateName, note: "SOJ:130-162 (never `unknown`)"}
+      stop_event_id: {type: integer, presence: nullable}
+      updated_at_ns: {type: integer, presence: required, note: "int64_text_above_2^53 (SOJ:1059)"}
+      preemption: {type: object, presence: omittable, ref: OperationPreemption, note: "SOJ:1061, 459-466"}
+      motion_takeover: {type: object, presence: omittable, ref: MotionTakeover, note: "SOJ:1062-1063, 468-485; ns members int64_text_above_2^53"}
+      journal_capture_order: {type: string, presence: omittable, note: "SOJ:1066-1069: canonical decimal text of a uint64 > 0, only when non-zero (HAC:2489-2495)"}
+
+  journal_operation_participant:
+    producers: ["SOJ:1002-1044"]
+    note: "Same members as shared.fbs OperationParticipant except: progress always present here."
+    members:
+      capability_id: {type: string, presence: required}
+      capability_provider_binding_id: {type: string, presence: nullable}
+      capability_provider_binding_revision: {type: string, presence: nullable}
+      command_target_id: {type: string, presence: required}
+      control_binding_id: {type: string, presence: required}
+      control_binding_revision: {type: string, presence: required}
+      control_domain_id: {type: string, presence: required}
+      control_domain_revision: {type: string, presence: required}
+      controllable_component_id: {type: string, presence: required}
+      command_id: {type: object, presence: required, ref: ControllerGoalId}
+      participant_id: {type: object, presence: required, ref: OperationParticipantId}
+      payload_kind: {type: string, presence: required, ref: ParticipantPayloadKind}
+      progress: {type: number, presence: required}
+      resources: {type: array, presence: required, items: {type: string}}
+      state: {type: string, presence: required, ref: OperationStateName}
+      stop: {type: object, presence: nullable, ref: ParticipantStopObservation, note: "SOJ:978-994, same 9 members"}
+      terminal_error: {type: object, presence: nullable, ref: ExecutionError, note: "SOJ:434-448 {code, details (string map), message}; no producer"}
+      execution_scope: {type: object, presence: omittable, ref: NodeAddress}
+      terminal_fact: {type: object, presence: omittable, ref: ParticipantTerminalFact, note: "SOJ:1032-1033, 450-457"}
+      io_rule_outcomes: {type: array, presence: omittable, items: {type: object, ref: IoRuleOutcome}, note: "SOJ:1034-1042 only when non-empty; IRO:739-756; shared.fbs IoRuleOutcome (the same members as IRO:643-674 writes)"}
+
+  journal_runtime_scale_status:
+    producers: ["SOJ:1259-1314 RuntimeScaleStatusValue"]
+    members:
+      effective_scale: {type: number, presence: required}
+      operation_id: {type: integer, presence: required}
+      operation_revision: {type: integer, presence: required}
+      participants:
+        type: array
+        presence: required
+        items:
+          type: object
+          note: "SOJ:1271-1301"
+          members:
+            accepted_generation: {type: integer, presence: required}
+            acknowledgement_sequence: {type: integer, presence: required}
+            acknowledgement_source_epoch: {type: string, presence: required}
+            acknowledgement_timestamp_ns: {type: integer, presence: required, note: "int64_text_above_2^53"}
+            active_control_configuration_generation: {type: integer, presence: required}
+            active_control_configuration_id: {type: string, presence: required}
+            applied_scale: {type: number, presence: required}
+            capability_id: {type: string, presence: required}
+            command_target_id: {type: string, presence: required}
+            commanded_scale: {type: number, presence: required}
+            control_binding_id: {type: string, presence: required}
+            control_binding_revision: {type: string, presence: required}
+            control_domain_id: {type: string, presence: required}
+            control_domain_revision: {type: string, presence: required}
+            control_route_id: {type: string, presence: required}
+            controllable_component_id: {type: string, presence: required}
+            controller_goal_id: {type: object, presence: required, ref: ControllerGoalId}
+            controller_topology_id: {type: string, presence: required}
+            error: {type: object, presence: nullable, ref: ExecutionError}
+            participant_id: {type: object, presence: required, ref: OperationParticipantId}
+            resources: {type: array, presence: required, items: {type: string}}
+            scaling_domain_id: {type: string, presence: required}
+            state: {type: string, presence: required, enum: [pending, applied, rejected, failed], note: "runtime_scale.hpp:28-33, 121-133"}
+            supported: {type: bool, presence: required}
+            topology_revision: {type: string, presence: required}
+            virtual_trajectory_time_s: {type: number, presence: required}
+      requested_scale: {type: number, presence: required}
+      runtime_scale_generation: {type: integer, presence: required}
+      state: {type: string, presence: required, enum: [pending, applied, rejected, failed]}
+      updated_at_ns: {type: integer, presence: required, note: "int64_text_above_2^53"}
+
+  # --- I/O rule outcome rows: schema/shared.fbs IoRuleOutcome (OD-498 (a) G3-4: one
+  #     definition, also carried by OperationParticipant on the execution links) ---
+
+  # --- Stop events ---------------------------------------------------------
+
+  # stop_event_v1: two closed row forms, chosen by `row` (= record_kind
+  # stop_event_accepted|completed, HAC:2453-2454); journal_payload picks the form
+  # by record_kind, so each is its own shape (a union arm is a table).
+  stop_event_v1_accepted:
+    producers: ["SEC:108-117 Common", "SEC:127-191 EncodeStopEventAccepted"]
+    members:
+            schema_version: {type: string, presence: required, enum: ["manyforge.stop_event.v1"]}
+            row: {type: string, presence: required, enum: [accepted]}
+            event_id: {type: integer, presence: required}
+            applied: {type: string, presence: required, ref: StopKind, note: "stop_event.hpp:126-166"}
+            accepted_at_ns: {type: integer, presence: required, note: "int64_text_above_2^53 (SEC:32-35)"}
+            request_key: {type: string, presence: required, note: "SEC:161"}
+            requested: {type: string, presence: required, ref: StopKind}
+            widen_reason: {type: string, presence: required, ref: StopWidenReason}
+            caused_by:
+              type: object
+              presence: nullable
+              note: "SEC:130-137: set exactly when requested == stop_failed_halt"
+              members:
+                event_id: {type: integer, presence: required}
+                operation_id: {type: integer, presence: required}
+                participant_ordinal: {type: integer, presence: required}
+            attribution: {type: object, presence: required, ref: RequestAttribution, note: "SEC:165-172 (principal_id null when empty)"}
+            source_label: {type: string, presence: required}
+            reason: {type: string, presence: required, note: "may be empty"}
+            program_run_id: {type: integer, presence: nullable, note: "SEC:175-177"}
+            groups: {type: array, presence: required, items: {type: string}, note: "SEC:76-90 group ids or `all`"}
+            group_count: {type: integer, presence: required}
+            hold_change: {type: array, presence: required, items: {type: string, enum: [nodes, all_groups, frozen, rule]}, note: "SEC:92-100, in this order"}
+            hold_revision_after: {type: integer, presence: required}
+            covered: {type: array, presence: required, items: {type: object, ref: StopAcceptedParticipant}, note: "SEC:139-146; shared.fbs:1282"}
+            stale_diagnostics: {type: array, presence: required, items: {type: object, ref: StopStaleDiagnostic}, note: "SEC:148-159; shared.fbs:1289"}
+            stale_total: {type: integer, presence: required}
+            fence_degraded:
+              type: object
+              presence: nullable
+              note: "SEC:185-189"
+              members:
+                reason: {type: string, presence: nullable, note: "error-catalog code or `uncatalogued` (SEC:68-71, 121-125)"}
+  stop_event_v1_completed:
+    producers: ["SEC:108-117 Common", "SEC:193-219 EncodeStopEventCompleted"]
+    members:
+            schema_version: {type: string, presence: required, enum: ["manyforge.stop_event.v1"]}
+            row: {type: string, presence: required, enum: [completed]}
+            event_id: {type: integer, presence: required}
+            applied: {type: string, presence: required, ref: StopKind}
+            accepted_at_ns: {type: integer, presence: required, note: "int64_text_above_2^53"}
+            result: {type: string, presence: required, enum: [no_effect, stopped, stopped_escalated, some_failed], note: "SEC:194-196 never pending"}
+            completed_at_ns: {type: integer, presence: required, note: "int64_text_above_2^53"}
+            covered:
+              type: array
+              presence: required
+              note: "SEC:198-214; l1_values StopCoveredParticipant / execution_reply StopCoveredStatus differ (they have `done`, lack containing_stage_kind)"
+              items:
+                type: object
+                members:
+                  operation_id: {type: integer, presence: required}
+                  participant_ordinal: {type: integer, presence: required}
+                  started: {type: bool, presence: required}
+                  phase: {type: string, presence: required, ref: StopPhase}
+                  containing_stage_index: {type: integer, presence: nullable}
+                  containing_stage_kind: {type: string, presence: nullable, enum: [nominal, controlled_fallback, software_hard, safety_system_request], note: "stop_evidence_policy.hpp:96-109; null together with the index"}
+                  escalated: {type: bool, presence: required}
+                  stop_path_collision: {type: bool, presence: required}
+                  error_code: {type: string, presence: nullable}
+
+  # --- the two further journal_payload families (not asked; reported) -------
+
+  interrupt_rule_state_v1:
+    producers: ["SOJ:2394-2423 WriteInterruptRuleStateChanged (shape name chosen here; the payload has no version member)"]
+    members:
+      catalog_generation: {type: string, presence: required, note: "SOJ:2414 decimal text"}
+      active_publication_generation: {type: integer, presence: required, note: "SOJ:2415-2416"}
+      retained_bundle_id: {type: string, presence: required}
+      graph_revision: {type: string, presence: required}
+      rule_id: {type: string, presence: required}
+      state: {type: string, presence: required, ref: GlobalRuleStateKind, note: "inactive|clear|tripped|unknown (HAC:597-599)"}
+      triggering_acquisition: {type: object, presence: nullable, ref: RuleTriggeringAcquisition, note: "SOJ:2399-2412"}
+      unavailable_reason: {type: object, presence: omittable, ref: ExecutionError, note: "SOJ:2421-2422, exactly when state == unknown (HAC:577-585)"}
+
+  active_tcp_change_v3:
+    producers: ["SOJ:2449-2467 WriteActiveTcpChanged"]
+    members:
+      api_version: {type: string, presence: required, enum: ["manyforge.active_tcp_change.v3"]}
+      component_id: {type: string, presence: required}
+      previous: {type: object, presence: nullable, ref: TcpEntryReference}
+      entry: {type: object, presence: nullable, ref: TcpEntryReference}
+      source: {type: string, presence: required, enum: [program, robot_control, reset], note: "tcp_entry.hpp:125-137"}
+      offset_sent: {type: bool, presence: required, note: "SOJ:2462; tcp_entry.hpp:152 bool"}
+      registration_generation: {type: integer, presence: required}
+      sequence: {type: integer, presence: required}
+
+  # =========================================================================
+  # 2. triggers (P4NodeAttempt.triggers, SubmitResult.triggers,
+  #    ManagerHistoryOperationEventPayload/attempt `triggers`)
+  # =========================================================================
+
+  triggers:
+    producers:
+      - "manyforge_roboplan/src/execution_host_responses.cpp:994 (EngineMotionEndValue: always [])"
+      - "manyforge_program_engine/src/run_owner.cpp:2607-2609 (copies result_value.triggers when present and not null)"
+      - "manyforge_program_engine/src/history_records.cpp:217 (null when absent)"
+    type: array
+    presence: nullable
+    items: {type: object, shape: trigger_result}
+    note: >-
+      No producer ever writes a non-empty array: the only writer is
+      execution_host_responses.cpp:994 (EngineMotionEndValue, the motion end of
+      execution_host_surface_engine.cpp:324), `[]` always; every other attempt has null.
+      The trigger firing itself is not built (execution_host_surface_engine.cpp:509 TODO(S2.3);
+      F14 trigger_fired / F15 trigger_result exist only as names, engine_link.hpp:258-259;
+      l1_values.fbs:830-835 "not built"). 0.4.0-labelled trees carry the same producers.
+      So today `triggers` is exactly [] or null and the element shape is never exercised.
+
+  trigger_result:
+    producers: []
+    note: "contract shape; no stored row exists (no producer)"
+    # Sources (manyforge_specs): ERC = docs/plans/industrial-execution/ENGINE-RECEIVER-CONTRACT.md,
+    # S400 = docs/spec/400-program-model-and-artifacts.md, IEM = docs/architecture/
+    # INDUSTRIAL_EXECUTION_MODEL.md. One element per trigger of the motion = the subject index
+    # plus the F14 value (ERC:379) plus the F15 value (ERC:380); the motion `result` carries
+    # this `triggers` record (ERC:242, D30; attempt record ERC:634). Member NAMES and enums are
+    # the contract's. The contract states no JSON types and no presence: types below follow
+    # the unit suffixes (_ns, _s) and the named value sets; presence follows S400:1351-1354 /
+    # IEM:738-740 ("every trigger, fired or not and when, and each write's result as it
+    # arrives"): F14 members null while unfired, F15 members null until the answer arrives
+    # (D35; ERC:395 R6 "F15 may follow" the motion's result). Undefined items: hand-back.
+    members:
+      index: {type: unsigned, presence: required, note: "ERC:379-380 subject (motion request_id, index); the motion request_id is the owning result's, not repeated. Bound 0..7: at most 8 triggers (S400:1343, ERC:313)"}
+      fired: {type: bool, presence: required, note: "ERC:317 `fired` is read 'from the node's record'; S400:1353 'fired or not'"}
+      fired_at_ns: {type: integer, presence: nullable, note: "F14 ERC:379; null while unfired (S400:1353 'and when'); int64_text_above_2^53 as other _ns members"}
+      point_used: {type: string, presence: nullable, enum: [point, point_if_not_blended_in, point_if_blending_out, at_commit, at_start], note: "F14 ERC:379 (closed there); null while unfired"}
+      lag_s: {type: number, presence: nullable, note: "F14 ERC:379; the output's declared lag (S400:1347, ERC:322-323); null while unfired"}
+      fired_at_start_by_lag: {type: bool, presence: nullable, note: "F14 ERC:379 'the lag is longer than the time from the start to the point'; S400:1347-1348 'the record says so'; null while unfired"}
+      outcome: {type: string, presence: nullable, enum: [succeeded, failed, unknown], note: "F15 ERC:380 (closed there); null until the write's answer arrives (S400:1353, D35 IEM:974)"}
+      error:
+        type: object
+        presence: nullable
+        note: >-
+          F15 comes from the I/O device line (ERC:380, "io line"; a trigger's effect is an output write, ERC:313-314,
+          446). The engine has no trigger producer yet (node_action_base.cpp:221 only names the fact; the host only
+          declares kTriggerResult, execution_host_engine_facts.hpp:120), so the failure's type is the one the io line
+          produces today for an output write: IoOutputWriteResponseValue's `error` {code, message}, exactly two
+          strings (manyforge_roboplan/src/execution_host_responses.cpp:1005-1011). Null unless the write's outcome
+          carries an error.
+        members:
+          code: {type: string, presence: required, note: "execution_host_responses.cpp:1010 SetOutputResult error code"}
+          message: {type: string, presence: required, note: "execution_host_responses.cpp:1011"}
+
+  # =========================================================================
+  # 3. argument_values of model attempts (Program values of template arguments)
+  # =========================================================================
+
+  argument_values:
+    producers:
+      - "manyforge_model_receiver/service.py:489-491 (_thaw(raw_variables) or null when redacted)"
+      - "manyforge_model_receiver/service.py:351-373 _template_variables (raw values)"
+      - "manyforge_headless/src/history_records.cpp:933-938 (check: object iff not redacted)"
+    type: object
+    presence: nullable
+    note: >-
+      A map template variable id -> value, keys exactly the template's declared variables
+      (service.py:355-359; <= 4096, assistant_settings_codec.cpp:412). Values are only the five
+      template variable kinds below: the declaration types are closed to bool, float64, int64,
+      string, string_list (assistant_settings_codec.cpp:418-424, engine admission
+      run_starter.cpp:651-653), each value is checked against its declared type at admission
+      (run_starter.cpp:757-766 TemplateValueMatches :495-510; a value source must declare the
+      SAME type, :724-744, 758-759) and again by the receiver (assistant_program_port.py:479-488
+      via service.py:366-370). Same code in the 0.4.0-labelled tree bin-pick-041.
+    values:
+      one_of:
+        discriminator: "template declaration: the record's prompt_template_id + prompt_template_version -> variables[name]"
+        variants:
+          bool: {shape: program_value_bool}
+          int64: {shape: program_value_int64}
+          float64: {shape: program_value_float64}
+          string: {shape: program_value_string}
+          string_list: {shape: program_value_string_list}
+
+  program_value_bool:
+    producers: ["assistant_program_port.py:480-481"]
+    type: bool
+  program_value_int64:
+    producers: ["assistant_program_port.py:482-483", "run_starter.cpp:498-501"]
+    type: integer
+    note: "JSON integer; values pass through the engine's CanonicalValue (a double), so stored text is the canonical form of that double"
+  program_value_float64:
+    producers: ["assistant_program_port.py:484-485", "run_starter.cpp:502-503"]
+    type: number
+    note: "an integral float64 is written as a JSON integer (RFC 8785; Python accepts int here)"
+  program_value_string:
+    producers: ["assistant_program_port.py:486-487"]
+    type: string
+  program_value_string_list:
+    producers: ["assistant_program_port.py:488", "run_starter.cpp:506-509"]
+    type: array
+    items: {type: string}
+    note: "may be []"
+
+  # Runtime-only Program value kinds (none can be a template argument; listed for the record).
+  # The 8 authorable types: program_values.cpp:120-125 IsAuthoredType (bool, float64, int64,
+  # scene_resource, stored_pose, string, string_list, tcp_entry). Program parameter types beyond
+  # them, program.py:2226-2243 _PROGRAM_PARAMETER_TYPES: cartesian_path, coordinate_position,
+  # model_response, pick_planning_result, scene_selection_context, scene_selection_result;
+  # plus a key with `fields` (expr ValueKind kRecord, program_values.cpp:209-212). The engine
+  # checks these only as "an array of >= 2 objects" (cartesian_path) or "an object"
+  # (program_values.cpp:110-117). Not one of them, nor scene_resource / stored_pose /
+  # tcp_entry, is accepted as a template variable type, so no program_value_<kind> shape for
+  # them is needed by argument_values.

@@ -33,6 +33,9 @@
 #include "manyforge_program_engine/program_values.hpp"
 #include "manyforge_program_engine/types.hpp"
 
+#include <manyforge_link_schema/l3_encode.generated.hpp>
+#include <manyforge_link_schema/node_parameters_native.generated.hpp>
+
 #include <map>
 #include <optional>
 #include <string>
@@ -41,6 +44,11 @@
 
 namespace manyforge::program_engine {
 
+class AppliedProgram;  // applied_reads.hpp
+namespace link_input {
+class Arena;  // link_input.hpp
+}  // namespace link_input
+
 class ModelRunContext {
  public:
   /// From the Applied Program selection's `program`, `assistant_projection`,
@@ -48,20 +56,20 @@ class ModelRunContext {
   /// not of its shape reads as absent: the receiver then refuses the node
   /// typed (`model_contract_unavailable`), as the port did for a missing
   /// contract. The run-start check of today's `bind` is S2.7's (Describe).
-  [[nodiscard]] static ModelRunContext FromAppliedSelection(
-      const CanonicalValue::Object &applied);
+  [[nodiscard]] static ModelRunContext FromAppliedSelection(const AppliedProgram &applied);
 
-  /// The `members` of one request of `node_id` (an `assistant.*` kind).
-  [[nodiscard]] CanonicalValue::Object RequestMembers(
-      std::string_view node_id, const CanonicalValue::Object &parameters,
-      const KeyValues &blackboard) const;
+  /// The L3 request of one attempt of an `assistant.*` node (its kind's
+  /// arm): its parameters, the keys it reads and this run's context. The
+  /// views are made in `arena` (texts copied into it) and stay valid until
+  /// the caller rewinds it after the Send. A default-constructed context
+  /// (no contract) sends null identities and no assistant.
+  [[nodiscard]] link::UnionIn<link::L3Request> Request(link_input::Arena &arena,
+                                                       const link::params::Parameters &parameters,
+                                                       const KeyValues &blackboard) const;
 
  private:
-  [[nodiscard]] CanonicalValue AssistantContext(const CanonicalValue::Object &parameters,
-                                                bool query) const;
-
-  CanonicalValue retained_bundle_id_;
-  CanonicalValue graph_revision_;
+  std::optional<std::string> retained_bundle_id_;
+  std::optional<std::string> graph_revision_;
   std::vector<std::string> scene_resource_ids_;
   /// The Program's blackboard declarations by key.
   std::map<std::string, CanonicalValue, std::less<>> declarations_;

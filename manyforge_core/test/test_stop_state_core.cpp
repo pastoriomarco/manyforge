@@ -436,8 +436,8 @@ TEST(StopStateCoreTest, HardStageTimesOutAtKernelDeadline) {
                          harness.kernel, operation.value().operation_id, 0U)
                          .plan;
   ASSERT_NE(plan, nullptr);
-  ASSERT_EQ(plan->stage_commands.size(), 2U);
-  const auto controlled_deadline = controlled_stage_deadline_ns(plan->stage_commands.front());
+  ASSERT_EQ((*plan)->stage_commands.size(), 2U);
+  const auto controlled_deadline = controlled_stage_deadline_ns((*plan)->stage_commands.front());
   ASSERT_TRUE(controlled_deadline.has_value());
   harness.clock.advance(controlled_stage_watchdog_ns(*controlled_deadline) + 1);
   ASSERT_TRUE(wait_until([&] {

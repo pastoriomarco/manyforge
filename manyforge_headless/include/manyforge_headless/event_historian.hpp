@@ -24,9 +24,11 @@
 #include <vector>
 
 #include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_core/journal_record.hpp>
 #include <manyforge_core/types/typed_error.hpp>
 
 #include <manyforge_headless/operator_alarm_owner.hpp>
+#include <manyforge_private_stream/history_record.hpp>
 
 namespace manyforge::headless {
 
@@ -54,6 +56,13 @@ inline constexpr std::string_view kHistorianCapturePageSchemaVersion =
 inline constexpr std::array<std::string_view, 2> kProgramRecordTopLevelIdentitySchemaVersions{
     "manyforge.program_node_counts.v1", "manyforge.program_flight_recorder.v1"};
 inline constexpr std::size_t kDefaultHistorianQueueCapacity = 1024U;
+/// OD-495 (8 rule 2), C17: the writer queue holds, beyond its ordinary
+/// capacity, a Stop share that only Stop records (IsHistorianStopRecord) take,
+/// so a Stop record is never dropped for room ordinary records hold. Ordinary
+/// records have no structural bound below the queue (a slow disk fills it), so
+/// the share is held apart. Its size is the one shared constant
+/// core::kJournalQueueStopReserve (OD-499 (49), C16): History records the
+/// Kernel journal's Stop rows.
 /// Minimum interval between the starts of two writer commits. Events that
 /// arrive meanwhile wait in memory and share the next transaction.
 inline constexpr std::chrono::milliseconds kDefaultHistorianCommitGap{50};
@@ -61,7 +70,10 @@ inline constexpr std::chrono::milliseconds kDefaultHistorianCommitGap{50};
 inline constexpr std::size_t kMaximumHistorianBatchEvents = 128U;
 inline constexpr std::size_t kDefaultHistorianRecordRetention = 100000U;
 inline constexpr std::size_t kMaximumHistorianPageSize = 10000U;
-inline constexpr std::size_t kMaximumHistorianPayloadBytes = 256U * 1024U;
+/// History's one record ceiling (a payload's canonical JSON), shared with
+/// the writers (history_record.hpp; OD-510 (4)).
+inline constexpr std::size_t kMaximumHistorianPayloadBytes =
+    private_stream::history::kMaximumHistorianPayloadBytes;
 
 class EventHistorianError : public manyforge::core::TypedError {
 public:
@@ -77,6 +89,10 @@ struct HistorianEvent final {
   std::int64_t occurred_at_ns;
   std::string occurred_at_wall;
   manyforge::content_identity::CanonicalValue payload;
+  /// `payload`'s canonical JSON (RFC 8785), encoded once when the event is
+  /// made (MakeHistorianEvent, HistoryEventFromWire): the size check, the
+  /// identity, the payload digest and the stored text all use these bytes.
+  std::string payload_json;
 };
 
 [[nodiscard]] HistorianEvent
@@ -84,14 +100,37 @@ MakeHistorianEvent(std::string component, std::string event_type,
                    std::string severity, std::int64_t occurred_at_ns,
                    std::string occurred_at_wall,
                    manyforge::content_identity::CanonicalValue payload);
+/// The same for a payload whose canonical JSON the caller already holds
+/// (`payload_json` must be exactly `canonical_json(payload)`: a record
+/// encoded for its own bound check, a stored row that parsed strictly).
+[[nodiscard]] HistorianEvent
+MakeHistorianEvent(std::string component, std::string event_type,
+                   std::string severity, std::int64_t occurred_at_ns,
+                   std::string occurred_at_wall,
+                   manyforge::content_identity::CanonicalValue payload,
+                   std::string payload_json);
 [[nodiscard]] HistorianEvent
 MakeAlarmLifecycleHistorianEvent(const AlarmLifecycleFact &fact);
+/// A record's time of the host's own clocks, read back to back: its
+/// CLOCK_MONOTONIC nanoseconds and its UTC wall text (the historian's own
+/// form), for a writer outside the historian (the model receiver's refusal
+/// record, OD-506 (77) S2).
+struct HistorianRecordTime final {
+  std::int64_t occurred_at_ns;
+  std::string occurred_at_wall;
+};
+[[nodiscard]] HistorianRecordTime HostHistorianRecordTime();
 [[nodiscard]] manyforge::content_identity::CanonicalValue
 HistorianEventValue(const HistorianEvent &event);
-/// Exact persisted digest form. Values written before the v2 wire cutover keep
-/// their v1 numeric representation so an existing database remains readable.
-[[nodiscard]] manyforge::content_identity::CanonicalValue
-HistorianPersistenceValue(const HistorianEvent &event);
+/// Exact persisted digest form, as canonical JSON written around the
+/// event's already encoded payload. Values written before the v2 wire
+/// cutover keep their v1 numeric representation so an existing database
+/// remains readable.
+[[nodiscard]] std::string HistorianPersistenceJson(const HistorianEvent &event);
+/// A Stop's own History record (`stop_event_accepted`,
+/// `stop_event_completed`): it may take the writer queue's Stop share
+/// (OD-495 (8 rule 2), C17).
+[[nodiscard]] bool IsHistorianStopRecord(const HistorianEvent &event) noexcept;
 
 struct HistorianStoredEvent final {
   std::uint64_t sequence;
@@ -157,6 +196,13 @@ struct HistorianCaptureLimits final {
 /// Monotonic nanoseconds of the writer process. Capture tails are timed only
 /// on this clock; it is never compared across processes.
 using HistorianWriterClock = std::function<std::int64_t()>;
+
+/// OD-497 (19): called after each commit that stored a record, with the
+/// newest committed sequence, on the committing thread and with no store
+/// lock held. Commits on different threads may report out of order; the
+/// value only rises within one call's view (LastCommittedSequence). Memory
+/// work only: it must not block.
+using HistorianCommitObserver = std::function<void(std::uint64_t last_sequence)>;
 
 [[nodiscard]] manyforge::content_identity::CanonicalValue
 HistorianPageValue(const HistorianPage &page);
@@ -272,11 +318,47 @@ public:
       const std::filesystem::path &directory, std::string application_start_id,
       std::size_t record_retention = kDefaultHistorianRecordRetention,
       HistorianCaptureLimits capture_limits = {},
-      HistorianWriterClock writer_clock = {});
+      HistorianWriterClock writer_clock = {},
+      HistorianCommitObserver commit_observer = {});
   ~SqliteEventHistoryStore() override;
 
   SqliteEventHistoryStore(const SqliteEventHistoryStore &) = delete;
   SqliteEventHistoryStore &operator=(const SqliteEventHistoryStore &) = delete;
+
+  /// OD-497 (19): the sequence of the newest committed record (0: none),
+  /// an atomic set after each commit; never reads the database.
+  [[nodiscard]] std::uint64_t LastCommittedSequence() const noexcept;
+
+  /// OD-497 (20) M14: one read connection for one reading thread, for that
+  /// thread's lifetime (a History server worker). Its reads take no lock:
+  /// readers never wait for each other or for the writer (WAL). Answers
+  /// and refusals are the store's own (Query ... Read). Closed before the
+  /// store; one thread at a time.
+  class Reader final {
+  public:
+    ~Reader();
+    Reader(const Reader &) = delete;
+    Reader &operator=(const Reader &) = delete;
+    [[nodiscard]] HistorianPage Query(const HistorianQuery &query);
+    [[nodiscard]] manyforge::content_identity::CanonicalValue
+    QuerySummaries(const HistorianQuery &query);
+    [[nodiscard]] HistorianPage QueryExport(const HistorianQuery &query);
+    [[nodiscard]] manyforge::content_identity::CanonicalValue
+    Captures(std::optional<std::uint64_t> before_capture_id, std::size_t limit);
+    [[nodiscard]] manyforge::content_identity::CanonicalValue Discover(
+        const std::string &kind, const std::string &after, std::size_t limit,
+        const std::optional<std::string> &application_start_id);
+    [[nodiscard]] std::optional<HistorianStoredEvent> Read(std::uint64_t sequence);
+
+  private:
+    friend class SqliteEventHistoryStore;
+    struct Connection;
+    Reader(SqliteEventHistoryStore &store, std::unique_ptr<Connection> connection);
+    SqliteEventHistoryStore &store_;
+    std::unique_ptr<Connection> connection_;
+  };
+  /// Opens a read connection (at configuration: a server worker's start).
+  [[nodiscard]] std::unique_ptr<Reader> OpenReader();
 
   void ObserveDeliveryLoss(std::uint64_t cumulative_losses) override;
   [[nodiscard]] AppendStatus Append(const HistorianEvent &event) override;
@@ -322,6 +404,8 @@ struct AsyncHistorianHealth final {
   std::optional<std::string> error_code;
   std::optional<std::string> error_message;
   std::size_t queue_depth;
+  /// Ordinary capacity plus the Stop share: the most queue_depth can reach
+  /// (OD-499 (49)).
   std::size_t queue_capacity;
   bool write_in_flight;
   std::uint64_t accepted_count;

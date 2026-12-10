@@ -111,20 +111,37 @@ template <class T, class F>
 V opt(const std::optional<T>& v, F f) {
   return v ? f(*v) : V(nullptr);
 }
+// OD-511 (a): a rule row's, sample's, evaluation's or source loss's error
+// leaves the Kernel as its code and reason only ({code, reason}, shared.fbs
+// ErrorCodeReason); the whole error stays once in the participant's
+// terminal_error / terminal_fact.error.
 V error_value(const ErrorDTO& e) {
   require(!e.code.empty(), "empty evidence error code");
-  V::Object details;
-  for (const auto& [k, v] : e.details) details.emplace_back(k, V(v));
-  return V(V::Object{
-      {"code", V(e.code)}, {"message", V(e.message)}, {"details", V(std::move(details))}});
+  V::Object value{{"code", V(e.code)}};
+  if (const auto reason = e.details.find("reason"); reason != e.details.end())
+    value.emplace_back("reason", V(reason->second));
+  return V(std::move(value));
 }
+// Reads {code, reason} and, for rows stored before OD-511, the whole
+// {code, message, details}; either keeps the code and reason.
 ErrorDTO error_from(const V& v) {
+  require(v.is_object(), "rule evidence object required");
+  if (v.find_object_member("message") == nullptr) {
+    shape(v, {"code"}, {"reason"});
+    ErrorDTO e{text(get(v, "code")), {}, {}};
+    if (const auto* reason = v.find_object_member("reason"))
+      e.details.emplace("reason", text(*reason, false));
+    return e;
+  }
   shape(v, {"code", "message", "details"});
-  ErrorDTO e{text(get(v, "code")), text(get(v, "message"), false), {}};
+  ErrorDTO e{text(get(v, "code")), {}, {}};
   const auto& d = get(v, "details");
   require(d.is_object(), "error details object required");
-  for (const auto& [k, x] : d.as_object())
-    require(e.details.emplace(k, text(x, false)).second, "duplicate error detail");
+  std::set<std::string_view> keys;
+  for (const auto& [k, x] : d.as_object()) {
+    require(keys.insert(k).second, "duplicate error detail");
+    if (k == "reason") e.details.emplace(k, text(x, false));
+  }
   return e;
 }
 V error(const std::optional<ErrorDTO>& e) {
@@ -414,6 +431,8 @@ const char* loss_name(IoSourceLossReason k) {
       return "ingress_overflow";
     case IoSourceLossReason::kIngressLoss:
       return "ingress_loss";
+    case IoSourceLossReason::kSenderDeclaredLost:
+      return "sender_declared_lost";
   }
   bad("unknown source loss reason");
 }
@@ -439,7 +458,7 @@ IoSourceLossDTO source_loss_from(const V& v) {
   std::optional<IoSourceLossReason> k;
   for (auto x : {IoSourceLossReason::kSequenceGap, IoSourceLossReason::kDisconnected,
                  IoSourceLossReason::kIncarnationChanged, IoSourceLossReason::kIngressOverflow,
-                 IoSourceLossReason::kIngressLoss})
+                 IoSourceLossReason::kIngressLoss, IoSourceLossReason::kSenderDeclaredLost})
     if (text(get(v, "reason")) == loss_name(x)) k = x;
   require(k.has_value(), "unknown source loss reason");
   IoSourceLossDTO l{*k,

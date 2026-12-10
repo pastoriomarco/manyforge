@@ -1,24 +1,372 @@
+// L1 real-producer fixtures (C13): every frame is written by the host's own
+// producers and printed as its canonical JSON (the test-only json_view over
+// the production schema reader/writer), one line per fixture:
+// `name \t producer \t json`. The engine's conformance tests and the link
+// schema's fixture test read them (generate_l1_producer_fixtures.py).
+//
+// - Facts: the real EngineFactPublisher over scripted Kernel reads (DTOs),
+//   its values written by the host's typed writers; an "ordered" fact gets
+//   its edges as the link's writer fills them for a subject's first delivery
+//   (engine_link_connection.cpp RecordEdges, one row: every deciding member,
+//   the scope element as 0) with the real SetFactEdges.
+// - Answers: the real EngineRequestRouter and EngineElements with a fixture
+//   EngineHost. The host's command answers are the surface's own one-line
+//   wrappings of the real typed writers (cited per command); the ends
+//   (motion, Stop, Reset), open_run, planning and the simulator are written
+//   by the elements; refusals by engine_link::EncodeRefusal, as the link's
+//   receiver writes them (EngineLinkReceiver::SendRefusal).
 #include "cell_admission_command_codec.hpp"
 #include "execution_host_engine_elements.hpp"
 #include "execution_host_engine_facts.hpp"
+#include "execution_host_engine_routing.hpp"
 #include "execution_host_planning_jobs.hpp"
 #include "execution_host_simulation_requests.hpp"
-#include "execution_host_responses.hpp"
-#include <manyforge_core/tcp_selector_codec.hpp>
+#include "execution_host_typed_values.hpp"
+#include "json_view.hpp"
 
+#include <manyforge_core/execution_event_change_signal.hpp>
+#include <manyforge_core/types/request_key.hpp>
+#include <manyforge_link_schema/l1_generated.h>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_private_stream/engine_link.hpp>
+#include <manyforge_roboplan/simulator_component_adapter.hpp>
+
+#include <flatbuffers/flatbuffers.h>
+
+#include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
 #include <iostream>
+#include <map>
+#include <mutex>
+#include <optional>
 #include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
 
 namespace manyforge::roboplan_backend::host_detail {
 namespace {
 
 namespace el = engine_link;
 namespace ef = engine_facts;
-using Object = CanonicalValue::Object;
+namespace ee = engine_elements;
+namespace er = engine_routing;
+namespace tv = typed_values;
+namespace cat = link::catalog;
+using Fbb = flatbuffers::FlatBufferBuilder;
+using flatbuffers::Offset;
+using Row = link::L1Request;
+using namespace std::chrono_literals;
 
-void Emit(const std::string_view name, const std::string_view producer, const auto &frame) {
-  std::cout << name << '\t' << producer << '\t' << el::EncodeFrame(frame) << '\n';
+constexpr std::uint64_t kRun = 7U;
+constexpr std::uint64_t kOperation = 41U;
+constexpr std::uint64_t kStopEvent = 2U;
+
+// ---------------------------------------------------------------------------
+// Output
+
+/// The fixtures by name (each name once; a later frame of the same name is a
+/// defect of this generator).
+std::map<std::string, std::pair<std::string, std::string>> fixtures;
+
+void Emit(const std::string &name, const std::string_view producer, const std::string_view frame) {
+  flatbuffers::Verifier verifier(reinterpret_cast<const std::uint8_t *>(frame.data()), frame.size());
+  if (!link::VerifyL1FrameBuffer(verifier)) throw std::logic_error(name + ": the producer's frame does not verify");
+  auto json = link::json_view::MessageToJson("L1Frame", reinterpret_cast<const std::uint8_t *>(frame.data()));
+  if (!fixtures.emplace(name, std::pair{std::string(producer), std::move(json)}).second)
+    throw std::logic_error("duplicate L1 fixture: " + name);
 }
+
+/// The frame as the link's writer sends a subject's first delivery: an
+/// "ordered" fact's placeholders filled with the deciding members of this
+/// one change (row 0, the scope element 0).
+std::string Delivered(std::string frame) {
+  const auto fact = el::FactOf(el::Link::kL1, frame);
+  if (el::FactFormOf(el::Link::kL1, fact) != cat::FactForm::kOrdered) return frame;
+  std::vector<el::FactEdgeEntry> entries;
+  el::ForEachFactEdge(el::Link::kL1, fact, [&](const std::uint8_t member, std::uint32_t element,
+                                               const std::uint32_t value) {
+    if (element == cat::kFactScopeElement) element = 0U;
+    entries.push_back(el::FactEdgeEntry{0U, member, element, value});
+  });
+  if (!el::SetFactEdges(el::Link::kL1, frame, entries))
+    throw std::logic_error("an ordered fact was not encoded for its edges");
+  return frame;
+}
+
+// ---------------------------------------------------------------------------
+// Facts
+
+/// The name of a published fact: its kind, the arm where a kind has two
+/// subjects, and the variant.
+std::string FactName(const std::string_view frame, const std::string_view variant) {
+  const auto *fact = link::GetL1Frame(frame.data())->message_as_fact();
+  std::string name = link::EnumNameL1Fact(fact->fact_type());
+  if (const auto *system = fact->fact_as_system_value())
+    name += std::string("_") + link::EnumNameSystemValueSubject(system->subject_type());
+  if (const auto *watch = fact->fact_as_watch_matched())
+    name += std::string("_") + link::EnumNameWatchMatch(watch->value_type());
+  if (const auto *ready = fact->fact_as_value_source_ready())
+    name += ready->subject()->program_run_id().has_value() ? "_run" : "_cell";
+  return name + "_" + std::string(variant);
+}
+
+std::string_view FactProducer(const link::L1Fact type) {
+  switch (type) {
+    case link::L1Fact::cell: return "ExecutionCommandSurface::EngineFactCell/EngineFactPublisher";
+    case link::L1Fact::run_scope: return "WriteRunScopeValue/EngineFactPublisher";
+    case link::L1Fact::stop_record: return "WriteStopStatus/EngineFactPublisher";
+    case link::L1Fact::operation_assessment: return "EngineFactPublisher::PublishOperation";
+    case link::L1Fact::rule_state: return "EngineFactPublisher::PublishRule";
+    case link::L1Fact::system_value: return "EngineFactPublisher::PublishActiveTcp/PublishGraspLost";
+    case link::L1Fact::gripper_status: return "EngineFactPublisher::PublishGripperStatus";
+    case link::L1Fact::job: return "EngineFactPublisher::PublishJob";
+    case link::L1Fact::watch_matched: return "EngineFactPublisher::PublishWatch";
+    case link::L1Fact::value_source_ready: return "EngineFactPublisher::PublishReady";
+    case link::L1Fact::reset_position_capability: return "EngineFactPublisher::PublishResetCapability";
+    case link::L1Fact::NONE: break;
+  }
+  return "EngineFactPublisher";
+}
+
+core::ProgramExecutionScopeStateDTO Scope() {
+  core::ProgramExecutionScopeStateDTO scope;
+  scope.claim_generation = core::CellAdmissionClaimGeneration(5U);
+  scope.program_run_id = core::ProgramRunNumber(kRun);
+  scope.hold_revision = 4U;
+  scope.held_nodes = {{0U, core::ProgramNodeHoldStateDTO::kReady},
+                      {1U, core::ProgramNodeHoldStateDTO::kHeld},
+                      {2U, core::ProgramNodeHoldStateDTO::kStopping},
+                      {3U, core::ProgramNodeHoldStateDTO::kFaulted}};
+  scope.stopped_by_rule_id = "part_lost";
+  scope.program_held_nodes = {{1U, 0U}};
+  return scope;
+}
+
+core::StopStreamFactsDTO StopFacts(const core::ProgramExecutionScopeStateDTO &scope) {
+  return core::StopStreamFactsDTO{core::ProgramRunHoldFactsDTO{core::ProgramRunNumber(kRun), scope.hold_revision},
+                                  core::StopEventId(kStopEvent), 3U};
+}
+
+core::StopEventStatusDTO Stop() {
+  core::StopEventStatusDTO stop;
+  stop.event_id = core::StopEventId(kStopEvent);
+  stop.request_key = core::ParseRequestKey("c0000000000000000000000000000b01").value();
+  stop.requested = core::StopKind::kOperation;
+  stop.applied = core::StopKind::kOperation;
+  stop.accepted_at_ns = 100;
+  stop.covered = {{core::OperationNumber(kOperation), 1U, true, false, core::StopPhase::kStopping, std::nullopt,
+                   false, false, std::nullopt}};
+  return stop;
+}
+
+core::OperationStateDTO Operation() {
+  return core::OperationStateDTO{core::OperationNumber(kOperation),
+                                 core::OperationRevision(4U),
+                                 core::ProgramBindingId("binding.fixture"),
+                                 core::ProgramRunNumber(kRun),
+                                 core::OperationStateKind::kExecuting,
+                                 {},
+                                 105,
+                                 std::nullopt,
+                                 std::nullopt};
+}
+
+core::KernelRecoveryAssessmentDTO Assessment() {
+  core::KernelRecoveryAssessmentDTO assessment;
+  assessment.assessment_revision = 6U;
+  assessment.control_command_epoch = 3U;
+  assessment.execution_id = 19U;
+  assessment.execution_state = core::ExecutionState::kStopped;
+  assessment.recovery_class = core::RecoveryClass::kOrdinaryOperatorStop;
+  assessment.status = core::RecoveryAssessmentStatus::kActionRequired;
+  assessment.stop_event_id = kStopEvent;
+  assessment.stop_phase = "stopped";
+  assessment.containing_stage_id = "controlled";
+  assessment.backend_stop_confirmed = true;
+  assessment.observed_state_available = true;
+  assessment.observed_state_fresh = true;
+  assessment.observed_state_at_rest = true;
+  assessment.observed_state_measured = true;
+  assessment.observed_state_sequence = 12U;
+  assessment.observed_state_source_id = "mock.fixture";
+  assessment.observed_state_valid_until_ns = 500;
+  assessment.eligible_close = true;
+  assessment.allowed_actions = {core::RecoveryAction::kCloseOperation,
+                                core::RecoveryAction::kReplanFromStoppedState};
+  assessment.evidence_refs = {"stop.fixture"};
+  return assessment;
+}
+
+std::vector<core::OperationRecoveryParticipantDTO> Participants() {
+  return {{{core::OperationNumber(kOperation), 1U}, core::ControllableComponentId("arm"), core::CommandTargetId("arm"),
+           core::CapabilityId("execution.trajectory.execute"), core::ControlDomainId("arm_domain"),
+           core::ControlBindingId("arm_binding"), std::nullopt, core::ControlRouteId("arm_route"),
+           core::ActiveControlConfigurationId("arm_configuration"), core::ActiveControlConfigurationGeneration(11U),
+           {core::ResourceId("arm_resource")}}};
+}
+
+const core::IoSignalId kSignal{core::ControllableComponentId("plc"), "sensor"};
+
+core::IoSignalSampleDTO Sample() {
+  const core::InterruptSourceId source_id("source.fixture");
+  const core::IoSourceIncarnation incarnation("incarnation.fixture");
+  return core::IoSignalSampleDTO{{kSignal, source_id, incarnation, 8U, core::IoSampleValidity::kValid, true, std::nullopt},
+                                 100};
+}
+
+core::IoSignalObservationDTO Observation() {
+  const core::InterruptSourceId source_id("source.fixture");
+  const core::IoSourceIncarnation incarnation("incarnation.fixture");
+  const core::IoSignalDescriptorDTO descriptor{kSignal,
+                                               source_id,
+                                               core::IoSignalValueType::kBoolean,
+                                               core::IoSignalDirection::kInput,
+                                               core::IoSignalUpdateMode::kSampled,
+                                               core::IoTransitionCapability::kCaptured,
+                                               {core::IoFreshnessMode::kSampleAge, 300},
+                                               std::nullopt,
+                                               core::IoSignalLivenessMode::kPeriodic};
+  return core::IoSignalObservationDTO{
+      descriptor, core::IoSignalAvailability::kFresh, Sample(), incarnation, {7U, source_id, 18U}, 0U, std::nullopt, 110};
+}
+
+const core::IoRuleStateFactDTO kRule{core::InterruptPolicyId("part_lost"), core::IoGlobalRuleState::kTripped, 12U, 109,
+                                     {"machine.ready"}};
+
+void GenerateFacts() {
+  auto scope = Scope();
+  const auto stream = StopFacts(scope);
+  auto stop = Stop();
+  auto operation = Operation();
+  const auto assessment = Assessment();
+  std::string variant = "pending";
+  bool resident = true;
+  bool available = true;
+
+  ef::Source source{
+      // ExecutionCommandSurface::EngineFactCell (execution_host_surface.cpp).
+      [&](Fbb &fbb) -> std::optional<Offset<link::CellValue>> {
+        tv::ComponentModelFacts model_facts;
+        model_facts.cell_latch = available ? core::CellLatch{false, {}}
+                                           : core::CellLatch{true, {{"arm", core::CellLatchCauseKind::kFault,
+                                                                     std::nullopt}}};
+        const core::AuthoringAdmissionDTO authoring{available, core::AdmissionGeneration(available ? 5U : 6U)};
+        const auto runtime_faults = tv::WriteRuntimeFaults(fbb, tv::RuntimeFaultFacts{});
+        const auto model = tv::WriteComponentModel(fbb, model_facts);
+        // OD-510 (6): no physical composition: publication 0, every capacity 0.
+        const auto capacities = link::CreateHostRuntimeCapacities(fbb);
+        return link::CreateCellValue(fbb, authoring.admission_generation.value(), authoring.authoring_allowed,
+                                     runtime_faults, model.cell_latch, model.component_states, model.rule_holds,
+                                     model.execution_blocks, 0U, capacities);
+      },
+      [&] { return ef::RunScopeRead{kRun, scope, stream}; },
+      [&](const std::uint64_t id) -> std::optional<core::StopEventStatusDTO> {
+        if (id != kStopEvent) return std::nullopt;
+        return stop;
+      },
+      [&](const std::vector<std::uint64_t> &ids) {
+        std::vector<ef::OperationRead> rows;
+        for (const auto id : ids) {
+          if (id != kOperation) continue;
+          ef::OperationRead row{id, operation, resident, std::nullopt};
+          if (operation.stop_event_id)
+            row.recovery = core::OperationRecoveryProjectionDTO{operation.operation_revision, operation.stop_event_id,
+                                                                assessment, Participants()};
+          rows.push_back(std::move(row));
+        }
+        return rows;
+      },
+      [&] {
+        std::vector<core::IoRuleStateFactDTO> rules;
+        if (available) rules.push_back(kRule);
+        return rules;
+      },
+      [&]() -> std::optional<ef::SystemValuesRead> {
+        const core::TcpEntryReferenceDTO tcp{{core::ControllableComponentId("arm"), core::CommandTargetId("arm")},
+                                             {core::ControllableComponentId("gripper"), core::FrameRoleId("tcp")}};
+        ef::SystemValuesRead read;
+        read.active_tcp.push_back(ef::ActiveTcpRead{"arm", tcp, 7U, 1U});
+        read.grasp_lost.push_back(ef::GraspLostRead{"arm", "gripper", "part", "loss.fixture"});
+        return read;
+      },
+      [&] {
+        return std::vector<ef::JobRead>{
+            {"pick.fixture", available ? link::PlanningJobState::planning : link::PlanningJobState::done}};
+      },
+      [&]() -> std::optional<std::vector<ef::GripperStatusRead>> {
+        ef::GripperStatusRead status;
+        status.component_id = "gripper";
+        status.command_target_id = "jaw";
+        status.active_control_configuration_generation = 8U;
+        status.active_control_configuration_id = "fixture-configuration";
+        status.command_id = 9U;
+        status.generation = 6U;
+        status.grasp_confirmed = available ? std::nullopt : std::optional(true);
+        status.revision = available ? 4U : 5U;
+        status.source_epoch = "fixture-epoch";
+        status.source_id = "fixture-source";
+        status.source_revision = "fixture-revision";
+        status.state = available ? link::GripperCommandState::executing : link::GripperCommandState::completed;
+        return std::vector<ef::GripperStatusRead>{status};
+      },
+      [&]() -> std::optional<ef::ResetCapabilityRead> {
+        if (available)
+          return ef::ResetCapabilityRead{
+              true, std::nullopt, ef::DeploymentIdentityRead{8U, "fixture-start", "graph.fixture", "bundle.fixture"}};
+        return ef::ResetCapabilityRead{false, std::string("The execution host has no active composition"),
+                                       std::nullopt};
+      }};
+  ef::Sink sink{[](std::string) { return true; },
+                [&](std::uint32_t, std::string frame) {
+                  const auto type = link::GetL1Frame(frame.data())->message_as_fact()->fact_type();
+                  Emit(FactName(frame, variant), FactProducer(type), Delivered(std::move(frame)));
+                  return true;
+                },
+                [](std::uint32_t, std::uint32_t) {},
+                [](std::uint32_t) { return false; },
+                [](std::size_t) {},
+                [](std::size_t) {}};
+  ef::EngineFactPublisher publisher(std::move(source), std::move(sink), ef::Capacities{1U});
+
+  publisher.OpenRun(kRun, 4U);
+  publisher.BindOperation(1U, kOperation);
+  publisher.BindWatch(9U, [] {
+    return std::optional<ef::WatchMet>(core::IoWatchResultDTO{core::IoWatchState::kMatched, Observation(), Sample()});
+  });
+  publisher.BindWatch(10U, [] { return std::optional<ef::WatchMet>(kRule); });
+  publisher.BindPlanningJob(11U, "pick.fixture");
+  publisher.NoteValueSourcePending(0U, [] { return true; });
+  publisher.NoteValueSourcePending(kRun, [] { return true; });
+  publisher.RunOnce();
+
+  variant = "settled";
+  operation.state = core::OperationStateKind::kStopped;
+  operation.stop_event_id = core::StopEventId(kStopEvent);
+  stop.complete = true;
+  stop.result = core::StopEventResult::kStopped;
+  stop.covered.front().done = true;
+  stop.covered.front().phase = core::StopPhase::kStopped;
+  stop.completed_at_ns = 175;
+  scope.held_nodes = {{0U, core::ProgramNodeHoldStateDTO::kReady}, {1U, core::ProgramNodeHoldStateDTO::kHeld}};
+  core::execution_fact_marks().Post(core::kFactMarkAll);  // the sources changed (OD-456)
+  publisher.RunOnce();
+
+  variant = "retired";
+  resident = false;
+  available = false;
+  publisher.PushActiveTcp(ef::ActiveTcpRead{"arm", std::nullopt, 7U, 2U});
+  core::execution_fact_marks().Post(core::kFactMarkAll);
+  publisher.RunOnce();
+}
+
+// ---------------------------------------------------------------------------
+// Answers
+
+/// One host answer of today's command, as a script.
+using RunScript = std::function<ReplyOutcome(link::Command, Fbb &)>;
 
 class FixtureSimulation final : public ISimulationRequests {
  public:
@@ -34,377 +382,612 @@ class FixtureSimulation final : public ISimulationRequests {
   }
 };
 
-void EmitRobotResetFixtures(core::OperationStateDTO operation, const core::StopEventId stop_id,
-                            std::uint64_t &sequence) {
-  constexpr std::uint64_t reset_request_id = 14U;
-  const auto reset_key = core::ParseRequestKey("c0000000000000000000000000000b02").value();
-  const core::OperationControlAcceptedDTO reset{
-      reset_key, core::RequestReplayStatusDTO::kAcceptedNew, operation.operation_id, core::OperationRevision(4U),
-      core::OperationControlKind::kReset, core::OperationRevision(5U), 180};
-  const auto revision = reset.operation_revision_after_acceptance.value();
-  Emit("robot_reset_accepted", "OperationControlResponseValue/AnswerOf",
-       el::Accepted{++sequence, reset_request_id, std::get<Object>(
-           engine_elements::AnswerOf(OperationControlResponseValue(reset, 21U)))});
+class FixtureHost final : public ee::EngineHost {
+ public:
+  RunScript run;
+  std::optional<ee::MotionEndRead> motion_end;
+  std::optional<ee::StopEndRead> stop_end;
+  std::optional<ee::ControlEndRead> control_end;
+  std::function<std::variant<Offset<link::PlanningJob>, core::ErrorDTO>(Fbb &, const JobAccepted &)> plan;
+  ee::OpenRunRead open_run{5U, {}, 4U};
+  bool simulation_cancelled{};
+  FixtureSimulation simulation;
 
-  using Read = core::Result<core::OperationReadProjectionDTO>;
-  operation.state = core::OperationStateKind::kStopped;
-  operation.stop_event_id = stop_id;
-  operation.operation_revision = reset.operation_revision_after_acceptance;
-  core::OperationReadProjectionDTO projection{std::move(operation), true, reset, true};
-  if (EngineControlEndValue(Read::Ok(projection), reset_key, revision).has_value())
-    throw std::logic_error("a pending Reset must not generate a terminal fixture");
-  const auto emit_reset = [&](const char *name, const Read &read) {
-    Emit(name, "EngineControlEndValue",
-         el::Result{++sequence, reset_request_id, EngineControlEndValue(read, reset_key, revision).value()});
-  };
-  projection.control_pending = false;
-  emit_reset("robot_reset_retained", Read::Ok(projection));
-  projection.resident = false;
-  emit_reset("robot_reset_succeeded", Read::Ok(projection));
-  projection.last_control->operation_revision_after_acceptance = core::OperationRevision(revision + 1U);
-  emit_reset("robot_reset_superseded", Read::Ok(projection));
-  emit_reset("robot_reset_unknown", Read::Err(
-      {"missing_reference", "operation is not resident or retained", {{"reason", "operation_not_resident"}}}));
+  ReplyOutcome Run(const link::Command type, const void *, const ee::Lane, ee::Builder &builder,
+                   std::stop_token) noexcept override {
+    if (!run) return RefuseKernel("execution_command_invalid", "no script");
+    return run(type, builder);
+  }
+  std::optional<ee::MotionEndRead> MotionEnd(std::uint64_t) noexcept override { return motion_end; }
+  std::optional<core::ErrorDTO> CancelMotion(std::uint64_t, const core::RequestKey &,
+                                             const link::RequestAttribution *) noexcept override {
+    return std::nullopt;
+  }
+  std::optional<ee::ServoGraspCheck> GraspCheckOf(const link::SubmitCommand &) noexcept override {
+    return std::nullopt;
+  }
+  bool ReadServoGrasp(const ee::ServoGraspCheck &) noexcept override { return false; }
+  std::variant<std::optional<core::Pose3DTO>, core::ErrorDTO> StopTcpPose(const core::ParticipantFinalStateDTO &,
+                                                                         std::string_view) noexcept override {
+    return std::optional<core::Pose3DTO>{};
+  }
+  std::optional<ee::StopEndRead> StopEnd(std::uint64_t) noexcept override { return stop_end; }
+  std::optional<ee::ControlEndRead> ControlEnd(std::uint64_t, const core::RequestKey &,
+                                               std::uint64_t) noexcept override {
+    return control_end;
+  }
+  std::variant<Offset<link::PlanningJob>, core::ErrorDTO> PlanJob(link::Command, const void *, ee::Builder &builder,
+                                                                  const JobAccepted &accepted,
+                                                                  std::stop_token) noexcept override {
+    return plan(builder, accepted);
+  }
+  std::variant<ee::OpenRunRead, core::ErrorDTO> OpenRun(std::uint64_t, const link::OpenRunMembers &,
+                                                        er::RunCapacities &capacities) noexcept override {
+    capacities.any_node = 16U;
+    capacities.run_scope = 16U;
+    capacities.addressed[er::ElementKey{er::ElementKind::kRobot, "arm", "arm"}] = 16U;
+    capacities.addressed[er::ElementKey{er::ElementKind::kIo, "plc", {}}] = 16U;
+    return open_run;
+  }
+  std::optional<core::ErrorDTO> CloseRunGate() noexcept override { return std::nullopt; }
+  std::optional<core::ErrorDTO> RetireRunOperations(std::uint64_t, std::stop_token) noexcept override {
+    return std::nullopt;
+  }
+  std::variant<std::uint64_t, core::ErrorDTO> RegisterRuleWatch(std::uint64_t, std::string_view,
+                                                                core::IoGlobalRuleState, bool,
+                                                                bool) noexcept override {
+    return std::uint64_t{1U};
+  }
+  void ReleaseRuleWatch(std::uint64_t) noexcept override {}
+  void ReleaseRunRuleWatches(std::uint64_t) noexcept override {}
+  ef::WatchRead RuleWatchReader(std::uint64_t) override {
+    return [] { return std::optional<ef::WatchMet>{}; };
+  }
+  ef::WatchRead IoWatchReader(const link::IoWatchRegistration &) override {
+    return [] { return std::optional<ef::WatchMet>{}; };
+  }
+  ef::ReadyProbe ValueSourceProbe(std::uint64_t, const link::PublishProgramBbkeysCommand &) override {
+    return [] { return false; };
+  }
+  std::variant<ee::PneumaticPlan, core::ErrorDTO> ResolvePneumatic(std::uint64_t,
+                                                                   const link::GripperCommandMembers &) noexcept override {
+    return ee::PneumaticPlan{};
+  }
+  std::optional<core::ErrorDTO> AdmitValves(const ee::PneumaticPlan &) noexcept override { return std::nullopt; }
+  bool NodeHeld(std::uint64_t, const ee::NodeKey &) noexcept override { return false; }
+  std::variant<link::ActionOutcome, core::ErrorDTO> WriteValve(std::uint64_t, const ee::NodeKey &,
+                                                               const ee::PneumaticValve &) noexcept override {
+    return link::ActionOutcome::succeeded;
+  }
+  std::variant<bool, core::ErrorDTO> AwaitInput(std::uint64_t, const ee::NodeKey &, const ee::PneumaticInput &,
+                                                std::optional<std::chrono::steady_clock::time_point>,
+                                                std::stop_token) noexcept override {
+    return true;
+  }
+  std::variant<bool, core::ErrorDTO> ReadInput(std::uint64_t, const ee::NodeKey &,
+                                               const ee::PneumaticInput &input) noexcept override {
+    return input.expected;
+  }
+  std::variant<ee::LogicalPositionEnd, core::ErrorDTO> RecordLogicalPosition(const link::SubmitCommand &,
+                                                                             std::stop_token) noexcept override {
+    return ee::LogicalPositionEnd{link::MotionOutcome::succeeded, std::nullopt};
+  }
+  bool Dwell(std::chrono::nanoseconds, std::stop_token) noexcept override { return true; }
+  // ExecutionCommandSurface::EngineHostPort::Simulate (surface_engine.cpp):
+  // the simulator component's clients serve it.
+  std::variant<ee::SimulationEnd, core::ErrorDTO> Simulate(const link::L1Request row, const void *body,
+                                                           const std::stop_token cancel) noexcept override {
+    if (!simulation_cancelled) return ee::ServeSimulationRequest(&simulation, row, body, cancel);
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    return ee::ServeSimulationRequest(&simulation, row, body, cancelled.get_token());
+  }
+};
+
+using Body = std::function<Offset<void>(Fbb &)>;
+
+Offset<void> Empty(Fbb &b) { return Offset<void>(b.EndTable(b.StartTable())); }
+
+struct Element {
+  std::optional<std::string> component;
+  std::optional<std::string> target;
+};
+const Element kRobot{"arm", "arm"};
+const Element kIo{"plc", std::nullopt};
+const Element kKind{};
+
+Offset<link::RequestAttribution> Attribution(Fbb &b) {
+  return link::CreateRequestAttribution(b, link::AttributionAssurance::unverified, 0,
+                                        link::AttributionTransport::internal);
+}
+Offset<link::RequestContext> Context(Fbb &b, const std::string_view key) {
+  const auto request_key = b.CreateString(key);
+  const auto label = b.CreateString("manyforge_behavior");
+  return link::CreateRequestContext(b, request_key, label);
 }
 
-// BC-4: `read_manual_handover` with and without a held Program's proof.
-void EmitManualHandoverFixtures(std::uint64_t &sequence) {
-  constexpr std::uint64_t read_request_id = 15U;
-  const auto key = core::ParseRequestKey("c0000000000000000000000000000b03").value();
-  const core::ContentDigest digest("sha256:" + std::string(64U, 'a'));
-  core::ResolvedManualControlAvailability availability;
-  availability.available = false;
-  availability.cleanup_required = true;
-  availability.unavailable_reason = "program_hold_cleanup_required";
-  availability.handover = core::ResolvedManualProgramHandover{
-      core::ProgramRunExecutionCaptureDTO{core::CellAdmissionClaimGeneration(5U), core::ProgramRunNumber(7U),
-                                          core::ProgramRevision("sha256:" + std::string(64U, 'b')),
-                                          core::ProgramBindingId("sha256:" + std::string(64U, 'c')),
-                                          core::RetainedBundleId("sha256:" + std::string(64U, 'd')),
-                                          core::GraphRevision("sha256:" + std::string(64U, 'e')), {}},
-      4U, {1U}};
-  Emit("read_manual_handover_held", "ManualHandoverResponseValue/AnswerOf",
-       el::Result{++sequence, read_request_id,
-                  std::get<Object>(engine_elements::AnswerOf(ManualHandoverResponseValue(availability, digest, key)))});
-  availability.available = true;
-  availability.cleanup_required = false;
-  availability.unavailable_reason.reset();
-  availability.handover->producer_node_indices.clear();
-  Emit("read_manual_handover_clear", "ManualHandoverResponseValue/AnswerOf",
-       el::Result{++sequence, read_request_id,
-                  std::get<Object>(engine_elements::AnswerOf(ManualHandoverResponseValue(availability, digest, key)))});
+/// The engine's request frame of `row` (its side, as the router receives it).
+el::ReceivedRequest Request(const std::uint64_t id, const Row row, const Element &element, const Body &body) {
+  Fbb b;
+  const auto members = body ? body(b) : Empty(b);
+  const auto component = element.component ? b.CreateString(*element.component) : Offset<flatbuffers::String>();
+  const auto target = element.target ? b.CreateString(*element.target) : Offset<flatbuffers::String>();
+  const auto named = link::CreateElement(b, component, target);
+  const auto address = link::CreateNodeAddress(b, 1U, b.CreateString("node_1"));
+  const auto frame = link::CreateL1RequestFrame(b, id, flatbuffers::Optional<std::uint64_t>(kRun), address, named, row,
+                                                members);
+  b.Finish(link::CreateL1Frame(b, link::L1Message::request, frame.Union()), link::L1FrameIdentifier());
+  return el::ReceivedRequest(el::Link::kL1,
+                             std::string(reinterpret_cast<const char *>(b.GetBufferPointer()), b.GetSize()));
+}
+
+Body Submit() {
+  return [](Fbb &b) {
+    const auto key = core::RequestKey::Make(core::RequestKeyClass::kProgramDerived, 0U, kRun, 1U);
+    const auto context = Context(b, core::RequestKeyText(key));
+    const auto revision = b.CreateString("program-revision");
+    const auto binding = b.CreateString("binding.fixture");
+    const auto graph = b.CreateString("graph");
+    const auto bundle = b.CreateString("bundle");
+    const auto participants = b.CreateVector(std::vector<Offset<link::OperationIntentParticipant>>{});
+    const auto operation =
+        link::CreateOperationIntent(b, context, revision, binding, kRun, graph, bundle, 0, participants);
+    const auto attribution = Attribution(b);
+    return link::CreateSubmitMembers(b, link::CreateSubmitCommand(b, attribution, operation)).Union();
+  };
+}
+Body StopBody() {
+  return [](Fbb &b) {
+    const auto context = Context(b, "c0000000000000000000000000000b01");
+    const auto text = b.CreateString("stop");
+    const auto intent = link::CreateStopIntent(b, context, 0, 0, 0, text);
+    const auto attribution = Attribution(b);
+    return link::CreateStopCommand(b, attribution, intent).Union();
+  };
+}
+Body ResetBody() {
+  return [](Fbb &b) {
+    const auto context = Context(b, "c0000000000000000000000000000b02");
+    const auto request = link::CreateOperationControlRequest(b, context, kOperation, 4U);
+    const auto attribution = Attribution(b);
+    return link::CreateResetCommand(b, attribution, request).Union();
+  };
+}
+Body OpenRunBody() {
+  return [](Fbb &b) {
+    const auto revision = b.CreateString("program-revision");
+    const auto binding = b.CreateString("binding.fixture");
+    const auto bundle = b.CreateString("bundle");
+    const auto graph = b.CreateString("graph");
+    return link::CreateOpenRunMembers(b, link::ProgramRunExecutionCaptureSchema::v2, 5U, kRun, revision, binding,
+                                      bundle, graph, 4U)
+        .Union();
+  };
+}
+Body SimulationState() {
+  return [](Fbb &b) { return link::CreateSimulationSetStateMembers(b, link::SimulationStateRequest::pause).Union(); };
+}
+Body SimulationStep(const std::uint64_t steps) {
+  return [steps](Fbb &b) { return link::CreateSimulationStepMembers(b, steps).Union(); };
+}
+Body SimulationPose() {
+  return [](Fbb &b) {
+    const auto frame = b.CreateString("world");
+    const auto position = b.CreateVector(std::vector<double>{0.0, 0.1, 0.2});
+    const auto orientation = b.CreateVector(std::vector<double>{0.0, 0.0, 0.0, 1.0});
+    const auto pose = link::CreateSimulatorPose(b, frame, position, orientation);
+    const auto entity = b.CreateString("part");
+    return link::CreateSimulationSetEntityPoseMembers(b, entity, pose).Union();
+  };
+}
+
+/// The router and the elements over one fixture host, and the frames they
+/// send on L1.
+class Bench {
+ public:
+  explicit Bench(FixtureHost &host)
+      : elements_(host, Hooks(), signal_), router_(Sink(), elements_.Handlers(), 2U) {
+    elements_.Attach(router_);
+  }
+
+  void Route(const std::uint64_t id, const Row row, const Element &element, const Body &body = {}) {
+    router_.Route(Request(id, row, element, body));
+  }
+  /// The next frame of request `id` (frames of other requests stay), the
+  /// elements' ends pumped meanwhile; bounded.
+  std::string Next(const std::uint64_t id) {
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    while (std::chrono::steady_clock::now() < deadline) {
+      {
+        const std::lock_guard lock(mutex_);
+        for (auto it = frames_.begin(); it != frames_.end(); ++it) {
+          if (it->first != id) continue;
+          auto frame = std::move(it->second);
+          frames_.erase(it);
+          return frame;
+        }
+      }
+      static_cast<void>(elements_.Pump());
+      std::this_thread::sleep_for(1ms);
+    }
+    throw std::runtime_error("no frame for request " + std::to_string(id));
+  }
+  /// Opens run kRun (its open_run answer).
+  std::string Open(const std::uint64_t id = 13U) {
+    Route(id, Row::run_open_run, kKind, OpenRunBody());
+    return Next(id);
+  }
+
+ private:
+  ee::FactHooks Hooks() {
+    return ee::FactHooks{[](std::uint64_t, std::uint64_t) {},
+                         [](std::uint64_t, ef::WatchRead) {},
+                         [](std::uint64_t, std::string) {},
+                         [](std::uint64_t, ef::ReadyProbe) {},
+                         [](std::uint64_t, std::uint32_t) {},
+                         [](std::uint64_t) {},
+                         [](std::size_t) {},
+                         [](std::size_t) {},
+                         [](ee::RoutedRequest, er::Reply) {}};
+  }
+  er::EngineRequestRouter::Sink Sink() {
+    return er::EngineRequestRouter::Sink{
+        [this](std::string bytes) {
+          const auto *root = link::GetL1Frame(bytes.data());
+          std::uint64_t id = 0U;
+          if (const auto *accepted = root->message_as_accepted()) id = accepted->request_id();
+          if (const auto *result = root->message_as_result()) id = result->request_id();
+          Push(id, std::move(bytes));
+          return true;
+        },
+        [this](const std::uint64_t id, const el::LinkErrorIn &error) {
+          // EngineLinkReceiver::SendRefusal.
+          auto frame = el::EncodeRefusal(el::Link::kL1, id, error);
+          if (!frame) throw std::logic_error("a refusal over the link's bound");
+          Push(id, std::move(*frame));
+          return true;
+        },
+        [](const std::string &) {}, [](const std::string &) {}};
+  }
+  void Push(const std::uint64_t id, std::string frame) {
+    const std::lock_guard lock(mutex_);
+    frames_.emplace_back(id, std::move(frame));
+  }
+
+  core::ExecutionEventChangeSignal signal_;
+  std::mutex mutex_;
+  std::deque<std::pair<std::uint64_t, std::string>> frames_;
+  ee::EngineElements elements_;
+  er::EngineRequestRouter router_;
+};
+
+/// A Submit's acceptance of kOperation (the element reads its id; this
+/// frame is no fixture).
+ReplyOutcome SubmitAccepted(Fbb &b) {
+  const auto key = b.CreateString(core::RequestKeyText(
+      core::RequestKey::Make(core::RequestKeyClass::kProgramDerived, 0U, kRun, 1U)));
+  const auto assignments = b.CreateVector(std::vector<Offset<link::ParticipantAssignment>>{});
+  const auto accepted = link::CreateOperationAccepted(b, 101, kOperation, 4U, assignments,
+                                                      link::RequestReplayStatus::accepted_new, key);
+  const auto tcp = b.CreateVector(std::vector<Offset<link::ActiveTcpRobot>>{});
+  return Ok(link::Reply::submit, link::CreateSubmitReply(b, accepted, tcp, 21U));
+}
+
+/// A Stop's acceptance of kStopEvent (no fixture).
+ReplyOutcome StopAccepted(Fbb &b) {
+  core::StopAcceptedDTO accepted;
+  accepted.event_id = core::StopEventId(kStopEvent);
+  accepted.request_key = core::ParseRequestKey("c0000000000000000000000000000b01").value();
+  accepted.requested = core::StopKind::kOperation;
+  accepted.applied = core::StopKind::kOperation;
+  accepted.accepted_at_ns = 100;
+  return Ok(link::Reply::stop, link::CreateStopReply(b, tv::WriteStopAccepted(b, accepted)));
+}
+
+void EmitMotions() {
+  // EngineElements' SubmitResult over the host's MotionEnd read
+  // (surface_engine.cpp EngineHostPort::MotionEnd: the terminal state and
+  // whether the operation is still resident).
+  const auto motion = [](const char *name, const core::OperationStateKind state, const bool stopped,
+                         const bool resident) {
+    FixtureHost host;
+    host.run = [](link::Command, Fbb &b) { return SubmitAccepted(b); };
+    auto operation = Operation();
+    operation.state = state;
+    if (stopped) operation.stop_event_id = core::StopEventId(kStopEvent);
+    host.motion_end = ee::MotionEndRead{operation, resident, std::nullopt};
+    Bench bench(host);
+    static_cast<void>(bench.Open());
+    bench.Route(1U, Row::robot_submit, kRobot, Submit());
+    static_cast<void>(bench.Next(1U));  // accepted
+    Emit(name, "EngineElements/WriteSubmitResult", bench.Next(1U));
+  };
+  motion("motion_interrupted_resident", core::OperationStateKind::kStopped, true, true);
+  motion("motion_interrupted_retired", core::OperationStateKind::kStopped, true, false);
+  motion("motion_succeeded", core::OperationStateKind::kCompleted, false, true);
+}
+
+void EmitStops() {
+  // EngineElements' StopResult over the host's StopEnd read
+  // (surface_engine.cpp EngineHostPort::StopEnd: the complete record).
+  const auto stop_result = [](const char *name, const core::StopEventResult result) {
+    FixtureHost host;
+    host.run = [](link::Command, Fbb &b) { return StopAccepted(b); };
+    auto stop = Stop();
+    stop.complete = true;
+    stop.result = result;
+    stop.covered.front().done = true;
+    stop.covered.front().phase = core::StopPhase::kStopped;
+    stop.completed_at_ns = 175;
+    host.stop_end = ee::StopEndRead{stop, std::nullopt};
+    Bench bench(host);
+    static_cast<void>(bench.Open());
+    bench.Route(2U, Row::robot_stop, kRobot, StopBody());
+    static_cast<void>(bench.Next(2U));  // accepted
+    Emit(name, "EngineElements/WriteStopResult", bench.Next(2U));
+  };
+  stop_result("stop_result_contained", core::StopEventResult::kStopped);
+  stop_result("stop_result_uncontained", core::StopEventResult::kSomeFailed);
+
+  // A Kernel refusal (ExecutionCommandSurface::EngineHostPort::Run:
+  // RefuseKernel), encoded by the link (EncodeRefusal).
+  FixtureHost refusing;
+  refusing.run = [](link::Command, Fbb &) {
+    return RefuseKernel("operation_effect_in_flight", "a Stop is settling",
+                        {{"effect_disposition", "known_no_effect"}});
+  };
+  Bench bench(refusing);
+  static_cast<void>(bench.Open());
+  bench.Route(2U, Row::robot_stop, kRobot, StopBody());
+  Emit("host_refusal", "RefuseKernel/EngineElements/EncodeRefusal", bench.Next(2U));
+
+  // stop_program_selection (execution_host_surface.cpp ExecuteStop:
+  // StopProgramSelectionReply of WriteProgramSelectionAccepted).
+  FixtureHost selecting;
+  selecting.run = [](link::Command, Fbb &b) {
+    core::ProgramExecutionSelectionAcceptedDTO accepted;
+    accepted.state = Scope();
+    accepted.selected_node_indices = {2U, 3U};
+    accepted.stop.event_id = core::StopEventId(kStopEvent);
+    return Ok(link::Reply::stop_program_selection,
+              link::CreateStopProgramSelectionReply(b, tv::WriteProgramSelectionAccepted(b, accepted, {"arm"})));
+  };
+  auto stop = Stop();
+  stop.complete = true;
+  stop.result = core::StopEventResult::kStopped;
+  selecting.stop_end = ee::StopEndRead{stop, std::nullopt};
+  Bench selection(selecting);
+  static_cast<void>(selection.Open());
+  selection.Route(2U, Row::run_stop_program_selection, kKind);
+  Emit("stop_program_selection_accepted", "WriteProgramSelectionAccepted/EngineElements", selection.Next(2U));
+}
+
+void EmitResets() {
+  // reset (execution_host_surface.cpp: ResetReply of
+  // WriteOperationControlAccepted), then EngineElements' ResetResult over
+  // the host's ControlEnd read (surface_engine.cpp EngineHostPort::ControlEnd).
+  const auto key = core::ParseRequestKey("c0000000000000000000000000000b02").value();
+  const core::OperationControlAcceptedDTO accepted{
+      key, core::RequestReplayStatusDTO::kAcceptedNew, core::OperationNumber(kOperation), core::OperationRevision(4U),
+      core::OperationControlKind::kReset, core::OperationRevision(5U), 180};
+  const auto reset = [&](const char *name, std::optional<ee::ControlEndRead> end) {
+    FixtureHost host;
+    host.run = [&](link::Command, Fbb &b) {
+      return Ok(link::Reply::reset, link::CreateResetReply(b, tv::WriteOperationControlAccepted(b, accepted), 21U));
+    };
+    host.control_end = std::move(end);
+    Bench bench(host);
+    static_cast<void>(bench.Open());
+    bench.Route(14U, Row::robot_reset, kRobot, ResetBody());
+    auto first = bench.Next(14U);
+    if (name == nullptr) {
+      Emit("robot_reset_accepted", "WriteOperationControlAccepted/EngineElements", first);
+      return;
+    }
+    Emit(name, "EngineElements/WriteResetResult", bench.Next(14U));
+  };
+  using ee::ControlEndRead;
+  // Each the surface's ControlEnd decision for its Kernel read.
+  reset(nullptr, ControlEndRead{link::ControlOutcome::succeeded, false, std::nullopt});
+  reset("robot_reset_retained",
+        ControlEndRead{link::ControlOutcome::failed, std::nullopt,
+                       core::ErrorDTO{"operation_reset_failed", "the operation is still resident after its Reset", {}}});
+  reset("robot_reset_succeeded", ControlEndRead{link::ControlOutcome::succeeded, false, std::nullopt});
+  reset("robot_reset_superseded",
+        ControlEndRead{link::ControlOutcome::failed, std::nullopt,
+                       core::ErrorDTO{"operation_control_superseded", "another control replaced this Reset", {}}});
+  reset("robot_reset_unknown",
+        ControlEndRead{link::ControlOutcome::unknown, std::nullopt,
+                       core::ErrorDTO{"missing_reference", "operation is not resident or retained",
+                                      {{"reason", "operation_not_resident"}}}});
+}
+
+void EmitOpenRuns() {
+  // EngineElements::OpenRun over the host's read (surface_engine.cpp
+  // EngineHostPort::OpenRun: the run's starting scope when it is the claim).
+  {
+    FixtureHost host;
+    auto scope = Scope();
+    host.open_run = ee::OpenRunRead{5U, ef::RunScopeRead{kRun, scope, StopFacts(scope)}, 4U};
+    Bench bench(host);
+    Emit("open_run_with_scope", "EngineElements::OpenRun/WriteRunScopeValue", bench.Open());
+  }
+  FixtureHost host;
+  Bench bench(host);
+  Emit("open_run_waits_for_scope", "EngineElements::OpenRun", bench.Open());
+}
+
+/// One answer of a "today" command over host script `run`.
+void EmitAnswer(const char *name, const char *producer, const Row row, const Element &element, RunScript run,
+                const Body &body = {}, const std::uint64_t id = 1U) {
+  FixtureHost host;
+  host.run = std::move(run);
+  Bench bench(host);
+  static_cast<void>(bench.Open());
+  bench.Route(id, row, element, body);
+  Emit(name, producer, bench.Next(id));
+}
+
+void EmitCommands() {
+  // set_io_output (execution_host_surface.cpp WriteOutputs: SetIoOutputReply
+  // of WriteIoOutputWriteResult).
+  const auto output = [](const core::ActionOutcome outcome, std::optional<core::ActionError> error) {
+    return [=](link::Command, Fbb &b) {
+      return Ok(link::Reply::set_io_output,
+                link::CreateSetIoOutputReply(b, tv::WriteIoOutputWriteResult(b, outcome, error)));
+    };
+  };
+  EmitAnswer("set_io_output_succeeded", "WriteIoOutputWriteResult", Row::io_set_io_output, kIo,
+             output(core::ActionOutcome::kSucceeded, std::nullopt));
+  EmitAnswer("set_io_output_unknown", "WriteIoOutputWriteResult", Row::io_set_io_output, kIo,
+             output(core::ActionOutcome::kUnknown,
+                    core::ActionError{"io_device_stalled", "the device has not settled", {}, {}}));
+
+  // query_target, an I/O signal (execution_host_surface.cpp
+  // IoSignalResponse: QueryTargetReply of WriteIoSignalTargetObservation).
+  const auto query = [](const core::IoSignalAvailability availability) {
+    return [=](link::Command, Fbb &b) {
+      auto observation = Observation();
+      observation.availability = availability;
+      const auto value = tv::WriteIoSignalTargetObservation(b, "binding-1", kSignal.controllable_component_id.value(),
+                                                            kSignal.name, observation);
+      return Ok(link::Reply::query_target,
+                link::CreateQueryTargetReply(b, link::TargetObservation::io_signal, value.Union()));
+    };
+  };
+  EmitAnswer("query_target_io_fresh", "WriteIoSignalTargetObservation", Row::io_query_target, kIo,
+             query(core::IoSignalAvailability::kFresh));
+  EmitAnswer("query_target_io_stale", "WriteIoSignalTargetObservation", Row::io_query_target, kIo,
+             query(core::IoSignalAvailability::kStale));
+
+  // apply_operation_recovery (execution_host_surface.cpp:
+  // ApplyOperationRecoveryReply of WriteRecoveryActionResult).
+  const auto recovery = [](const bool accepted) {
+    return [=](link::Command, Fbb &b) {
+      core::KernelRecoveryActionResultDTO action{Stop().request_key, core::RecoveryAction::kCloseOperation, accepted,
+                                                 Assessment(), {}};
+      if (!accepted) action.error = core::ErrorDTO{"recovery_rejected", "request was superseded", {}};
+      return Ok(link::Reply::apply_operation_recovery,
+                link::CreateApplyOperationRecoveryReply(b, tv::WriteRecoveryActionResult(b, action)));
+    };
+  };
+  EmitAnswer("apply_operation_recovery_accepted", "WriteRecoveryActionResult", Row::robot_apply_operation_recovery,
+             kRobot, recovery(true));
+  EmitAnswer("apply_operation_recovery_refused", "WriteRecoveryActionResult", Row::robot_apply_operation_recovery,
+             kRobot, recovery(false));
+
+  // Cell admission (surface_engine.cpp EngineHostPort::Run:
+  // detail::CellAdmissionReply of the Kernel's answer).
+  EmitAnswer("cell_admission_acquire_claim", "detail::CellAdmissionReply", Row::run_cell_admission_acquire, kKind,
+             [](link::Command, Fbb &b) {
+               core::CellAdmissionClaimIntentDTO claim;
+               claim.claim_kind = core::CellAdmissionClaimKindDTO::kProgramCycle;
+               claim.owner_role = core::ApplicationRole::kProgramRunner;
+               claim.owner_transaction_id = core::ProgramRunNumber(kRun);
+               claim.request_key = Stop().request_key;
+               claim.expected_admission_generation = core::AdmissionGeneration(5U);
+               claim.program_cycle_evidence = core::ProgramCycleAdmissionEvidenceDTO{
+                   core::ProgramRevision("draft.fixture"), core::ProgramRevision("applied.fixture")};
+               return detail::CellAdmissionReply(
+                   b, "cell_admission_acquire",
+                   core::CellAdmissionClaimDTO{claim, core::CellAdmissionClaimGeneration(5U),
+                                               core::AdmissionGeneration(5U), 120});
+             });
+  EmitAnswer("cell_admission_release", "detail::CellAdmissionReply", Row::run_cell_admission_release, kKind,
+             [](link::Command, Fbb &b) {
+               return detail::CellAdmissionReply(b, "cell_admission_release",
+                                                 core::AuthoringAdmissionDTO{true, core::AdmissionGeneration(6U)});
+             });
+
+  // read_manual_handover (execution_host_surface.cpp:
+  // WriteReadManualHandoverReply), BC-4: with and without a held Program.
+  const auto handover = [](const bool held) {
+    return [=](link::Command, Fbb &b) {
+      const auto key = core::ParseRequestKey("c0000000000000000000000000000b03").value();
+      core::ResolvedManualControlAvailability availability;
+      availability.available = !held;
+      availability.cleanup_required = held;
+      if (held) availability.unavailable_reason = "program_hold_cleanup_required";
+      availability.handover = core::ResolvedManualProgramHandover{
+          core::ProgramRunExecutionCaptureDTO{core::CellAdmissionClaimGeneration(5U), core::ProgramRunNumber(kRun),
+                                              core::ProgramRevision("sha256:" + std::string(64U, 'b')),
+                                              core::ProgramBindingId("sha256:" + std::string(64U, 'c')),
+                                              core::RetainedBundleId("sha256:" + std::string(64U, 'd')),
+                                              core::GraphRevision("sha256:" + std::string(64U, 'e')),
+                                              {}},
+          4U,
+          held ? std::vector<std::uint32_t>{1U} : std::vector<std::uint32_t>{}};
+      return Ok(link::Reply::read_manual_handover,
+                tv::WriteReadManualHandoverReply(b, availability, "sha256:" + std::string(64U, 'a'), key));
+    };
+  };
+  EmitAnswer("read_manual_handover_held", "WriteReadManualHandoverReply", Row::run_read_manual_handover, kKind,
+             handover(true), {}, 15U);
+  EmitAnswer("read_manual_handover_clear", "WriteReadManualHandoverReply", Row::run_read_manual_handover, kKind,
+             handover(false), {}, 15U);
+}
+
+void EmitPlanning() {
+  // EngineElements::PlanJob over the host's job (surface_engine.cpp
+  // EngineHostPort::PlanJob: WritePlanningJob of the accepted and the read job).
+  {
+    FixtureHost host;
+    host.plan = [](Fbb &b, const ee::EngineHost::JobAccepted &accepted)
+        -> std::variant<Offset<link::PlanningJob>, core::ErrorDTO> {
+      accepted(tv::WritePlanningJob(b, PlanningJobSnapshot{"pick.fixture", true, PlanningJobState::kAccepted, {}}),
+               "pick.fixture");
+      return tv::WritePlanningJob(b, PlanningJobSnapshot{"pick.fixture", true, PlanningJobState::kCancelled, {}});
+    };
+    Bench bench(host);
+    static_cast<void>(bench.Open());
+    bench.Route(11U, Row::planner_plan_pick, kKind);
+    Emit("plan_pick_accepted", "WritePlanningJob/EngineElements::PlanJob", bench.Next(11U));
+    static_cast<void>(bench.Next(11U));
+  }
+  FixtureHost host;
+  host.plan = [](Fbb &b, const ee::EngineHost::JobAccepted &accepted)
+      -> std::variant<Offset<link::PlanningJob>, core::ErrorDTO> {
+    accepted(tv::WritePlanningJob(b, PlanningJobSnapshot{"place.fixture", false, PlanningJobState::kAccepted, {}}),
+             "place.fixture");
+    return tv::WritePlanningJob(
+        b, PlanningJobSnapshot{"place.fixture", false, PlanningJobState::kFailed,
+                               std::make_shared<const PlanningJobOutcome>(PlanningJobFailure{
+                                   core::ErrorDTO{"no_feasible_candidate", "no planning candidate", {}}, {}})});
+  };
+  Bench bench(host);
+  static_cast<void>(bench.Open());
+  bench.Route(11U, Row::planner_plan_place, kKind);
+  static_cast<void>(bench.Next(11U));  // accepted
+  Emit("plan_place_failed", "WritePlanningJob/EngineElements::PlanJob", bench.Next(11U));
+}
+
+void EmitSimulator() {
+  const auto simulate = [](const char *name, const Row row, const Body &body, const bool cancelled = false) {
+    FixtureHost host;
+    host.simulation_cancelled = cancelled;
+    Bench bench(host);
+    static_cast<void>(bench.Open());
+    bench.Route(12U, row, kKind, body);
+    Emit(name, "ServeSimulationRequest/EngineElements::Simulate", bench.Next(12U));
+  };
+  simulate("simulation_reset_succeeded", Row::simulator_simulation_reset, {});
+  simulate("simulation_set_state_succeeded", Row::simulator_simulation_set_state, SimulationState());
+  simulate("simulation_step_succeeded", Row::simulator_simulation_step, SimulationStep(7U));
+  simulate("simulation_step_failed", Row::simulator_simulation_step, SimulationStep(8U));
+  simulate("simulation_set_entity_pose_succeeded", Row::simulator_simulation_set_entity_pose, SimulationPose());
+  simulate("simulation_reset_interrupted", Row::simulator_simulation_reset, {}, true);
 }
 
 void Generate() {
-  const core::OperationNumber operation_id(41U);
-  const core::ProgramRunNumber run(7U);
-  const core::StopEventId stop_id(2U);
-  constexpr std::uint64_t submit_id = 1U;
-
-  core::ProgramExecutionScopeStateDTO scope;
-  scope.claim_generation = core::CellAdmissionClaimGeneration(5U);
-  scope.program_run_id = run;
-  scope.hold_revision = 4U;
-  scope.held_nodes = {{0U, core::ProgramNodeHoldStateDTO::kReady},
-                      {1U, core::ProgramNodeHoldStateDTO::kHeld},
-                      {2U, core::ProgramNodeHoldStateDTO::kStopping},
-                      {3U, core::ProgramNodeHoldStateDTO::kFaulted}};
-  scope.stopped_by_rule_id = "part_lost";
-  scope.program_held_nodes = {{1U, 0U}};
-
-  core::StopStreamFactsDTO stream{core::ProgramRunHoldFactsDTO{run, scope.hold_revision},
-                                  stop_id, 3U};
-  core::StopEventStatusDTO stop;
-  stop.event_id = stop_id;
-  stop.request_key = core::ParseRequestKey("c0000000000000000000000000000b01").value();
-  stop.requested = core::StopKind::kOperation;
-  stop.applied = core::StopKind::kOperation;
-  stop.accepted_at_ns = 100;
-  stop.covered = {{operation_id, 1U, true, false, core::StopPhase::kStopping,
-                   std::nullopt, false, false, std::nullopt}};
-
-  core::OperationStateDTO operation{operation_id, core::OperationRevision(4U),
-                                    core::ProgramBindingId("binding.fixture"), run,
-                                    core::OperationStateKind::kExecuting, {}, 105,
-                                    std::nullopt, std::nullopt};
-  operation.state = core::OperationStateKind::kExecuting;
-  core::KernelRecoveryAssessmentDTO assessment;
-  assessment.assessment_revision = 6U;
-  assessment.control_command_epoch = 3U;
-  assessment.execution_id = 19U;
-  assessment.execution_state = core::ExecutionState::kStopped;
-  assessment.recovery_class = core::RecoveryClass::kOrdinaryOperatorStop;
-  assessment.status = core::RecoveryAssessmentStatus::kActionRequired;
-  assessment.stop_event_id = stop_id.value();
-  assessment.stop_phase = "stopped";
-  assessment.containing_stage_id = "controlled";
-  assessment.backend_stop_confirmed = true;
-  assessment.observed_state_available = true;
-  assessment.observed_state_fresh = true;
-  assessment.observed_state_at_rest = true;
-  assessment.observed_state_measured = true;
-  assessment.observed_state_sequence = 12U;
-  assessment.observed_state_source_id = "mock.fixture";
-  assessment.observed_state_valid_until_ns = 500;
-  assessment.eligible_close = true;
-  assessment.allowed_actions = {core::RecoveryAction::kCloseOperation,
-                                core::RecoveryAction::kReplanFromStoppedState};
-  assessment.evidence_refs = {"stop.fixture"};
-  const auto recovery = RecoveryAssessmentValue(assessment);
-  const auto participants = RecoveryParticipantsValue({
-      {{operation_id, 1U}, core::ControllableComponentId("arm"), core::CommandTargetId("arm"),
-       core::CapabilityId("execution.trajectory.execute"), core::ControlDomainId("arm_domain"),
-       core::ControlBindingId("arm_binding"), std::nullopt, core::ControlRouteId("arm_route"),
-       core::ActiveControlConfigurationId("arm_configuration"),
-       core::ActiveControlConfigurationGeneration(11U), {core::ResourceId("arm_resource")}}});
-
-  std::uint64_t sequence = 0;
-  std::string_view variant = "pending";
-  bool resident = true;
-  bool available = true;
-  const core::IoRuleStateFactDTO rule{core::InterruptPolicyId("part_lost"), core::IoGlobalRuleState::kTripped,
-                                      12U, 109, {"machine.ready"}};
-  const CanonicalValue deployment(Object{
-      {"application_start_id", CanonicalValue("fixture-start")},
-      {"active_publication_generation", CanonicalValue(8.0)},
-      {"retained_bundle_id", CanonicalValue("bundle.fixture")},
-      {"graph_revision", CanonicalValue("graph.fixture")}});
-  const auto read_cell = [&]() -> std::optional<Object> {
-    const auto latch = available ? core::CellLatch{false, {}}
-                                 : core::CellLatch{true, {{"arm", core::CellLatchCauseKind::kFault, std::nullopt}}};
-    return EngineCellFactValue({available, core::AdmissionGeneration(available ? 5U : 6U)},
-                               CanonicalValue(CanonicalValue::Array{}),
-                               {{"cell_latch", CellLatchValue(latch)},
-                                {"component_states", CanonicalValue(CanonicalValue::Array{})},
-                                {"rule_holds", RuleHoldsValue({})},
-                                {"execution_blocks", CanonicalValue(CanonicalValue::Array{})}});
-  };
-  const auto read_rules = [&] {
-    std::vector<std::pair<std::string, Object>> rows;
-    if (available)
-      rows.emplace_back(rule.rule_id.value(), EngineRuleStateValue(rule));
-    return rows;
-  };
-  const auto read_capability = [&]() -> std::optional<Object> {
-    if (available)
-      return EngineResetPositionCapabilityValue(true, std::nullopt, deployment);
-    return EngineResetPositionCapabilityValue(false, std::string("The execution host has no active composition"),
-                                              CanonicalValue(nullptr));
-  };
-  const auto read_system_values = [&] {
-    const core::TcpEntryReferenceDTO tcp{
-        {core::ControllableComponentId("arm"), core::CommandTargetId("arm")},
-        {core::ControllableComponentId("gripper"), core::FrameRoleId("tcp")}};
-    return std::vector<ef::SubjectValue>{
-        EngineActiveTcpFact(CanonicalValue("arm"),
-                            available ? core::EncodeTcpEntryReference(tcp) : CanonicalValue(nullptr),
-                            CanonicalValue(7.0), CanonicalValue(available ? 1.0 : 2.0)),
-        EngineGraspLostFact(CanonicalValue("arm"), CanonicalValue("gripper"),
-                           CanonicalValue("part"), CanonicalValue("loss.fixture"))};
-  };
-  const auto read_gripper_statuses = [&] {
-    using Backend = ros2_control_execution::Ros2GripperCommandBackend;
-    const Backend::GripperStatusIdentity identity{"gripper", "fixture-source", "fixture-revision",
-                                                    "fixture-epoch", "fixture-configuration", 8U};
-    return std::vector<ef::SubjectValue>{GripperStatusFact(
-        {identity, "jaw", available ? core::GripperCommandState::kExecuting : core::GripperCommandState::kCompleted,
-         available ? 4U : 5U, 9U, 6U, available ? std::nullopt : std::optional(true)})};
-  };
-  const auto read_operations = [&](const std::vector<std::uint64_t> &ids) {
-    std::vector<std::pair<std::uint64_t, Object>> rows;
-    if (!ids.empty()) {
-      const bool stopped = operation.stop_event_id.has_value();
-      rows.emplace_back(operation_id.value(), EngineOperationAssessmentValue(
-                                                operation, resident, stopped ? &recovery : nullptr,
-                                                stopped ? &participants : nullptr));
-    }
-    return rows;
-  };
-  ef::EngineFactPublisher publisher(
-      ef::Source{read_cell,
-                 [&] { return ef::RunScopeRead{run.value(), EngineRunScopeValue(scope, stream), stop_id.value()}; },
-                 [&](std::uint64_t id) -> std::optional<Object> {
-                   if (id != stop_id.value()) return std::nullopt;
-                   return StopEventStatusValue(stop).as_object();
-                 },
-                 read_operations,
-                 read_rules,
-                 read_system_values,
-                 [&] {
-                   return EnginePlanningJobFactValues(PlanningJobsStreamValue(
-                       {{"pick.fixture", true, available ? PlanningJobState::kPlanning : PlanningJobState::kDone, run}})
-                                                          .as_array());
-                 },
-                 read_gripper_statuses, read_capability},
-      ef::Sink{{}, {}, {},
-               [&](std::string kind, Object subject, Object value) {
-                 std::string name = kind;
-                 if (kind == el::kFactSystemValue)
-                   name += "_" + CanonicalValue(subject).find_object_member("kind")->as_string();
-                 if (kind == el::kFactWatchMatched)
-                   name += CanonicalValue(subject).find_object_member("request_id")->as_number() == 9.0 ? "_io" : "_rule";
-                 if (kind == el::kFactValueSourceReady)
-                   name += CanonicalValue(subject).find_object_member("program_run_id")->is_null() ? "_cell" : "_run";
-                 name += "_" + std::string(variant);
-                 const std::string_view producer =
-                     kind == el::kFactRunScope ? "EngineRunScopeValue/EngineFactPublisher" :
-                     kind == el::kFactOperationAssessment ? "EngineOperationAssessmentValue/EngineFactPublisher" :
-                     kind == el::kFactCell ? "EngineCellFactValue/EngineFactPublisher" :
-                     kind == el::kFactRuleState ? "EngineRuleStateValue/EngineFactPublisher" :
-                     kind == el::kFactResetPositionCapability ? "EngineResetPositionCapabilityValue/EngineFactPublisher" :
-                     kind == el::kFactSystemValue ? "EngineActiveTcpFact/EngineGraspLostFact/EngineFactPublisher" :
-                     kind == el::kFactGripperStatus ? "GripperStatusFact/EngineFactPublisher" :
-                     kind == el::kFactWatchMatched ? "EngineIoWatchMatchValue/EngineRuleWatchMatchValue/EngineFactPublisher" :
-                     kind == el::kFactJob ? "EnginePlanningJobFactValues/EngineFactPublisher" :
-                     kind == el::kFactValueSourceReady ? "EngineValueSourceReadyValue/EngineFactPublisher" :
-                                                        "StopEventStatusValue/EngineFactPublisher";
-                 Emit(name, producer, el::Fact{++sequence, std::move(kind), std::move(subject), std::move(value)});
-                 return true;
-               }});
-  publisher.BindOperation(submit_id, operation_id.value());
-  const core::IoSignalId signal_id{core::ControllableComponentId("plc"), "sensor"};
-  const core::InterruptSourceId source_id("source.fixture");
-  const core::IoSourceIncarnation incarnation("incarnation.fixture");
-  const core::IoSignalSampleDTO sample{
-      {signal_id, source_id, incarnation, 8U, core::IoSampleValidity::kValid, true, std::nullopt}, 100};
-  const core::IoSignalDescriptorDTO descriptor{signal_id, source_id, core::IoSignalValueType::kBoolean,
-      core::IoSignalDirection::kInput, core::IoSignalUpdateMode::kSampled, core::IoTransitionCapability::kCaptured,
-      {core::IoFreshnessMode::kSampleAge, 300}, std::nullopt, core::IoSignalLivenessMode::kPeriodic};
-  const core::IoSignalObservationDTO observation{
-      descriptor, core::IoSignalAvailability::kFresh, sample, incarnation, {7U, source_id, 18U}, 0U, std::nullopt, 110};
-  publisher.BindWatch(9U, [&] {
-    return EngineIoWatchMatchValue({{"result", IoWatchResultValue({core::IoWatchState::kMatched, observation, sample})}});
-  });
-  publisher.BindWatch(10U, [&] { return EngineRuleWatchMatchValue(rule); });
-  publisher.BindPlanningJob(11U, "pick.fixture");
-  publisher.NoteValueSourcePending(0U, [] { return EngineValueSourceReadyValue(0U); });
-  publisher.NoteValueSourcePending(run.value(), [&] { return EngineValueSourceReadyValue(run.value()); });
-  publisher.RunOnce();
-
-  variant = "settled";
-  operation.state = core::OperationStateKind::kStopped;
-  operation.stop_event_id = stop_id;
-  stop.complete = true;
-  stop.result = core::StopEventResult::kStopped;
-  stop.covered.front().done = true;
-  stop.covered.front().phase = core::StopPhase::kStopped;
-  stop.completed_at_ns = 175;
-  scope.held_nodes = {{0U, core::ProgramNodeHoldStateDTO::kReady},
-                      {1U, core::ProgramNodeHoldStateDTO::kHeld}};
-  core::execution_fact_marks().Post(core::kFactMarkAll);  // the sources changed (OD-456)
-  publisher.RunOnce();
-
-  variant = "retired";
-  resident = false;
-  available = false;
-  auto tcp_cleared = EngineActiveTcpFact(CanonicalValue("arm"), CanonicalValue(),
-                                         CanonicalValue(7.0), CanonicalValue(2.0));
-  publisher.PushChange(el::kFactSystemValue, std::move(tcp_cleared.subject), std::move(tcp_cleared.value));
-  core::execution_fact_marks().Post(core::kFactMarkAll);  // the sources changed (OD-456)
-  publisher.RunOnce();
-
-  core::ProgramExecutionSelectionAcceptedDTO accepted;
-  accepted.state = scope;
-  accepted.selected_node_indices = {2U, 3U};
-  accepted.stop.event_id = stop_id;
-  Emit("stop_program_selection_accepted", "ProgramSelectionAcceptedValue",
-       el::Accepted{++sequence, 2U, {{"accepted", ProgramSelectionAcceptedValue(accepted, {"arm"})}}});
-  Emit("stop_result_contained", "EngineStopResultValue",
-       el::Result{++sequence, 2U, EngineStopResultValue(stop)});
-  stop.result = core::StopEventResult::kSomeFailed;
-  Emit("stop_result_uncontained", "EngineStopResultValue",
-       el::Result{++sequence, 2U, EngineStopResultValue(stop)});
-  Emit("motion_interrupted_resident", "EngineMotionEndValue",
-       el::Result{++sequence, submit_id, EngineMotionEndValue(
-           operation, OperationStateValue(operation), engine_elements::MotionOutcome("stopped", ""), "stopped", true)});
-  Emit("motion_interrupted_retired", "EngineMotionEndValue",
-       el::Result{++sequence, submit_id, EngineMotionEndValue(
-           operation, OperationStateValue(operation), engine_elements::MotionOutcome("stopped", ""), "stopped", false)});
-  operation.state = core::OperationStateKind::kCompleted;
-  operation.stop_event_id.reset();
-  Emit("motion_succeeded", "EngineMotionEndValue",
-       el::Result{++sequence, submit_id, EngineMotionEndValue(
-           operation, OperationStateValue(operation), engine_elements::MotionOutcome("completed", ""), "completed", true)});
-  Emit("plan_pick_accepted", "PlanningJobValue",
-       el::Accepted{++sequence, 11U, {{"planning_job", PlanningJobValue(
-           {"pick.fixture", true, PlanningJobState::kAccepted, {}})}}});
-  Emit("plan_place_failed", "PlanningJobValue",
-       el::Result{++sequence, 11U, Object{{"planning_job", PlanningJobValue(
-           {"place.fixture", false, PlanningJobState::kFailed, std::make_shared<CanonicalValue>(
-               ErrorValue({"no_feasible_candidate", "no planning candidate", {}}))})}}});
-  const auto emit_native_result = [&](const char *name, const char *producer, const CanonicalValue &response) {
-    Emit(name, producer, el::Result{++sequence, submit_id, engine_elements::AnswerOf(response)});
-  };
-  emit_native_result("set_io_output_succeeded", "IoOutputWriteResponseValue/AnswerOf",
-                     IoOutputWriteResponseValue({core::ActionOutcome::kSucceeded, std::nullopt}));
-  emit_native_result("set_io_output_unknown", "IoOutputWriteResponseValue/AnswerOf",
-                     IoOutputWriteResponseValue({core::ActionOutcome::kUnknown,
-                         core::ActionError{"io_device_stalled", "the device has not settled", {}, {}}}));
-  const TargetObservationQuery io_query{core::ProgramBindingId("binding-1"), {}, {}, {}, {},
-                                         core::ProgramSignalReferenceDTO{signal_id.controllable_component_id, signal_id.name}};
-  emit_native_result("query_target_io_fresh", "IoSignalResponseValue/AnswerOf",
-                     IoSignalResponseValue(io_query, observation, "query_target"));
-  auto stale = observation;
-  stale.availability = core::IoSignalAvailability::kStale;
-  emit_native_result("query_target_io_stale", "IoSignalResponseValue/AnswerOf",
-                     IoSignalResponseValue(io_query, stale, "query_target"));
-  Emit("open_run_with_scope", "EngineOpenRunValue",
-       el::Result{++sequence, 13U, EngineOpenRunValue(
-           run.value(), scope.claim_generation,
-           {run.value(), EngineRunScopeValue(scope, stream), stop_id.value()})});
-  Emit("open_run_waits_for_scope", "EngineOpenRunValue",
-       el::Result{++sequence, 13U, EngineOpenRunValue(run.value(), scope.claim_generation, {})});
-
-  core::KernelRecoveryActionResultDTO action{stop.request_key, core::RecoveryAction::kCloseOperation,
-                                            true, assessment, {}};
-  emit_native_result("apply_operation_recovery_accepted", "ApplyOperationRecoveryResponseValue/AnswerOf",
-                     ApplyOperationRecoveryResponseValue(action));
-  action.accepted = false;
-  action.error = core::ErrorDTO{"recovery_rejected", "request was superseded", {}};
-  emit_native_result("apply_operation_recovery_refused", "ApplyOperationRecoveryResponseValue/AnswerOf",
-                     ApplyOperationRecoveryResponseValue(action));
-  core::CellAdmissionClaimIntentDTO claim;
-  claim.claim_kind = core::CellAdmissionClaimKindDTO::kProgramCycle;
-  claim.owner_role = core::ApplicationRole::kProgramRunner;
-  claim.owner_transaction_id = run;
-  claim.request_key = stop.request_key;
-  claim.expected_admission_generation = core::AdmissionGeneration(5U);
-  claim.program_cycle_evidence = core::ProgramCycleAdmissionEvidenceDTO{
-      core::ProgramRevision("draft.fixture"), core::ProgramRevision("applied.fixture")};
-  emit_native_result("cell_admission_acquire_claim", "CellAdmissionResponseValue/AnswerOf",
-                     detail::CellAdmissionResponseValue("cell_admission_acquire",
-                         core::CellAdmissionClaimDTO{claim, scope.claim_generation, core::AdmissionGeneration(5U), 120}));
-  emit_native_result("cell_admission_release", "CellAdmissionResponseValue/AnswerOf",
-                     detail::CellAdmissionResponseValue("cell_admission_release",
-                         core::AuthoringAdmissionDTO{true, core::AdmissionGeneration(6U)}));
-
-  FixtureSimulation simulation;
-  const auto emit_simulator = [&](const char *name, std::string_view command, const Object &members,
-                                  std::stop_token token = {}) {
-    Emit(name, "ServeSimulationRequest",
-         el::Result{++sequence, 12U, engine_elements::ServeSimulationRequest(&simulation, command, members, token)});
-  };
-  emit_simulator("simulation_reset_succeeded", "simulation_reset", {});
-  emit_simulator("simulation_set_state_succeeded", "simulation_set_state", {{"state", CanonicalValue("paused")}});
-  emit_simulator("simulation_step_succeeded", "simulation_step", {{"steps", CanonicalValue(7.0)}});
-  emit_simulator("simulation_step_failed", "simulation_step", {{"steps", CanonicalValue(8.0)}});
-  emit_simulator("simulation_set_entity_pose_succeeded", "simulation_set_entity_pose",
-                 {{"entity", CanonicalValue("part")},
-                  {"pose", CanonicalValue(Object{
-                      {"frame_id", CanonicalValue("world")},
-                      {"position_m", CanonicalValue(CanonicalValue::Array{CanonicalValue(0.0),
-                          CanonicalValue(0.1), CanonicalValue(0.2)})},
-                      {"orientation_xyzw", CanonicalValue(CanonicalValue::Array{CanonicalValue(0.0),
-                          CanonicalValue(0.0), CanonicalValue(0.0), CanonicalValue(1.0)})}})}});
-  std::stop_source cancelled;
-  cancelled.request_stop();
-  emit_simulator("simulation_reset_interrupted", "simulation_reset", {}, cancelled.get_token());
-
-  const auto error = engine_elements::HostRefusal("operation_effect_in_flight", "a Stop is settling",
-                                                 {{"effect_disposition", CanonicalValue("known_no_effect")}});
-  Emit("host_refusal", "HostRefusal", el::Result{++sequence, 2U, error});
-  EmitRobotResetFixtures(operation, stop_id, sequence);
-  EmitManualHandoverFixtures(sequence);
+  GenerateFacts();
+  EmitMotions();
+  EmitStops();
+  EmitResets();
+  EmitOpenRuns();
+  EmitCommands();
+  EmitPlanning();
+  EmitSimulator();
+  for (const auto &[name, row] : fixtures) std::cout << name << '\t' << row.first << '\t' << row.second << '\n';
 }
 
 }  // namespace

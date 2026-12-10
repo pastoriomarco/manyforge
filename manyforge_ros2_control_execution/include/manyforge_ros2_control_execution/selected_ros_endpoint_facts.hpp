@@ -1,5 +1,6 @@
 #pragma once
 
+#include <manyforge_core/execution_event_change_signal.hpp>
 #include <manyforge_core/types/error_code.hpp>
 #include <rclcpp/rclcpp.hpp>
 
@@ -23,8 +24,15 @@ public:
       : node_(node), topic_(std::move(topic)) {}
 
   void ObserveMatchedCount(const int count) {
-    std::lock_guard lock(mutex_);
-    matched_count_ = static_cast<std::size_t>(std::max(count, 0));
+    bool changed{};
+    {
+      std::lock_guard lock(mutex_);
+      const bool before = DuplicateLocked();
+      matched_count_ = static_cast<std::size_t>(std::max(count, 0));
+      changed = DuplicateLocked() != before;
+    }
+    // OD-499 (57) F11: a duplicate instance is the component's fault.
+    if (changed) core::NotifyComponentChange();
   }
 
   void Refresh() {
@@ -37,9 +45,15 @@ public:
         failure = cause.what();
       }
     }
-    std::lock_guard lock(mutex_);
-    publisher_count_ = count;
-    read_failure_ = std::move(failure);
+    bool changed{};
+    {
+      std::lock_guard lock(mutex_);
+      const bool before = DuplicateLocked();
+      publisher_count_ = count;
+      read_failure_ = std::move(failure);
+      changed = DuplicateLocked() != before;
+    }
+    if (changed) core::NotifyComponentChange();  // OD-499 (57) F11
   }
 
   [[nodiscard]] std::optional<core::ErrorDTO> ReadError() const {
@@ -66,6 +80,10 @@ public:
   }
 
 private:
+  [[nodiscard]] bool DuplicateLocked() const noexcept {
+    return std::max(publisher_count_, matched_count_) > 1U;
+  }
+
   std::weak_ptr<rclcpp::Node> node_;
   const std::string topic_;
   mutable std::mutex mutex_;

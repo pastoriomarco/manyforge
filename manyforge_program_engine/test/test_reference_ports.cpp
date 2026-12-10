@@ -14,15 +14,20 @@ namespace {
 
 // KEEP-AS-REFERENCE test_io_output_node.py::test_non_boolean_value_is_refused_before_any_write
 // (both parameters: 1 and "true"): refused, and nothing is written.
+// OD-493: node parameters are typed (the generated `IoSetOutputParameters`
+// has `value` as a bool), so the engine makes no runtime type check of a
+// literal: a non-boolean `value` is refused when the authored parameters
+// are read into the typed table, before any node (and any write) exists.
 TEST(SetOutputReference, ANonBooleanValueIsRefusedBeforeAnyWrite) {
+  const auto kind = params::KindOf("io.set_output");
+  ASSERT_TRUE(kind.has_value());
   for (const CanonicalValue &value : {Num(1.0), Text("true")}) {
-    Rig rig;
-    auto action = rig.Make("io.set_output", {{"signal", OutputSignal()}, {"value", value}});
-    auto context = rig.Context();
-    const LeafStep refused = action->Enter(context);
-    ASSERT_TRUE(refused.failed());
-    EXPECT_NE(refused.failure()->message.find("boolean"), std::string::npos);
-    EXPECT_TRUE(context.sent.empty());
+    params::Parameters typed;
+    const params::Result refused =
+        params::FromCanonicalValue(*kind, Obj({{"signal", OutputSignal()}, {"value", value}}), typed);
+    ASSERT_TRUE(refused.has_value());
+    EXPECT_EQ(refused->code, params::ValueProblem::kWrongType);
+    EXPECT_EQ(refused->member, "value");
   }
 }
 
@@ -34,7 +39,7 @@ TEST(SetOutputReference, AnUnknownResultWithoutATypedErrorIsNoSuccessAndIsNeverR
   auto action = rig.Make("io.set_output", {{"signal", OutputSignal()}, {"value", Flag(true)}});
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep ended = action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("unknown")}}));
+  const LeafStep ended = JudgeAct(*action, context, ResultOf(context, context.LastRef(), {{"result", Obj({{"outcome", Text("unknown")}})}}));
   EXPECT_TRUE(ended.failed());
   EXPECT_EQ(context.sent.size(), 1U);
 }
@@ -55,11 +60,11 @@ TEST(OperatorChoiceReference, HeldGroupsAreRequestedOnceAndTheAnswerWaitsForTheS
   EXPECT_EQ(context.Last().command, "stop_program_selection");
   EXPECT_EQ(Member(Member(context.Last().members, "request").as_object(), "group_ids"), Arr({Text("arm")}));
   const RequestRef stop = context.LastRef();
-  const LeafStep answered = action->Resume(
-      context, Command{7U, el::NodeAddress{"n1", 1U}, "answer_operator_question", {{"option_id", Text("continue")}}});
+  const LeafStep answered = JudgeAct(*action,
+      context, Command{7U, NodeAddress{"n1", 1U}, "answer_operator_question", {{"option_id", Text("continue")}}});
   EXPECT_TRUE(answered.running());  // the Stop has not completed yet
   EXPECT_EQ(context.sent.size(), 1U);  // requested once
-  EXPECT_TRUE(action->Resume(context, ResultOf(stop, {})).succeeded());
+  EXPECT_TRUE(JudgeAct(*action, context, ResultOf(context, stop)).succeeded());
   EXPECT_EQ(context.sent.size(), 1U);
 }
 

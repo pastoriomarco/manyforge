@@ -2519,3 +2519,44 @@ def test_composer_planning_job_routes_forward_read_cancel_and_release(
         ("POST", "/api/execution/pick-place/plans/job-1/cancel", None),
         ("POST", "/api/execution/pick-place/plans/job-1/release", None),
     ]
+
+
+def test_an_equal_active_catalog_reuses_the_build_qualified_catalog(
+    headless_client, monkeypatch
+) -> None:
+    """Workflow item (OD-470 (z)): an active catalog equal to the local one is
+    not validated again; an unequal one keeps its refusals in today's order."""
+
+    from types import SimpleNamespace
+
+    from manyforge_behavior.catalog import NodeCatalog
+    from manyforge_composer.backend import node_environment_client
+
+    _client, _requests, node_environment = headless_client
+    local = build_node_environment()
+    state = SimpleNamespace(node_environment=local)
+    built: list[Any] = []
+    from_data = NodeCatalog.from_data
+
+    def counting(data: Any, **kwargs: Any) -> NodeCatalog:
+        built.append(data)
+        return from_data(data, **kwargs)
+
+    monkeypatch.setattr(NodeCatalog, "from_data", staticmethod(counting))
+    verified = node_environment_client.verify_active_node_environment(
+        state, copy.deepcopy(node_environment)
+    )
+    assert verified.catalog is local.catalog
+    assert built == []
+
+    changed = copy.deepcopy(node_environment)
+    changed["catalog"]["catalog_id"] = "other_catalog"
+    with pytest.raises(node_environment_client.ActiveNodeEnvironmentProjectionError) as other:
+        node_environment_client.verify_active_node_environment(state, changed)
+    assert "does not match the build-qualified catalog" in str(other.value)
+    invalid = copy.deepcopy(node_environment)
+    invalid["catalog"]["api_version"] = "unsupported"
+    with pytest.raises(node_environment_client.ActiveNodeEnvironmentProjectionError) as bad:
+        node_environment_client.verify_active_node_environment(state, invalid)
+    assert "failed validation" in str(bad.value)
+    assert len(built) == 2

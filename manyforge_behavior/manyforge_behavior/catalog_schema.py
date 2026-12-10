@@ -34,7 +34,9 @@ _ALLOWED_SCHEMA_TYPES = (
     | _COMPOSITE_TYPES
     | {_KEY_VALUE_TYPE, _CONDITION_TYPE, _DIRECT_CONDITION_TYPE}
 )
-KEY_VALUE_TYPES = ("bool", "float64", "int64", "stored_pose", "string", "string_list")
+KEY_VALUE_TYPES = ("bool", "float64", "int64", "stored_pose", "string", "string_list", "tcp_entry")
+# Key value types whose values follow the catalog schema type of the same name.
+_SCHEMA_KEY_VALUE_TYPES = frozenset({"stored_pose", "tcp_entry"})
 _KEY_VALUE_ONLY_KEYS = {"value_type_from_key", "value_types"}
 _ALLOWED_INLINE_SCHEMA_KEYS = {
     "type",
@@ -559,8 +561,9 @@ def _key_value_matches(
         return isinstance(value, str)
     if value_type == "string_list":
         return isinstance(value, (list, tuple)) and all(isinstance(item, str) for item in value)
+    # stored_pose and tcp_entry values follow their schema type of the same name.
     return not validate_value(
-        CatalogSchema(ref="#/schema_types/stored_pose"),
+        CatalogSchema(ref=f"#/schema_types/{value_type}"),
         value,
         registry=registry,
     )
@@ -677,8 +680,8 @@ def _validate_schema(
             raise CatalogSchemaError(f"{path}: array schemas require items")
         _validate_schema(schema.items, registry, path=f"{path}.items", stack=stack)
     elif schema.schema_type == _KEY_VALUE_TYPE:
-        if "stored_pose" in schema.value_types:
-            registry.resolve(CatalogSchema(ref="#/schema_types/stored_pose"), stack=stack)
+        for value_type in _SCHEMA_KEY_VALUE_TYPES.intersection(schema.value_types):
+            registry.resolve(CatalogSchema(ref=f"#/schema_types/{value_type}"), stack=stack)
     elif schema.schema_type in _SCALAR_TYPES | {"enum", _CONDITION_TYPE, _DIRECT_CONDITION_TYPE}:
         if schema.properties:
             raise CatalogSchemaError(
@@ -939,8 +942,8 @@ def _to_json_schema(
         }
         result["anyOf"] = [
             (
-                _to_json_schema(CatalogSchema(ref="#/schema_types/stored_pose"), registry)
-                if value_type == "stored_pose"
+                _to_json_schema(CatalogSchema(ref=f"#/schema_types/{value_type}"), registry)
+                if value_type in _SCHEMA_KEY_VALUE_TYPES
                 else dict(json_types[value_type])
             )
             for value_type in schema.value_types

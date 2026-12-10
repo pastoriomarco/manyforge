@@ -29,6 +29,7 @@ from manyforge_behavior.assistant_program_port import (
     _DIGEST_PREFIX,
     _MAX_MODEL_AUDIT_CANDIDATE_BYTES,
     _MAX_MODEL_AUDIT_RECORD_BYTES,
+    _MAX_MODEL_TEXT_BYTES,
     _MAX_MODEL_VERSION_BYTES,
     _MAX_TIMEOUT_S,
     _PARSE_RETRY_SUFFIX,
@@ -95,23 +96,33 @@ _ATTEMPT_OUTCOMES: Final = frozenset(
 
 
 class ModelNodeFailure(RuntimeError):
-    """The node's typed failure: its reason code, message and details."""
+    """The node's typed failure: its reason code, message and details.
+
+    ``history_event_id``: the History record that keeps the failure's whole
+    text (the external model attempt's audit record), when one does; a
+    refusal whose text is cut names it (OD-501 (3), OD-506 (77) S2).
+    """
 
     def __init__(
         self,
         reason_code: str,
         message: str,
         details: Mapping[str, Any] | None = None,
+        *,
+        history_event_id: str | None = None,
     ) -> None:
         super().__init__(message)
         self.reason_code = reason_code
         self.details = dict(details or {})
+        self.history_event_id = history_event_id
 
 
 class ModelAuditSink:
     """The synchronous durable boundary of one external model attempt."""
 
-    def commit(self, record: Mapping[str, Any]) -> None: ...
+    def commit(self, record: Mapping[str, Any]) -> str | None:
+        """Commits ``record``; the History record's ``event_id``."""
+        ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -130,6 +141,8 @@ class _ExternalAttempt:
     store_full_response: bool
     pending_terminal_record: Mapping[str, Any] | None = None
     terminal_outcome: str | None = None
+    # The committed record's History ``event_id`` (OD-501 (3)).
+    history_event_id: str | None = None
 
 
 @dataclass(slots=True)
@@ -573,7 +586,11 @@ class ModelNodeService:
                             **dict(attempt.record),
                             "outcome": outcome,
                             "error_code": error_code,
-                            "error_message": _bounded_nfc_text(error_message, maximum_bytes=4_096),
+                            # OD-506 (77) S2, OD-501 (3): the whole text;
+                            # History keeps it up to its record ceiling.
+                            "error_message": _bounded_nfc_text(
+                                error_message, maximum_bytes=_MAX_MODEL_TEXT_BYTES
+                            ),
                             "response_digest": response_digest,
                             "validated_output_digest": (
                                 None
@@ -607,13 +624,21 @@ class ModelNodeService:
                 )
             record = attempt.pending_terminal_record
             try:
-                self._audit_sink.commit(record)
+                attempt.history_event_id = self._audit_sink.commit(record)
             except Exception as exc:
                 raise ModelNodeFailure(
                     "model_audit_commit_failed", str(exc) or type(exc).__name__
                 ) from exc
             attempt.terminal_outcome = record["outcome"]
             return True
+
+    def attempt_history_event_id(self, call: ModelCall, ordinal: int) -> str | None:
+        """The History record of the call's attempt ``ordinal`` (it keeps the
+        attempt's whole failure text), once committed."""
+
+        with call.audit_lock:
+            attempt = call.external_attempts.get(ordinal)
+            return None if attempt is None else attempt.history_event_id
 
     def commit_active_model_attempt(
         self, call: ModelCall, *, outcome: str, error_code: str, error_message: str
@@ -780,7 +805,11 @@ class ModelNodeService:
                     error_code=reason,
                     error_message=str(exc),
                 )
-                raise ModelNodeFailure(reason, str(exc)) from exc
+                raise ModelNodeFailure(
+                    reason,
+                    str(exc),
+                    history_event_id=self.attempt_history_event_id(call, ordinal),
+                ) from exc
             if not isinstance(response, ProgramModelResponse):
                 self.commit_model_attempt(
                     call,
@@ -821,6 +850,7 @@ class ModelNodeService:
                     response=response,
                     raw_response=raw_response,
                 )
+                exc.history_event_id = self.attempt_history_event_id(call, ordinal)
                 if exc.reason_code != "model_response_parse_failed" or attempt != 0 or not retry:
                     raise
                 prompt_attempt = prompt + _PARSE_RETRY_SUFFIX
@@ -866,7 +896,11 @@ class ModelNodeService:
                 response=response,
                 raw_response=raw_response,
             )
-            raise ModelNodeFailure(reason, str(exc)) from exc
+            raise ModelNodeFailure(
+                reason,
+                str(exc),
+                history_event_id=self.attempt_history_event_id(call, attempt + 1),
+            ) from exc
         completed_at = self.clock()
         if completed_at > deadline_s:
             self.commit_model_attempt(

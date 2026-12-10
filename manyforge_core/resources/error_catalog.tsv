@@ -6,12 +6,10 @@ acceptance_not_invoked	Apply component start not accepted	An internal check fail
 acceptance_time_invalid	Authoring claim time invalid	Cell authoring is not ready: the acceptance time or an admission counter is out of range, so the claim was refused. Check the cell status, then try again.
 accepted_candidate_mismatch	Accepted Apply components differ from plan	An internal check failed: the accepted component starts of an Apply differ from the prepared configuration, and the component lifecycle stopped accepting new work. Collect the logs and report it.
 accepted_collision_decision_required	Prepared motion lacks an accepted collision check	An internal check failed: a prepared motion record does not carry an accepted collision decision. Collect the logs and report it.
-accepted_noncollision_result_required	Prepared motion lacks a valid trajectory check	An internal check failed: a prepared motion record does not carry a valid trajectory check result. Collect the logs and report it.
 accepted_planning_result_required	Prepared motion lacks an accepted plan	An internal check failed: a prepared motion was encoded without a successful planning result. Collect the logs and report it.
 accepted_validation_evidence_required	Prepared motion lacks matching validation	An internal check failed: the collision validation of a prepared motion does not match its collision scene. Collect the logs and report it.
 action_not_allowed	Recovery action not offered	The requested recovery action is not offered in the current state, so nothing was done. Choose one of the offered actions.
 action_server_unavailable	Controller action server unavailable	The robot controller's action server is not available, so the motion was aborted. Check that the controller is running, then try again.
-action_source_invalid	Motion action source is invalid	An internal check failed: a prepared plan names an unknown action source. Collect the logs and report it.
 activation_authoring_capture_mismatch	Prepared configuration differs from its Scenario	An internal check failed: the prepared configuration does not match the Scenario it was captured from. Collect the logs and report it.
 activation_deployment_missing	Prepared configuration has no Deployment	An internal check failed: the prepared configuration has no captured Deployment. Collect the logs and report it.
 activation_input_changed_after_confirmation	Draft changed after confirmation	The Draft changed after you confirmed the Apply. Review the changes and confirm again.
@@ -188,7 +186,6 @@ backend_prepare_result_invalid	Execution backend returned an invalid result	An i
 backend_stop_not_confirmed	Stop stage not finished in time	The controller did not finish this Stop stage within the Stop deadline. Check the robot before any further motion.
 backend_stopped_without_addressed_stop	Backend stopped on its own	The execution backend stopped the motion although no Stop was issued. Check the robot and its component for a fault, then collect the logs if it repeats.
 before_planning_scene_latch_failed	Scene could not be latched before planning	The planning scene could not be fixed before planning started, so planning was refused; the details give the reason. Wait for scene updates to settle and try again.
-boolean_required	Encoded value must be true or false	An internal check failed: an encoded motion record has a value that must be true or false. Collect the logs and report it.
 bootstrap_rebuild	Planning scene rebuild still in progress	An internal check failed: a planning scene rebuild could not settle because a previous scene construction is still in progress. Collect the logs and report it.
 bootstrap_status	Planning scene status still in progress	An internal check failed: a planning scene status query could not settle because scene construction is still in progress. Collect the logs and report it.
 budget_exhausted	Perception budget exhausted	Perception ran out of its time or work budget, so the result is partial: only some of the instances were produced. Retry, or relax the budget or reduce the work.
@@ -242,7 +239,6 @@ carried_scene_resource_resolution_missing_or_foreign	Carried object frame unreso
 carrier_frame_resolution_foreign	Carrier frame belongs to another component	The carrier target resolved to a different component than the one expected. Check which robot and tool carry the object.
 carrier_frame_resolution_missing	Carrier frame unresolved	The carried-object attach has no exact carrier-frame resolution. Check that the carrier frame exists and the scene is current.
 carrier_stop_unavailable	Stop for lost carried object not requested	The Stop for a lost carried object could not be requested from the motion controller. Check the robot and use the safety controller if it is still moving.
-cartesian_fallback_invalid	Straight-path fallback policy invalid	An internal check failed: a prepared straight-line path names an unknown fallback policy. Collect the logs and report it.
 cartesian_fidelity_metrics_invalid	Straight-path accuracy figures invalid	An internal check failed: the recorded accuracy figures of a straight-line path are invalid. Collect the logs and report it.
 cartesian_frame_unknown	Cartesian frame unknown	The Cartesian planner could not resolve the tip or base frame. Check the frame names of the motion against the robot model.
 cartesian_ik_failure	Cartesian IK failed	The solver could not find joint values along the Cartesian path. Move the path away from singularities or the edge of the reach, or change the target.
@@ -257,7 +253,6 @@ cartesian_path_tolerance_exceeded	Cartesian path tolerance exceeded	The Cartesia
 cartesian_request_invalid	Cartesian request invalid	The Cartesian request has an invalid shape, policy, step, limit or blend radius. Check the motion's settings.
 cartesian_resource_budget_exceeded	Cartesian path too large	The Cartesian path exceeds the planner's resource budget (too many samples or too long). Shorten the path or use fewer, larger steps.
 cartesian_resume_progress_unavailable	Cartesian resume progress unavailable	The interrupted Cartesian motion lacks exact progress along its original path, so it cannot be continued. Run the motion again from the start.
-cartesian_speed_mode_invalid	Straight-path speed mode invalid	An internal check failed: a prepared straight-line path names an unsupported speed mode. Collect the logs and report it.
 cartesian_start_waypoint_mismatch	Start differs from first waypoint	The first waypoint of the Cartesian path does not match the robot's start state. Start the motion from the path's first pose or adjust the path.
 cartesian_tcp_linear_speed_missing	TCP linear speed missing	Cartesian planning needs the admitted TCP linear speed and none is set. Configure the TCP speed limit of the robot.
 cartesian_time_parameterization_failed	Cartesian timing failed	The time parameterization of the Cartesian path failed. Lower the requested speed or change the path.
@@ -331,7 +326,6 @@ collision_validation_serial_fallback_exception	Collision check fallback raised a
 collision_validation_trajectory_unsampleable	Motion cannot be collision-checked	An internal check failed: the motion trajectory could not be sampled for its collision check. Collect the logs and report it.
 collision_validation_worker_exception	Collision check worker raised an error	An internal check failed: a collision check worker raised an error, so the motion was not validated. Collect the logs and report it.
 collision_world_revision_id_invalid	Collision world revision id invalid	An internal check failed: a collision world revision number is out of range. Collect the logs and report it.
-collision_world_revision_mismatch	Collision world revision mismatch	An internal check failed: a prepared motion refers to two different collision world versions. Collect the logs and report it.
 collision_world_snapshot_publisher_exception	Collision world publisher failed	The collision world snapshot publisher failed with an unexpected error. Collect the logs and report it.
 collision_world_snapshot_unavailable	Collision world unavailable	No collision world snapshot is available, so collision checking cannot run. Check that the scene is loaded and try again.
 command_channel_bindings_invalid	Command channel bindings invalid	An internal check failed: a prepared command has a missing or oversized channel binding list. Collect the logs and report it.
@@ -544,7 +538,6 @@ controller_cancel_timeout	Controller did not confirm the cancel	The stop was req
 controller_feedback_timeout	Controller feedback timed out	The robot controller stopped sending feedback during the motion, so the motion was aborted. Check the controller.
 controller_goal_dispatch_failed	Motion goal could not be sent	The motion goal could not be sent to the robot controller, so the motion was aborted.
 controller_goal_generation_exhausted	Controller goal generation exhausted	An internal check failed: the controller goal generation counter reached its maximum during a cold takeover. Collect the logs and report it.
-controller_goal_id_invalid	Prepared plan goal identity invalid	An internal check failed: a prepared plan carries an invalid controller goal identity. Collect the logs and report it.
 controller_goal_identity_conflict	Controller goal ID reused	The controller goal ID was already used for a different goal, so the goal was refused. Use a new goal ID for a new motion.
 controller_goal_identity_invalid	Controller goal identity invalid	An internal check failed: a controller goal has an empty ID or a zero generation. Collect the logs and report it.
 controller_goal_rejected	Controller rejected the motion goal	The robot controller rejected the motion goal, so the motion was aborted.
@@ -754,6 +747,7 @@ execution_admission_unavailable	Lifecycle admission not reported	The lifecycle a
 execution_assistant_turn_in_progress	Assistant request running	An AI chat request is running. Wait for it to finish or cancel it, then Execute.
 execution_backend_failed	Motion backend reported a failure	The motion backend reported a failure while the move ran. The accompanying error names the cause; check the robot and its controller, then try again.
 execution_changed	Run changed	The run changed since the recovery was requested, so nothing was done. Refresh the recovery view and try again.
+execution_command_accept_failed	Execution host stopped accepting requests	The execution host could not accept a connection on one of its request lanes (the details name the lane and the system error), so every component reports this fault and the cell is latched. Collect the logs and report it.
 execution_command_invalid	Execution command invalid	An internal check failed: the motion controller received an empty, oversized or unreadable command. Collect the logs and report it.
 execution_command_oversized	Execution command too large	An internal check failed: a command to the motion controller exceeds its size limit and was not sent. Collect the logs and report it.
 execution_command_response_identity_mismatch	Execution response does not match its request	An internal check failed: a response from the motion controller does not match the command that was sent. Collect the logs and report it.
@@ -824,6 +818,7 @@ execution_request_attribution_invalid	Request origin not accepted	An internal ch
 execution_runtime_scale_lane_busy	Too many speed changes waiting	Too many speed changes are waiting in the execution host, so this one was refused. Wait a moment and move the slider again.
 execution_scene_read_lane_busy	Too many scene reads waiting	Too many scene reads are waiting in the execution host, so this one was refused. Wait a moment and send it again.
 execution_submission_lane_busy	Too many requests waiting	Too many requests are waiting in the execution host, so this one was refused. Wait for the running requests to finish and send it again.
+execution_command_lane_busy	Too many clients connected	Too many clients are connected to this execution host connection, so this one was refused. Wait for the other requests to finish and send it again.
 execution_target_binding_unavailable	Program target not available	The Program target has no current robot or tool in the active configuration. Check that the Program and its configuration are Applied and the components are Active.
 execution_target_frame_state_unavailable	Frame depends on unobserved positions	The requested frame depends on positions that are not part of the current robot observation, so it cannot be computed.
 execution_target_frame_unavailable	Frame not available for this target	The requested frame is not declared for this target, or the target has no kinematic model to compute it.
@@ -882,7 +877,6 @@ frame_bindings_invalid	Frame bindings invalid	An internal check failed: a prepar
 frame_missing	Frame reference not found	The referenced frame is not present in the applied component model.
 frame_not_mounted	Frame not mounted on target component	The frame named in a Program reference is not mounted on the target component. Choose a frame of that component or another target.
 frame_or_pose_invalid	Pose source pose or frame invalid	The pose source returned a pose that is invalid or uses a different frame than its reference. Check the pose source frame settings.
-frame_tag_invalid	Frame reference type invalid	An internal check failed: a planning record contains a frame reference of unknown type. Collect the logs and report it.
 frame_transform_pose_invalid	Pose not finite	The pose given for the frame transform is not finite, so it was refused. Correct the pose values.
 frame_transform_query_mismatch	Frame transform query invalid	An internal check failed: a frame transform query differs from the active retained projection. Collect the logs and report it.
 frame_transform_reference_unsupported	Frame reference not supported	A frame transform supports only the cell frame, robot-qualified frame roles and Scene resources. Use one of those references.
@@ -1134,6 +1128,7 @@ io_condition_workspace_too_small	I/O condition workspace too small	An internal c
 io_cursor_generation_stale	Signal record cursor out of date	The signal record cursor no longer matches its source, because the source was replaced or its history restarted. Start the record read again.
 io_cursor_range_invalid	Signal record range invalid	An internal check failed: a signal record request asked for an invalid range. Collect the logs and report it.
 io_device_senders_gone	I/O device's senders gone	Every sender of this I/O device's inputs has left the network, so its input values are no longer current. Check the device, its bridge and the network; once it sends again, Recover the device.
+io_inbox_full	I/O device fell behind	This I/O device's answers and samples arrived faster than ManyForge applied them, so one was lost and the device's state is no longer known. Recover the device; if it happens again, collect the logs and report it.
 io_global_rule_activation_stale	Global rules changed during activation	The global interrupt rules changed while they were being activated, so the activation was refused. Apply again.
 io_global_rule_apply_fence_held	Global rules waiting for a configuration change	Another configuration change is in progress, so the global interrupt rules could not be applied yet. Apply again when it finishes.
 io_global_rule_candidate_conflict	Global rules differ from the staged set	Another set of global interrupt rules is already staged and differs from this one. Wait for that Apply to finish, then Apply again.
@@ -1414,13 +1409,15 @@ manager_apply_unavailable	Manager not available	Apply and Revert need the Manage
 manager_apply_unknown_effect	Apply outcome unknown	The Manager's Apply result didn't come back; check the cell state before trying again.
 manager_candidate_intent_invalid	Retained Apply request incomplete	An internal check failed: the retained Deployment Apply request is incomplete. Collect the logs and report it.
 manager_command_invalid	Manager command not encodable	An internal check failed: a Manager command could not be encoded. Collect the logs and report it.
+manager_command_lane_busy	Too many clients connected to the Manager	Too many clients are connected to the Manager command connection, so this one was refused without being read. Wait for another request to finish, then try again.
 manager_command_oversized	Manager command too large	An internal check failed: a Manager command exceeds its size limit. Collect the logs and report it.
 manager_command_rejected	Manager refused	The Manager refused this request.
 manager_command_response_identity_mismatch	Manager answer does not match	An internal check failed: the Manager answered for a different request. Collect the logs and report it.
 manager_command_response_invalid	Manager answer invalid	An internal check failed: the Manager returned an invalid answer. Collect the logs and report it.
-manager_command_response_oversized	Manager answer too large	An internal check failed: a Manager answer exceeds the transport size limit. Collect the logs and report it.
+manager_command_response_oversized	Manager answer too large	An internal check failed: a Manager answer exceeds the transport size limit, or a member of its refusal exceeds that member's size limit. Collect the logs and report it.
 manager_command_transport_failure	Manager command truncated	The command to the Manager was not sent completely. Collect the logs and report it.
 manager_command_unavailable	Manager not reachable	The Manager could not be reached. Check that ManyForge is running.
+manager_descriptors_exhausted	Manager ran out of file descriptors	The Manager ran out of file descriptors, so it stopped accepting new commands. This is a ManyForge defect: one of its parts held more descriptors than its limit allows. The details name the connection that hit the limit. Collect the logs and report it, then restart ManyForge.
 manager_liveness_not_current	Manager not ready for commands	The command was refused because the Manager is not currently confirmed or a configuration change is in progress. Wait until the cell is idle and try again.
 manager_liveness_observation_invalid	Manager liveness report invalid	An internal check failed: a manager liveness report is malformed. Collect the logs and report it.
 manager_liveness_packet_refused	Manager liveness message refused; cell stopped	An internal check failed: the execution host received a malformed or unexpected liveness message from the Manager, so it refused the message, stopped the cell and blocks motion. Collect the logs and report it; restart ManyForge to run motion again.
@@ -1445,10 +1442,8 @@ manager_status_stream_invalid	Manager status message invalid	An internal check f
 manager_status_subscribers_full	Too many Manager status subscribers	The Manager already serves its maximum number of status subscribers, so this subscription was refused. Close another subscriber and try again.
 manager_status_unavailable	Manager not answering	The ManyForge Manager is not answering: its connection ended or it has been silent for too long. Its data is out of date and activation is refused until it answers. If it does not answer, stop ManyForge and start it again.
 manager_unavailable	Manager unavailable	The cell Manager did not answer. Wait for it to come back, then retry; if it stays unavailable, check the cell status.
-manifest_offer_limit_exceeded	Runtime contract lists too many offers	An internal check failed: a runtime contract set lists more offers than allowed. Collect the logs and report it.
 manifest_set_content_not_canonical	Manifest set not canonical	An internal check failed: the runtime contract manifest set could not be put into canonical form. Collect the logs and report it.
 manifest_set_digest_mismatch	Manifest set digest mismatch	The runtime contract manifest set does not match its recorded digest, so it was refused. Reinstall or rebuild the affected packages, and report it if it persists.
-manifest_set_encoding_failed	Manifest set encoding failed	An internal check failed: the runtime contract manifest set could not be encoded. Collect the logs and report it.
 manifest_set_not_locally_valid	Manifest set fields invalid	The fields of the runtime contract manifest set are not valid, so it was refused. Reinstall or rebuild the affected packages, and report it if it persists.
 manifest_set_offers_not_locally_valid	Manifest set offers invalid	The offers in the runtime contract manifest set are duplicated or not valid, so it was refused. Reinstall or rebuild the affected packages, and report it if it persists.
 manual_handover_capture_unavailable	Program target mapping unavailable	The target mapping or hold of the captured Program is unavailable, so manual control cannot take over. Stop the Program run and try again.
@@ -1708,7 +1703,6 @@ motion_resource_projection_not_all_angular	Motion joints not all angular	An inte
 motion_runtime_binding_incomplete	Motion runtime binding incomplete	An internal check failed: the motion's model group or control path is missing from the robot's runtime binding. Collect the logs and report it.
 motion_runtime_object_binding_invalid	Motion object bindings invalid	The motion's runtime-object bindings are malformed, duplicated or unsorted. Reload the Program and run it again; if it persists, collect the logs and report it.
 motion_speed_profile_invalid	Motion speed settings invalid	The motion's speed settings are not valid: the velocity or acceleration scale must be above 0 and at most 1, and a TCP speed limit must be positive. Correct them in the motion node.
-motion_tag_invalid	Motion kind not recognized	An internal check failed: a prepared motion did not name exactly one known motion kind. Collect the logs and report it.
 motion_takeover_authority_missing	Takeover lost its motion authority	An internal check failed: the takeover candidate lost its exact future motion authority. Collect the logs and report it.
 motion_takeover_candidate_stale	Takeover candidate changed	An internal check failed: the pending takeover motion changed while it was being cleaned up. Collect the logs and report it.
 motion_takeover_cleanup_unsettled	Takeover cleanup did not settle the goal	The pending goal was not proved ended during takeover cleanup, so the operation needs intervention. Check the robot before continuing.
@@ -2082,7 +2076,6 @@ ordinary_motion_jerk_settings_invalid	Jerk settings invalid	The ordinary-motion 
 ordinary_stop_plan_identity_mismatch	Stop plan identity mismatch	An internal check failed: the ordinary Stop plan of the prepared motion crosses its execution identity, so the motion was refused. Collect the logs and report it.
 ordinary_stop_plan_invalid	Stop plan invalid	An internal check failed: the prepared Stop plan of this motion is invalid. Collect the logs and report it.
 ordinary_stop_plan_make_failed	Stop plan not prepared	An internal check failed: the Stop plan of this motion could not be prepared. Collect the logs and report it.
-ordinary_stop_plan_missing	Motion has no Stop plan	An internal check failed: the prepared motion has no Stop plan, so it was refused. Collect the logs and report it.
 ordinary_stop_plan_purpose_invalid	Stop plan has wrong purpose	An internal check failed: the motion's Stop plan is not an operator Stop plan. Collect the logs and report it.
 original_child_parent_head_or_candidate_mismatch	Apply record mismatch	An internal check failed: a component start does not match its original Apply. Collect the logs and report it.
 original_owner_generation_selection_mismatch	Component start selection out of date	An internal check failed: the component start request does not match the current running configuration. Collect the logs and report it.
@@ -2119,17 +2112,14 @@ participant_api_version_invalid	Prepared operation version not supported	An inte
 participant_engine_busy	Component busy	The component is running another operation, so this one was refused. Wait until it finishes, then try again.
 participant_fields_invalid	Prepared operation fields invalid	An internal check failed: a prepared operation has missing or extra fields. Collect the logs and report it.
 participant_id_invalid	Operation participant identity invalid	An internal check failed: a prepared operation or plan carries an invalid participant identity. Collect the logs and report it.
-participant_stop_base_plan_unverified	Stop stage: base plan not verified	An internal check failed: before dispatch, the base Stop plan could not be verified. Collect the logs and report it.
 participant_stop_capability_provider_join_invalid	Stop target provider mismatch	An internal check failed: a Stop stage and its capability provider do not match. Collect the logs and report it.
 participant_stop_cascade_exhausted	Stop could not prove containment	The Stop cascade ran out of stages without proof that the motion is contained. Check the machine state, Recover it if needed, and do not resume motion until it is confirmed stopped.
 participant_stop_containment_result_missing	Stop containment result missing	An internal check failed: a contained participant has no exact containment result for its Stop. Collect the logs and report it.
 participant_stop_control_path_missing	Stop stage: no control path	An internal check failed: before dispatch, the Stop participant has no control path. Collect the logs and report it.
 participant_stop_execution_port_missing	Stop participant has no execution port	An internal check failed: a prepared Stop participant has no execution port, so its Stop stage could not run. Collect the logs and report it.
 participant_stop_plan_join_invalid	Stop stage does not match its plan	An internal check failed: a Stop stage does not match its participant Stop plan. Collect the logs and report it.
-participant_stop_plan_unverified	Stop plan not verified	An internal check failed: the participant Stop plan could not be verified. Collect the logs and report it.
 participant_stop_remaining_budget_invalid	Stop time budget invalid	An internal check failed: the remaining Stop time budget is invalid. Collect the logs and report it.
 participant_stop_runtime_join_invalid	Stop stage does not match its runtime path	An internal check failed: a Stop stage did not match the runtime path and Stop policy it was prepared for. Collect the logs and report it.
-participant_stop_scope_policy_digest_mismatch	Stop stage scope does not match its policy	An internal check failed: a Stop stage scope did not match the Stop policy it was prepared from. Collect the logs and report it.
 participant_stop_scope_policy_projection_invalid	Stop scope policy could not be projected	An internal check failed: a Stop stage scope policy could not be projected for its identity digest. Collect the logs and report it.
 participant_stop_settlement_authority_missing	Stopped part lost its owner	An internal check failed: a stopped participant lost its local execution owner, so its Stop could not be settled. Collect the logs and report it.
 participant_stop_settlement_failed	Stop settlement failed	An internal check failed: the motion Stop settlement returned no result. Collect the logs and report it.
@@ -2238,7 +2228,6 @@ place_selected_attachment_mismatch	Object not held by this carrier	Place require
 place_selected_attachment_unresolved	Place object not carried by tool	The place needs the selected object to be carried by the selected tool, but it is missing or carried by another tool. Check which tool holds the object.
 place_selected_carrier_frame_mismatch	Object held by a different frame	The selected object is attached to a different carrier frame than the one selected for Place. Select the frame that holds the object.
 plan_preview_unavailable	Plan / Preview not ready	One or more services needed to plan and preview motions are not current. Check the component overview for the service that is not ready.
-plan_request_member_count_invalid	Plan request has wrong fields	An internal check failed: a plan request does not have the expected set of fields. Collect the logs and report it.
 plan_result_xor_invalid	Plan result inconsistent	An internal check failed: a plan result must hold either a trajectory or an error, but held both or neither. Collect the logs and report it.
 planned_maintenance_admission_not_closed	Planned change could not block new work	The planned configuration change could not prove that new operations were blocked, so nothing was changed. Wait until the cell is idle, then Apply again.
 planned_maintenance_in_progress	Planned maintenance in progress	The component is waiting because a planned maintenance of the Deployment is in progress. The status clears when the maintenance finishes.
@@ -2249,14 +2238,11 @@ planned_maintenance_plan_unavailable	Active configuration not rechecked	The acti
 planned_maintenance_predecessor_mismatch	Planned change names another predecessor	An internal check failed: the planned configuration change names a predecessor other than the accepted one. Collect the logs and report it.
 planned_maintenance_predecessor_stale	Active configuration changed	The active configuration changed before the planned change started, so nothing was changed. Apply again.
 planned_maintenance_result_invalid	Runtime change result invalid	The runtime change returned an invalid result; the Apply effects are unknown. Collect the logs and report it.
-planner_capability_binding_invalid	Planner identity invalid	An internal check failed: the planner identity recorded with a plan is not valid. Collect the logs and report it.
-planner_override_invalid	Planner setting not recognized	An internal check failed: a stored motion planner setting is not one of the known values or is out of range. Collect the logs and report it.
 planner_projection_binding_invalid	Planner scene binding invalid	The retained planner scene projection binding is invalid, so the motion was refused. Try again; if it persists, collect the logs and report it.
 planner_projection_retention_exception	Scene retention raised an error	Retaining the planner scene projection raised an exception, so the motion was refused. The details name the cause; try again.
 planner_projection_retention_failed	Scene could not be retained	The scene authority could not retain an exact planner projection, so the motion was refused. Try again.
 planner_result_projection_revision_mismatch	Planner result revision mismatch	An internal check failed: the planner result did not acknowledge the retained scene projection revision. Collect the logs and report it.
 planner_result_resource_projection_mismatch	Planner result changed resources	An internal check failed: the planner result changed the exact resolved resource projection. Collect the logs and report it.
-planning_attempt_index_invalid	Planning attempt index invalid	An internal check failed: a planning attempt number is out of range. Collect the logs and report it.
 planning_cancelled_by_interrupt	Planning cancelled by interrupt	Cartesian planning was cancelled by an interrupt. Resolve the interrupt condition, then run the step again.
 planning_failed	Planning failed	No collision-free path to the target was found.
 planning_job_exists	Plan already requested	A pick or place plan with this identifier was already requested, so it was not started a second time. Its state can be read with the same identifier.
@@ -2348,13 +2334,10 @@ prepared_motion_endpoint_frame_mismatch	Prepared motion TCP frame mismatch	An in
 prepared_motion_evidence_incomplete	Motion planning results incomplete	An internal check failed: the prepared motion is missing its planning or validation results. The motion did not start. Collect the logs and report it.
 prepared_motion_evidence_invalid	Motion planning results invalid	An internal check failed: the stored planning and validation results of a motion are not complete and well formed. Collect the logs and report it.
 prepared_motion_execution_id_mismatch	Motion execution identity stale	An internal check failed: the prepared motion execution identity is stale. Collect the logs and report it.
-prepared_motion_fault_stop_plan_mismatch	Prepared motion changed its fault Stop plan	An internal check failed: a prepared motion changed the fault Stop plan it was issued. Collect the logs and report it.
 prepared_motion_interrupt_action_missing	Interrupt action missing for motion	An internal check failed: a prepared motion's interrupt scopes do not match their admitted actions. Collect the logs and report it.
-prepared_motion_interrupt_stop_plan_missing	Fault scope has no Stop plan	An internal check failed: the fault scope has no ordinary Stop plan. Collect the logs and report it.
 prepared_motion_interrupt_stop_profile_invalid	Interrupt Stop profile does not match its action	An internal check failed: an interrupt Stop profile did not match the action it was admitted with. Collect the logs and report it.
 prepared_motion_observation_identity_mismatch	Motion observation identity changed	An internal check failed: a prepared execution observation changed identity. Collect the logs and report it.
 prepared_motion_observation_invalid	Motion observation invalid	An internal check failed: a prepared execution observation has an invalid state shape. Collect the logs and report it.
-prepared_motion_ordinary_stop_plan_mismatch	Prepared motion changed its Stop plan	An internal check failed: a prepared motion changed the ordinary Stop plan it was issued. Collect the logs and report it.
 prepared_motion_prepare_failed	Motion preparation failed	The motion could not be prepared, so the machine did not move. The details name the cause.
 prepared_motion_product_allocation_failed	Motion preparation out of memory	An internal check failed: memory for the prepared motion could not be allocated before it was sent to the robot. Collect the logs and report it.
 prepared_motion_product_mismatch	Motion differs from owner authority	An internal check failed: the prepared participant differs from the owner authority. Collect the logs and report it.
@@ -2365,8 +2348,6 @@ prepared_motion_worker_exited_before_dispatch	Motion worker exited early	An inte
 prepared_operation_participant_invalid	Prepared operation invalid	An internal check failed: a prepared operation is not complete or not valid. Collect the logs and report it.
 prepared_participant_cancel_threw	Participant cancellation raised an error	An internal check failed: cancelling a prepared participant raised an exception. The details name the cause. Collect the logs and report it.
 prepared_participant_not_admitted	Prepared robot command not admitted	The prepared command was not admitted for this robot, so it was refused before dispatch. Check the active robot and prepare the command again.
-prepared_participant_referent_mismatch	Prepared operation changed	An internal check failed: a prepared operation no longer matches the configuration it was prepared from. Collect the logs and report it.
-prepared_participant_stop_plan_digest_mismatch	Prepared Stop plan does not match its sources	An internal check failed: a prepared Stop plan differs from the plans it was derived from. Collect the logs and report it.
 prepared_participant_stop_plan_invalid	Prepared Stop plan is invalid	An internal check failed: a prepared Stop plan is malformed or incomplete. Collect the logs and report it.
 prepared_participant_stop_plan_mismatch	Stop plan differs from its referents	An internal check failed: the prepared participant Stop plan differs from its verified referents. Collect the logs and report it.
 prepared_planning_value_invalid	Planning data invalid	An internal check failed: stored planning data is not complete and well formed. Collect the logs and report it.
@@ -2435,14 +2416,12 @@ program_bb_previous_snapshot_invalid	Previous Program values invalid	An internal
 program_bb_receipt_invalid	Program values receive time invalid	An internal check failed: published Program values carry an invalid receive time. Collect the logs and report it.
 program_bb_required_key_type_mismatch	Program value key types conflict	A Program value key used by the interrupt conditions and the Deployment policies has two different types. Use one type for each key.
 program_bb_scope_stale	Program values scope changed	The Program values were published for a scope that no longer matches the installed source, so they were refused.
-program_bb_sequence_exhausted	Program value counter exhausted	An internal check failed: the Program value sequence counter is exhausted. Collect the logs and report it.
-program_bb_sequence_gap	Program values skipped a message	The Program values skipped a message, so the source lost continuity and its values are no longer current. Interrupt rules that read them cannot watch until the values are published again.
-program_bb_sequence_mismatch	Program values out of order	An internal check failed: published Program values arrived out of sequence. Collect the logs and report it.
-program_bb_sequence_stale	Program values sequence out of date	The Program values arrived with a sequence number that is not newer than the last one, so they were refused.
+program_bb_sequence_stale	Program values already installed	The first full set of Program values was already published for this source install, so the repeated one was refused. Refresh and try again.
 program_bb_service_missing	Program values signal service missing	An internal check failed: the I/O signal service for Program values is missing. Collect the logs and report it.
 program_bb_service_unsupported	Program blackboard source not installed	The Program blackboard source is not installed in this runtime, so Program blackboard signals cannot be read or written. Use a runtime that includes it.
 program_bb_source_bound_exceeded	No room for Program values source	An internal check failed: the signal source limit leaves no room for the Program values source. Collect the logs and report it.
 program_bb_source_collision	Program values source conflicts	An internal check failed: the Program values source collides with another signal source. Collect the logs and report it.
+program_bb_source_lost	Program values source lost	The Program values source was lost, so its values are no longer current. Interrupt rules that read them cannot watch until the values are published again.
 program_bb_source_not_installed	Program values source not installed	No Program values source is installed, so the values were refused. Apply the Program again.
 program_bb_source_unavailable	Program values source unavailable	The Program values source lost continuity and is unavailable until a new source is installed. Interrupt rules that read these values cannot watch until then.
 program_bb_update_required	Program values update expected	An internal check failed: a full set of Program values arrived where an update was expected. Collect the logs and report it.
@@ -2461,8 +2440,6 @@ program_control_source_unavailable	Program control source unavailable	The Progra
 program_control_state_synchronizing	Program state synchronizing	The Program control state is still being synchronized. Wait a moment and try again.
 program_cycle_accepted_reset_invalid	Program reset acceptance invalid	An internal check failed: the accepted reset of a Program cycle is inconsistent with its run and claim state. Collect the logs and report it.
 program_cycle_draft_applied_mismatch	Program cycle Draft and applied revisions differ	An internal check failed: a Program cycle claim has a missing applied revision, or a Draft revision that differs from it. Collect the logs and report it.
-program_cycle_journal_invalid	Program cycle record inconsistent	An internal check failed: the stored Program cycle state is inconsistent. Collect the logs and report it.
-program_cycle_journal_unavailable	Program run record cannot be opened	The Program runner could not create or open its record of Program runs, so it did not start. The message gives the reason. Check the disk that holds ManyForge's run folder (free space and access rights), then start ManyForge again.
 program_cycle_projection_invalid	Program cycle state invalid	An internal check failed: the Program cycle state read from its owner is invalid. Collect the logs and report it.
 program_cycle_projection_unavailable	Program cycle state unavailable	The Program cycle state could not be read from its owner. Check the cell status and try again.
 program_cycle_reconciliation_required	Program outcome not confirmed	The outcome of an earlier Program command is not confirmed. Only Stop and Reset are available; Reset the Program before running again.
@@ -3125,7 +3102,6 @@ runtime_supporting_provider_path_invalid	Supporting provider list invalid	An int
 runtime_unit_epochs_invalid	Prepared operation runtime list invalid	An internal check failed: a prepared operation has an invalid list of runtime units. Collect the logs and report it.
 runtime_unit_id_changed	Runtime unit changed	The runtime unit differs from the running configuration. Collect the logs and report it.
 runtime_unit_launch_in_progress	Execution host busy	The execution host is being launched, is preparing or rebuilding a projection, or is reading its component processes, so the request was refused before any effect. Wait a moment and try again.
-safe_unsigned_integer_required	Whole number required	An internal check failed: a stored or exchanged record holds a value that is not a valid whole number. Collect the logs and report it.
 sample_time_or_value_invalid	Stop sample time or value invalid	The planned controlled Stop has a sample with an invalid time or value, so this candidate is not used.
 scenario_activation_claim_invalid	Scenario Load claim invalid	An internal check failed: the authoring claim for Scenario Load is incomplete. Collect the logs and report it.
 scenario_activation_incomplete	Scenario document is incomplete	Only a complete Scenario document can be loaded. Open a complete Scenario project.
@@ -3232,7 +3208,6 @@ scene_projection_contract_violation	Scene component reply invalid	An internal ch
 scene_projection_take_failed	Scene projection stopped	An internal check failed: the scene projection worker could not take its next request and stopped. Collect the logs and report it.
 scene_request_attribution_invalid	Scene request user name invalid	An internal check failed: the user name attached to a Scene request is empty or invalid. Collect the logs and report it.
 scene_resource_missing	Scene resource not found	A Program refers to a Scene resource that is not in the Scene. Correct the reference or add the resource to the Scene.
-scene_revision_id_invalid	Scene revision id invalid	An internal check failed: a Scene revision number is out of range. Collect the logs and report it.
 scene_runtime_identity_changed	Pose source targets an old configuration	The pose source refers to a configuration that is no longer active, for example after an Apply. The Isaac pose observer reconnects to the current one.
 scene_runtime_observation_expiry_invalid	Pose observation expiry out of range	An internal check failed: a pose observation expiry time is out of range. Collect the logs and report it.
 scene_runtime_observation_not_declared	Pose observation not registered	An internal check failed: a pose observation does not match its registered binding. Collect the logs and report it.
@@ -3463,11 +3438,9 @@ superseded_active_publication	Runtime publication superseded	A newer runtime con
 syntax_tree_too_large	Expression too large	The expression is too large. Simplify it.
 tcp_definition_invalid	TCP definition invalid	A TCP pose has invalid or non-finite values. Correct the TCP definition.
 tcp_endpoint_alias_ambiguous	TCP choice required	Choose the TCP for each listed move.
-tcp_endpoint_legacy_form	Old TCP reference	The request names its TCP in the format of an older ManyForge version. Open the Program in the Composer, save it and Apply it again.
 tcp_name_duplicate	TCP name repeated	Two TCPs have the same name. Give each TCP its own name.
 tcp_offset_not_applied	TCP offset not applied	The robot controller did not apply the TCP offset.
 tcp_parent_unknown	TCP parent not found	A TCP names a parent link the model does not have. Correct the TCP definition.
-tcp_selector_invalid	TCP selection malformed	An internal check failed: a TCP selection in a request is malformed. Collect the logs and report it.
 tcp_tool_not_mounted	Tool not mounted on this robot	The TCP belongs to a tool that is not mounted on this robot, so it was refused before anything moved. Mount the tool on this robot or choose another TCP.
 terminal_cleanup_pending	Motion still finishing	The motion is still finishing its cleanup after it stopped or failed, so Resume and Retry are not available yet. Try again in a moment.
 terminal_publication_in_progress	Final state being published	The run's final state is still being published, so the request was refused. Try again when it has finished.
@@ -3513,7 +3486,6 @@ trajectory_validation_metrics_invalid	Trajectory check results invalid	An intern
 trajectory_value_not_finite	Trajectory value not finite	A waypoint of the trajectory has a value that is not a finite number. Correct the trajectory.
 trajectory_velocity_size_mismatch	Trajectory velocity size mismatch	A waypoint of the trajectory has a different number of velocities than joint names. Correct the trajectory.
 trajectory_waypoint_invalid	Trajectory waypoint invalid	An internal check failed: a trajectory waypoint does not have one value per joint. Collect the logs and report it.
-trajectory_waypoints_array_required	Trajectory waypoints missing	An internal check failed: a trajectory record has no waypoint list. Collect the logs and report it.
 trusted_authentication_adapter_invalid	Sign-in adapter returned incomplete identity	An internal check failed: the trusted sign-in adapter returned an incomplete user identity. Collect the logs and report it.
 unexpected_end	Expression incomplete	The expression is empty or ends too early. Complete the expression.
 unexpected_token	Unexpected symbol	The expression contains an unexpected symbol. Correct the expression.
@@ -3537,7 +3509,6 @@ validation_deferred	Validation pending	The motion could not be validated yet.
 validation_deferred_runtime_monitor_active	Validation deferred to monitor	Collision validation was deferred because the runtime collision monitor is active and covers the motion.
 validation_failed	Motion validation failed	Validation of the motion failed. See the attached error for the cause and correct the motion.
 validation_limits_violation	Limits exceeded	The motion exceeds a joint, speed or acceleration limit.
-validation_revision_invalid	Validation version invalid	An internal check failed: the validation version recorded with a motion is not valid. Collect the logs and report it.
 value_invalid	Stored value dropped	A stored persistent value was dropped because it is no longer valid for its declaration. Set the value again.
 viewer_model_asset_invalid	Viewer model data invalid	An internal check failed: the robot model data for the 3D view is inconsistent or out of bounds. Collect the logs and report it.
 viewer_model_asset_unavailable	Viewer model not available	The viewer has no model to show, because the Manager has no active configuration or the active configuration has no viewer model. Apply a configuration, then reload the view.
@@ -3578,6 +3549,7 @@ assistant_task_invalid	AI model step request invalid	The AI model step could not
 bb_source_not_ready	Program values source not ready	The Program values source is not ready: the matching Apply is still installing it, or the cell has not yet observed the newer Program cycle. Wait a moment and try again.
 blackboard_read_failed	Program value not readable	A node could not read a Program value: the key is not declared, its access does not allow reads, or it has no value. The message names the key; check the Program's key declarations.
 blackboard_write_failed	Program value not written	A node or an operator edit could not write a Program value: the key is not declared, is computed or read-only, or the value does not match its declared type. The message names the key; nothing was written.
+program_value_capacity_exceeded	Program value too large	A node or an operator edit tried to write a Program value larger than the Program allows: a text longer than value_capacity.text_bytes, or a list with more items than value_capacity.list_items. The message names the key and the limit; nothing was written. Write a smaller value, or raise value_capacity in the Program settings.
 cartesian_fidelity_evidence_invalid	Straight-path accuracy record invalid	An internal check failed: the accuracy record of a Cartesian path candidate is invalid. Collect the logs and report it.
 cartesian_path_too_dense	Cartesian path needs too many points	A segment of the Cartesian path needs more intermediate points than allowed. Shorten the segment named in the details, or split it with extra waypoints.
 cartesian_trajectory_interpolant_joint_mapping_invalid	Cartesian trajectory joint mapping invalid	An internal check failed: the Cartesian planner returned a trajectory whose joint mapping is invalid. Collect the logs and report it.
@@ -3622,7 +3594,7 @@ execution_backend_status_identity_invalid	Motion backend status for another moti
 execution_backend_status_shape_invalid	Motion backend status malformed	An internal check failed: a motion backend status has invalid times, progress, counters or error fields. Collect the logs and report it.
 execution_backend_status_state_invalid	Motion backend state unknown	An internal check failed: a motion backend status names an unknown state. Collect the logs and report it.
 execution_command_rejected	Command refused	The command was refused without a specific reason code. The message gives the cause.
-execution_command_response_oversized	Execution response too large	An internal check failed: a response from the execution host exceeds its size limit. Collect the logs and report it.
+execution_command_response_oversized	Execution response too large	An internal check failed: a response from the execution host exceeds its size limit, or a member of its refusal exceeds that member's size limit. Collect the logs and report it.
 execution_observation_projection_invalid	Execution update invalid	An internal check failed: an execution update for the Composer could not be read. Collect the logs and report it.
 execution_port_backend_reset_unsupported	Controller reset not supported	An internal check failed: a reset was sent directly to the robot controller connection, which is reset only through the cell's Stop and retirement. Collect the logs and report it.
 execution_port_prepared_dispatch_required	Motion was not prepared	An internal check failed: the robot controller connection received a motion that was not prepared. Collect the logs and report it.
@@ -3840,7 +3812,6 @@ program_run_end_request_attribution_invalid	Program end request sender invalid	T
 program_run_end_request_context_invalid	Program end request label invalid	The request to end the Program run carries an invalid request label, so it was carried out as a Stop of the whole cell. Check the robot before continuing.
 program_run_end_run_invalid	Program end request run invalid	The request to end the Program run names an invalid Program run, so it was carried out as a Stop of the whole cell. Check the robot before continuing.
 program_run_state_failed	Program run has failed	The Program run has failed, so this command is not available. Reset the Program before running again.
-program_run_state_finalizing	Program run is finishing	The Program run is finishing, so this command is not available. Wait until the run has ended.
 program_run_state_halted	Program run is halted	The Program run is halted, so this command is not available. Choose a command offered for the halted run.
 program_run_state_halting	Program run is halting	The Program run is halting, so this command is not available. Wait until the Halt has finished.
 program_run_state_intervention_required	Program run needs intervention	The Program run is waiting for operator intervention, so this command is not available. Choose an offered recovery action or Reset the Program.
@@ -3878,7 +3849,6 @@ ros_gripper_command_goal_rejected	Gripper command rejected	The gripper driver re
 route_predecessor_gripper_kernel_refused	Gripper route not taken over	The gripper of the previous configuration could not be taken over during the configuration change, so the change was rolled back. Check the gripper component and Apply again.
 runtime_collision_lookahead_resource_conflict	Lookahead collision engine shared	The collision engine of the trajectory lookahead shares a resource with another collision engine, so collision checking was refused. Configure separate collision engines and Apply again.
 runtime_contact_release_policy_invalid	Contact release rule invalid	A contact release rule of the running move holds an invalid value, so the runtime collision check cannot use it. Correct the rule.
-runtime_contract_manifest_set_decode_failed	Runtime contract set unreadable	An internal check failed: a set of runtime contract records could not be decoded. Collect the logs and report it.
 runtime_contract_offer_decode_failed	Runtime contract offer unreadable	An internal check failed: a runtime contract offer could not be decoded. Collect the logs and report it.
 runtime_contract_requirement_decode_failed	Runtime contract requirement unreadable	An internal check failed: a runtime contract requirement could not be decoded. Collect the logs and report it.
 runtime_lookahead_projection_revision_unavailable	Lookahead collision state not current	The trajectory lookahead has no current collision state revision, so the trajectory could not be certified and the motion was stopped or refused. Try again; if it persists, collect the logs and report it.
@@ -4027,7 +3997,7 @@ operation_reset_failed	Operation not reset	The Program's Reset operation node as
 model_receiver_request_invalid	AI model service request invalid	An internal check failed: a message between the Program and the AI model service could not be written or read. The step failed, or the connection to the service closed. Collect the logs and report it.
 model_receiver_request_oversized	AI model request too large	The AI model step's request, with its prompt template and inputs, exceeds the size the Program may send to the AI model service. Nothing was sent; the step failed. Shorten the template or the inputs.
 model_receiver_response_invalid	AI model service reply invalid	An internal check failed: the AI model service sent the Program a malformed message. The connection closed and every Program run ended. Collect the logs and report it.
-model_receiver_response_oversized	AI model service reply too large	The AI model service's answer exceeds the size it may send to the Program. The step failed. Lower the audit policy's stored content or the model's output size.
+model_receiver_response_oversized	AI model service reply too large	The AI model service's answer exceeds the size it may send to the Program. The step failed. Lower the audit policy's stored content or the model's output size. If the answer was a refusal, a member of its error exceeded that member's size limit: an internal check failed; collect the logs and report it.
 model_receiver_socket_unavailable	AI model service socket unavailable	The AI model service could not open its socket in the Manager's run folder (the folder is missing or not private, or another service holds it), so the application did not start. Check the run folder and that no other ManyForge instance runs.
 model_receiver_unavailable	AI model service not reachable	The Program has AI model steps, but the AI model service could not be reached when the Run started, so the Run was not started. The service starts after the cell's first baseline; check its log and start the Run again.
 historian_owner_busy	Event history busy	The Manager's event history was serving its largest number of connections at once, so this request was refused without being read. Try again.
@@ -4039,3 +4009,4 @@ program_records_frame_invalid	Program record invalid	An internal check failed: t
 program_run_stop_failed	Program Stop faulted	The Program run's Stop faulted a node, so the state of its motion is unknown. Check the faulted node and its component before you Reset.
 rule_state_watch_bound_exceeded	Too many rule-state waits	The Program waits on more interrupt rule states at once than the execution host keeps, so this wait was refused. Wait on fewer rule states at the same time.
 run_readiness_request_invalid	Run readiness check invalid	An internal check failed: the Run readiness check met a Program state reason it does not know. Collect the logs and report it.
+link_schema_version_mismatch	Link schema version mismatch	An internal check failed: two ManyForge processes use different versions of the schema of the link between them, so the link was closed. Install one ManyForge version for all its processes, then collect the logs and report it.

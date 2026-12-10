@@ -421,7 +421,7 @@ def test_no_project_ros_start_selects_repository_empty_with_original_identity(
         "manyforge_roboplan_candidate_worker", "manyforge_ros2_control_execution_host",
     }
     runner = commands["Program runner"]
-    assert runner[runner.index("--cycle-journal-path") + 1] == str(tmp_path / "state/current/program-cycle.sqlite3")
+    assert "--cycle-journal-path" not in runner  # OD-498 (b): no cycle journal
     assert runner[0] == str(installed / "manyforge_program_engine")
     assert "--snapshot-url" not in runner and "--headless-url" not in runner
     headless = commands["Headless API"]
@@ -1209,11 +1209,13 @@ def test_g_status_uses_fresh_manager_health_without_cccl_apply_permission(tmp_pa
         def manager_status(self):
             return manager
         def health(self):
-            return {"status": "ready", "headless_projection_ready": True}
+            return {"status": "ready", "headless_projection_ready": True,
+                    "application_start_id": "0123456789abcdef"}
     monkeypatch.setattr(dev_workbench, "HeadlessHttpClient", Client)
     # The runner answers its health over its command socket.
     monkeypatch.setattr(
-        dev_workbench, "_program_runner_health", lambda: {"started": True, "closed": False}
+        dev_workbench, "_program_runner_health",
+        lambda start: {"started": True, "closed": False} if start == "0123456789abcdef" else None
     )
     monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
     (tmp_path / "current").mkdir()
@@ -1242,13 +1244,15 @@ def test_operator_status_with_a_scenario_requires_it_current_and_ready(
             return {"source": {"available": True, "freshness": "fresh", "known_gaps": []},
                     "status": {"manager_ready": True}}
         def health(self):
-            return {"status": "ready", "headless_projection_ready": True}
+            return {"status": "ready", "headless_projection_ready": True,
+                    "application_start_id": "0123456789abcdef"}
         def request(self, method, path):
             assert path == "/api/scenarios/current"
             return {"ready": scenario_ready, "current_scenario": {"scenario_id": current}}
     monkeypatch.setattr(dev_workbench, "HeadlessHttpClient", Client)
     monkeypatch.setattr(
-        dev_workbench, "_program_runner_health", lambda: {"started": True, "closed": False}
+        dev_workbench, "_program_runner_health",
+        lambda start: {"started": True, "closed": False} if start == "0123456789abcdef" else None
     )
     monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
     status = dev_workbench.query_operator_status(
@@ -1361,10 +1365,12 @@ def test_g_owner_start(tmp_path, monkeypatch):
         def authoring_admission(self):
             pytest.fail("G READY must not imply authoring permission")
         def health(self):
-            return {"status": "ready", "headless_projection_ready": True}
+            return {"status": "ready", "headless_projection_ready": True,
+                    "application_start_id": "0123456789abcdef"}
     monkeypatch.setattr(dev_workbench, "HeadlessHttpClient", Client)
     monkeypatch.setattr(
-        dev_workbench, "_program_runner_health", lambda: {"started": True, "closed": False}
+        dev_workbench, "_program_runner_health",
+        lambda start: {"started": True, "closed": False} if start == "0123456789abcdef" else None
     )
 
     workbench.start()
@@ -1709,13 +1715,13 @@ def test_the_program_runner_probe_ends_within_its_second(tmp_path, monkeypatch) 
     monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
     root = tmp_path / "current/manager-run"
     root.mkdir(parents=True, mode=0o700)
-    # The Manager's relay of the engine's command socket (OD-416 M1, S1.10).
-    server = core.ProgramCommandServer(str(root), core.MANAGER_RUN_SOCKET)
-    server.start()
+    # The Manager's end of its relay of the engine's command socket (OD-416
+    # M1, S1.10): the core's stand-in, real frames (OD-470 (br)).
+    server = core.ManagerRunStandIn(str(root), "0123456789abcdef")
     try:
         started = time.monotonic()
         with pytest.raises(dev_workbench.WorkbenchError, match="program_runner_unavailable"):
-            dev_workbench._program_runner_health()
+            dev_workbench._program_runner_health("0123456789abcdef")
         assert 1.0 <= time.monotonic() - started < 10.0
         assert server.next(10.0) is not None
     finally:
@@ -1737,9 +1743,10 @@ def test_operator_status_reports_each_owner_while_others_do_not_answer(tmp_path,
         def health(self):
             if self.composer:
                 raise OSError("connection refused")
-            return {"status": "starting", "headless_projection_ready": False}
+            return {"status": "starting", "headless_projection_ready": False,
+                    "application_start_id": "0123456789abcdef"}
     monkeypatch.setattr(dev_workbench, "HeadlessHttpClient", Client)
-    def runner_down():
+    def runner_down(start):
         raise dev_workbench.WorkbenchError("program_runner_unavailable")
     monkeypatch.setattr(dev_workbench, "_program_runner_health", runner_down)
     monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
@@ -1748,3 +1755,60 @@ def test_operator_status_reports_each_owner_while_others_do_not_answer(tmp_path,
     assert status["services"] == {"manager": True, "headless_api": False,
                                   "program_runner": False, "composer": False}
     assert status["composer"] is None and status["program_runner"] is None
+
+
+def test_operator_status_probes_the_runner_only_after_headless_answered(tmp_path, monkeypatch):
+    # OD-516 (1): the runner's Hello names the start Headless reports.
+    class Client:
+        def __init__(self, url, **kwargs):
+            pass
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def manager_status(self):
+            raise OSError("connection refused")
+        def health(self):
+            raise OSError("connection refused")
+    monkeypatch.setattr(dev_workbench, "HeadlessHttpClient", Client)
+    def runner_probed(start):
+        raise AssertionError("the runner is probed before Headless answered")
+    monkeypatch.setattr(dev_workbench, "_program_runner_health", runner_probed)
+    monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path)
+    status = dev_workbench.query_operator_status(headless_port=9010, composer_port=9000)
+    assert status["services"]["program_runner"] is False
+    assert status["program_runner"] is None
+
+
+# OD-485 (a): serve writes each start-up phase to its output once, as its
+# status read first shows it reached, before the ready line; the launcher
+# follows that output (test_compose_dev_launcher).
+def test_operator_serve_writes_each_start_up_phase_once_as_reached(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(dev_workbench, "STATE_ROOT", tmp_path / "state")
+    workbench = dev_workbench.Workbench(project_path=None, ros2_control=False,
+        headless_port=1, composer_port=3, frontend_port=4)
+    workbench._built_gui = True
+    workbench._timing = {}
+    workbench._timing_path = tmp_path / "timing.json"
+    workbench._readiness_started = 0.0
+    services = {"manager": False, "headless_api": False, "program_runner": False, "composer": False}
+    reads = [
+        {"ready": False, "services": {**services, "manager": True}},
+        {"ready": False, "services": {**services, "manager": True, "headless_api": True}},
+        {"ready": False, "services": {key: True for key in services}},
+        {"ready": True, "services": {key: True for key in services},
+         "scenario": {"ready": True, "current_scenario": {"scenario_id": "cell"}}},
+    ]
+    monkeypatch.setattr(dev_workbench, "query_operator_status", lambda **_: reads.pop(0))
+    for _ in range(4):
+        workbench._report_ready()
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[:5] == [
+        '{"startup_phase":"manager"}',
+        '{"startup_phase":"headless_api"}',
+        '{"startup_phase":"program_runner"}',
+        '{"startup_phase":"composer"}',
+        '{"startup_phase":"scenario","scenario_id":"cell"}',
+    ]
+    assert lines[5] == "{" and '  "ready": true,' in lines
+    assert workbench._ready_reported is True

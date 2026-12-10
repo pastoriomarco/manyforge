@@ -99,6 +99,9 @@ class AssistantComponentAdapter final : public core::IComponentAdapter {
                             std::function<void()> pause = {});
 
   [[nodiscard]] core::ComponentState State(std::int64_t now_ns) const override;
+  /// OD-499 (57) F11: a fresh stream turns stale one nanosecond after its
+  /// budget; the bridge's reports are notified by its link.
+  [[nodiscard]] std::optional<std::int64_t> NextStateChangeAt(std::int64_t now_ns) const override;
   [[nodiscard]] core::ActionResult Run(core::ComponentAction action,
                                        std::stop_token stop) override;
   [[nodiscard]] std::vector<core::Capability> capabilities() const override;

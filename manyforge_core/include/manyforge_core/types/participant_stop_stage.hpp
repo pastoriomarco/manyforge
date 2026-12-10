@@ -6,6 +6,7 @@
 #include <manyforge_core/types/operation_runtime.hpp>
 #include <manyforge_core/types/prepared_participant_stop_plan.hpp>
 #include <manyforge_core/types/strong_id.hpp>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -14,11 +15,8 @@
 namespace manyforge::core {
 
 class RuntimeParticipantBinding;
+class RuntimeParticipantStopReadiness;
 
-inline constexpr std::string_view kResolvedParticipantStopScopePolicyApiVersion =
-    "manyforge.resolved_participant_stop_scope_policy.v2";
-inline constexpr std::string_view kResolvedParticipantStopScopePolicyIdentityDomain =
-    "resolved-participant-stop-scope-policy-digest";
 inline constexpr std::size_t kMaximumStopEvidenceValueBytes = 64U * 1024U;
 inline constexpr std::size_t kMaximumStopEvidenceValueDepth = 16U;
 inline constexpr std::size_t kMaximumStopEvidenceValueNodes = 4096U;
@@ -100,9 +98,9 @@ struct ResolvedParticipantStopStageDTO final {
   ContainmentGranularity containment_granularity{ContainmentGranularity::kResource};
   StopEvidencePolicyId stop_evidence_policy_id;
   StopEvidencePolicyRevision stop_evidence_policy_revision;
-  PreparedParticipantStopPlanDTO participant_stop_plan;
+  /// The Kernel's own verified plan, referred to, never copied (OD-497 (31) K2).
+  std::shared_ptr<const PreparedParticipantStopPlanDTO> participant_stop_plan;
   std::size_t stage_index{};
-  ContentDigest resolved_stop_scope_policy_digest;
 
   friend bool operator==(const ResolvedParticipantStopStageDTO&,
                          const ResolvedParticipantStopStageDTO&) = default;
@@ -142,33 +140,29 @@ struct ParticipantStopStageResultDTO final {
                          const ParticipantStopStageResultDTO&) = default;
 };
 
-/// Derive the immutable scope/policy digest. This operation validates only the
-/// digest projection's closed shape; it does not replace referent validation.
-[[nodiscard]] Result<ContentDigest> ComputeResolvedParticipantStopScopePolicyDigest(
-    const ResolvedParticipantStopStageDTO& stage);
-
 /// Mint and validate a stage against all immutable Prepare referents. The
 /// expanded resource scope is Kernel-owned current scope, not adapter input.
+///
+/// OD-496 F1: the Stop plans were verified once, where they entered: the base
+/// plan by the sealed `RuntimeParticipantStopReadiness`, the prepared plan by
+/// `MakePreparedParticipantStopPlan` at admission (the stage's plan is one the
+/// Kernel holds from then on). A stage is joined against them with memory work
+/// only; no plan is re-derived, re-hashed or re-encoded on the Stop path.
 [[nodiscard]] Result<ResolvedParticipantStopStageDTO> MakeResolvedParticipantStopStage(
     ResolvedParticipantStopStageDTO stage, const RemainingStopBudgetDTO& budget,
-    const ResolvedStopBasePlanDTO& verified_base_plan,
+    const RuntimeParticipantStopReadiness& stop_readiness,
     const RuntimeParticipantBinding& verified_participant,
-    std::span<const HardStopResourceLimitDTO> retained_default_limits,
-    MotionInterruptNodeCategory node_category,
     std::span<const ResourceId> expanded_scope_resources);
 
 [[nodiscard]] Result<void> ValidateResolvedParticipantStopStage(
     const ResolvedParticipantStopStageDTO& stage, const RemainingStopBudgetDTO& budget,
-    const ResolvedStopBasePlanDTO& verified_base_plan,
+    const RuntimeParticipantStopReadiness& stop_readiness,
     const RuntimeParticipantBinding& verified_participant,
-    std::span<const HardStopResourceLimitDTO> retained_default_limits,
-    MotionInterruptNodeCategory node_category,
     std::span<const ResourceId> expanded_scope_resources);
 [[nodiscard]] Result<void> ValidateParticipantStopStageResult(
-    const ParticipantStopStageResultDTO& result, const ResolvedStopBasePlanDTO& verified_base_plan,
+    const ParticipantStopStageResultDTO& result,
+    const RuntimeParticipantStopReadiness& stop_readiness,
     const RuntimeParticipantBinding& verified_participant,
-    std::span<const HardStopResourceLimitDTO> retained_default_limits,
-    MotionInterruptNodeCategory node_category,
     std::span<const ResourceId> expanded_scope_resources);
 
 }  // namespace manyforge::core

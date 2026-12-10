@@ -1,0 +1,62 @@
+// L2, the engine link to the Manager (scene and manager elements; contract §1,
+// §7): the frames over l2.fbs's requests, results and F17. The Manager sends
+// no `accepted`.
+include "l2.fbs";
+
+namespace manyforge.link;
+
+/// The element a request names besides its kind (the union value's `element`).
+table L2Element {
+  component_id:string (omittable);
+  command_target_id:string (omittable);
+}
+
+/// engine -> receiver.
+table L2RequestFrame {
+  request_id:ulong;
+  program_run_id:ulong = null (nullable);
+  node:NodeAddress (nullable);
+  element:L2Element (required);
+  body:L2Request (required, json_tag: "");
+}
+
+/// receiver -> engine: a request's one end; `value` (ok) or `error` (refused).
+table L2ResultFrame {
+  request_id:ulong;
+  value:L2Result (omittable, json_tag: "");
+  error:LinkError (omittable);
+}
+
+/// receiver -> engine: a pushed fact.
+table L2FactFrame {
+  fact:L2Fact (required, json_tag: "");
+  /// As L1FactFrame (OD-470 (bp) 145).
+  edges:[FactEdge] (required);
+  edge_count:uint;
+}
+
+union L2Message {
+  hello:Hello,
+  request:L2RequestFrame,
+  result:L2ResultFrame,
+  fact:L2FactFrame,
+  error:ErrorFrame,
+  run_capacity:RunCapacityNotice
+}
+
+/// request_bytes: the engine's frames, kMaximumEngineFrameBytes
+/// (manyforge_private_stream/include/manyforge_private_stream/engine_link.hpp:69);
+/// answer_bytes: the Manager's frames, kMaximumManagerFrameBytes
+/// (engine_link.hpp:78 = content_identity::kMaximumArtifactMessageBytes,
+/// manyforge_content_identity/include/manyforge_content_identity/canonical_value.hpp:71,
+/// 16 MiB + 64 KiB).
+/// path "cold": no L2 request is a Stop, cancel or feedback; the scene line and
+/// the command lane serve scene changes and reads (contract C:216-217), and
+/// the answers carry the large run-start documents.
+table L2Frame (schema_version: "4", json_api_version: "manyforge.engine_link.v1",
+               request_bytes: "1048576", answer_bytes: "16842752", path: "cold") {
+  message:L2Message (required, json_tag: "");
+}
+
+root_type L2Frame;
+file_identifier "MFL2";

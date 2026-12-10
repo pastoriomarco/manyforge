@@ -216,7 +216,7 @@ def test_headless_selector_builds_ros_producer_closure_before_headless(
         "aa9f9ef9525a60f8becea322537dd1d6d1bf9123\n")
     for relative in (
         "scripts/test-all.sh", "scripts/ros/build-ros2-control-runtime.sh",
-        "scripts/lib/runtime-availability.sh",
+        "scripts/lib/runtime-availability.sh", "scripts/lib/expression-binding.sh",
     ):
         source = (_REPO_ROOT / relative).read_text()
         source = source.replace('"/opt/ros/${ROS_DISTRO:-lyrical}/setup.bash"', str(setup))
@@ -331,6 +331,11 @@ def test_headless_selector_builds_ros_producer_closure_before_headless(
         "#!/bin/sh\n"
         "if [ \"${1:-}\" = '-c' ] || [ \"${1:-}\" = '-' ]; then\n"
         "  printf '/fake/python-package\\n'\n"
+        "  exit 0\n"
+        "fi\n"
+        # The link schemas' generated Python package (setup_link_schema_python).
+        "if [ \"${1:-}\" = '-B' ] && [ \"${3:-}\" = '--python-out' ]; then\n"
+        "  mkdir -p \"$4/manyforge_link_schema\" && : > \"$4/manyforge_link_schema/__init__.py\"\n"
         "  exit 0\n"
         "fi\n"
         "exit 1\n",
@@ -525,8 +530,12 @@ def test_ros_image_workflow_runs_on_release_tags_and_hashes_existing_inputs() ->
     workflow = yaml.safe_load(
         (_REPO_ROOT / ".github/workflows/ros-image.yml").read_text(encoding="utf-8"))
     # PyYAML reads the `on:` key as True. A release tag push runs it (with
-    # unchanged inputs it only adds the version tag), and it can run by hand.
-    assert workflow[True] == {"push": {"tags": ["v*"]}, "workflow_dispatch": None}
+    # unchanged inputs it only adds the version tag), every push to dev runs it
+    # (OD-470 (ba)), and it can run by hand.
+    assert workflow[True] == {
+        "push": {"branches": ["dev"], "tags": ["v*"]},
+        "workflow_dispatch": None,
+    }
     # On a tag ref, as in manyforge-image.yml: the tag must be vVERSION and
     # name exactly the commit built; branch runs are not checked.
     key = next(step for step in workflow["jobs"]["inputs"]["steps"] if step.get("id") == "key")
@@ -919,14 +928,22 @@ def test_ros_integration_workflow_shards_suites_and_shares_ccache() -> None:
     text = (_REPO_ROOT / ".github/workflows/ros-integration.yml").read_text(encoding="utf-8")
     workflow = yaml.safe_load(text)
     job = workflow["jobs"]["ros"]
-    entries = job["strategy"]["matrix"]["include"]
+    # Per push one matrix, otherwise the other: fromJSON(<per push> && '<push>' || '<full>').
+    include = job["strategy"]["matrix"]["include"]
+    push, full = (json.loads(entries) for entries in re.findall(r"'(\[.*?\])'", include))
 
-    by_suite: dict[str, list[tuple[int, int]]] = {}
-    for entry in entries:
-        by_suite.setdefault(entry["suite"], []).append((entry["shard"], entry["shards"]))
-    assert by_suite == {
+    def by_suite(entries: list[dict]) -> dict[str, list[tuple[int, int]]]:
+        suites: dict[str, list[tuple[int, int]]] = {}
+        for entry in entries:
+            suites.setdefault(entry["suite"], []).append((entry["shard"], entry["shards"]))
+        return suites
+
+    assert by_suite(push) == {"e2e": [(1, 1)], "stress": [(1, 1)]}
+    assert by_suite(full) == {
         "ros": [(1, 4), (2, 4), (3, 4), (4, 4)],
         "ros-e2e": [(1, 3), (2, 3), (3, 3)],
+        "e2e": [(1, 1)],
+        "stress": [(1, 1)],
     }
 
     steps = job["steps"]

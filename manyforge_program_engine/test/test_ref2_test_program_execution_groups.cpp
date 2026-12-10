@@ -15,27 +15,6 @@
 namespace manyforge::program_engine::test {
 namespace {
 
-[[nodiscard]] CanonicalValue Entry(const char *id, const char *owner_api, const CanonicalValue *timing = nullptr) {
-  CanonicalValue::Object execution{{"awaits_result", Flag(true)},
-                                   {"cancellable", Flag(true)},
-                                   {"owner_api", Text(owner_api)}};
-  if (timing != nullptr)
-    execution.emplace_back("timing", *timing);
-  return Obj({{"id", Text(id)}, {"parameters", Arr({})}, {"execution", Obj(std::move(execution))}});
-}
-
-[[nodiscard]] std::shared_ptr<const CatalogParameterRules> Rules() {
-  const CanonicalValue effects = Obj({{"accepted", Arr({Text("blocking"), Text("in_flow")})},
-                                      {"default", Text("blocking")}});
-  const CanonicalValue catalog =
-      Obj({{"api_version", Text("manyforge.node_catalog.v4")},
-           {"entries", Arr({Entry("sequence", "orchestration.control_flow"),
-                            Entry("io.set_output", "kernel.command_target", &effects)})}});
-  auto read = CatalogParameterRules::FromCatalog(catalog);
-  EXPECT_TRUE(std::holds_alternative<std::shared_ptr<const CatalogParameterRules>>(read));
-  return std::get<std::shared_ptr<const CatalogParameterRules>>(read);
-}
-
 [[nodiscard]] CanonicalValue Node(const char *id, const char *kind, CanonicalValue::Array children = {},
                                   CanonicalValue::Object extra = {}) {
   CanonicalValue::Object node{{"node_id", Text(kind)},
@@ -52,13 +31,21 @@ namespace {
               {"program_revision", Text("sha256:" + std::string(64, '0'))},
               {"program_profile", Text("manyforge-cell-v1")},
               {"catalog", Obj({{"api_version", Text("manyforge.node_catalog.v4")},
-                               {"content_version", Text("5.1.0")}})},
+                               {"content_version", Text("5.2.0")}})},
               {"tree", tree}});
 }
 
+/// The Program compiled as the run start compiles its Applied artifact (the
+/// L2 ProgramDocument, built from its canonical JSON) against the build's
+/// catalog (OD-493).
 [[nodiscard]] CapturedProgram Compiled(const CanonicalValue &program) {
-  auto compiled = CompileCapturedProgram(program, *Rules());
-  EXPECT_TRUE(std::holds_alternative<CapturedProgram>(compiled));
+  namespace jv = link::json_view;
+  flatbuffers::FlatBufferBuilder builder;
+  builder.Finish(jv::FromJson(builder, jv::TableIndex("ProgramDocument"), program));
+  const auto *document = flatbuffers::GetRoot<link::ProgramDocument>(builder.GetBufferPointer());
+  auto compiled = CompileCapturedProgram(*document, CatalogParameterRules::Build());
+  if (const auto *refused = std::get_if<TypedError>(&compiled))
+    ADD_FAILURE() << refused->code() << " " << refused->message();
   return std::get<CapturedProgram>(std::move(compiled));
 }
 

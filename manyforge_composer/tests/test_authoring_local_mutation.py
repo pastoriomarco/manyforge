@@ -576,14 +576,12 @@ def test_install_failure_after_a_save_write_is_logged_once_and_published(
     # One wake publishes the containment; nothing committed.
     assert headless.events == ["acquire", "wake"]
 
-    template = json.dumps({
+    header = {
         "schema_version": "manyforge.execution_control.v6",
-        "message_kind": "delta",
         "control_session_number": 1,
         "server_sequence": "2",
-        "shell": {"complete": False},
-    })
-    shell = json.loads(source.local_delta(template))["shell"]
+    }
+    shell = json.loads(source.local_delta(header))["shell"]
     assert shell["authoring_workspace_containment"] == {
         "cause": cause,
         "saved_path": str(saved),
@@ -1232,6 +1230,47 @@ def test_held_run_with_all_motion_stopped_admits_a_draft_edit(
     assert headless.events == ["install", "wake"]
     assert headless.claims == []
     assert workspace.revision == 2
+
+
+def test_a_draft_edit_reads_headless_before_its_lock(tmp_path) -> None:
+    """W15 (OD-470 (z)): the editability read and the caller's validation are
+    HTTP calls made before the local mutation lock; the commit under it
+    rechecks the workspace identity."""
+
+    workspace, program, _deployment, _headless, _coordinator = _fixture(tmp_path)
+    locked: list[bool] = []
+
+    class _Reading(_HeldHeadless):
+        def program_cycle_status(self) -> dict[str, Any]:
+            locked.append(coordinator._local_mutation_lock.locked())  # noqa: SLF001
+            return super().program_cycle_status()
+
+        def execution_control_state(self) -> dict[str, Any]:
+            locked.append(coordinator._local_mutation_lock.locked())  # noqa: SLF001
+            return super().execution_control_state()
+
+    headless = _Reading(_LIVE_STOPPED_RUN, [])
+    coordinator = AuthoringAdmissionCoordinator(headless, 0x3F9A0000000000A1)
+    workspace.set_observer(lambda: headless.events.append("wake"))
+    stale = workspace.identity()
+
+    def validate() -> None:
+        locked.append(coordinator._local_mutation_lock.locked())  # noqa: SLF001
+        # The Draft moves on after the reads, before this edit's lock.
+        program._revision += 1  # noqa: SLF001
+
+    with pytest.raises(AuthoringWorkspaceError):
+        coordinator.execute_draft_edit(
+            _envelope(),
+            operation_kind="mutate_draft",
+            workspace=workspace,
+            draft_id=program.draft_id,
+            expected_identity=stale,
+            install=lambda: program.install("rev-edit"),
+            session="program",
+            validate=validate,
+        )
+    assert locked == [False, False, False]
 
 
 @pytest.mark.parametrize(

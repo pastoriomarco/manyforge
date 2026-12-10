@@ -14,6 +14,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from manyforge_behavior.catalog import EXPECTED_CONTENT_VERSION
 from manyforge_behavior.node_environment import build_node_environment
 from manyforge_behavior.program import Program
 from manyforge_composer.backend import scenario_upgrade
@@ -557,7 +558,7 @@ def test_a_v4_program_is_refused_at_load_and_converts_with_its_behaviour(tmp_pat
     after = json.loads((project / "program.yaml").read_text(encoding="utf-8"))
     assert after["api_version"] == "manyforge.program.v5"
     assert after["catalog"] == {"api_version": "manyforge.node_catalog.v4",
-                                "content_version": "5.1.0"}
+                                "content_version": EXPECTED_CONTENT_VERSION}
     assert after["execution_groups"] == {"robot_group": {}}
     # Nothing else changed: no timing, zone, trigger or Program setting.
     for value in (before, after):

@@ -1,0 +1,166 @@
+// P3 program-runner-liveness.sock (Manager -> Program engine): the Manager's
+// liveness probe and heartbeats and the engine's acknowledgements
+// (`manyforge.program_runner_liveness.v3`; contract §1 P3, §7; OD-418).
+//
+// Lifecycle today: one request packet and at most one reply packet per
+// connection, each <= 16 KiB in a single SEQPACKET (program_link.hpp:288-297,
+// I-111); so the root carries `schema_version` as its first field (OD-470
+// (j)) rather than a Hello. One root for both directions: today's JSON is
+// flat and told apart by `kind` (probe, probe_ack, heartbeat, heartbeat_ack).
+//
+// Producers: the Manager (ProbeProgramRunnerLiveness / RenewProgramRunnerLiveness,
+// manager_daemon.cpp:1334-1443) and the engine (EngineLiveness::Respond,
+// engine_liveness.cpp:166-298). Paths: 0.4.1 tree (e2e-fix-1203).
+//
+// The fault predicates (engine_liveness.cpp:204-372; Manager checks
+// manager_daemon.cpp:1400-1443, program_runner_publisher_fault_internal.hpp:19-90):
+// - presence: `state` is `current` from the first heartbeat whose
+//   `reconciliation_digest` is not null, for good (no expiry); else
+//   `unreconciled` (EL:213-217, I-118).
+// - `command_fenced` = not current, or a runner fault (EL:293-294); while
+//   fenced the engine refuses every P1 command with the fault's code or
+//   `program_runner_manager_liveness_unavailable` (EL:305-321, I-018).
+// - `program_engine_internal_error` is latched once and never cleared
+//   (EL:328-342); `program_bbkey_publication_failed` is cleared only by its
+//   reference (EL:345-372). `receiver_status_sequence` moves by one per ack
+//   and per fault change, saturating at 2^53-1 (exhausted: the heartbeat is
+//   refused, EL:204-207).
+// - The Manager requires: a fault fences; the state is `current` unless no
+//   reconciliation digest was sent (then `unreconciled` and fenced)
+//   (MD:1437-1440); the observation passes ValidateManagerLivenessObservation.
+// - Silence (Manager, engine_silence_internal.hpp:37, 56-76, I-147): work
+//   pending and `engine_progress.counter` unchanged for >= 5 s, judged at each
+//   liveness answer.
+// A packet the engine refuses is dropped with no reply (EL:135-163, I-111).
+include "shared.fbs";
+include "error_details.fbs";
+
+namespace manyforge.link;
+
+/// engine_liveness.hpp:62-63 kLivenessPolicyId (manager_daemon.cpp
+/// kProgramRunnerLivenessPolicyId); the engine does not check the value.
+enum P3PolicyId : ubyte {
+  manager_presence_v1 (json: "manyforge.program-runner.manager-presence.v1")
+}
+/// engine_liveness.hpp:64 kLivenessPolicyRevision.
+enum P3PolicyRevision : ubyte { r1 (json: "1") }
+
+/// The engine's loop progress (Progress engine_liveness.cpp:226-231, OD-418,
+/// I-120). Consumer RequiredEngineProgress manager_daemon.cpp:1359-1364.
+table P3EngineProgress {
+  /// Loop turns, saturating at 2^53-1.
+  counter:ulong;
+  work_pending:bool;
+}
+
+/// Manager -> engine: exactly {api_version, cell_id, kind}
+/// (manager_daemon.cpp:1339-1345; engine_liveness.cpp:170-171, I-114).
+table P3Probe {
+  /// The Manager's cell; the engine does not compare it.
+  cell_id:string (required);
+}
+
+/// engine -> Manager: 9 members (engine_liveness.cpp:172-182, I-115);
+/// consumer manager_daemon.cpp:1346-1357 (does not compare `cell_id`).
+table P3ProbeAck {
+  /// The engine's own cell id.
+  cell_id:string (required);
+  // `program_cycle_status` (0.4.1: ProjectCycle engine_liveness.cpp:233-287,
+  // I-121) is no longer sent: the Manager derives the cycle facts the Kernel
+  // needs from its P2 state (p2.fbs P2CycleScalars, incl. accepted_reset and
+  // the claimed run; OD-470 (ay) "the Manager answers P3 from its P2 state").
+  /// The engine's application start, its runtime epoch.
+  receiver_runtime_epoch:string (required);
+  /// "program-runner" (LivenessIdentity engine_liveness.hpp:117-122).
+  receiver_runtime_unit_id:string (required);
+  runtime_policy_id:P3PolicyId;
+  runtime_policy_revision:P3PolicyRevision;
+  engine_progress:P3EngineProgress (required);
+}
+
+/// Manager -> engine: exactly 12 members (manager_daemon.cpp:1374-1400;
+/// engine_liveness.cpp:186-201, I-116). The engine checks only that the
+/// three identities are non-empty, the sequence is 1..2^53-1 and the digest
+/// is null or sha256 text.
+table P3Heartbeat {
+  active_bundle_id:string (required);
+  cell_id:string (required);
+  /// The Manager's own counter; the engine does not check its order.
+  heartbeat_sequence:ulong;
+  manager_runtime_unit_id:string (required);
+  /// Echoes of the probe ack.
+  receiver_runtime_epoch:string (required);
+  receiver_runtime_unit_id:string (required);
+  /// The Manager's reconciliation evidence digest (MD:5280-5286); null
+  /// before it reconciled.
+  reconciliation_digest:string (nullable);
+  /// core::ComputeRequiredRuntimeSetDigest (MD:5241-5249, I-124).
+  required_runtime_set_digest:string (required);
+  runtime_policy_id:P3PolicyId;
+  runtime_policy_revision:P3PolicyRevision;
+}
+
+/// engine_liveness.hpp:60-61 kLivenessStatusSchema.
+enum P3StatusSchema : ubyte { v3 (json: "manyforge.program_runner_liveness_status.v3") }
+enum P3PresenceState : ubyte { current, unreconciled }
+/// The two runner faults (engine_liveness.hpp:66-69; the Manager accepts only
+/// these, PF:19-90).
+/// The latched runner faults. The three `*_connection_lost` codes (OD-470
+/// (bd) 99; OD-405: a lost engine link latches a component fault) are existing
+/// error-catalog codes (manyforge_core/resources/error_catalog.tsv:4017-4019);
+/// appended, earlier values keep their numbers.
+enum P3RunnerFaultCode : ubyte {
+  program_engine_internal_error, program_bbkey_publication_failed,
+  execution_owner_connection_lost, manager_connection_lost, model_receiver_connection_lost
+}
+
+/// Always `{}` (engine_liveness.cpp:332, 352; the Manager requires it empty).
+table P3FaultDetails {}
+
+/// The latched fault (engine_liveness.cpp:328-372, I-119).
+table P3RunnerFault {
+  code:P3RunnerFaultCode;
+  /// NFC, <= 1024 bytes cut on a character boundary, fallback text when not
+  /// NFC (FaultMessage engine_liveness.cpp:55-70; the Manager checks <= 1024).
+  message:string (required);
+  details:P3FaultDetails (required);
+}
+
+/// engine -> Manager: 10 members (StatusLocked engine_liveness.cpp:289-298
+/// plus 220-224, I-117); consumer manager_daemon.cpp:1400-1443.
+table P3HeartbeatAck {
+  schema_version:P3StatusSchema;
+  receiver_status_sequence:ulong;
+  state:P3PresenceState;
+  command_fenced:bool;
+  /// sha256 of the canonical form of `runner_fault`; null without a fault.
+  fault_reference:string (nullable);
+  runner_fault:P3RunnerFault (nullable);
+  // `program_cycle_status`: derived by the Manager from P2 (see P3ProbeAck).
+  engine_progress:P3EngineProgress (required);
+}
+
+union P3Message (reply_union: "P3Message") {
+  probe:P3Probe (reply: "probe_ack"),
+  probe_ack:P3ProbeAck (reply: ""),
+  heartbeat:P3Heartbeat (reply: "heartbeat_ack"),
+  heartbeat_ack:P3HeartbeatAck (reply: ""),
+  /// engine -> Manager: only `link_schema_version_mismatch` (OD-470 (j),
+  /// (v)); every other refused packet stays dropped with no reply (I-111).
+  error:ErrorFrame (reply: "")
+}
+
+/// request_bytes and answer_bytes: kMaximumProgramLivenessPacketBytes
+/// (manyforge_headless/include/manyforge_headless/program_link.hpp:297,
+/// 16 KiB; engine_liveness.cpp:8).
+/// path "cold": presence and fencing, not Stop, cancel or feedback; the
+/// silence gate judges at each answer (seconds, I-147).
+table P3Frame (schema_version: "1", json_api_version: "manyforge.program_runner_liveness.v3",
+               request_bytes: "16384", answer_bytes: "16384", path: "cold") {
+  /// OD-470 (j): the root's schema version, first.
+  schema_version:uint;
+  message:P3Message (required, json_tag: "kind", json_inline);
+}
+
+root_type P3Frame;
+file_identifier "MFP3";

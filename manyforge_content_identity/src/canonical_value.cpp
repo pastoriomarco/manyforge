@@ -640,6 +640,13 @@ const CanonicalValue::Object &CanonicalValue::as_object() const {
   return std::get<Object>(storage_);
 }
 
+CanonicalValue::Object CanonicalValue::take_object() && {
+  if (!is_object()) {
+    throw CanonicalValueError("canonical value is not an object");
+  }
+  return std::move(std::get<Object>(storage_));
+}
+
 const CanonicalValue *CanonicalValue::find_object_member(std::string_view name) const noexcept {
   if (!is_object()) {
     return nullptr;

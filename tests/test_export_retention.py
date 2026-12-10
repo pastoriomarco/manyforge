@@ -62,6 +62,17 @@ def test_tail_keeps_exact_last_bytes_of_arbitrarily_long_line(tmp_path):
         retention.capture_tail(io.BytesIO(b'replacement'), target)
 
 
+@pytest.mark.parametrize('summary', [b'not json', b'x' * 65537])
+def test_prepare_refuses_an_unreadable_summary_with_69(tmp_path, monkeypatch, capsys, summary):
+    # As 0.4.1 (decision 124, OD-470 (bi)): exit 69, "Could not prepare capture: ".
+    monkeypatch.setattr(sys, 'argv', ['export_retention.py', 'prepare', str(tmp_path / 'evidence')])
+    monkeypatch.setattr(sys, 'stdin', io.TextIOWrapper(io.BytesIO(summary)))
+    assert retention.main() == 69
+    error = capsys.readouterr().err
+    assert error.startswith('Could not prepare capture: ')
+    assert not (tmp_path / 'evidence').exists()
+
+
 def test_policy_defaults_and_invalid_values():
     assert retention.run_session.read_site_disk_limits(None) == retention.SiteRetentionPolicy(10, 10_000_000_000)
     with pytest.raises(ValueError):

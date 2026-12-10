@@ -7,8 +7,12 @@
 
 #include "engine_test_support.hpp"
 #include "node_action_test_support.hpp"
+#include "typed_values_support.hpp"
 
+#include "manyforge_program_engine/attempt_inputs.hpp"
 #include "manyforge_program_engine/catalog_rules.hpp"
+
+#include <manyforge_deployment/program_value_path.hpp>
 
 #include <cmath>
 #include <cstddef>
@@ -24,14 +28,28 @@ namespace manyforge::program_engine::test {
 namespace {
 
 using Object = CanonicalValue::Object;
-using Sources = std::vector<std::pair<std::string, ValueSourceSpec>>;
 
 [[nodiscard]] constexpr Nanoseconds ProgramAt(const std::int64_t seconds, const std::int64_t milliseconds = 0) {
   return seconds * kSecond + milliseconds * kMillisecond;
 }
 
-[[nodiscard]] ValueSourceSpec FromKey(std::string key) {
-  return ValueSourceSpec{"blackboard_key", std::move(key), std::nullopt, std::nullopt};
+/// A `blackboard_key` value source of `node_id`'s parameter `path`, compiled
+/// as at capture (CaptureAttemptInputs) with the key's declared `type`.
+[[nodiscard]] SourcedParameter FromKey(const std::string &node_id, const std::string &path, std::string key,
+                                       const link::ProgramValueType type) {
+  const auto kind = params::KindOf(node_id).value_or(link::NodeParameters::NONE);
+  const auto segments = deployment::parse_value_path(path);
+  SourcedParameter source;
+  source.path = path;
+  if (auto compiled = CompileValuePath(kind, segments))
+    source.target = std::move(*compiled);
+  else
+    ADD_FAILURE() << "the path " << path << " names no parameter member";
+  source.parameter = ParameterIndex(kind, std::get<std::string>(segments.front())).value_or(0U);
+  source.kind = SourceKind::kBlackboardKey;
+  source.reference = std::move(key);
+  source.value_type = type;
+  return source;
 }
 
 [[nodiscard]] CanonicalValue CellFrame() { return Obj({{"kind", Text("cell_frame")}}); }
@@ -54,20 +72,22 @@ using Sources = std::vector<std::pair<std::string, ValueSourceSpec>>;
   return Member(pose.as_object(), "position_m").as_array()[axis].as_number();
 }
 
-/// A frame transform's answer: the base frame's identity seen in the cell.
+/// A frame transform's answer: the base frame's identity seen in the cell
+/// (FrameTransformTargetObservation; the members the engine reads, the rest
+/// completed).
 [[nodiscard]] Object Transformed(const double x, const double y, const double z, const double qz, const double qw) {
   return {{"target_observation",
-           Obj({{"value", Obj({{"position_m", Obj({{"x_m", Num(x)}, {"y_m", Num(y)}, {"z_m", Num(z)}})},
+           Obj({{"kind", Text("frame_transform")},
+                {"source_frame", Obj({{"type", Text("cell_frame")}})},
+                {"target_frame", Obj({{"type", Text("cell_frame")}})},
+                {"value", Obj({{"position_m", Obj({{"x_m", Num(x)}, {"y_m", Num(y)}, {"z_m", Num(z)}})},
                                {"orientation", Obj({{"x", Num(0.0)}, {"y", Num(0.0)}, {"z", Num(qz)},
                                                     {"w", Num(qw)}})}})}})}};
 }
 
 /// A refusal whose message the test names (the host's own words).
-[[nodiscard]] RunEvent RefusalWithMessage(const RequestRef ref, std::string code, std::string message) {
-  el::Result result;
-  result.request_id = ref.request_id;
-  result.outcome = el::LinkError{std::move(code), std::move(message), {}, "kernel"};
-  return LinkFrame{ref.link, result};
+[[nodiscard]] HeldEvent RefusalWithMessage(const RequestRef ref, std::string code, std::string message) {
+  return RefusalFrame(ref.link, ref.request_id, std::move(code), {}, std::move(message));
 }
 
 /// Held time per hold scope, set by the test (its held time is cumulative).
@@ -84,25 +104,15 @@ class HeldPerScope final : public HeldTimeSource {
 /// sources and hold scope (the node rig's Make takes the root scope only),
 /// then makes its first attempt.
 std::unique_ptr<LeafAction> MakeHeldLeaf(Rig &rig, const std::string &node_id, Object parameters,
-                                         const std::string &id, Sources sources, const std::string &hold_scope) {
-  std::vector<CatalogParameter> catalog;
-  for (const auto &[name, value] : parameters) {
-    static_cast<void>(value);
-    catalog.push_back(CatalogParameter{name, false, std::nullopt});
-  }
-  for (const auto &[path, source] : sources) {
-    static_cast<void>(source);
-    catalog.push_back(CatalogParameter{path, false, std::nullopt});
-  }
-  rig.rules.parameters[node_id] = std::move(catalog);
-  LeafCapture capture;
-  capture.inputs.node_id = node_id;
-  capture.inputs.node_instance_id = id;
-  capture.inputs.parameters = std::move(parameters);
-  capture.inputs.value_sources = std::move(sources);
-  capture.hold_scope = hold_scope;
-  rig.captures[id] = capture;
-  rig.factory = std::make_unique<NodeActionFactory>(rig.services, rig.keys, rig.captures);
+                                         const std::string &id, std::vector<SourcedParameter> sources,
+                                         const std::string &hold_scope) {
+  rig.Register(node_id, std::move(parameters), id, std::move(sources));
+  rig.captures.at(id).hold_scope = hold_scope;
+  NodeSpec leaf;
+  leaf.node_instance_id = id;
+  leaf.node_id = node_id;
+  leaf.kind = NodeKind::kLeaf;
+  rig.Root(std::move(leaf));
   return rig.Again(id);
 }
 
@@ -120,7 +130,7 @@ struct HeldNode {
   /// Program time `now`; the deadline wakes the node.
   LeafStep Wake(const Nanoseconds now) {
     context->now = now;
-    return action->Resume(*context, DeadlineReached{now});
+    return JudgeAct(*action, *context, DeadlineReached{now});
   }
   HeldPerScope held;
   Rig rig;
@@ -147,37 +157,40 @@ TEST(ExecutableNodeRuntimeH14, ARefusedOwnerCancellationFailsAndAFreshAttemptSta
   ASSERT_FALSE(end.ended());
   ASSERT_EQ(context.sent.size(), 2U);
   EXPECT_EQ(context.Last().command, "cancel");
-  const LeafStep failed = action->Resume(context, RefusalWithMessage(context.LastRef(), "operation_not_cancellable",
+  const LeafStep failed = JudgeAct(*action, context, RefusalWithMessage(context.LastRef(), "operation_not_cancellable",
                                                                        "owner unreachable"));
   ASSERT_TRUE(failed.failed());
   ASSERT_TRUE(failed.failure().has_value());
-  EXPECT_EQ(failed.failure()->code, codes::kOwnerCancellationFailed);
-  EXPECT_NE(failed.failure()->message.find("owner unreachable"), std::string::npos);
+  EXPECT_EQ(failed.failure()->code(), codes::kOwnerCancellationFailed);
+  EXPECT_NE(failed.failure()->message().find("owner unreachable"), std::string_view::npos);
   auto again = rig.Again("leaf");
   auto fresh = rig.Context("leaf");
   EXPECT_TRUE(again->Enter(fresh).running());
 }
 
 // KEEP-AS-REFERENCE test_executable_node_runtime.py::test_refused_cancellation_reports_failure_never_interrupted
-// (node kernel.cell_stop, the runner's second parameter row). ENGINE DIVERGENCE:
-// the engine's kernel.cell_stop is a completes-by-itself control (node_actions.cpp
-// ControlAction, "a Stop is never withdrawn (E4, C)"; ActionBase::OnEnd sends no
-// cancel for it), so the runner's cancel and its refusal are not reproduced.
-// DX 2026-11-27: disabled, changed by E4 (a Stop is never withdrawn): rewrite to the engine behaviour (ledger H14).
-TEST(ExecutableNodeRuntimeH14, DISABLED_ARefusedCellStopCancellationFailsNeverInterrupted) {
+// (node kernel.cell_stop, the runner's second parameter row), to E4: a Stop is
+// never withdrawn (node_actions.cpp ControlAction, E4 class "completes by
+// itself"; ActionBase::OnEnd sends no cancel for it). The ended attempt waits
+// for the Stop's own result, and a refused Stop is a failure with the owner's
+// code and words, never an interruption.
+TEST(ExecutableNodeRuntimeH14, AnEndedCellStopIsNeverWithdrawnAndItsRefusalFails) {
   Rig rig;
   auto action = rig.Make("kernel.cell_stop", {}, "leaf");
   auto context = rig.Context("leaf");
   ASSERT_TRUE(action->Enter(context).running());
   const EndResult end = action->End(context);
   ASSERT_FALSE(end.ended());
-  ASSERT_EQ(context.sent.size(), 2U);
-  EXPECT_EQ(context.Last().command, "cancel");
-  const LeafStep failed = action->Resume(context, RefusalWithMessage(context.LastRef(), "operation_not_cancellable",
-                                                                       "owner unreachable"));
+  ASSERT_EQ(context.sent.size(), 1U);  // no cancel
+  EXPECT_EQ(context.Last().command, "cell_stop");
+  const LeafStep failed = JudgeAct(*action, context, RefusalFrame(context.LastRef().link, context.LastRef().request_id,
+                                                                 "execution_owner_unavailable",
+                                                                 {{"reason", Text("limit_expired")}},  // required detail
+                                                                 "owner unreachable"));
   ASSERT_TRUE(failed.failed());
   ASSERT_TRUE(failed.failure().has_value());
-  EXPECT_EQ(failed.failure()->code, codes::kOwnerCancellationFailed);
+  EXPECT_EQ(failed.failure()->code(), "execution_owner_unavailable");
+  EXPECT_NE(failed.failure()->message().find("owner unreachable"), std::string_view::npos);
 }
 
 // =========================================================================
@@ -216,7 +229,7 @@ TEST(ExecutableNodeRuntimeH14, CheckValueComparesByKeyType) {
     Object parameters{{"key", Text("n")}, {"operator", Text(row.op)}, {"value", row.value}};
     if (row.tolerance.has_value())
       parameters.emplace_back("tolerance", Num(*row.tolerance));
-    auto action = rig.Make("logic.check_value", std::move(parameters), "check", {"key"});
+    auto action = rig.Make("logic.check_value", std::move(parameters), "check");
     auto context = rig.Context("check");
     const LeafStep step = action->Enter(context);
     if (row.matched) {
@@ -238,16 +251,17 @@ TEST(ExecutableNodeRuntimeH14, CheckValueComparesByKeyType) {
 TEST(ExecutableNodeRuntimeH14, WaitForValueReadsTheWatchedKeyFreshAndFixesItsThreshold) {
   Rig rig({Key("count", "int64"), Key("target", "int64", KeyAccess::kReadWrite, Int(3))});
   auto action = MakeHeldLeaf(rig, "logic.wait_for_value", {{"key", Text("count")}, {"operator", Text(">=")}}, "wait",
-                             {{"value", FromKey("target")}}, "root");
+                             {FromKey("logic.wait_for_value", "value", "target", link::ProgramValueType::int64)}, "root");
   auto context = rig.Context("wait");
-  ASSERT_TRUE(action->Enter(context).running());  // still empty
+  const LeafStep entered = action->Enter(context);
+  ASSERT_TRUE(entered.running()) << (entered.failure().has_value() ? entered.failure()->message() : "");  // still empty
   ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.store->WriteInput("count", Int(2), OperatorOrigin())));
   EXPECT_TRUE(rig.events.Met().empty());
   ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.store->WriteInput("target", Int(10), OperatorOrigin())));
   ASSERT_TRUE(std::holds_alternative<InputWrite>(rig.store->WriteInput("count", Int(3), OperatorOrigin())));
   const auto met = rig.events.Met();
   ASSERT_EQ(met.size(), 1U);
-  EXPECT_TRUE(action->Resume(context, met[0]).succeeded());
+  EXPECT_TRUE(JudgeAct(*action, context, met[0]).succeeded());
   EXPECT_TRUE(context.sent.empty());
 }
 
@@ -267,7 +281,7 @@ TEST(ExecutableNodeRuntimeH14, WaitForValueCountModeCountsHeldTime) {
   const LeafStep timed_out = wait.Wake(ProgramAt(105));
   ASSERT_TRUE(timed_out.failed());
   ASSERT_TRUE(timed_out.failure().has_value());
-  EXPECT_EQ(timed_out.failure()->message.rfind("wait_timed_out: 'count'", 0), 0U);
+  EXPECT_EQ(timed_out.failure()->message().rfind("wait_timed_out: 'count'", 0), 0U);
 }
 
 // =========================================================================
@@ -360,9 +374,12 @@ TEST(ExecutableNodeRuntimeH14, OffsetPoseMeasuresTheOffsetAlongTheChosenAxesAndK
     ASSERT_EQ(context.sent.size(), 1U);
     const CanonicalValue &query = Member(context.Last().members, "query");
     EXPECT_EQ(Member(query.as_object(), "kind"), Text("frame_transform"));
-    EXPECT_EQ(Member(query.as_object(), "source_frame"), BaseFrame());
-    EXPECT_EQ(Member(query.as_object(), "target_frame"), CellFrame());
-    const LeafStep done = action->Resume(context, ResultOf(context.LastRef(), Transformed(1.0, 0.0, 0.0, half, half)));
+    // The frames as the query names them (the resolved MotionReference).
+    EXPECT_EQ(Member(query.as_object(), "source_frame"),
+              Obj({{"type", Text("component_frame")},
+                   {"frame", Obj({{"component_id", Text("ur5_robot")}, {"frame_id", Text("base")}})}}));
+    EXPECT_EQ(Member(query.as_object(), "target_frame"), Obj({{"type", Text("cell_frame")}}));
+    const LeafStep done = JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), Transformed(1.0, 0.0, 0.0, half, half)));
     ASSERT_TRUE(done.succeeded());
     ASSERT_TRUE(std::holds_alternative<CanonicalValue>(rig.store->Read("out")));
     const auto out = std::get<CanonicalValue>(rig.store->Read("out"));

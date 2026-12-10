@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,7 @@ import subprocess
 import sys
 import textwrap
 import threading
-from typing import Any
+from typing import Any, Iterator
 
 import pytest
 
@@ -246,6 +247,32 @@ def test_program_runner_client_refuses_a_non_object_value() -> None:
 
 
 # --- over the real sockets ---------------------------------------------------
+# The Manager's ends of M1 and M2 are the core's stand-ins (C13): the real
+# frames through the same generated codecs (OD-470 (br)).
+
+_START = "0123456789abcdef"
+_REPOSITORY = Path(__file__).resolve().parents[2]
+_P1_FIXTURES = _REPOSITORY / "manyforge_program_engine/test/fixtures/real_producers/p1"
+# The Manager's `program_cycle` (its P2 state answering cycle_status).
+_IDLE_CYCLE = (
+    _REPOSITORY
+    / "manyforge_composer/frontend/src/testFixtures/backendSnapshots/program-cycle.idle.json"
+)
+_CONTROL_STATE = "manyforge.program_control_state.v6"
+
+
+def _p1_request(command: str) -> dict[str, Any]:
+    """A real producer's request of ``command`` (its JSON view)."""
+
+    return json.loads((_P1_FIXTURES / f"{command}.json").read_text())["request"]
+
+
+def _idle_cycle() -> dict[str, Any]:
+    return json.loads(_IDLE_CYCLE.read_text())
+
+
+def _snapshot(cycle: dict[str, Any], sequence: int) -> dict[str, Any]:
+    return {"sequence": sequence, "schema_version": _CONTROL_STATE, "program_cycle": cycle}
 
 
 @pytest.fixture
@@ -255,8 +282,14 @@ def socket_root(tmp_path: Path) -> Path:
     return root
 
 
+def _client(root: Path, timeout_seconds: float) -> ProgramRunnerClient:
+    return ProgramRunnerClient(
+        root, application_start_id=_START, timeout_seconds=timeout_seconds
+    )
+
+
 def test_a_missing_runner_is_unavailable_with_its_cause(socket_root: Path) -> None:
-    client = ProgramRunnerClient(socket_root, timeout_seconds=1.0)
+    client = _client(socket_root, 1.0)
     with pytest.raises(ProgramRunnerClientError) as captured:
         client.cycle_status()
     assert captured.value.code == "program_runner_unavailable"
@@ -269,39 +302,60 @@ def test_a_missing_runner_is_unavailable_with_its_cause(socket_root: Path) -> No
 
 def test_a_reply_waits_for_the_runner_and_keeps_its_values(socket_root: Path) -> None:
     """OD-214: a command's reply comes at acceptance; only the connect is
-    limited, and the values cross unchanged (floats stay floats)."""
+    limited, and the values cross unchanged both ways."""
 
-    # The Manager's relay socket (S1.10): the client's endpoint.
-    server = core.ProgramCommandServer(str(socket_root), core.MANAGER_RUN_SOCKET)
-    server.start()
-    client = ProgramRunnerClient(socket_root, timeout_seconds=1.0)
+    server = core.ManagerRunStandIn(str(socket_root), _START)
+    client = _client(socket_root, 1.0)
+    request = _p1_request("start_run")
+    key = request["request_key"]
     answers: list[Any] = []
     try:
-        caller = threading.Thread(
-            target=lambda: answers.append(
-                client.node_availability({"scale": 1.0, "text": "café"})
-            )
-        )
+        caller = threading.Thread(target=lambda: answers.append(client.start_run(request)))
         caller.start()
-        token, request = server.next(10.0)
-        assert request == {
-            "command": "node_availability",
-            "request": {"scale": 1.0, "text": "café"},
-        }
+        token, received = server.next(10.0)
+        assert received == {"command": "start_run", "request": request}
         assert caller.is_alive()
-        server.reply(token, {"ok": True, "value": {"scale": 1.0, "items": [1, 2.5]}})
+        server.reply(token, {"ok": True, "value": _command_reply(key)})
         caller.join()
-        assert answers == [{"scale": 1.0, "items": [1, 2.5]}]
-        assert type(answers[0]["scale"]) is float
+        assert answers == [_command_reply(key)]
     finally:
         server.close()
 
 
+def test_a_refusal_keeps_its_typed_error(socket_root: Path) -> None:
+    server = core.ManagerRunStandIn(str(socket_root), _START)
+    client = _client(socket_root, 1.0)
+    failures: list[ProgramRunnerClientError] = []
+    error = {
+        "code": "program_engine_request_invalid",
+        "message": "the Program engine refused a malformed request",
+        "details": {},
+        "producer": "program_runner",
+    }
+
+    def call() -> None:
+        try:
+            client.runs()
+        except ProgramRunnerClientError as refused:
+            failures.append(refused)
+
+    try:
+        caller = threading.Thread(target=call)
+        caller.start()
+        token, received = server.next(10.0)
+        assert received == {"command": "runs", "request": {"active_only": False, "limit": 128}}
+        server.reply(token, {"ok": False, "error": error})
+        caller.join()
+    finally:
+        server.close()
+    assert [(failure.code, str(failure), failure.details, failure.producer) for failure in failures] == [
+        (error["code"], error["message"], {}, "program_runner")
+    ]
+
+
 def test_a_runner_that_ends_before_its_reply_is_unavailable(socket_root: Path) -> None:
-    # The Manager's relay socket (S1.10): the client's endpoint.
-    server = core.ProgramCommandServer(str(socket_root), core.MANAGER_RUN_SOCKET)
-    server.start()
-    client = ProgramRunnerClient(socket_root, timeout_seconds=1.0)
+    server = core.ManagerRunStandIn(str(socket_root), _START)
+    client = _client(socket_root, 1.0)
     failures: list[ProgramRunnerClientError] = []
 
     def call() -> None:
@@ -319,9 +373,12 @@ def test_a_runner_that_ends_before_its_reply_is_unavailable(socket_root: Path) -
     assert failures[0].details == {"transport_error": "closed_without_reply"}
 
 
-def _raw_runner(root: Path, *packets: bytes) -> threading.Thread:
-    """A runner that reads one request and answers with ``packets`` as sent,
-    then closes."""
+@contextlib.contextmanager
+def _raw_runner(root: Path, *packets: bytes) -> Iterator[threading.Thread]:
+    """A runner that reads one exchange's two messages and answers with
+    ``packets`` as sent, then closes. Scoped to its test: leaving the block
+    shuts the listener down (an accept still waiting returns at once) and
+    joins the runner."""
 
     listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     path = root / core.MANAGER_RUN_SOCKET
@@ -330,40 +387,51 @@ def _raw_runner(root: Path, *packets: bytes) -> threading.Thread:
     listener.listen(1)
 
     def serve() -> None:
-        with listener:
+        try:
             connection, _ = listener.accept()
-            with connection:
-                # Every packet of a message but its last starts with NUL.
-                while connection.recv(1 << 20).startswith(b"\0"):
-                    pass
-                for packet in packets:
-                    connection.sendall(packet)
+        except OSError:
+            return  # the test ended without a client
+        with connection:
+            # Each packet starts with its marker: 0x01 more follows,
+            # 0x02 the message's last (packet_framing.hpp).
+            for _message in range(2):
+                while True:
+                    packet = connection.recv(1 << 20)
+                    if not packet:
+                        return  # the client closed first
+                    if packet.startswith(b"\x02"):
+                        break
+            for packet in packets:
+                connection.sendall(packet)
 
     thread = threading.Thread(target=serve)
     thread.start()
-    return thread
+    try:
+        yield thread
+    finally:
+        try:
+            listener.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        listener.close()
+        thread.join()
 
 
 @pytest.mark.parametrize(
-    "reply",
+    "frame",
     [
         b"[]",
         b"not json",
-        b'{"api_version":"manyforge.program_command_response.v2","ok":true,"ok":false}',
-        b'{"api_version":"manyforge.program_command_response.v0","ok":true,"value":{}}',
-        b'{"api_version":"manyforge.program_command_response.v2","ok":true}',
-        b'{"api_version":"manyforge.program_command_response.v2","ok":false,'
-        b'"error":{"code":"x"}}',
-        b'{"api_version":"manyforge.program_command_response.v2","ok":true,'
-        b'"value":NaN}',
+        b"\x00" * 16,
+        b'{"api_version":"manyforge.program_command_response.v2","ok":true,"value":{}}',
     ],
 )
-def test_a_malformed_reply_is_invalid(socket_root: Path, reply: bytes) -> None:
-    runner = _raw_runner(socket_root, reply)
-    client = ProgramRunnerClient(socket_root, timeout_seconds=1.0)
-    with pytest.raises(ProgramRunnerClientError) as captured:
-        client.runs()
-    runner.join()
+def test_a_reply_that_is_no_frame_is_invalid(socket_root: Path, frame: bytes) -> None:
+    with _raw_runner(socket_root, b"\x02" + frame, b"\x02" + frame) as runner:
+        client = _client(socket_root, 1.0)
+        with pytest.raises(ProgramRunnerClientError) as captured:
+            client.runs()
+    assert not runner.is_alive()
     assert captured.value.code == "program_runner_response_invalid"
 
 
@@ -373,27 +441,13 @@ def test_a_runner_that_ends_in_the_middle_of_its_reply_is_unavailable(
     """A reply cut short by the runner's end is the runner unavailable, as an
     HTTP response cut short was, not an invalid reply."""
 
-    runner = _raw_runner(
-        socket_root, b'\0{"api_version":"manyforge.program_command_response.v2",'
-    )
-    client = ProgramRunnerClient(socket_root, timeout_seconds=1.0)
-    with pytest.raises(ProgramRunnerClientError) as captured:
-        client.runs()
-    runner.join()
+    with _raw_runner(socket_root, b"\x01partial") as runner:
+        client = _client(socket_root, 1.0)
+        with pytest.raises(ProgramRunnerClientError) as captured:
+            client.runs()
+    assert not runner.is_alive()
     assert captured.value.code == "program_runner_unavailable"
     assert captured.value.details == {"transport_error": "closed_mid_reply"}
-
-
-def test_a_reply_in_several_packets_arrives_whole(socket_root: Path) -> None:
-    runner = _raw_runner(
-        socket_root,
-        b'\0{"api_version":"manyforge.program_command_response.v2",',
-        b'\0"ok":true,',
-        b'"value":{"n":1}}',
-    )
-    client = ProgramRunnerClient(socket_root, timeout_seconds=1.0)
-    assert client.runs() == {"n": 1}
-    runner.join()
 
 
 def test_a_read_ends_at_its_limit_while_a_command_waits_on(socket_root: Path) -> None:
@@ -401,42 +455,40 @@ def test_a_read_ends_at_its_limit_while_a_command_waits_on(socket_root: Path) ->
     unavailable (the former HTTP read timeout); a command sent before it
     still waits for, and gets, its answer."""
 
-    # The Manager's relay socket (S1.10): the client's endpoint.
-    server = core.ProgramCommandServer(str(socket_root), core.MANAGER_RUN_SOCKET)
-    server.start()
-    client = ProgramRunnerClient(socket_root, timeout_seconds=0.2)
+    server = core.ManagerRunStandIn(str(socket_root), _START)
+    client = _client(socket_root, 0.2)
+    request = _p1_request("start_run")
+    key = request["request_key"]
     answers: list[Any] = []
     try:
-        caller = threading.Thread(
-            target=lambda: answers.append(client.start_run({"request_key": "1" * 32}))
-        )
+        caller = threading.Thread(target=lambda: answers.append(client.start_run(request)))
         caller.start()
-        token, request = server.next(10.0)
-        assert request["command"] == "start_run"
+        token, received = server.next(10.0)
+        assert received["command"] == "start_run"
         with pytest.raises(ProgramRunnerClientError) as captured:
             client.runs()
         assert captured.value.code == "program_runner_unavailable"
         assert captured.value.details == {"transport_error": "read_timeout"}
         # The command has now waited longer than the read limit.
         assert caller.is_alive()
-        server.reply(token, {"ok": True, "value": _command_reply("1" * 32)})
+        server.reply(token, {"ok": True, "value": _command_reply(key)})
         caller.join()
-        assert answers == [_command_reply("1" * 32)]
+        assert answers == [_command_reply(key)]
     finally:
         server.close()
 
 
 _GIL_PROBE = textwrap.dedent(
     """
-    import sys, threading
+    import json, sys, threading
     import manyforge_headless_py as core
 
-    root = sys.argv[1]
-    server = core.ProgramCommandServer(root)
-    server.start()
-    publisher = core.ProgramStatusPublisher(root)
-    publisher.start()
-    link = core.ProgramRunnerLink(root, 5.0)
+    root, start = sys.argv[1], sys.argv[2]
+    with open(sys.argv[3]) as source:
+        cycle = json.load(source)
+    server = core.ManagerRunStandIn(root, start)
+    status = core.ManagerRunStatusStandIn(root, start)
+    link = core.ProgramRunnerLink(root, start, 5.0)
     subscription = link.subscribe_status()
     results = []
     caller = threading.Thread(
@@ -451,17 +503,20 @@ _GIL_PROBE = textwrap.dedent(
     other = threading.Thread(target=lambda: counted.append(sum(range(100000))))
     other.start()
     other.join()
-    server.reply(token, {"ok": True, "value": {"counted": counted[0]}})
-    publisher.publish({"n": 1}, True)
+    assert counted == [4999950000], counted
+    server.reply(token, {"ok": True, "value": cycle})
+    assert status.accept(
+        {"sequence": 1, "schema_version": "manyforge.program_control_state.v6",
+         "program_cycle": cycle}, 30.0)
     caller.join()
     reader.join()
     subscription.close()
-    publisher.close()
+    status.close()
     server.close()
     reply = next(item for item in results if "ok" in item)
     frame = next(item for item in results if "ok" not in item)
-    assert reply == {"ok": True, "value": {"counted": 4999950000}}, reply
-    assert frame["program_cycle"] == {"n": 1}, frame
+    assert reply == {"ok": True, "value": cycle}, reply
+    assert frame["program_cycle"] == cycle, frame
     print("released")
     """
 )
@@ -473,7 +528,7 @@ def test_waiting_calls_and_status_reads_release_the_gil(socket_root: Path) -> No
     GIL would block this test's own thread, so the limit is the process's."""
 
     completed = subprocess.run(
-        [sys.executable, "-c", _GIL_PROBE, str(socket_root)],
+        [sys.executable, "-c", _GIL_PROBE, str(socket_root), _START, str(_IDLE_CYCLE)],
         capture_output=True,
         text=True,
         timeout=120,
@@ -484,27 +539,49 @@ def test_waiting_calls_and_status_reads_release_the_gil(socket_root: Path) -> No
 
 
 def test_status_subscription_delivers_frames_and_typed_loss(socket_root: Path) -> None:
-    publisher = core.ProgramStatusPublisher(
-        str(socket_root), core.MANAGER_RUN_STATUS_SOCKET
-    )
-    publisher.start()
-    client = ProgramRunnerClient(socket_root, timeout_seconds=1.0)
+    """The Manager's snapshot, then each delta applied to it: today's frame
+    per publication point; the subscription's end is typed."""
+
+    status = core.ManagerRunStatusStandIn(str(socket_root), _START)
+    client = _client(socket_root, 1.0)
+    cycle = _idle_cycle()
     try:
-        publisher.publish({"b": 1.5, "a": "x"}, True)
         subscription = client.subscribe_status()
-        frame = subscription.next(10.0)
-        assert frame == {
+        assert status.accept(_snapshot(cycle, 1), 10.0)
+        assert subscription.next(10.0) == {
             "event_class": "critical",
-            "program_cycle": {"a": "x", "b": 1.5},
-            "schema_version": "manyforge.program_control_state.v6",
+            "program_cycle": cycle,
+            "schema_version": _CONTROL_STATE,
             "server_sequence": "1",
         }
         assert subscription.next(0.0) is None
-        publisher.close()
+        status.delta({"sequence": 2, "event_class": "node_progress"})
+        assert subscription.next(10.0) == {
+            "event_class": "node_progress",
+            "program_cycle": cycle,
+            "schema_version": _CONTROL_STATE,
+            "server_sequence": "2",
+        }
+        status.close()
         with pytest.raises(ProgramRunnerClientError) as captured:
             subscription.next(10.0)
         assert captured.value.code == "program_runner_unavailable"
         subscription.close()
     finally:
-        publisher.close()
-    assert json.dumps(frame["program_cycle"], sort_keys=True) == '{"a": "x", "b": 1.5}'
+        status.close()
+
+
+def test_a_status_frame_out_of_sequence_is_invalid(socket_root: Path) -> None:
+    status = core.ManagerRunStatusStandIn(str(socket_root), _START)
+    client = _client(socket_root, 1.0)
+    try:
+        subscription = client.subscribe_status()
+        assert status.accept(_snapshot(_idle_cycle(), 5), 10.0)
+        assert subscription.next(10.0)["server_sequence"] == "5"
+        status.delta({"sequence": 5, "event_class": "critical"})
+        with pytest.raises(ProgramRunnerClientError) as captured:
+            subscription.next(10.0)
+        assert captured.value.code == "program_runner_response_invalid"
+        subscription.close()
+    finally:
+        status.close()

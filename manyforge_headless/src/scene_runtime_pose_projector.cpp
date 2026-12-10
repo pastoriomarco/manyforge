@@ -542,81 +542,6 @@ SceneRuntimePoseProviderSourceEpoch(const PoseSourceObservation &observation) {
       })));
 }
 
-std::string_view
-ToString(const SceneRuntimePoseApplicationStatus status) noexcept {
-  switch (status) {
-  case SceneRuntimePoseApplicationStatus::kNotRequested:
-    return "not_requested";
-  case SceneRuntimePoseApplicationStatus::kDeferredBeforePlanning:
-    return "deferred_before_planning";
-  case SceneRuntimePoseApplicationStatus::kDeferredBetweenNodes:
-    return "deferred_between_nodes";
-  case SceneRuntimePoseApplicationStatus::kBuffered:
-    return "buffered";
-  case SceneRuntimePoseApplicationStatus::kCommitted:
-    return "committed";
-  case SceneRuntimePoseApplicationStatus::kAlreadyApplied:
-    return "already_applied";
-  case SceneRuntimePoseApplicationStatus::kSkippedAttached:
-    return "skipped_attached";
-  case SceneRuntimePoseApplicationStatus::kUnchanged:
-    return "unchanged";
-  }
-  return {};
-}
-
-bool SceneRuntimePoseApplicationRetainsPlanningEvidence(
-    const SceneRuntimePoseApplicationStatus status) noexcept {
-  switch (status) {
-  case SceneRuntimePoseApplicationStatus::kCommitted:
-  case SceneRuntimePoseApplicationStatus::kAlreadyApplied:
-  case SceneRuntimePoseApplicationStatus::kUnchanged:
-    return true;
-  case SceneRuntimePoseApplicationStatus::kNotRequested:
-  case SceneRuntimePoseApplicationStatus::kDeferredBeforePlanning:
-  case SceneRuntimePoseApplicationStatus::kDeferredBetweenNodes:
-  case SceneRuntimePoseApplicationStatus::kBuffered:
-  case SceneRuntimePoseApplicationStatus::kSkippedAttached:
-    return false;
-  }
-  return false;
-}
-
-bool SceneRuntimePoseApplicationResult::valid() const noexcept {
-  if (pose_measurement &&
-      (pose_measurement->baseline_offset.has_value() !=
-           pose_measurement->drift.has_value() ||
-       (std::holds_alternative<SceneRuntimeMeasuredBody>(
-            pose_measurement->measured_against) !=
-        pose_measurement->holder.has_value()) ||
-       (std::holds_alternative<std::string>(
-            pose_measurement->measured_against) &&
-        (std::get<std::string>(pose_measurement->measured_against) !=
-             "cell frame" ||
-         pose_measurement->source_header_frame_id.has_value())))) {
-    return false;
-  }
-  switch (status) {
-  case SceneRuntimePoseApplicationStatus::kNotRequested:
-  case SceneRuntimePoseApplicationStatus::kDeferredBeforePlanning:
-  case SceneRuntimePoseApplicationStatus::kDeferredBetweenNodes:
-  case SceneRuntimePoseApplicationStatus::kBuffered:
-    return !scene_request_key.has_value() && !projection_revision.has_value() &&
-           !update_status.has_value();
-  case SceneRuntimePoseApplicationStatus::kCommitted:
-    return scene_request_key.has_value() &&
-           projection_revision.has_value() && projection_revision->valid() &&
-           update_status.has_value();
-  case SceneRuntimePoseApplicationStatus::kAlreadyApplied:
-  case SceneRuntimePoseApplicationStatus::kSkippedAttached:
-  case SceneRuntimePoseApplicationStatus::kUnchanged:
-    return scene_request_key.has_value() &&
-           projection_revision.has_value() && projection_revision->valid() &&
-           !update_status.has_value();
-  }
-  return false;
-}
-
 SceneRuntimePoseProjector::SceneRuntimePoseProjector(
     core::ISceneAuthority &scene_authority, core::CellId cell_id,
     SceneRuntimeRequestKeyMinter mint_request_key,
@@ -1026,36 +951,43 @@ SceneRuntimePoseProjector::CarriedObjectLost(
       attachment.controllable_component_id, attachment.command_target_id,
       projection.graph_revision, core::RequestKeyText(request_key),
       response.set_key};
-  // 1. The gripper's system signal, for every response: Program rules,
-  //    move-until-signal and wait nodes react to it like an I/O input.
-  //    A target without that signal (not a gripper target of the committed
-  //    composition: the host answers `io_signal_unbound`) is not applicable:
-  //    the flags apply as configured. A failed publication of an existing
-  //    signal fails closed (component fault): the loss raises the
-  //    alarm and stops the motion whatever `on_grasp_lost` says and carries
-  //    the typed publication error; like any loss it fires once.
+  // 1. Stop the carrier's motion first (OD-499 (53) W2-2), before the
+  //    signal and the detach, so the next motion leaves the contact through
+  //    the start-contact allowance instead of a misleading runtime-collision
+  //    Stop. A Stop that could not be sent never reached the Kernel: its
+  //    typed error is the loss's fact (W2-1).
+  SceneRuntimeCarriedObjectLoss sent = loss;
+  const auto request_stop = [&] {
+    sent.stop_requested = true;
+    if (!carrier_stop_requester_) return;
+    if (const auto failed = carrier_stop_requester_(sent))
+      details.insert_or_assign("stop_error", failed->code);
+  };
+  if (response.stop_motion) request_stop();
+  // 2. The gripper's system signal, for every response, sent without
+  //    waiting: Program rules, move-until-signal and wait nodes react to it
+  //    like an I/O input. Its answer is the loss's typed fact, settled by
+  //    the caller (a target without that signal is not applicable; a failed
+  //    publication fails closed). A signal that could not be sent fails
+  //    closed here: the loss raises the alarm and stops the motion whatever
+  //    `on_grasp_lost` says and carries the typed error; like any loss it
+  //    fires once.
   if (signal_publisher_) {
-    const auto refused = signal_publisher_(loss);
-    if (!refused) {
-      details.emplace("signal", "published");
-    } else if (refused->code == kCarriedObjectLostSignalNotApplicable) {
-      details.emplace("signal", "not_applicable");
-    } else {
+    sent.raise_alarm = response.raise_alarm;
+    if (const auto refused = signal_publisher_(sent)) {
       details.emplace("signal", refused->code);
       details.emplace("signal_error", refused->code);
       response.raise_alarm = true;
-      response.stop_motion = true;
+      if (!response.stop_motion) {
+        response.stop_motion = true;
+        request_stop();
+      }
+    } else {
+      details.emplace("signal", "sent");
     }
   }
   details.emplace("raise_alarm", flag(response.raise_alarm));
   details.emplace("stop_motion", flag(response.stop_motion));
-  // 2. Stop the carrier's motion before the detach, so the next motion leaves
-  //    the contact through the start-contact allowance instead of a
-  //    misleading runtime-collision Stop.
-  if (response.stop_motion && carrier_stop_requester_) {
-    const auto refused = carrier_stop_requester_(loss);
-    details.emplace("stop", refused ? refused->code : "requested");
-  }
   // 3. Detach it as an ordinary world object at the observed pose.
   if (response.detach) {
     bool detached_ok = false;

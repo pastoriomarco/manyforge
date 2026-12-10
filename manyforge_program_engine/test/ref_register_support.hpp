@@ -110,7 +110,7 @@ class RegisterDirectory : public ::testing::Test {
   [[nodiscard]] std::unique_ptr<PersistentRegister> Open(const std::string_view start = kStartA) {
     auto opened = PersistentRegister::Open(directory_, std::string(start), log_);
     if (auto *refused = std::get_if<TypedError>(&opened)) {
-      ADD_FAILURE() << refused->code << ": " << refused->message;
+      ADD_FAILURE() << refused->code() << ": " << refused->message();
       return nullptr;
     }
     return std::get<std::unique_ptr<PersistentRegister>>(std::move(opened));

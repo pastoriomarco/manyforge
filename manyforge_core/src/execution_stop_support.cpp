@@ -1,5 +1,7 @@
 #include <manyforge_core/execution_stop_support.hpp>
 
+#include <chrono>
+
 namespace manyforge::core {
 
 const char* stop_mode_string(MotionInterruptStopMode mode) {
@@ -32,8 +34,12 @@ bool drain_execution_handle_bounded(ExecutionHandle& handle) {
   if (!handle.wait_for_completion) {
     return true;
   }
-  for (int poll = 0; poll < kExecutionDrainMaxPolls; ++poll) {
-    if (handle.wait_for_completion(kExecutionPollNs)) {
+  const auto until = std::chrono::steady_clock::now() +
+                     std::chrono::nanoseconds(kCertifiedContainmentDrainNs);
+  for (auto now = std::chrono::steady_clock::now(); now < until;
+       now = std::chrono::steady_clock::now()) {
+    if (handle.wait_for_completion(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(until - now).count())) {
       return true;
     }
   }
@@ -46,15 +52,13 @@ ErrorDTO operator_intervention_error(ErrorCode code,
                                      ExecutionState previous_state,
                                      std::uint64_t execution_id,
                                      const std::string& move_id) {
-  return ErrorDTO{
-      std::string(to_string(code)),
-      std::move(message),
-      {{"requires_operator_intervention", "true"},
-       {"phase", std::move(phase)},
-       {"previous_state", to_string(previous_state)},
-       {"execution_id", std::to_string(execution_id)},
-       {"move_id", move_id},
-       {"stop_completion_timeout_s", std::to_string(kExecutionDrainTimeoutS)}}};
+  return ErrorDTO{std::string(to_string(code)),
+                  std::move(message),
+                  {{"requires_operator_intervention", "true"},
+                   {"phase", std::move(phase)},
+                   {"previous_state", to_string(previous_state)},
+                   {"execution_id", std::to_string(execution_id)},
+                   {"move_id", move_id}}};
 }
 
 }  // namespace manyforge::core

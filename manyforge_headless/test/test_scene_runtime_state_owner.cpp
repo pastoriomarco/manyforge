@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <cstdint>
+#include <limits>
 #include <string>
 
 #include <manyforge_content_identity/content_identity.hpp>
@@ -125,6 +126,38 @@ TEST(SceneRuntimeStateOwner, CarriedObjectLossEventsArePublishedAndBounded) {
   EXPECT_EQ(losses.front().event_id, "event-1");
   EXPECT_EQ(losses.back().event_id,
             "event-" + std::to_string(kMaximumCarriedObjectLossEvents));
+}
+
+TEST(SceneRuntimeStateOwner, ALossSettlesItsSignalAndStopFacts) {
+  // OD-499 (53) W2-1, W2-2: the signal's answer and a carrier Stop that
+  // never reached the Kernel become the loss's typed facts; a failed signal
+  // fails closed (alarm and Stop).
+  std::int64_t now = 10;
+  SceneRuntimeStateOwner owner([&] { return now; }, [] { return "token"; });
+  owner.EstablishOpenRuntime(RuntimeIdentity(4U), 4U, "bootstrap");
+  CarriedObjectLossEvent event{"event-0", "box", "box moved", "attachment.1",
+                               "robot.1", "gripper", core::GraspLostResponseDTO{}};
+  event.signal = CarriedObjectLossSignal::kSent;
+  owner.RecordCarriedObjectLoss(std::move(event));
+  EXPECT_FALSE(owner.SettleCarriedObjectLoss("unknown", {}));
+  ASSERT_TRUE(owner.SettleCarriedObjectLoss(
+      "event-0", {CarriedObjectLossSignal::kFailed, "io_signal_service_unavailable",
+                  "carrier_stop_refused"}));
+  const auto loss = owner.Snapshot().carried_object_losses.front();
+  EXPECT_EQ(loss.signal, CarriedObjectLossSignal::kFailed);
+  EXPECT_EQ(loss.signal_error, "io_signal_service_unavailable");
+  EXPECT_EQ(loss.stop_error, "carrier_stop_refused");
+  EXPECT_TRUE(loss.on_grasp_lost.raise_alarm);
+  EXPECT_TRUE(loss.on_grasp_lost.stop_motion);
+  const auto text =
+      content_identity::canonical_json(SceneRuntimeStateValue(owner.Snapshot()));
+  EXPECT_NE(text.find(R"("signal":"failed","signal_error":"io_signal_service_unavailable")"),
+            std::string::npos);
+  EXPECT_NE(text.find(R"("stop_error":"carrier_stop_refused")"), std::string::npos);
+  ASSERT_TRUE(owner.SettleCarriedObjectLoss(
+      "event-0", {CarriedObjectLossSignal::kNotApplicable, std::nullopt, std::nullopt}));
+  EXPECT_EQ(owner.Snapshot().carried_object_losses.front().signal,
+            CarriedObjectLossSignal::kNotApplicable);
 }
 
 TEST(SceneRuntimeStateOwner,
@@ -443,6 +476,240 @@ TEST(SceneRuntimeStateOwner, EmitsOneClosedCanonicalProjection) {
   EXPECT_NE(bytes.find("\"buffered\":true"), std::string::npos);
   EXPECT_NE(bytes.find("\"payload_quality\":\"good\""), std::string::npos);
   EXPECT_EQ(bytes.find("\"quality\""), std::string::npos);
+}
+
+// --- Observer sessions, replays and provider origins (OD-497 (20) M6) -----
+
+PoseObserverOpenRequest OpenRequest(const SceneRuntimeIdentity &identity,
+                                    std::string source_id = "source-1",
+                                    std::string epoch = "epoch-a",
+                                    std::string object_id = "object-1",
+                                    const bool eligible = true) {
+  return {identity, std::move(source_id), std::move(epoch),
+          {PoseObserverBinding{std::move(object_id), "continuous", eligible}}};
+}
+
+PoseSessionObservationRequest ObserveRequest(
+    const SceneRuntimeIdentity &identity, const std::uint64_t sequence,
+    std::string value = "pose", std::string epoch = "epoch-a") {
+  return {identity,
+          PoseObservationKey{"source-1", "object-1", "continuous"},
+          std::move(epoch),
+          sequence,
+          50U,
+          PoseSourceQuality::kGood,
+          true,
+          CanonicalValue(CanonicalValue::Object{
+              {"value", CanonicalValue(std::move(value))}}),
+          10,
+          PosePolicyBundleFacts{identity.retained_bundle_id,
+                                identity.graph_revision, "continuous"}};
+}
+
+TEST(SceneRuntimeStateOwnerSessions, OpenNumbersEpochsAndRefusesConflicts) {
+  SceneRuntimeStateOwner owner([] { return 10; }, [] { return "token"; });
+  const auto identity = RuntimeIdentity(1U);
+  EXPECT_EQ(owner.OpenPoseObserver(OpenRequest(identity)).refusal,
+            PoseObserverOpenRefusal::kIdentityChanged);
+  const auto established =
+      owner.EstablishOrAdoptFinalizedOpenRuntime(identity, 1U, "bootstrap");
+  ASSERT_TRUE(established.has_value());
+  EXPECT_TRUE(established->sessions.empty());
+
+  const auto opened = owner.OpenPoseObserver(OpenRequest(identity));
+  ASSERT_FALSE(opened.refusal.has_value());
+  EXPECT_EQ(opened.source_epoch_order, 1U);
+  EXPECT_EQ(opened.runtime_identity, identity);
+  ASSERT_EQ(opened.sessions.sessions.size(), 1U);
+  EXPECT_GT(opened.sessions.read_sequence, established->read_sequence);
+  // The same epoch again keeps its order; changed bindings are refused.
+  EXPECT_EQ(owner.OpenPoseObserver(OpenRequest(identity)).source_epoch_order,
+            1U);
+  EXPECT_EQ(owner.OpenPoseObserver(OpenRequest(identity, "source-1", "epoch-a",
+                                               "object-2"))
+                .refusal,
+            PoseObserverOpenRefusal::kRequestConflict);
+  // A new epoch rises.
+  EXPECT_EQ(owner.OpenPoseObserver(OpenRequest(identity, "source-1", "epoch-b"))
+                .source_epoch_order,
+            2U);
+  // Another source may not also write the same object.
+  EXPECT_EQ(owner.OpenPoseObserver(OpenRequest(identity, "source-2"))
+                .refusal,
+            PoseObserverOpenRefusal::kWriterConflict);
+  EXPECT_FALSE(owner
+                   .OpenPoseObserver(OpenRequest(identity, "source-2",
+                                                 "epoch-a", "object-1", false))
+                   .refusal.has_value());
+  EXPECT_EQ(owner.OpenPoseObserver(OpenRequest(RuntimeIdentity(2U))).refusal,
+            PoseObserverOpenRefusal::kIdentityChanged);
+  EXPECT_EQ(owner.ReadPoseSessions().sessions.size(), 2U);
+  // Same generation and identity: nothing changes, nothing to publish.
+  EXPECT_FALSE(owner.EstablishOrAdoptFinalizedOpenRuntime(identity, 1U, "again")
+                   .has_value());
+}
+
+TEST(SceneRuntimeStateOwnerSessions, ObservationsAreRetainedAndChecked) {
+  std::int64_t now = 10;
+  SceneRuntimeStateOwner owner([&] { return now; }, [] { return "token"; });
+  const auto identity = RuntimeIdentity(1U);
+  static_cast<void>(
+      owner.EstablishOrAdoptFinalizedOpenRuntime(identity, 1U, "bootstrap"));
+  EXPECT_EQ(owner.ObserveSessionPose(ObserveRequest(identity, 1U)).refusal,
+            PoseSessionObservationRefusal::kSessionStale);
+  static_cast<void>(owner.OpenPoseObserver(OpenRequest(identity)));
+  EXPECT_EQ(owner.ObserveSessionPose(ObserveRequest(RuntimeIdentity(2U), 1U))
+                .refusal,
+            PoseSessionObservationRefusal::kIdentityChanged);
+  EXPECT_EQ(
+      owner.ObserveSessionPose(ObserveRequest(identity, 1U, "pose", "epoch-x"))
+          .refusal,
+      PoseSessionObservationRefusal::kSessionStale);
+  auto undeclared = ObserveRequest(identity, 1U);
+  undeclared.key.object_id = "object-9";
+  EXPECT_EQ(owner.ObserveSessionPose(undeclared).refusal,
+            PoseSessionObservationRefusal::kNotDeclared);
+  auto no_bundle = ObserveRequest(identity, 1U);
+  no_bundle.policy_bundle.reset();
+  EXPECT_EQ(owner.ObserveSessionPose(no_bundle).refusal,
+            PoseSessionObservationRefusal::kPolicyBundleMismatch);
+  auto expiry = ObserveRequest(identity, 1U);
+  expiry.lifetime_ns = std::numeric_limits<std::uint64_t>::max();
+  EXPECT_EQ(owner.ObserveSessionPose(expiry).refusal,
+            PoseSessionObservationRefusal::kExpiryInvalid);
+
+  const auto admitted = owner.ObserveSessionPose(ObserveRequest(identity, 1U));
+  ASSERT_TRUE(admitted.replay.has_value());
+  EXPECT_EQ(admitted.replay->acceptance.disposition,
+            PoseObservationDisposition::kApplyNow);
+  EXPECT_EQ(admitted.replay->observation.expires_at_ns, 60);
+  ASSERT_EQ(owner.Snapshot().pose_sources.size(), 1U);
+  // The exact repeat answers from the replay; changed intent is refused.
+  auto repeat = ObserveRequest(identity, 1U);
+  repeat.observed_at_ns = 30;
+  EXPECT_EQ(owner.ObserveSessionPose(repeat).replay->observation,
+            admitted.replay->observation);
+  EXPECT_EQ(owner.ObserveSessionPose(ObserveRequest(identity, 1U, "moved"))
+                .refusal,
+            PoseSessionObservationRefusal::kRequestConflict);
+
+  // A current record is written back; once the runtime changed it is not.
+  auto record = *admitted.replay;
+  record.publication_generation = 7U;
+  EXPECT_TRUE(owner.PoseReplayIsCurrent(record));
+  EXPECT_TRUE(owner.StorePoseReplayIfCurrent(record));
+  EXPECT_EQ(owner.ReadPoseSessions()
+                .replays.at(record.observation.key)
+                .publication_generation,
+            7U);
+  const auto changed = owner.EstablishOrAdoptFinalizedOpenRuntime(
+      RuntimeIdentity(2U), 2U, "next");
+  ASSERT_TRUE(changed.has_value());
+  EXPECT_TRUE(changed->sessions.empty());
+  EXPECT_FALSE(owner.PoseReplayIsCurrent(record));
+  EXPECT_FALSE(owner.StorePoseReplayIfCurrent(record));
+  EXPECT_TRUE(owner.ReadPoseSessions().replays.empty());
+}
+
+TEST(SceneRuntimeStateOwnerSessions, ProviderOriginsFollowTheNewestConfiguration) {
+  SceneRuntimeStateOwner owner([] { return 10; }, [] { return "token"; });
+  const PoseObservationKey key{"source-1", "object-1", "continuous"};
+  const core::SceneObjectProviderEvidenceDTO evidence{
+      core::ProviderInstanceId("provider"), core::ProviderManifestId("manifest"),
+      core::ProviderManifestRevision("revision"), "epoch"};
+  owner.RetainPoseProviderOrigin(key, true, evidence);
+  EXPECT_TRUE(owner.ReadPoseSessions().provider_origins.empty());
+  owner.ConfigurePoseSources(
+      2U, {{ConfiguredPoseBinding{key, true}},
+           {ConfiguredJointStateSource{"source-1", "object-1", "continuous",
+                                       "/joint_states"}}});
+  owner.RetainPoseProviderOrigin(key, false, evidence);
+  EXPECT_TRUE(owner.ReadPoseSessions().provider_origins.empty());
+  owner.RetainPoseProviderOrigin(key, true, evidence);
+  EXPECT_EQ(owner.ReadPoseSessions().provider_origins.at(key), evidence);
+  // An older configuration is ignored; a newer one drops unconfigured
+  // origins.
+  owner.ConfigurePoseSources(1U, {});
+  EXPECT_EQ(owner.ReadPoseSessions().provider_origins.size(), 1U);
+  EXPECT_EQ(owner.ReadSceneRuntime().joint_states.size(), 1U);
+  owner.ConfigurePoseSources(3U, {});
+  EXPECT_TRUE(owner.ReadPoseSessions().provider_origins.empty());
+  EXPECT_TRUE(owner.ReadSceneRuntime().joint_states.empty());
+}
+
+TEST(SceneRuntimeStateOwnerSessions, SceneRuntimeReadsAreNumberedWithMeasuredReplays) {
+  SceneRuntimeStateOwner owner([] { return 10; }, [] { return "token"; });
+  const auto identity = RuntimeIdentity(1U);
+  static_cast<void>(
+      owner.EstablishOrAdoptFinalizedOpenRuntime(identity, 1U, "bootstrap"));
+  static_cast<void>(owner.OpenPoseObserver(OpenRequest(identity)));
+  auto record = *owner.ObserveSessionPose(ObserveRequest(identity, 1U)).replay;
+  const auto first = owner.ReadSceneRuntime();
+  EXPECT_TRUE(first.measured_replays.empty());
+  ASSERT_TRUE(first.snapshot.runtime_identity.has_value());
+  record.application = SceneRuntimePoseApplicationResult{
+      SceneRuntimePoseApplicationStatus::kNotRequested, std::nullopt,
+      std::nullopt, std::nullopt,
+      SceneRuntimePoseMeasurement{
+          std::nullopt, std::string("cell frame"), std::nullopt,
+          core::ComponentSceneFrameRefDTO{core::ControllableComponentId("robot"),
+                                          core::ModelInstanceId("model"),
+                                          core::FrameRoleId("frame")},
+          {}, std::nullopt, std::nullopt}};
+  ASSERT_TRUE(owner.StorePoseReplayIfCurrent(record));
+  const auto second = owner.ReadSceneRuntime();
+  EXPECT_GT(second.read_sequence, first.read_sequence);
+  ASSERT_EQ(second.measured_replays.size(), 1U);
+  EXPECT_EQ(second.measured_replays.begin()->second.observation,
+            record.observation);
+}
+
+// OD-497 (20) M5: a read's change mark says when a new read would differ:
+// after any mutating call, or once a fresh source's expiry passed.
+TEST(SceneRuntimeStateOwnerSessions, ChangeMarkFollowsMutationsAndExpiry) {
+  std::int64_t now = 10;
+  SceneRuntimeStateOwner owner([&now] { return now; }, [] { return "token"; });
+  const auto identity = RuntimeIdentity(1U);
+  static_cast<void>(
+      owner.EstablishOrAdoptFinalizedOpenRuntime(identity, 1U, "bootstrap"));
+  static_cast<void>(owner.OpenPoseObserver(OpenRequest(identity)));
+  ASSERT_FALSE(owner.ObserveSessionPose(ObserveRequest(identity, 1U)).refusal.has_value());
+  const auto read = owner.ReadSceneRuntime();
+  ASSERT_EQ(read.snapshot.pose_sources.size(), 1U);
+  ASSERT_TRUE(read.snapshot.pose_sources.front().fresh);
+  ASSERT_TRUE(read.change.fresh_until_ns.has_value());
+  EXPECT_EQ(*read.change.fresh_until_ns,
+            read.snapshot.pose_sources.front().observation.expires_at_ns);
+  EXPECT_FALSE(owner.SceneRuntimeChangedSince(read.change));
+  // Reads change nothing.
+  static_cast<void>(owner.ReadSceneRuntime());
+  static_cast<void>(owner.Snapshot());
+  EXPECT_FALSE(owner.SceneRuntimeChangedSince(read.change));
+  now = *read.change.fresh_until_ns;
+  EXPECT_FALSE(owner.SceneRuntimeChangedSince(read.change));
+  now = *read.change.fresh_until_ns + 1;
+  EXPECT_TRUE(owner.SceneRuntimeChangedSince(read.change));
+  // Expired: the next read has no fresh source left to expire.
+  const auto expired = owner.ReadSceneRuntime();
+  EXPECT_FALSE(expired.snapshot.pose_sources.front().fresh);
+  EXPECT_FALSE(expired.change.fresh_until_ns.has_value());
+  EXPECT_FALSE(owner.SceneRuntimeChangedSince(expired.change));
+  static_cast<void>(owner.ObserveSessionPose(ObserveRequest(identity, 2U)));
+  EXPECT_TRUE(owner.SceneRuntimeChangedSince(expired.change));
+}
+
+TEST(SceneRuntimeStateOwnerSessions, SessionsValueCarriesIdentityAndRows) {
+  SceneRuntimeStateOwner owner([] { return 10; }, [] { return "token"; });
+  const auto identity = RuntimeIdentity(1U);
+  static_cast<void>(
+      owner.EstablishOrAdoptFinalizedOpenRuntime(identity, 1U, "bootstrap"));
+  const auto opened = owner.OpenPoseObserver(OpenRequest(identity));
+  EXPECT_EQ(
+      content_identity::canonical_json(PoseObserverSessionsValue(opened.sessions)),
+      R"({"runtime_identity":{"deployment_generation":1,"graph_revision":"graph-1","program_generation":1,"retained_bundle_id":"bundle-1","runtime_generation":1},"sessions":[{"source_epoch":"epoch-a","source_epoch_order":1,"source_id":"source-1"}]})");
+  EXPECT_EQ(content_identity::canonical_json(
+                PoseObserverSessionsValue(PoseObserverSessionsView{})),
+            R"({"runtime_identity":null,"sessions":[]})");
 }
 
 } // namespace

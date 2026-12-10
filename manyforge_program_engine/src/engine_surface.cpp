@@ -1,710 +1,350 @@
 #include "manyforge_program_engine/engine_surface.hpp"
 
-#include "manyforge_program_engine/json_text.hpp"
-
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/p2_encode.generated.hpp>
+#include <manyforge_private_stream/engine_link.hpp>
+#include <manyforge_private_stream/packet_framing.hpp>
+#include <manyforge_private_stream/private_stream_server.hpp>
+
+#include <sys/socket.h>
+#include <sys/uio.h>
+#include <unistd.h>
 
 #include <algorithm>
-#include <cmath>
-#include <exception>
-#include <set>
-#include <stdexcept>
+#include <array>
+#include <cerrno>
+#include <cstring>
+#include <limits>
+#include <string>
 #include <utility>
 
 namespace manyforge::program_engine {
 namespace {
 
 namespace codes = core::error_codes;
-using Object = CanonicalValue::Object;
+namespace catalog = link::catalog;
+namespace ps = private_stream;
+using Cause = engine_link::CloseCause;
+static_assert(catalog::kP2FrameAnswerBytes <= std::numeric_limits<std::uint32_t>::max());  // PendingSends
 
-/// The runner's request bound (program_link.hpp
-/// kMaximumProgramCommandRequestBytes; the core refuses a longer one first).
-constexpr std::size_t kMaximumRequestBytes = 1024U * 1024U;
-constexpr double kMaximumSafeInteger = 9007199254740991.0;
-/// The text of the engine's answer to a malformed request; the decode
-/// reason follows it.
-constexpr std::string_view kMalformedMessage = "the Program engine refused a malformed request";
-constexpr std::string_view kPathMismatch = "Program-run path and body must match";
-/// runtime.py `preview_node_correction`.
-constexpr std::string_view kPreviewPathMismatch = "Program-run identity in path and body must match";
-constexpr std::string_view kHaltPathMismatch =
-    "Program-run identity in path and body must match";
+/// The text of the engine's answer to a frame it cannot take (as P1's).
+constexpr std::string_view kMalformedMessage = "the Program engine refused a malformed status frame";
 
-[[nodiscard]] CanonicalValue Str(const std::string_view text) {
-  return CanonicalValue(std::string(text));
-}
-[[nodiscard]] CanonicalValue Count(const std::uint64_t value) {
-  return CanonicalValue(static_cast<double>(std::min<std::uint64_t>(
-      value, static_cast<std::uint64_t>(kMaximumSafeInteger))));
-}
-[[nodiscard]] const CanonicalValue *Find(const CanonicalValue &value,
-                                         const std::string_view name) {
-  return value.is_object() ? value.find_object_member(name) : nullptr;
-}
-[[nodiscard]] std::optional<std::uint64_t> SafeInteger(const CanonicalValue *value) {
-  if (value == nullptr || !value->is_number())
-    return std::nullopt;
-  const double number = value->as_number();
-  if (number < 1.0 || number > kMaximumSafeInteger || std::floor(number) != number)
-    return std::nullopt;
-  return static_cast<std::uint64_t>(number);
-}
-[[nodiscard]] TypedError Error(const std::string_view code, std::string message,
-                               Object details = {}) {
-  TypedError error;
-  error.code = std::string(code);
-  error.message = std::move(message);
-  error.details = std::move(details);
-  error.producer = std::string(kEngineProducer);
-  return error;
-}
-[[nodiscard]] TypedError Malformed(const std::string_view reason) {
+[[nodiscard]] std::string MalformedText(const std::string_view reason) {
   std::string message(kMalformedMessage);
   message.append(": ").append(reason);
-  return Error(codes::kProgramEngineRequestInvalid, std::move(message));
-}
-
-/// One command: how it is answered, and how its request decodes.
-struct Route {
-  enum class Kind { kRead, kCommand };
-  Kind kind;
-  /// `{program_run_id, body}`; else the request is the body itself.
-  bool scoped{false};
-  /// The body names its run too; another one is refused with this text.
-  std::string_view mismatch{};
-  /// A command needs its request key (1.15.1).
-  bool keyed{true};
-};
-
-[[nodiscard]] const std::map<std::string_view, Route> &Routes() {
-  using K = Route::Kind;
-  static const std::map<std::string_view, Route> routes{
-      {"health", {K::kRead}},
-      {"diagnostic_health", {K::kRead}},
-      {"runs", {K::kRead}},
-      {"read_run", {K::kRead}},
-      {"cycle_status", {K::kRead}},
-      // A read the loop answers: the selection's artifacts are read on L2
-      // by the identities the Manager names (S1.10b).
-      {"node_availability", {K::kCommand, false, {}, false}},
-      // RP-11: a read the loop answers from the run's memory (and the
-      // host's identity), never a row.
-      {"preview_node_correction", {K::kCommand, true, kPreviewPathMismatch}},
-      // From the last published frame (S2.7).
-      {"read_runtime_controls", {K::kRead}},
-      {"read_runtime_blackboard", {K::kRead}},
-      {"read_persistent_values", {K::kRead}},
-      // Headless observed a committed Apply (app.py "lane", no key).
-      {"reconcile_persistent_values", {K::kCommand, false, {}, false}},
-      // Commands, answered by the loop's cycle owner at acceptance.
-      {"start_run", {K::kCommand}},
-      // The scene preparation (app.py "lane": answered after its work, with
-      // no command key of its own); the cycle owner runs it.
-      {"prepare_applied_scene", {K::kCommand, false, {}, false}},
-      {"reset_cycle", {K::kCommand}},
-      {"apply_recovery_action", {K::kCommand}},
-      {"set_persistent_value", {K::kCommand}},
-      {"reset_persistent_value", {K::kCommand}},
-      {"clear_persistent_values", {K::kCommand}},
-      {"resume_motion", {K::kCommand, true, kPathMismatch}},
-      {"start_motion", {K::kCommand, true, kPathMismatch}},
-      {"prepare_manual_handover", {K::kCommand, true, kPathMismatch}},
-      {"resume_halt", {K::kCommand, true, kHaltPathMismatch}},
-      {"write_runtime_blackboard", {K::kCommand, true, kPathMismatch}},
-      {"stage_manual_result", {K::kCommand, true, kPathMismatch}},
-  };
-  return routes;
-}
-
-[[nodiscard]] bool Exactly(const CanonicalValue &value,
-                           const std::set<std::string_view> &names) {
-  if (!value.is_object() || value.as_object().size() != names.size())
-    return false;
-  return std::all_of(value.as_object().begin(), value.as_object().end(),
-                     [&names](const auto &member) { return names.contains(member.first); });
-}
-
-[[nodiscard]] bool Terminal(const CanonicalValue &run) {
-  const CanonicalValue *state = Find(run, "state");
-  return state != nullptr && state->is_string() &&
-         (state->as_string() == "stopped" || state->as_string() == "succeeded" ||
-          state->as_string() == "failed");
-}
-
-[[nodiscard]] CanonicalValue Delivery(const DeliveryHealth &health,
-                                      const std::string_view schema) {
-  return CanonicalValue(Object{
-      {"schema_version", Str(schema)},
-      {"delivery_failed", CanonicalValue(health.delivery_failed)},
-      {"lost_count", Str(std::to_string(health.lost_count))},
-      {"enqueued_count", Count(health.enqueued_count)},
-      {"sent_count", Str(std::to_string(health.sent_count))},
-      {"capacity", Count(health.capacity)},
-      {"closed", CanonicalValue(health.closed)},
-  });
-}
-
-/// program_cycle.py `program_cycle_event_class`, its parts: the control
-/// key, each group's operator-facing fields, the questions' offers.
-[[nodiscard]] std::vector<CanonicalValue> ControlKey(const CanonicalValue &cycle) {
-  std::vector<CanonicalValue> key;
-  for (const char *name : {"cycle_generation", "execution_control_revision"}) {
-    const CanonicalValue *value = Find(cycle, name);
-    key.push_back(value != nullptr ? *value : CanonicalValue());
-  }
-  return key;
-}
-
-[[nodiscard]] const CanonicalValue *Controls(const CanonicalValue &cycle) {
-  const CanonicalValue *controls = Find(cycle, "runtime_controls");
-  return controls != nullptr && controls->is_object() ? controls : nullptr;
-}
-
-[[nodiscard]] std::vector<std::vector<CanonicalValue>> GroupFacts(const CanonicalValue &cycle) {
-  std::vector<std::vector<CanonicalValue>> rows;
-  const CanonicalValue *controls = Controls(cycle);
-  const CanonicalValue *selections = controls != nullptr ? Find(*controls, "execution_selections") : nullptr;
-  const CanonicalValue *groups = selections != nullptr ? Find(*selections, "groups") : nullptr;
-  if (groups == nullptr || !groups->is_array())
-    return rows;
-  for (const auto &group : groups->as_array()) {
-    std::vector<CanonicalValue> row;
-    for (const char *name :
-         {"group_id", "ordinary_held_node_count", "state", "stop_allowed", "start_allowed",
-          "start_unavailable_reason", "resume_allowed", "resume_unavailable_reason", "runtime_scale_selector",
-          "runtime_scale_unavailable_reason", "stopped_by_node_instance_id"}) {
-      const CanonicalValue *value = Find(group, name);
-      row.push_back(value != nullptr ? *value : CanonicalValue());
-    }
-    rows.push_back(std::move(row));
-  }
-  return rows;
-}
-
-[[nodiscard]] std::vector<std::pair<CanonicalValue, CanonicalValue>> QuestionFacts(const CanonicalValue &cycle) {
-  std::vector<std::pair<CanonicalValue, CanonicalValue>> rows;
-  const CanonicalValue *controls = Controls(cycle);
-  const CanonicalValue *questions = controls != nullptr ? Find(*controls, "operator_questions") : nullptr;
-  if (questions == nullptr || !questions->is_array())
-    return rows;
-  for (const auto &question : questions->as_array()) {
-    if (!question.is_object())
-      continue;
-    const CanonicalValue *id = Find(question, "offer_id");
-    const CanonicalValue *revision = Find(question, "offer_revision");
-    rows.emplace_back(id != nullptr ? *id : CanonicalValue(), revision != nullptr ? *revision : CanonicalValue());
-  }
-  return rows;
+  return message;
 }
 
 }  // namespace
 
-// ---------------------------------------------------------------------------
-// SurfaceState
-// ---------------------------------------------------------------------------
-
-SurfaceState::SurfaceState(const std::size_t retained_runs) : retained_runs_(retained_runs) {
-  if (retained_runs < 1U || retained_runs > kMaximumRetainedRunStatuses)
-    throw std::invalid_argument("the retained run statuses are 1 to 4096");
+StatusPort::StatusPort(const int listener, EventLoop &loop, PublicationFaultLatch &latch,
+                       std::string application_start_id, LogSink &log)
+    : listener_(listener),
+      loop_(loop),
+      latch_(latch),
+      application_start_id_(std::move(application_start_id)),
+      log_(log),
+      frames_(catalog::kP2FrameAnswerBytes, catalog::kP2FrameAnswerOffsets, false) {
+  loop_.AddSource(*this);
 }
 
-void SurfaceState::SetFrame(Frame frame) {
-  // The flat frame names its run (`program_run_id`) beside `run`, which the
-  // DTO pairs with it (ProgramCycleFrameDTO `exact_projection_pairing`).
-  std::optional<RunId> run;
-  if (frame != nullptr)
-    if (const CanonicalValue *status = Find(frame->program_cycle, "run");
-        status != nullptr && status->is_object())
-      if (const auto id = SafeInteger(Find(frame->program_cycle, "program_run_id")))
-        run = *id;
-  const std::lock_guard lock(mutex_);
-  if (run.has_value()) {
-    runs_[*run] = frame;
-    while (runs_.size() > retained_runs_)
-      runs_.erase(runs_.begin());  // The oldest run number goes first.
-  }
-  frame_ = std::move(frame);
+StatusPort::~StatusPort() {
+  Close();
+  loop_.RemoveSource(*this);
 }
 
-SurfaceState::Frame SurfaceState::frame() const {
-  const std::lock_guard lock(mutex_);
-  return frame_;
-}
+void StatusPort::Close() noexcept { Drop(Cause::kClosedHere, {}); }
 
-std::optional<CanonicalValue> SurfaceState::RunStatus(const RunId run) const {
-  Frame frame;
-  {
-    const std::lock_guard lock(mutex_);
-    const auto found = runs_.find(run);
-    if (found == runs_.end())
-      return std::nullopt;
-    frame = found->second;
-  }
-  const CanonicalValue *status = Find(frame->program_cycle, "run");
-  if (status == nullptr)
-    return std::nullopt;
-  return *status;
-}
-
-void SurfaceState::PublishValues(Object values) {
-  auto published = std::make_shared<const CanonicalValue>(CanonicalValue(std::move(values)));
-  const std::lock_guard lock(mutex_);
-  values_ = std::move(published);
-}
-
-std::shared_ptr<const CanonicalValue> SurfaceState::values() const {
-  const std::lock_guard lock(mutex_);
-  return values_;
-}
-
-std::vector<CanonicalValue> SurfaceState::Runs() const {
-  std::vector<Frame> frames;
-  {
-    const std::lock_guard lock(mutex_);
-    for (const auto &[id, frame] : runs_)
-      frames.push_back(frame);
-  }
-  std::vector<CanonicalValue> runs;
-  for (const auto &frame : frames)
-    if (const CanonicalValue *status = Find(frame->program_cycle, "run"))
-      runs.push_back(*status);
-  return runs;
-}
-
-// ---------------------------------------------------------------------------
-// P2
-// ---------------------------------------------------------------------------
-
-bool IsCriticalChange(const CanonicalValue *previous, const CanonicalValue &next) {
-  // program_cycle.py `program_cycle_event_class` (the runner's, app.py
-  // 464-487), on the flat frame: critical when the cycle's control key
-  // moved, or a group's operator-facing fields or the questions' offers
-  // changed; anything else is node progress.
-  return previous == nullptr || ControlKey(*previous) != ControlKey(next) ||
-         GroupFacts(*previous) != GroupFacts(next) || QuestionFacts(*previous) != QuestionFacts(next);
-}
-
-StatusPublication::StatusPublication(StatusOutlet &outlet, SurfaceState &state)
-    : outlet_(outlet), state_(state) {}
-
-StatusPublication::~StatusPublication() { Close(); }
-
-void StatusPublication::Update(std::shared_ptr<const CycleFrame> frame) {
-  // OD-467: P1's reads see the frame from here, on the loop and in its
-  // order, before any reply the loop sends after it.
-  state_.SetFrame(std::move(frame));
-}
-
-void StatusPublication::Send(std::shared_ptr<const CycleFrame> frame) {
-  // The socket's copy is the writer's.
-  {
-    const std::lock_guard lock(mutex_);
-    pending_ = std::move(frame);
-  }
-  ready_.notify_one();
-}
-
-void StatusPublication::Start() {
-  writer_ = std::jthread([this](const std::stop_token stop) { Write(stop); });
-}
-
-void StatusPublication::Close() {
-  if (writer_.joinable()) {
-    writer_.request_stop();
-    ready_.notify_all();
-    writer_.join();
-  }
-}
-
-bool StatusPublication::WritePending() {
-  std::shared_ptr<const CycleFrame> frame;
-  {
-    const std::lock_guard lock(mutex_);
-    frame = std::exchange(pending_, nullptr);
-  }
-  if (frame == nullptr)
-    return false;
-  std::string text;
-  try {
-    text = content_identity::canonical_json(frame->program_cycle);
-  } catch (const std::exception &) {
-    return true;  // Not encodable: not published; the next change is.
-  }
-  const bool critical = IsCriticalChange(
-      previous_ != nullptr ? &previous_->program_cycle : nullptr, frame->program_cycle);
-  outlet_.Publish(std::move(text), critical);
-  previous_ = std::move(frame);
-  return true;
-}
-
-void StatusPublication::Write(const std::stop_token stop) {
-  while (!stop.stop_requested()) {
-    {
-      std::unique_lock lock(mutex_);
-      if (!ready_.wait(lock, stop, [this] { return pending_ != nullptr; }))
-        return;
-    }
-    static_cast<void>(WritePending());
-  }
-}
-
-// ---------------------------------------------------------------------------
-// P1
-// ---------------------------------------------------------------------------
-
-ProgramCommandIntake::ProgramCommandIntake(CommandTransport &transport, Poster post,
-                                           const SurfaceState &state,
-                                           const CommandFence &fence, SurfaceFacts facts)
-    : transport_(transport), post_(std::move(post)), state_(state), fence_(fence),
-      facts_(std::move(facts)) {}
-
-ProgramCommandIntake::~ProgramCommandIntake() { Close(); }
-
-void ProgramCommandIntake::Start() {
-  replier_ = std::jthread([this](const std::stop_token stop) { Replier(stop); });
-  intake_ = std::jthread([this](const std::stop_token stop) { Intake(stop); });
-}
-
-void ProgramCommandIntake::Close() {
-  if (intake_.joinable()) {
-    intake_.request_stop();
-    intake_.join();
-  }
-  if (replier_.joinable()) {
-    replier_.request_stop();
-    ready_.notify_all();
-    replier_.join();
-  }
-}
-
-void ProgramCommandIntake::Accepted(const std::uint64_t reply_id, Object row) {
-  QueueValue(reply_id, CanonicalValue(Object{
-                           {"schema_version", Str(kProgramCommandReplySchema)},
-                           {"command", CanonicalValue(std::move(row))},
-                       }));
-}
-
-void ProgramCommandIntake::Refused(const std::uint64_t reply_id, TypedError refusal) {
-  QueueError(reply_id, refusal);
-}
-
-void ProgramCommandIntake::Answered(const std::uint64_t reply_id, CanonicalValue value) {
-  QueueValue(reply_id, std::move(value));
-}
-
-void ProgramCommandIntake::Queue(const std::uint64_t token, CanonicalValue envelope) {
-  {
-    const std::lock_guard lock(mutex_);
-    replies_.push_back(Reply{token, std::move(envelope)});
-  }
-  ready_.notify_one();
-}
-
-void ProgramCommandIntake::QueueValue(const std::uint64_t token, CanonicalValue value) {
-  Queue(token, CanonicalValue(Object{
-                   {"api_version", Str(kProgramCommandReplyApiVersion)},
-                   {"ok", CanonicalValue(true)},
-                   {"value", std::move(value)},
-               }));
-}
-
-void ProgramCommandIntake::QueueError(const std::uint64_t token, const TypedError &error) {
-  Queue(token, CanonicalValue(Object{
-                   {"api_version", Str(kProgramCommandReplyApiVersion)},
-                   {"ok", CanonicalValue(false)},
-                   {"error", CanonicalValue(Object{
-                                 {"code", Str(error.code)},
-                                 {"details", CanonicalValue(error.details)},
-                                 {"message", Str(error.message)},
-                                 {"producer", Str(error.producer.empty()
-                                                      ? kEngineProducer
-                                                      : std::string_view(error.producer))},
-                             })},
-               }));
-}
-
-CanonicalValue ProgramCommandIntake::Health() const {
-  // runtime.py `health()` without the model transport, its snapshot source
-  // and the simulation port, which are no longer the engine's (O13: the
-  // model receiver and the host's simulator element): v3.
-  return CanonicalValue(Object{
-      {"schema_version", Str(kProgramRunnerHealthSchema)},
-      {"owner_id", Str(kEngineOwnerId)},
-      {"application_start_id", Str(facts_.application_start_id)},
-      {"started", CanonicalValue(true)},
-      {"closed", CanonicalValue(false)},
-  });
-}
-
-CanonicalValue ProgramCommandIntake::DiagnosticHealth() const {
-  const DeliveryHealth records = facts_.record_health ? facts_.record_health() : DeliveryHealth{};
-  const DeliveryHealth attempts =
-      facts_.attempt_health ? facts_.attempt_health() : DeliveryHealth{};
-  // v3 (OD-455): the standalone records' delivery's members, and the
-  // node-attempt delivery's beside them.
-  Object out = Delivery(records, kProgramDiagnosticHealthSchema).as_object();
-  out.emplace_back("node_attempts", Delivery(attempts, kProgramNodeAttemptHealthSchema));
-  return CanonicalValue(std::move(out));
-}
-
-void ProgramCommandIntake::Dispatch(CommandRequest request) {
-  const std::uint64_t token = request.token;
-  try {
-    auto parsed = json_text::Parse(request.bytes, kMaximumRequestBytes);
-    if (const auto *reason = std::get_if<std::string>(&parsed)) {
-      QueueError(token, Malformed(*reason));
-      return;
-    }
-    const CanonicalValue &envelope = std::get<CanonicalValue>(parsed);
-    const CanonicalValue *version = Find(envelope, "api_version");
-    const CanonicalValue *command = Find(envelope, "command");
-    const CanonicalValue *body = Find(envelope, "request");
-    if (!Exactly(envelope, {"api_version", "command", "request"}) ||
-        !version->is_string() || version->as_string() != kProgramCommandRequestApiVersion ||
-        !command->is_string() || !body->is_object()) {
-      QueueError(token, Malformed("the envelope is not {api_version, command, request}"));
-      return;
-    }
-    const std::string &name = command->as_string();
-    const auto route = Routes().find(name);
-    if (route == Routes().end()) {
-      QueueError(token, Malformed("unknown command `" + name + "`"));
-      return;
-    }
-    switch (route->second.kind) {
-      case Route::Kind::kRead:
-        break;
-      case Route::Kind::kCommand: {
-        OperatorCommand posted;
-        posted.reply_id = token;
-        posted.kind = name;
-        const CanonicalValue *members = body;
-        if (route->second.scoped) {
-          const auto run = SafeInteger(Find(*body, "program_run_id"));
-          const CanonicalValue *inner = Find(*body, "body");
-          if (!Exactly(*body, {"program_run_id", "body"}) || !run.has_value() ||
-              !inner->is_object()) {
-            QueueError(token, Malformed("the request is not {program_run_id, body}"));
-            return;
-          }
-          if (!route->second.mismatch.empty()) {
-            const auto named = SafeInteger(Find(*inner, "program_run_id"));
-            if (!named.has_value()) {
-              QueueError(token, Malformed("the body names no program_run_id"));
-              return;
-            }
-            if (*named != *run) {
-              QueueError(token, Error(codes::kProgramRunPathInvalid,
-                                      std::string(route->second.mismatch)));
-              return;
-            }
-          }
-          posted.program_run_id = *run;
-          members = inner;
-        }
-        if (auto refusal = fence_.Refusal()) {
-          QueueError(token, *refusal);
-          return;
-        }
-        const CanonicalValue *key = Find(*members, "request_key");
-        const bool has_key = key != nullptr && key->is_string() && !key->as_string().empty();
-        if (route->second.keyed && !has_key) {
-          QueueError(token, Error(codes::kRequestKeyRequired,
-                                  "the forwarded request carries no request key"));
-          return;
-        }
-        if (has_key)
-          posted.request_key = key->as_string();
-        posted.members = members->as_object();
-        post_(std::move(posted));
-        return;
-      }
-    }
-    // Reads: answered here from the last published state; the loop is not
-    // asked.
-    if (name == "health" || name == "diagnostic_health" || name == "cycle_status") {
-      if (!Exactly(*body, {})) {
-        QueueError(token, Malformed("invalid `" + name + "` request members"));
-        return;
-      }
-      if (name == "health") {
-        QueueValue(token, Health());
-      } else if (name == "diagnostic_health") {
-        QueueValue(token, DiagnosticHealth());
-      } else {
-        // runtime.py `cycle_status()`: the complete current frame.
-        const auto frame = state_.frame();
-        if (frame == nullptr) {
-          QueueError(token, Error(codes::kProgramRunnerUnavailable,
-                                  "the Program engine has published no cycle yet"));
-          return;
-        }
-        QueueValue(token, frame->program_cycle);
-      }
-      return;
-    }
-    if (name == "read_runtime_blackboard" || name == "read_persistent_values") {
-      // From what the loop last published (with the status frames, at most
-      // 50 ms behind a change); the loop is not asked.
-      const bool blackboard = name == "read_runtime_blackboard";
-      const auto run = SafeInteger(Find(*body, "program_run_id"));
-      if (blackboard ? !(Exactly(*body, {"program_run_id"}) && run.has_value()) : !Exactly(*body, {})) {
-        QueueError(token, Malformed("invalid `" + name + "` request members"));
-        return;
-      }
-      const auto values = state_.values();
-      const CanonicalValue *view =
-          values != nullptr ? Find(*values, blackboard ? "runtime_blackboard" : "persistent_values")
-                            : nullptr;
-      if (blackboard) {
-        const auto named = view != nullptr ? SafeInteger(Find(*view, "program_run_id")) : std::nullopt;
-        if (named != run) {
-          QueueError(token, Error(codes::kProgramRunNotFound,
-                                  "Program run " + std::to_string(*run) + " holds no values now"));
-          return;
-        }
-      } else if (view == nullptr || view->is_null()) {
-        const CanonicalValue *configured =
-            values != nullptr ? Find(*values, "persistent_register_configured") : nullptr;
-        if (configured != nullptr && configured->is_bool() && !configured->as_bool()) {
-          QueueError(token, Error(codes::kPersistentKeyRegisterUnavailable,
-                                  "persistent key register is unavailable"));
-          return;
-        }
-        QueueError(token, Error(codes::kPersistentKeyActivationUnavailable,
-                                "the Applied Program's stored values are not known yet"));
-        return;
-      }
-      QueueValue(token, *view);
-      return;
-    }
-    if (name == "read_runtime_controls") {
-      // runtime.py `read_runtime_controls`: the run's
-      // `manyforge.program_runtime_control_projection.v11`, as the loop last
-      // published it with the frame (`runtime_controls`); the loop is not
-      // asked.
-      const auto run = SafeInteger(Find(*body, "program_run_id"));
-      if (!Exactly(*body, {"program_run_id"}) || !run.has_value()) {
-        QueueError(token, Malformed("invalid `" + name + "` request members"));
-        return;
-      }
-      const auto frame = state_.frame();
-      const CanonicalValue *controls = frame != nullptr ? Find(frame->program_cycle, "runtime_controls") : nullptr;
-      if (controls == nullptr || !controls->is_object() ||
-          SafeInteger(Find(*controls, "program_run_id")) != run) {
-        QueueError(token, Error(codes::kProgramRunNotFound,
-                                "Program run " + std::to_string(*run) + " has no runtime controls now"));
-        return;
-      }
-      QueueValue(token, *controls);
-      return;
-    }
-    if (name == "read_run") {
-      const auto run = SafeInteger(Find(*body, "program_run_id"));
-      if (!Exactly(*body, {"program_run_id"}) || !run.has_value()) {
-        QueueError(token, Malformed("invalid `" + name + "` request members"));
-        return;
-      }
-      auto status = state_.RunStatus(*run);
-      if (!status.has_value()) {
-        QueueError(token, Error(codes::kProgramRunNotFound,
-                                "Program run " + std::to_string(*run) + " is not known"));
-        return;
-      }
-      QueueValue(token, std::move(*status));
-      return;
-    }
-    // runs: {active_only?: bool = false, limit?: 1..4096 = 128}.
-    bool active_only = false;
-    std::uint64_t limit = 128U;
-    for (const auto &[member, value] : body->as_object()) {
-      if (member == "active_only" && value.is_bool()) {
-        active_only = value.as_bool();
-      } else if (member == "limit" && SafeInteger(&value).has_value() &&
-                 *SafeInteger(&value) <= 4096U) {
-        limit = *SafeInteger(&value);
-      } else {
-        QueueError(token, Malformed("invalid `" + name + "` request members"));
-        return;
-      }
-    }
-    CanonicalValue::Array runs;
-    bool truncated = false;
-    for (auto &run : state_.Runs()) {
-      if (active_only && Terminal(run))
+void StatusPort::OnReadable(EventLoop &) {
+  for (;;) {
+    const int accepted = ::accept4(listener_, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+    if (accepted < 0) {
+      if (errno == EINTR || errno == ECONNABORTED)
         continue;
-      if (runs.size() >= limit) {
-        truncated = true;
-        break;
-      }
-      runs.push_back(std::move(run));
+      return;  // EAGAIN: none left.
     }
-    QueueValue(token, CanonicalValue(Object{
-                          {"schema_version", Str(kProgramRunIndexSchema)},
-                          {"owner_id", Str(kEngineOwnerId)},
-                          {"application_start_id", Str(facts_.application_start_id)},
-                          {"active_only", CanonicalValue(active_only)},
-                          {"truncated", CanonicalValue(truncated)},
-                          {"runs", CanonicalValue(std::move(runs))},
-                      }));
-  } catch (const std::exception &) {
-    // An unexpected failure: Headless reports the answer invalid (app.py
-    // `_reply_for`).
-    QueueError(token, Error(codes::kProgramRunnerResponseInvalid,
-                            "Program runner returned an invalid response"));
+    if (!ps::PeerIsSameUser(accepted)) {
+      static_cast<void>(::close(accepted));
+      continue;
+    }
+    if (connection_ >= 0) {
+      // The Manager's one connection is open; this one is no Manager's.
+      static_cast<void>(::close(accepted));
+      log_.Warning(codes::kProgramEngineRequestInvalid,
+                   "a second Program status connection was closed: the Manager's is open");
+      continue;
+    }
+    Open(accepted);
   }
 }
 
-std::size_t ProgramCommandIntake::SendQueued() {
-  std::deque<Reply> replies;
-  {
-    const std::lock_guard lock(mutex_);
-    replies.swap(replies_);
-  }
-  for (auto &reply : replies) {
-    std::string bytes;
-    try {
-      bytes = content_identity::canonical_json(reply.envelope);
-    } catch (const std::exception &) {
-      bytes = content_identity::canonical_json(CanonicalValue(Object{
-          {"api_version", Str(kProgramCommandReplyApiVersion)},
-          {"ok", CanonicalValue(false)},
-          {"error", CanonicalValue(Object{
-                        {"code", Str(codes::kProgramRunnerResponseInvalid)},
-                        {"details", CanonicalValue(Object{})},
-                        {"message", Str("Program runner returned an invalid response")},
-                        {"producer", Str(kEngineProducer)},
-                    })},
-      }));
-    }
-    try {
-      transport_.Reply(reply.token, std::move(bytes));
-    } catch (const std::exception &) {
-      // The connection is gone (the transport closed): the reply is dropped,
-      // as a response to a closed connection was.
-    }
-  }
-  return replies.size();
+void StatusPort::Open(const int connection) {
+  connection_ = connection;
+  greeted_ = false;
+  over_ = false;
+  message_.clear();
+  // Raises the send buffer toward the frame bound (the kernel caps it); a
+  // packet is a quarter of what one send carries (packet_framing.hpp).
+  // OD-498 (a) C-2: the connection's one buffer of kept messages, allocated
+  // at link open and released with the link.
+  pending_.Open(catalog::kP2FrameAnswerBytes);
+  const std::size_t capacity = ps::AtomicResponseCapacity(connection_, catalog::kP2FrameAnswerBytes);
+  packet_size_ = ps::PacketSize(capacity);
+  loop_.AddSource(source_);
+  if (capacity == 0U)
+    Drop(Cause::kPeerClosed, "the connection's send buffer cannot be read");
 }
 
-void ProgramCommandIntake::Intake(const std::stop_token stop) {
-  while (!stop.stop_requested()) {
-    auto request = transport_.Next();
-    if (!request.has_value())
-      return;
-    Dispatch(std::move(*request));
-  }
-}
+void StatusPort::Connection::OnReadable(EventLoop &) { port_.Read(); }
+void StatusPort::Connection::OnWritable(EventLoop &) { port_.Write(); }
 
-void ProgramCommandIntake::Replier(const std::stop_token stop) {
-  while (!stop.stop_requested()) {
-    {
-      std::unique_lock lock(mutex_);
-      if (!ready_.wait(lock, stop, [this] { return !replies_.empty(); }))
+void StatusPort::Read() {
+  while (connection_ >= 0) {
+    // Never waits: the deadline is now (poll's timeout 0).
+    switch (ps::ReadPacket(connection_, -1, message_, catalog::kP2FrameRequestBytes, over_,
+                           ps::FramingClock::now())) {
+      case ps::PacketRead::kMore:
+        continue;
+      case ps::PacketRead::kLast:
+        Handle();
+        message_.clear();
+        over_ = false;
+        return;  // One message per round.
+      case ps::PacketRead::kTimedOut:
+        return;  // The rest of the message at a later round.
+      case ps::PacketRead::kEnd:
+      case ps::PacketRead::kTruncated:
+        Drop(Cause::kPeerClosed, "the Manager closed the status connection");
+        return;
+      default:
+        Drop(Cause::kReceiveFailed, "a status packet could not be read");
         return;
     }
-    static_cast<void>(SendQueued());
   }
+}
+
+void StatusPort::Handle() {
+  if (over_) {
+    SendErrorFrame(codes::kProgramEngineRequestInvalid, MalformedText("the frame passes its byte bound"));
+    return;
+  }
+  const auto *data = reinterpret_cast<const std::uint8_t *>(message_.data());
+  flatbuffers::Verifier::Options options;
+  options.max_depth = catalog::kP2FrameVerifierMaxDepth;
+  options.max_tables = catalog::kP2FrameVerifierMaxTables;
+  flatbuffers::Verifier verifier(data, message_.size(), options);
+  if (!link::VerifyP2FrameBuffer(verifier)) {
+    SendErrorFrame(codes::kProgramEngineRequestInvalid, MalformedText("the frame does not verify"));
+    return;
+  }
+  const link::P2Frame *root = link::GetP2Frame(data);
+  if (const link::ErrorFrame *peer = root->message_as_error()) {
+    Drop(Cause::kPeerError, peer->error()->code()->string_view());
+    return;
+  }
+  if (greeted_) {
+    // The Manager sends nothing after its Hello but its error frame.
+    SendErrorFrame(codes::kProgramEngineRequestInvalid, MalformedText("a frame after the hello"));
+    return;
+  }
+  const link::Hello *hello = root->message_as_hello();
+  if (hello == nullptr || hello->role() != link::Role::manager) {
+    SendErrorFrame(codes::kProgramEngineRequestInvalid, MalformedText("the first frame is not the Manager's hello"));
+    return;
+  }
+  if (hello->schema_version() != catalog::kP2FrameSchemaVersion) {
+    SendErrorFrame(codes::kLinkSchemaVersionMismatch,
+                   "the Program engine sends P2 schema version " + std::to_string(catalog::kP2FrameSchemaVersion) +
+                       ", the Manager reads version " + std::to_string(hello->schema_version()));
+    return;
+  }
+  Greet();
+}
+
+void StatusPort::Greet() {
+  link::HelloIn hello;
+  hello.role = link::Role::program_runner;
+  hello.application_start_id = application_start_id_;
+  hello.schema_version = catalog::kP2FrameSchemaVersion;
+  link::P2FrameIn root;
+  root.message = {link::P2Message::hello, &hello};
+  frames_.Begin();
+  Send(frames_.Finish(link::Encode(frames_, root), link::P2FrameIdentifier()), 0U);
+  if (connection_ < 0)
+    return;
+  // C8: the snapshot of the state now (sequence 1); every later delta is
+  // against it. An encoding the stream refuses is an engine defect (thrown,
+  // the loop's internal error).
+  greeted_ = true;
+  const auto snapshot = stream_.Snapshot(*cycle_);
+  Send(snapshot, stream_.sequence());
+}
+
+std::optional<link::P2EventClass> StatusPort::Prepare() {
+  if (!greeted_)
+    return std::nullopt;
+  return stream_.Prepare(*cycle_);
+}
+
+void StatusPort::Publish() {
+  if (!greeted_)
+    return;
+  const auto delta = stream_.Encode();
+  Send(delta, stream_.sequence());
+}
+
+void StatusPort::Send(const std::span<const std::uint8_t> bytes, const std::uint64_t sequence) {
+  if (connection_ < 0)
+    return;
+  if (bytes.empty()) {
+    Drop(Cause::kViolation, "a P2 message could not be encoded");
+    return;
+  }
+  const bool watched = !pending_.empty();
+  const PendingSends::Outcome outcome = pending_.Send(connection_, packet_size_, bytes);
+  if ((outcome == PendingSends::Outcome::kSent || outcome == PendingSends::Outcome::kKept) && sequence != 0U)
+    last_sent_ = sequence;  // In order behind the kept ones (E5).
+  Sent(outcome, watched);
+}
+
+void StatusPort::Write() {
+  if (connection_ >= 0 && !pending_.empty())
+    Sent(pending_.Flush(connection_, packet_size_), true);
+}
+
+void StatusPort::Sent(const PendingSends::Outcome outcome, const bool watched) {
+  switch (outcome) {
+    case PendingSends::Outcome::kSent:
+      if (watched)
+        loop_.WatchWritable(source_, false);
+      return;
+    case PendingSends::Outcome::kKept:
+      if (!watched)
+        loop_.WatchWritable(source_, true);
+      return;
+    case PendingSends::Outcome::kNoRoom:
+      // OD-470 (w), OD-498 (a) C-2: the kept messages leave no room for
+      // this one: the Manager stopped reading (components never stall).
+      Drop(Cause::kPeerStoppedReading, "the Manager stopped reading the Program status");
+      return;
+    case PendingSends::Outcome::kFailed:
+      Drop(Cause::kPeerClosed, std::strerror(pending_.error()));  // The Manager is gone.
+      return;
+  }
+}
+
+void StatusPort::SendErrorFrame(const std::string_view code, const std::string &message) {
+  // Codes without a details shape of their own (error_details.fbs).
+  const engine_link::PlainError error(code, message, kEngineProducer);
+  link::ErrorFrameIn frame;
+  frame.error = &error.in();
+  link::P2FrameIn root;
+  root.message = {link::P2Message::error, &frame};
+  frames_.Begin();
+  Send(frames_.Finish(link::Encode(frames_, root), link::P2FrameIdentifier()), 0U);
+  Drop(Cause::kViolation, std::string(code) + ": " + message);
+}
+
+void StatusPort::Drop(const Cause cause, const std::string_view detail) noexcept {
+  if (connection_ < 0)
+    return;
+  loop_.RemoveSource(source_);
+  static_cast<void>(::shutdown(connection_, SHUT_RDWR));
+  static_cast<void>(::close(connection_));
+  connection_ = -1;
+  greeted_ = false;
+  over_ = false;
+  message_.clear();
+  pending_.Close();  // Leaving the epoll set ended its writability watch.
+  if (cause == Cause::kClosedHere)
+    return;
+  std::string message = "the Manager's Program status connection closed (" +
+                        std::string(engine_link::CloseCauseName(cause)) + "): " + std::string(detail);
+  log_.Warning(codes::kManagerConnectionLost, message);
+  latch_.LatchLinkFault(LinkId::kManager, std::move(message));
+}
+
+// --- PendingSends ---
+
+void PendingSends::Open(const std::size_t message_bytes) {
+  // Not zeroed: its pages are taken as messages are kept.
+  capacity_ = message_bytes + sizeof(Length);
+  ring_ = std::make_unique_for_overwrite<std::uint8_t[]>(capacity_);
+  head_ = size_ = head_left_ = 0U;
+  error_ = 0;
+}
+
+void PendingSends::Close() noexcept {
+  ring_.reset();
+  capacity_ = head_ = size_ = head_left_ = 0U;
+}
+
+PendingSends::Outcome PendingSends::Send(const int fd, const std::size_t packet_size,
+                                         const std::span<const std::uint8_t> bytes) noexcept {
+  if (sizeof(Length) + bytes.size() > capacity_ - size_)
+    return Outcome::kNoRoom;
+  const auto length = static_cast<Length>(bytes.size());
+  Put(&length, sizeof(length));
+  Put(bytes.data(), bytes.size());
+  return Flush(fd, packet_size);
+}
+
+PendingSends::Outcome PendingSends::Flush(const int fd, const std::size_t packet_size) noexcept {
+  while (size_ > 0U) {
+    if (head_left_ == 0U) {
+      Length length = 0U;
+      Take(&length, sizeof(length));
+      head_left_ = length;
+    }
+    // The head message's next packet (packet_framing.hpp): every packet
+    // starts with its marker, more or last.
+    const bool continued = head_left_ > packet_size - 1U;
+    const std::size_t part = continued ? packet_size - 1U : head_left_;
+    const std::size_t first = std::min(part, capacity_ - head_);
+    char marker = continued ? ps::kMorePacket : ps::kLastPacket;
+    std::array<iovec, 3> packet{{{&marker, 1U}, {ring_.get() + head_, first}, {ring_.get(), part - first}}};
+    msghdr message{};
+    message.msg_iov = packet.data();
+    message.msg_iovlen = packet.size();
+    for (;;) {
+      if (::sendmsg(fd, &message, MSG_NOSIGNAL | MSG_DONTWAIT) >= 0)
+        break;  // SEQPACKET: the whole packet.
+      if (errno == EINTR)
+        continue;
+      if (errno == EAGAIN || errno == EWOULDBLOCK)
+        return Outcome::kKept;  // The rest when the connection is writable.
+      error_ = errno;
+      return Outcome::kFailed;
+    }
+    Skip(part);
+    head_left_ -= part;
+  }
+  head_ = 0U;
+  return Outcome::kSent;
+}
+
+void PendingSends::Put(const void *bytes, const std::size_t size) noexcept {
+  const std::size_t at = (head_ + size_) % capacity_;
+  const std::size_t first = std::min(size, capacity_ - at);
+  const auto *from = static_cast<const std::uint8_t *>(bytes);
+  std::memcpy(ring_.get() + at, from, first);
+  std::memcpy(ring_.get(), from + first, size - first);
+  size_ += size;
+}
+
+void PendingSends::Take(void *bytes, const std::size_t size) noexcept {
+  const std::size_t first = std::min(size, capacity_ - head_);
+  auto *to = static_cast<std::uint8_t *>(bytes);
+  std::memcpy(to, ring_.get() + head_, first);
+  std::memcpy(to + first, ring_.get(), size - first);
+  Skip(size);
+}
+
+void PendingSends::Skip(const std::size_t size) noexcept {
+  head_ = (head_ + size) % capacity_;
+  size_ -= size;
 }
 
 }  // namespace manyforge::program_engine

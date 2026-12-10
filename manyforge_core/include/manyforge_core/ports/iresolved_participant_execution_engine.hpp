@@ -200,14 +200,11 @@ class IResolvedParticipantExecutionEngine {
                                                    std::uint64_t) {}
   virtual bool notify_exact_gripper_owner_loss_recorded(const std::string&, std::uint64_t,
                                                         std::uint64_t) { return false; }
-  /// Cancel or reset the exact subordinate gripper generation without routing
-  /// through the motion state machine. Reset is invoked only after the
-  /// addressed owner has either observed an ordinary terminal generation or
-  /// committed an immutable containment certificate. In the latter case the
-  /// backend may already have advanced to a newer idle generation.
-  virtual Result<std::uint64_t> stop_gripper(const std::string& gripper_id,
-                                             std::uint64_t expected_command_id,
-                                             std::uint64_t expected_generation) = 0;
+  /// Reset the exact subordinate gripper generation without routing through
+  /// the motion state machine. Reset is invoked only after the addressed
+  /// owner has either observed an ordinary terminal generation or committed
+  /// an immutable containment certificate. In the latter case the backend may
+  /// already have advanced to a newer idle generation.
   virtual Result<void> reset_gripper(const std::string& gripper_id,
                                      std::uint64_t expected_command_id,
                                      std::uint64_t expected_generation) = 0;

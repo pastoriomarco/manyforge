@@ -36,23 +36,16 @@ ExecutionCommandExceptionError(const std::exception &error);
 [[nodiscard]] CanonicalValue
 SceneRevisionValue(const core::SceneRevision &value);
 
+/// A motion path preview's shape (limits, binding order, pairs, samples,
+/// diagnostic identity); throws when it crosses one.
+void CheckMotionPathPreview(const core::MotionPathPreview &path,
+                            const core::RuntimeParticipantBindingDTO &direct_control_binding,
+                            const std::string *diagnostic_reason = nullptr);
+
 [[nodiscard]] CanonicalValue MotionPathPreviewValue(
     const core::MotionPathPreview &path,
     const core::RuntimeParticipantBindingDTO &direct_control_binding,
     const std::string *diagnostic_reason = nullptr);
-
-[[nodiscard]] CanonicalValue MotionPreviewReceiptValue(
-    const core::MotionPreviewResultDTO &preview,
-    const core::OperationIntentDTO &intent,
-    const core::ContentDigest &intent_digest,
-    const core::RuntimeParticipantBindingDTO &direct_control_binding,
-    const CanonicalValue &path_preview);
-
-[[nodiscard]] CanonicalValue CapabilityCommandPreviewReceiptValue(
-    const core::CapabilityCommandPreviewResultDTO &preview,
-    const core::OperationIntentDTO &intent,
-    const core::ContentDigest &intent_digest,
-    const std::optional<RetainedGripperPositionLimits> &limits);
 
 [[nodiscard]] CanonicalValue
 MotionSpecValue(const core::MotionSpecDTO &motion);
@@ -114,16 +107,9 @@ void AppendStopStreamFacts(CanonicalValue::Object &state,
 [[nodiscard]] CanonicalValue::Object
 EngineRunScopeValue(const core::ProgramExecutionScopeStateDTO &scope,
                     const core::StopStreamFactsDTO &facts);
-[[nodiscard]] CanonicalValue::Object
-EngineOpenRunValue(std::uint64_t program_run_id, core::CellAdmissionClaimGeneration generation,
-                   engine_facts::RunScopeRead scope);
 [[nodiscard]] CanonicalValue IoSignalResponseValue(const TargetObservationQuery &query,
                                                   const core::IoSignalObservationDTO &observation,
                                                   std::string_view command);
-
-[[nodiscard]] CanonicalValue::Object
-EngineOperationAssessmentValue(const core::OperationStateDTO &operation, bool resident,
-                               const CanonicalValue *assessment, const CanonicalValue *participants);
 
 [[nodiscard]] CanonicalValue::Object EngineStopResultValue(const core::StopEventStatusDTO &status);
 [[nodiscard]] CanonicalValue::Object
@@ -136,12 +122,6 @@ EngineResetPositionCapabilityValue(bool available, const std::optional<std::stri
 [[nodiscard]] CanonicalValue::Object
 EngineCellFactValue(const core::AuthoringAdmissionDTO &authoring, CanonicalValue runtime_faults,
                     CanonicalValue::Object component_fields);
-[[nodiscard]] engine_facts::SubjectValue
-EngineActiveTcpFact(CanonicalValue component, CanonicalValue entry,
-                    CanonicalValue generation, CanonicalValue sequence);
-[[nodiscard]] engine_facts::SubjectValue
-EngineGraspLostFact(CanonicalValue component, CanonicalValue target,
-                    CanonicalValue object, CanonicalValue sequence);
 [[nodiscard]] std::optional<CanonicalValue::Object>
 EngineIoWatchMatchValue(const CanonicalValue::Object &response);
 [[nodiscard]] CanonicalValue::Object EngineRuleWatchMatchValue(const core::IoRuleStateFactDTO &match);
@@ -150,19 +130,6 @@ EnginePlanningJobFactValues(const CanonicalValue::Array &jobs);
 [[nodiscard]] CanonicalValue IoOutputWriteResponseValue(const SetOutputResult &written);
 [[nodiscard]] CanonicalValue ApplyOperationRecoveryResponseValue(const core::KernelRecoveryActionResultDTO &result);
 [[nodiscard]] CanonicalValue::Object EngineValueSourceReadyValue(std::uint64_t program_run_id);
-#if defined(MANYFORGE_ROS2_CONTROL_EXECUTION_HOST)
-[[nodiscard]] engine_facts::SubjectValue GripperStatusFact(
-    const ros2_control_execution::Ros2GripperCommandBackend::GripperStatusChange &change);
-#endif
-
-/// The event stream `state` member `operations` (OD-205 (b), OD-213): the
-/// Kernel's change counter, its compact faulted operations and every resident
-/// operation as `read` projects it, from memory. No progress, no times and no
-/// host log line (the `read` encoder keeps those). A resident operation whose
-/// encoded state exceeds `kOperationTableMaximumResidentOperationBytes` is
-/// listed with `operation: null`.
-[[nodiscard]] CanonicalValue
-OperationTableValue(const core::OperationTableDTO &table);
 
 /// Program execution selection reply `manyforge.program_execution_selection.v4`.
 [[nodiscard]] CanonicalValue ProgramSelectionAcceptedValue(
@@ -199,13 +166,11 @@ RecoveryActionResultValue(const core::KernelRecoveryActionResultDTO &value);
 [[nodiscard]] CanonicalValue RuntimeScaleControlStatusValue(
     const core::RuntimeScaleControlStatusDTO &value);
 
-[[nodiscard]] CanonicalValue
-OperationStateValue(const core::OperationStateDTO &value);
-/// `OperationStateValue` for the operations table: without the
-/// participants' `progress`, the operation's `updated_at_ns` and the
-/// collision log line.
-[[nodiscard]] CanonicalValue
-OperationTableStateValue(const core::OperationStateDTO &value);
+/// The execution host's log line for a participant that ended on a runtime
+/// collision (consecutive repeats suppressed; nothing outside the ROS host).
+/// Every reply carrying an operation's full state writes it first (read,
+/// query_operation, control_state), the operations table never.
+void NoteRuntimeCollisionStatus(const core::OperationStateDTO &value);
 
 /// A Program run number, or null for manual work.
 [[nodiscard]] inline CanonicalValue

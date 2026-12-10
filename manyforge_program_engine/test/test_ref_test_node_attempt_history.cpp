@@ -4,6 +4,7 @@
 
 #include "owner_rig_support.hpp"
 #include "real_producer_fixtures.hpp"
+#include "typed_values_support.hpp"
 
 #include <functional>
 #include <set>
@@ -27,6 +28,19 @@ namespace {
   return found;
 }
 
+/// The L1 result value of host request `request` (its arm) with `value`
+/// completed: the members the test does not name take their neutral values
+/// (typed_values_support.hpp), as the schema requires them present.
+[[nodiscard]] Object ResultValue(const OwnerRig &rig, const std::uint64_t request, Object value) {
+  const SentRequest *sent = rig.engine.host.Find(request);
+  if (sent == nullptr)
+    throw std::logic_error("no host request " + std::to_string(request));
+  return completion::Completed(completion::ArmTable("L1Result", sent->arm), std::move(value));
+}
+void Answer(OwnerRig &rig, const std::uint64_t request, Object value) {
+  rig.Result(request, ResultValue(rig, request, std::move(value)));
+}
+
 [[nodiscard]] OwnerRig HistoryRig(const RecoveryPolicy tool = RecoveryPolicy::kFail) {
   OwnerRigOptions options;
   options.history = true;
@@ -36,8 +50,8 @@ namespace {
 // KEEP-AS-REFERENCE test_without_a_sink_no_attempt_is_tracked.
 TEST(NodeAttemptHistoryReference, WithoutASinkNoAttemptIsTracked) {
   OwnerRig rig;
-  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
-  rig.Result(rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
+  Answer(rig, rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+  Answer(rig, rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
   ASSERT_EQ(rig.owner->state(), RunState::kSucceeded);
   EXPECT_EQ(rig.history, nullptr);
   EXPECT_TRUE(rig.records.attempts.empty());
@@ -62,8 +76,8 @@ TEST(NodeAttemptHistoryReference, RunStopClosesEachRunningAttemptWithItsStopResu
     (target == rig.Submit("arm_move") ? arm_cancel : tool_cancel) = cancel->request_id;
   }
   rig.Refuse(arm_cancel, "owner_unreachable");
-  rig.Result(tool_cancel, {{"outcome", Text("cancelling")}});
-  rig.Result(rig.Submit("tool_move"), {{"outcome", Text("interrupted")}});
+  Answer(rig, tool_cancel, {{"outcome", Text("cancelling")}});
+  Answer(rig, rig.Submit("tool_move"), {{"outcome", Text("interrupted")}});
   rig.SettleInterrupted("tool_move");
   const auto arm = AttemptsOf(rig, "arm_move");
   const auto tool = AttemptsOf(rig, "tool_move");
@@ -84,7 +98,7 @@ TEST(NodeAttemptHistoryReference, AFailedAttemptCarriesItsCodeAndTheRetryIsANewA
   OwnerRig rig = HistoryRig(RecoveryPolicy::kPauseForOperator);
   // The reference's owner task fails (a failed operation with its typed
   // code), not a refused submit (that one is `owner_request_failed`).
-  rig.Result(rig.Submit("tool_move"),
+  Answer(rig, rig.Submit("tool_move"),
              {{"outcome", Text("failed")},
               {"terminal_error", Obj({{"code", Text("planning_no_feasible_plan")}, {"message", Text("no path")},
                                       {"details", Obj({})}})}});
@@ -111,7 +125,7 @@ TEST(NodeAttemptHistoryReference, AFailedAttemptCarriesItsCodeAndTheRetryIsANewA
   rig.engine.Settle();
   rig.Scope({}, {}, 4U);
   ASSERT_EQ(rig.Submits("tool_move"), 2U);
-  rig.Result(rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
+  Answer(rig, rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
   tool = AttemptsOf(rig, "tool_move");
   ASSERT_EQ(tool.size(), 2U);
   EXPECT_EQ(Field(tool[1], "outcome"), Text("succeeded"));
@@ -127,7 +141,7 @@ TEST(NodeAttemptHistoryReference, APreemptedAttemptIsPreemptedWhateverItsLiteral
     options.history = true;
     options.tool_preempted_result = literal;
     OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
-    rig.Result(rig.Submit("tool_move"), {{"outcome", Text("preempted")}});
+    Answer(rig, rig.Submit("tool_move"), {{"outcome", Text("preempted")}});
     const auto tool = AttemptsOf(rig, "tool_move");
     ASSERT_EQ(tool.size(), 1U) << literal;
     EXPECT_EQ(Field(tool[0], "outcome"), Text("preempted")) << literal;
@@ -148,10 +162,17 @@ TEST(NodeAttemptHistoryReference, AnAutomaticRetryStaysOneAttemptWithOneRow) {
   options.tree = OwnerRigOptions::Tree::kSequence;
   OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, options);
   const std::uint64_t first = rig.Submit("arm_move");
-  rig.engine.PostFact(std::string(el::kFactOperationAssessment),
+  // The Kernel's order: the submit's accepted, then its operation facts
+  // (EventLoop::Admit refuses a fact before the accepted).
+  const SentRequest *submit = rig.engine.host.Find(first);
+  ASSERT_NE(submit, nullptr);
+  Deliver(rig.engine.loop,
+          AcceptedOf(RequestRef{LinkId::kExecutionHost, first}, submit->arm,
+                     completion::Completed(completion::ArmTable("L1Accepted", submit->arm), {})));
+  PostFact(rig.engine, "operation_assessment",
                       {{"request_id", IntegerValue(static_cast<std::int64_t>(first))}},
                       {{"recovery_assessment",
-                        Obj({{"recovery_class", Text("planning_failed")},
+                        Obj({{"recovery_class", Text("none")},
                              {"status", Text("retry_ready")},
                              {"execution_state", Text("Failed")},
                              {"eligible_close", CanonicalValue(true)},
@@ -159,25 +180,25 @@ TEST(NodeAttemptHistoryReference, AnAutomaticRetryStaysOneAttemptWithOneRow) {
                                                         {"cause", Text("planning_no_effect")},
                                                         {"effect", Text("known_no_effect")}})}})}});
   rig.engine.Settle();
-  rig.Result(first, {{"outcome", Text("failed")},
+  Answer(rig, first, {{"outcome", Text("failed")},
                      {"terminal_error", Obj({{"code", Text("planning_failed")}, {"message", Text("no feasible path")},
                                              {"details", Obj({})}})}});
   // The close before the retry, the node's own request; accepted.
   const auto closes = rig.Sent("apply_operation_recovery");
   ASSERT_EQ(closes.size(), 1U);
-  rig.Result(closes[0]->request_id, {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
+  Answer(rig, closes[0]->request_id, {{"result", Obj({{"accepted", CanonicalValue(true)}})}});
   EXPECT_TRUE(AttemptsOf(rig, "arm_move").empty());  // the attempt goes on
   rig.engine.AdvanceAndSettle(kSecond);  // the retry delay (1 s by default)
   ASSERT_EQ(rig.Sent("check_program_node_motion_attention").size(), 1U);
   rig.AnswerAttention();
   ASSERT_EQ(rig.Submits("arm_move"), 2U);
-  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+  Answer(rig, rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
   const auto arm = AttemptsOf(rig, "arm_move");
   ASSERT_EQ(arm.size(), 1U);
   EXPECT_EQ(Field(arm[0], "outcome"), Text("succeeded"));
   EXPECT_EQ(Field(arm[0], "node_attempt_id").as_number(), 1.0);
   ASSERT_EQ(rig.Submits("tool_move"), 1U);
-  rig.Result(rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
+  Answer(rig, rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
   const auto tool = AttemptsOf(rig, "tool_move");
   ASSERT_EQ(tool.size(), 1U);
   EXPECT_EQ(Field(tool[0], "node_attempt_id").as_number(), 2.0);
@@ -206,13 +227,13 @@ namespace {
 // the row is HistoryRecords.ANodeAttemptCarriesItsFactsAndADisplayLine's.)
 TEST(NodeAttemptHistoryReference, ARequestSentBeforeTheStopRecordsItsRealResult) {
   OwnerRig rig(RecoveryPolicy::kFail, false, {}, false, SequenceWithHistory());
-  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+  Answer(rig, rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
   ASSERT_EQ(rig.Submits("tool_move"), 1U);
   rig.Scope({}, {}, 2U, "program_end");
   ASSERT_EQ(AttemptsOf(rig, "tool_move").size(), 0U);  // not ended early
   for (const auto *cancel : rig.Sent("cancel"))
-    rig.Result(cancel->request_id, {{"outcome", Text("cancelling")}});
-  rig.Result(rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
+    Answer(rig, cancel->request_id, {{"outcome", Text("cancelling")}});
+  Answer(rig, rig.Submit("tool_move"), {{"outcome", Text("succeeded")}});
   ASSERT_EQ(rig.owner->state(), RunState::kStopped);
   const auto arm = AttemptsOf(rig, "arm_move");
   const auto tool = AttemptsOf(rig, "tool_move");
@@ -232,8 +253,8 @@ TEST(NodeAttemptHistoryReference, ANodeAProgramStopKeptFromBeingEnteredRecordsNo
   ASSERT_EQ(rig.Submits("tool_move"), 0U);
   rig.Scope({}, {}, 2U, "program_end");
   for (const auto *cancel : rig.Sent("cancel"))
-    rig.Result(cancel->request_id, {{"outcome", Text("cancelling")}});
-  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("interrupted")}});
+    Answer(rig, cancel->request_id, {{"outcome", Text("cancelling")}});
+  Answer(rig, rig.Submit("arm_move"), {{"outcome", Text("interrupted")}});
   rig.SettleInterrupted("arm_move");
   ASSERT_EQ(rig.owner->state(), RunState::kStopped);
   EXPECT_TRUE(AttemptsOf(rig, "tool_move").empty());
@@ -259,8 +280,8 @@ void ExpectNotStarted(const CanonicalValue &attempt, const std::string &code, co
 void EndByProgramStop(OwnerRig &rig) {
   rig.Scope({}, {}, 3U, "program_end");
   for (const auto *cancel : rig.Sent("cancel"))
-    rig.Result(cancel->request_id, {{"outcome", Text("cancelling")}});
-  rig.Result(rig.Submit("tool_move"), {{"outcome", Text("interrupted")}});
+    Answer(rig, cancel->request_id, {{"outcome", Text("cancelling")}});
+  Answer(rig, rig.Submit("tool_move"), {{"outcome", Text("interrupted")}});
   rig.SettleInterrupted("tool_move");
   ASSERT_EQ(rig.owner->state(), RunState::kStopped);
 }
@@ -272,7 +293,8 @@ TEST(NodeAttemptHistoryReference, AStartHeldBeforeAdmissionIsNotStartedWhenAProg
   OwnerRig rig = HistoryRig();
   rig.Scope({"arm_move"}, {}, 2U);
   rig.Refuse(rig.Submit("arm_move"), "program_node_stop_fence_active");
-  ASSERT_EQ(rig.owner->recorded().back().outcome.kind, StopOutcomeKind::kHoldAdmission);
+  ASSERT_NE(rig.Hold("arm_move"), nullptr);
+  ASSERT_EQ(rig.Hold("arm_move")->outcome.kind, StopOutcomeKind::kHoldAdmission);
   EXPECT_TRUE(AttemptsOf(rig, "arm_move").empty());  // written when the hold ends
   rig.engine.clock.Advance(40 * kMs);
   EndByProgramStop(rig);
@@ -312,7 +334,7 @@ TEST(NodeAttemptHistoryReference, AStartHeldBeforeAdmissionIsNotStartedAtTheNext
   const auto arm = AttemptsOf(rig, "arm_move");
   ASSERT_EQ(arm.size(), 1U);
   ExpectNotStarted(arm[0], "program_node_stop_fence_active", 30.0, rig.engine.clock.Now());
-  rig.Result(rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
+  Answer(rig, rig.Submit("arm_move"), {{"outcome", Text("succeeded")}});
   const auto after = AttemptsOf(rig, "arm_move");
   ASSERT_EQ(after.size(), 2U);
   EXPECT_EQ(Field(after[1], "outcome"), Text("succeeded"));
@@ -324,8 +346,8 @@ TEST(NodeAttemptHistoryReference, AStartHeldBeforeAdmissionIsNotStartedAtTheNext
 void PostRunScope(OwnerRig &rig, const std::set<std::string> &held, const std::int64_t revision,
                   const std::string &frozen) {
   namespace fx = test_fixtures;
-  auto frame = std::get<el::Fact>(fx::LoadL1Frame("run_scope_settled"));
-  frame.seq = ++rig.engine.seq;
+  const CanonicalValue::Object frame = fx::LoadFixtureObject("l1", "run_scope_settled");
+  CanonicalValue::Object value = Member(frame, "value").as_object();
   const auto object = [](const CanonicalValue::Object &value, const std::string_view name) {
     for (const auto &[key, member] : value)
       if (key == name)
@@ -336,12 +358,12 @@ void PostRunScope(OwnerRig &rig, const std::set<std::string> &held, const std::i
   for (std::size_t i = 0U; i < rig.nodes.size(); ++i)
     if (held.contains(rig.nodes[i]))
       indices.push_back(IntegerValue(static_cast<std::int64_t>(i)));
-  auto hold = object(frame.value, "program_run_hold");
+  auto hold = object(value, "program_run_hold");
   fx::ReplaceFixtureMember(hold, "frozen", Text(frozen));
   fx::ReplaceFixtureMember(hold, "hold_revision", IntegerValue(revision));
   fx::ReplaceFixtureMember(hold, "held_by_rule", CanonicalValue());
-  fx::ReplaceFixtureMember(frame.value, "program_run_hold", CanonicalValue(std::move(hold)));
-  auto scope = object(frame.value, "scope");
+  fx::ReplaceFixtureMember(value, "program_run_hold", CanonicalValue(std::move(hold)));
+  auto scope = object(value, "scope");
   fx::ReplaceFixtureMember(scope, "hold_revision", IntegerValue(revision));
   fx::ReplaceFixtureMember(scope, "frozen", Text(frozen));
   fx::ReplaceFixtureMember(scope, "held_node_indices", CanonicalValue(std::move(indices)));
@@ -350,8 +372,8 @@ void PostRunScope(OwnerRig &rig, const std::set<std::string> &held, const std::i
   fx::ReplaceFixtureMember(scope, "rule_id", CanonicalValue());
   fx::ReplaceFixtureMember(scope, "stopped_by", CanonicalValue());
   fx::ReplaceFixtureMember(scope, "program_held_nodes", CanonicalValue(CanonicalValue::Array{}));
-  fx::ReplaceFixtureMember(frame.value, "scope", CanonicalValue(std::move(scope)));
-  rig.engine.inbox.PostFrame(LinkId::kExecutionHost, frame);
+  fx::ReplaceFixtureMember(value, "scope", CanonicalValue(std::move(scope)));
+  rig.engine.PostFact("run_scope", Member(frame, "subject").as_object(), std::move(value));
   rig.engine.Settle();
 }
 
@@ -404,8 +426,10 @@ struct KindRig {
     history = std::make_unique<HistoryRecorder>(
         records, engine.clock, [] { return std::int64_t{1'700'000'000'000'000'000}; }, engine.log, "0123456789abcdef");
     setup.history = history.get();
-    owner = std::make_unique<RunOwner>(std::move(setup), requests, progress, sink);
+    owner = std::make_unique<RunOwner>(std::move(setup), requests, rig.keys, progress, sink);
+    owner->ReserveRows(rig.services.capacities);  // as a run start (OD-511)
     rig.services.held = owner.get();
+    rig.services.rows = owner.get();  // OD-513 (14)
     rig.services.after_result = owner.get();
     rig.services.questions = owner.get();
     rig.services.waits = owner.get();
@@ -432,7 +456,7 @@ struct KindRig {
 
   /// F3: the run's Stop (`program_end`: a Program Stop or a Reset's).
   void ProgramEnd() {
-    engine.PostFact(std::string(el::kFactRunScope), {{"program_run_id", IntegerValue(7)}},
+    PostFact(engine, "run_scope", {{"program_run_id", IntegerValue(7)}},
                     {{"scope", Obj({{"hold_revision", IntegerValue(2)},
                                     {"held_node_indices", Arr({})},
                                     {"stopping_node_indices", Arr({})},
@@ -442,19 +466,17 @@ struct KindRig {
                      {"program_run_hold", Obj({{"frozen", Text("program_end")}})}});
     engine.Settle();
   }
-  [[nodiscard]] const el::Request *Last(const std::string &command) const {
-    const el::Request *found = nullptr;
+  [[nodiscard]] const SentRequest *Last(const std::string &command) const {
+    const SentRequest *found = nullptr;
     for (const auto &request : engine.host.sent)
       if (request.command == command)
         found = &request;
     return found;
   }
   void Result(const std::uint64_t request, Object value) {
-    el::Result result;
-    result.seq = ++engine.seq;
-    result.request_id = request;
-    result.outcome = std::move(value);
-    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    const SentRequest *sent = engine.host.Find(request);
+    ASSERT_NE(sent, nullptr);
+    Deliver(engine.loop, CompleteResultFrame(LinkId::kExecutionHost, request, sent->arm, std::move(value)));
     engine.Settle();
   }
 
@@ -519,7 +541,9 @@ TEST(NodeAttemptHistory, AnAttemptAProgramStopEndsIsInterruptedWithItsErrorForEv
        [](KindRig &rig) {
          ASSERT_NE(rig.Last("release_io_watch"), nullptr);
          rig.Result(rig.Last("release_io_watch")->request_id, {});
-         rig.Result(rig.Last("register_io_watch")->request_id, {{"state", Text("released")}});
+         // The watch's end as the Kernel reports a release (RegisterIoWatchResult).
+         rig.Result(rig.Last("register_io_watch")->request_id,
+                    {{"released_by", Text("release_io_watch")}, {"outcome", Text("interrupted")}});
        },
        "interrupted",
        "program_node_interrupted"},

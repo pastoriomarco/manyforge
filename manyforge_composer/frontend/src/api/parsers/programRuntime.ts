@@ -277,7 +277,6 @@ const PROGRAM_RUN_STATES = new Set<ProgramRunStateName>([
   'halting',
   'halted',
   'stopping',
-  'finalizing',
   'stopped',
   'succeeded',
   'failed',
@@ -586,6 +585,7 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
       'schema_version',
       'state',
       'tree_status',
+      'values_revision',
     ],
     // Why the run ended, once it has.
     ['run_end'],
@@ -755,6 +755,7 @@ export function parseProgramRunStatus(value: unknown): ProgramRunStatus {
       `${path}.node_status_revision`,
     ),
     nodeStatuses,
+    valuesRevision: integerAt(record.values_revision, `${path}.values_revision`),
     activeOperationCount,
     operationFailures: programOperationFailuresAt(record.operation_failures, `${path}.operation_failures`),
     reason: reasonCode === null

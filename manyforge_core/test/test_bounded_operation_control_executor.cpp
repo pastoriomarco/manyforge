@@ -58,9 +58,6 @@ class FakeEngine final : public IResolvedParticipantExecutionEngine,
     return Result<void>::Err(unsupported());
   }
   GripperCommandStatusDTO get_gripper_status(const std::string&) const override { return {}; }
-  Result<std::uint64_t> stop_gripper(const std::string&, std::uint64_t, std::uint64_t) override {
-    return Result<std::uint64_t>::Err(unsupported());
-  }
   Result<void> reset_gripper(const std::string& target, std::uint64_t command_id,
                              std::uint64_t generation) override {
     std::lock_guard lock(mutex_);

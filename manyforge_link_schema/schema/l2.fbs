@@ -1,0 +1,1555 @@
+include "execution_reply.fbs";
+include "error_details.fbs";
+include "node_parameters.fbs";
+
+namespace manyforge.link;
+// L2: Program engine -> Manager (manager-engine.sock), the `scene` and
+// `manager` elements the Manager serves (manager_daemon.cpp
+// RouteEngineRequest 8580-8660), plus fact F17 `scene_revision`.
+//
+// Request members are manager_command v5 members (DecodeCommand,
+// manager_daemon.cpp:1652-1852) without `api_version`/`command`; results are
+// the Manager's ok:true reply without `api_version`, `ok`, `command`
+// (CommandReply::Send, manager_daemon.cpp:2917-2945). A refused reply is
+// LinkError (common.fbs); a scene commit is always answered with its result,
+// a failed one included (SceneSceneCommitResult, OD-499 (47)).
+//
+// Paths below are relative to the rebuild-042 tree.
+//
+// The run-start documents are typed (OD-470 (i)) and reduced to what the
+// engine uses (OD-470 (y)); field tables, producers and capacity decisions:
+// worktrees/L2-DOCUMENTS-042.md (cited N§). Types other interfaces share
+// (Program values, Manager status and cell-graph sub-tables) are shared.fbs's;
+// node parameters are generated into node_parameters.fbs from
+// node_catalog.yaml. No identity digest is computed over these tables: every
+// digest stays computed by its producer over today's canonical JSON (N§1.4).
+
+// =========================================================================
+// Shared scene sub-types (manyforge_scene/src/logical_scene_codec_internal.cpp)
+// =========================================================================
+
+
+/// The scene-runtime identity (manager_daemon.cpp:2034-2047 producer,
+/// RequiredSceneRuntimeIdentity 1527-1541 decoder).
+table SceneRuntimeIdentity {
+  deployment_generation:ulong;
+  graph_revision:string (required);
+  program_generation:ulong;
+  retained_bundle_id:string (required);
+  runtime_generation:ulong;
+}
+
+// --- collision shapes (codec Shape/DecodeShape 173-255) ------------------
+
+table BoxShape { box_dimensions_m:PositionM (required); }
+/// A stored/resolved mesh: `mesh_content_digest` required (kRequired).
+table MeshShape {
+  mesh_content_digest:string (required);
+  mesh_resource_uri:string (required);
+  mesh_scale:PositionM (required);
+}
+/// A transaction request's mesh: the digest may be left out (kOptional; the
+/// Manager fills it, codec 167-171, 196-200).
+table RequestMeshShape {
+  mesh_content_digest:string (omittable);
+  mesh_resource_uri:string (required);
+  mesh_scale:PositionM (required);
+}
+
+/// Snapshot shapes, discriminated by `type`.
+union CollisionShape { box:BoxShape, sphere:SphereShape, cylinder:CylinderShape, mesh:MeshShape }
+/// Request shapes, discriminated by `type`.
+union RequestCollisionShape { box:BoxShape, sphere:SphereShape, cylinder:CylinderShape, mesh:RequestMeshShape }
+
+// --- frames (codec Frame/RequestFrame 349-438) ---------------------------
+
+table CellFrameRef { cell_id:string (required); }
+table ComponentFrameRef {
+  controllable_component_id:string (required);
+  frame_role_id:string (required);
+  model_instance_id:string (required);
+}
+table PassiveModelFrameRef {
+  frame_role_id:string (required);
+  model_instance_id:string (required);
+}
+table SceneResourceFrameRef { scene_resource_id:string (required); }
+
+/// Scene frame reference, discriminated by `kind`.
+union SceneFrameRef {
+  cell_frame:CellFrameRef,
+  component_frame:ComponentFrameRef,
+  passive_model_frame:PassiveModelFrameRef
+}
+/// Transaction frame reference: a scene frame or a scene resource.
+union SceneTransactionFrameRef {
+  cell_frame:CellFrameRef,
+  component_frame:ComponentFrameRef,
+  passive_model_frame:PassiveModelFrameRef,
+  scene_resource:SceneResourceFrameRef
+}
+
+// --- collision policy (codec Policy/DecodePolicy 312-347) ----------------
+
+table CollisionPair {
+  body_a:string (required);
+  body_b:string (required);
+}
+table PolicyRevision {
+  content_hash:string (required);
+  revision_id:ulong;
+}
+table CollisionPolicy {
+  allowed_touch_link_pairs:[CollisionPair] (required);
+  policy_id:string (required);
+  require_full_diagnostics:bool;
+  revision:PolicyRevision (required);
+  static_body_ids:[string] (required);
+}
+
+// --- objects and attachments (codec 441-705) -----------------------------
+
+table ProviderEvidence {
+  provider_instance_id:string (required);
+  provider_manifest_id:string (required);
+  provider_manifest_revision:string (required);
+  provider_source_epoch:string (required);
+}
+
+table CellFixedPlacement {
+  cell_id:string (required);
+  pose_in_cell:Pose (required);
+}
+table CarriedPlacement {
+  carried_object_attachment_id:string (required);
+  carried_object_attachment_revision:string (required);
+}
+/// Placement, discriminated by `kind`.
+union ScenePlacement { cell_fixed:CellFixedPlacement, carried:CarriedPlacement }
+
+/// A logical-scene object (codec Object/DecodeObject 543-587).
+table SceneObject {
+  collision_shapes:[CollisionShape] (required, json_tag: "type");
+  placement:ScenePlacement (required, json_tag: "kind");
+  scene_resource_id:string (required);
+  provider_evidence:ProviderEvidence (omittable);
+  /// Written only when positive (AppendMass 519-541).
+  mass_kg:double = null (omittable);
+}
+
+table GraspLostBound {
+  rotation_rad:double;
+  translation_m:double;
+}
+/// Written only when not the defaults (EmplaceGraspLostResponse 606-645).
+table GraspLostResponse {
+  detach:bool;
+  raise_alarm:bool;
+  set_key:string (nullable);
+  stop_motion:bool;
+}
+table GraspLostCheck {
+  bound:GraspLostBound (required);
+  on_grasp_lost:GraspLostResponse (omittable);
+}
+
+/// A carried-object attachment (codec Attachment/DecodeAttachment 647-705).
+table CarriedObjectAttachment {
+  carried_object_attachment_id:string (required);
+  carried_object_attachment_revision:string (required);
+  carrier_frame_ref:SceneFrameRef (required, json_tag: "kind");
+  command_target_id:string (required);
+  controllable_component_id:string (required);
+  pose_in_carrier_frame:Pose (required);
+  scene_resource_id:string (required);
+  touch_body_roles:[string] (required);
+  grasp_lost_check:GraspLostCheck (omittable);
+}
+
+/// The logical-scene snapshot (codec Snapshot 1400-1435, DecodeSnapshot
+/// 1714: exactly 8 members).
+table LogicalSceneSnapshot {
+  carried_object_attachments:[CarriedObjectAttachment] (required);
+  cell_id:string (required);
+  configured_collision_policy:CollisionPolicy (required);
+  objects:[SceneObject] (required);
+  policy_epoch:ulong;
+  revision:SceneRevision (required);
+  topology_epoch:ulong;
+  transaction_sequence:ulong;
+}
+
+// --- scene transaction request (codec EncodeRequest/DecodeRequest 1605-1704)
+
+/// RequestContext + OD-400 caller (DecodeSceneRequestContext 765-802).
+enum RequestContextTransport : ubyte { http, ws, mcp }
+table SceneRequestContext {
+  request_key:string (required);
+  source_label:string (required);
+  request_id:string (omittable);
+  transport:RequestContextTransport = null (omittable);
+}
+
+table AddObjectOperation {
+  frame_ref:SceneTransactionFrameRef (required, json_tag: "kind");
+  pose:Pose (required);
+  scene_resource_id:string (required);
+  shape:RequestCollisionShape (required, json_tag: "type");
+  mass_kg:double = null (omittable);
+}
+table UpsertObjectOperation {
+  frame_ref:SceneTransactionFrameRef (required, json_tag: "kind");
+  pose:Pose (required);
+  scene_resource_id:string (required);
+  shape:RequestCollisionShape (required, json_tag: "type");
+  mass_kg:double = null (omittable);
+}
+table RemoveObjectOperation {
+  scene_resource_id:string (required);
+}
+table UpdateObjectPoseOperation {
+  expected_attached:bool = null (nullable);
+  frame_ref:SceneTransactionFrameRef (required, json_tag: "kind");
+  pose:Pose (required);
+  provider_evidence:ProviderEvidence (nullable);
+  scene_resource_id:string (required);
+}
+table AttachCarriedObjectOperation {
+  carried_object_attachment_id:string (required);
+  command_target_id:string (required);
+  controllable_component_id:string (required);
+  expected_component_attachment_revisions:[string] (required);
+  frame_role_id:string (required);
+  scene_resource_id:string (required);
+  touch_body_roles:[string] (required);
+  grasp_lost_bound:GraspLostBound (omittable);
+  on_grasp_lost:GraspLostResponse (omittable);
+  carrier_component_id:string (omittable);
+}
+table DetachCarriedObjectOperation {
+  carried_object_attachment_id:string (required);
+  expected_carried_object_attachment_revision:string (required);
+  frame_ref:SceneTransactionFrameRef (required, json_tag: "kind");
+  pose:Pose (required);
+}
+table DetachCarriedObjectAtCurrentPoseOperation {
+  carried_object_attachment_id:string (required);
+  expected_carried_object_attachment_revision:string (required);
+  expected_command_target_id:string (required);
+  expected_controllable_component_id:string (required);
+  expected_scene_resource_id:string (required);
+}
+table SetCollisionPolicyOperation {
+  configured_policy:CollisionPolicy (required);
+  expected_configured_policy_revision:PolicyRevision (required);
+}
+
+/// One scene operation, discriminated by `kind` (codec RequestOperation
+/// 874-1003, DecodeRequestOperation 1005-1143).
+union SceneOperation {
+  add_object:AddObjectOperation,
+  upsert_object:UpsertObjectOperation,
+  remove_object:RemoveObjectOperation,
+  update_object_pose:UpdateObjectPoseOperation,
+  attach_carried_object:AttachCarriedObjectOperation,
+  detach_carried_object:DetachCarriedObjectOperation,
+  detach_carried_object_at_current_pose:DetachCarriedObjectAtCurrentPoseOperation,
+  set_collision_policy:SetCollisionPolicyOperation
+}
+
+table ResetClaimIdentity {
+  request_key:string (required);
+  request_payload_digest:string (required);
+  reset_claim_generation:ulong;
+}
+
+/// codec ProgramResetSceneAuthorization 1512-1576: two shapes without a
+/// discriminator, told apart by `reset_claim`'s presence:
+/// idle Reset {cycle_generation, program_cycle_status, reset_claim} or
+/// run Reset {cycle_claim_generation, program_cycle_status, program_run_id,
+/// terminal_or_settlement_reference}. Every shape-specific member is
+/// omittable here; the decoder's exact member counts keep them apart.
+table ProgramResetSceneAuthorization {
+  program_cycle_status:ProgramCycleStatus (required);
+  cycle_generation:ulong = null (omittable);
+  reset_claim:ResetClaimIdentity (omittable);
+  cycle_claim_generation:ulong = null (omittable);
+  program_run_id:ulong = null (omittable);
+  terminal_or_settlement_reference:string (omittable);
+}
+
+/// codec ProgramNodeEvidence 1577-1603 (engine node_actions.cpp:1394-1396).
+table ProgramNodeEvidence {
+  node_attempt_id:ulong;
+  node_instance_id:string (required);
+  owner_api:string (required);
+  parent_program_cycle_claim_generation:ulong;
+  program_run_id:ulong;
+}
+
+/// The scene transaction request (codec EncodeRequest 1605-1640 /
+/// DecodeRequest 1661-1704: 6 members, 7 with program_node_evidence).
+/// Engine producers: scene_preparation.cpp:236-264, node_actions.cpp:1385-1399.
+table SceneTransactionRequest {
+  attribution:RequestAttribution (required);
+  expected_admission_generation:ulong = null (nullable);
+  expected_projection_revision:ProjectionRevision (required);
+  operation:SceneOperation (required, json_tag: "kind");
+  program_reset_scene_authorization:ProgramResetSceneAuthorization (nullable);
+  request_context:SceneRequestContext (required);
+  program_node_evidence:ProgramNodeEvidence (omittable);
+}
+
+// =========================================================================
+// scene element: requests and results
+// =========================================================================
+
+// The scene element's `close_run` (a Manager no-op, manager_daemon.cpp:
+// 8604-8613) is deleted (OD-470 (z) W16; S6 removed the Manager side, S2
+// stops sending it).
+
+/// `scene_commit` (DecodeCommand manager_daemon.cpp:1687-1697). Producers
+/// scene_preparation.cpp:264, node_actions.cpp:1398.
+table SceneSceneCommitCommand {
+  transaction:SceneTransactionRequest (required);
+}
+
+enum SceneProjectionCommitStatus : ubyte {
+  not_attempted, committed, rejected_rollback_proven, failed_projection_uncertain
+}
+enum SceneUpdateStatus : ubyte { geometry_changed, freshness_only, no_op }
+
+/// SceneCommitResponse (manager_daemon.cpp CommandReply::SendSceneCommit)
+/// without the envelope. Every commit the scene owner decided is a result
+/// (OD-499 (47)): a failed one carries the scene owner's `error` and its
+/// typed `projection_status` (rejected_rollback_proven = no effect,
+/// failed_projection_uncertain = unknown outcome); `error` is null on success.
+/// A refusal (LinkError) is only a request the Manager did not run.
+/// Consumers: node_actions.cpp, scene_preparation.cpp.
+table SceneSceneCommitResult {
+  committed_projection_revision:ProjectionRevision (nullable);
+  error:LinkError (nullable);
+  projection_status:SceneProjectionCommitStatus;
+  replay_status:RequestReplayStatus;
+  request_key:string (required);
+  transaction_sequence:ulong = null (nullable);
+  update_status:SceneUpdateStatus = null (nullable);
+}
+
+/// `scene_owner_read` (manager_daemon.cpp:1698-1707): optional
+/// `scene_resource_ids` (OD-380; bound kMaximumScenePoseQueryResources 128,
+/// manager_daemon.cpp:158). The engine sends `{}` (scene_preparation.cpp:285).
+table SceneSceneOwnerReadCommand {
+  scene_resource_ids:[string] (omittable);
+}
+/// SceneOwnerReadResponse (manager_daemon.cpp:2234-2251).
+table SceneSceneOwnerReadResult {
+  logical_scene:LogicalSceneSnapshot (required);
+  projection_revision:ProjectionRevision (required);
+}
+
+/// `scene_pose_query` (manager_daemon.cpp:1717-1725; producer
+/// node_actions.cpp:1320-1322).
+table SceneScenePoseQueryCommand {
+  expected_projection_revision:ProjectionRevision (required);
+  scene_resource_ids:[string] (required);
+}
+/// `position_m` of a pose query: `{x, y, z}` (manager_daemon.cpp:1934-1949,
+/// NOT the codec's x_m/y_m/z_m).
+table PositionXyz {
+  x:double;
+  y:double;
+  z:double;
+}
+/// `{orientation_xyzw: [x,y,z,w], position_m: {x,y,z}}`.
+table PoseInCell {
+  orientation_xyzw:[double] (required, capacity: 4);  // the producer's 4 (manager_daemon.cpp:1937)
+  position_m:PositionXyz (required);
+}
+table ScenePoseRow {
+  pose_in_cell:PoseInCell (required);
+  scene_resource_id:string (required);
+}
+/// ScenePoseResponse (manager_daemon.cpp:2012-2031); consumer
+/// node_actions.cpp:1443-1470.
+table SceneScenePoseQueryResult {
+  poses:[ScenePoseRow] (required);
+  projection_revision:ProjectionRevision (required);
+}
+
+/// `scene_runtime_owner_read` (manager_daemon.cpp:1726-1729): no members.
+/// Producer node_actions.cpp:4121.
+table SceneSceneRuntimeOwnerReadCommand {}
+
+/// ToString(SceneInitializationState) (scene_runtime_state_owner.cpp:217-235).
+enum SceneInitializationState : ubyte { open, closed, resetting, seeding, replaying, failed, retired }
+
+/// SceneRuntimeOwnerReadResponse (manager_daemon.cpp:2049-2064); consumer
+/// node_actions.cpp:4134-4150.
+table SceneSceneRuntimeOwnerReadResult {
+  cell_id:string (required);
+  initialization_generation:ulong;
+  initialization_state:SceneInitializationState;
+  runtime_identity:SceneRuntimeIdentity (required);
+}
+
+/// `scene_runtime_latch_between_nodes` (manager_daemon.cpp:1767-1784);
+/// producer node_actions.cpp:4152-4153 (identity only).
+table SceneSceneRuntimeLatchBetweenNodesCommand {
+  expected_runtime_identity:SceneRuntimeIdentity (required);
+  scene_resource_ids:[string] (omittable);
+}
+/// SceneRuntimeBeforePlanningLatchResponse (manager_daemon.cpp:2188-2220);
+/// consumer node_actions.cpp:4155-4190.
+table SceneSceneRuntimeLatchBetweenNodesResult {
+  already_applied_observation_count:ulong;
+  committed_observation_count:ulong;
+  initial_projection_revision:ProjectionRevision (required);
+  latched_observation_count:ulong;
+  projection_revision:ProjectionRevision (required);
+  runtime_identity:SceneRuntimeIdentity (required);
+  scene_runtime_source_generation:ulong;
+  skipped_attached_observation_count:ulong;
+}
+
+// =========================================================================
+// Run-start documents (OD-470 (i), (y)): program, program_binding, catalog,
+// manifest, and L2's reduced cell graph and Manager status
+// =========================================================================
+
+
+// --- program: the stored Program v5 (normalized_program_root,
+//     program_contract.cpp:2980-3040; closed shape program.py:5007-5231),
+//     without node and scene `metadata` (OD-470 (y)) --------------------
+
+/// scene[].pose.frame_ref (program.py:2593-2611), json_tag "kind".
+union ScenePoseFrame { cell_frame:CellFrameReference, component_frame:ComponentFrameReference }
+table InitialScenePose {
+  frame_ref:ScenePoseFrame (required);
+  position_m:[double] (required, capacity: 3);
+  orientation:PoseOrientation (required);
+}
+/// scene[] row (program.py:2635-2684).
+table ProgramSceneResource {
+  scene_resource_id:string (required);
+  shape:ProgramShape (required, json_tag: "type");
+  pose:InitialScenePose (required);
+  resource_roles:[string] (omittable, capacity: 100000);   // program.py:97
+  /// Author metadata (program.py:2678-2680): open author data by design
+  /// (L2-DOCUMENTS D2), carried as opaque canonical JSON text (OD-470 (bb)).
+  /// Set only on M3's full form (`applied_program`); absent on L2, which
+  /// carries only what the engine uses (OD-470 (y): no engine reader, N§7.1).
+  metadata:string (omittable, json_text);
+}
+
+table ParameterConstraints {             // program.py:2899-2905
+  min_inclusive:double = null (omittable);
+  min_exclusive:double = null (omittable);
+  max_inclusive:double = null (omittable);
+  max_exclusive:double = null (omittable);
+  min_length:ulong = null (omittable);
+  max_length:ulong = null (omittable);
+}
+/// parameters[] (program.py:2860-3042).
+table ProgramParameter {
+  parameter_id:string (required);
+  type:ProgramValueType;
+  /// Always present; JSON null for the 6 non-authorable types (program.py:2868-2871).
+  default_value:ProgramValue (nullable, json: "default", json_bare, json_discriminator: "type");
+  constraints:ParameterConstraints (omittable);
+  description:string (omittable);
+}
+
+enum BlackboardNamespaceOwner : ubyte { program }      // program.py:3079-3080
+table BlackboardNamespace {
+  namespace_id:string (required);
+  owner:BlackboardNamespaceOwner;
+  description:string (omittable);
+}
+enum BlackboardPersistence : ubyte { run, persistent }        // program.py:2245
+table BlackboardKeyField {
+  field:string (required);
+  type:ProgramValueType;
+}
+/// One declared key (program.py:3104-3255); also L3's `output_declaration`
+/// (l3.fbs:133, 145).
+table ProgramBlackboardKey {
+  key:string (required);
+  type:ProgramValueType;
+  access:BlackboardAccess;
+  persistence:BlackboardPersistence;
+  fields:[BlackboardKeyField] (omittable, capacity: 100000);       // program.py:97
+  description:string (omittable);
+  initial:ProgramValue (omittable, json_bare, json_discriminator: "type");
+  expression:string (omittable);
+  allowed_frames:[PoseFrameRef] (omittable, capacity: 100000);     // program.py:97
+}
+table ProgramBlackboard {
+  namespaces:[BlackboardNamespace] (required, capacity: 100000);  // program.py:97
+  keys:[ProgramBlackboardKey] (required, capacity: 100000);       // program.py:97
+}
+
+/// value_sources entry (program_contract.cpp:277-313), json_tag "kind".
+table ProgramParameterSource { reference:string (required); }
+table BlackboardKeySource { reference:string (required); }
+table BlackboardFieldSource { reference:string (required); field:string (required); }
+table ExpressionSource { expression:string (required); }
+union ValueSource {
+  program_parameter:ProgramParameterSource, blackboard_key:BlackboardKeySource,
+  blackboard_field:BlackboardFieldSource, expression:ExpressionSource
+}
+table ValueSourceEntry {
+  path:string (key, required);           // a value path (`a.b[0]`)
+  source:ValueSource (required);         // G3
+}
+
+/// A node's `execution_groups`: JSON "all" or a sorted name list
+/// (program_contract.cpp:536-546); arm by JSON kind (G1).
+enum ExecutionGroupsAllLiteral : ubyte { all }
+table ExecutionGroupsAll { value:ExecutionGroupsAllLiteral; }
+table ExecutionGroupsNamed {
+  value:[string] (required, capacity: 4096);  // kMaxProgramExecutionGroups (core program_contract.hpp:23)
+}
+union NodeExecutionGroups { all_groups:ExecutionGroupsAll, named_groups:ExecutionGroupsNamed }
+
+/// A tree node (program_contract.cpp:487-632; program.py:4484-4763).
+/// nesting 256: kMaximumProgramTreeDepth (program_contract.cpp:34), so the
+/// verifier admits every valid Program (OD-470 D8).
+table ProgramNode (nesting: "256") {
+  node_id:string (required);
+  instance_id:string (required);
+  /// The node's parameters, one generated table per catalog node kind
+  /// (node_parameters.fbs, generated from node_catalog.yaml; OD-470 (y)): the
+  /// JSON object is the arm's table alone, the arm the one whose `json` equals
+  /// this node's `node_id`.
+  parameters:NodeParameters (required, json_tag: "", json_discriminator: "node_id");
+  children:[ProgramNode] (required, capacity: 10000);  // kMaximumProgramChildren (program_contract.cpp:36)
+  /// Author metadata (program.py:4739-4742), opaque canonical JSON text
+  /// (OD-470 (bb)); set only on M3's full form, absent on L2 (OD-470 (y)).
+  metadata:string (omittable, json_text);
+  value_sources:[ValueSourceEntry] (omittable, json_map, capacity: 4096);  // kMaxProgramRoleRequirements (program_contract.cpp:584-588)
+  recovery_policy:NodeRecoveryPolicy (omittable);
+  operator_stop_policy:OperatorStopPolicy = null (omittable);   // never inherit on the wire
+  timing:NodeTiming = null (omittable);
+  execution_groups:NodeExecutionGroups (omittable, json_bare);
+}
+
+table ProgramCatalogSelector {           // program_contract.cpp:2808-2820
+  api_version:string (required);
+  content_version:string (required);
+}
+/// compatibility (program.py:2290-2306); `assistant` has AssistantMode's values.
+table ProgramCompatibility {
+  assistant:AssistantMode = null (omittable);
+  requires:[string] (omittable, capacity: 4096);   // kMaxProgramRoleRequirements (program_contract.cpp:224)
+  tags:[string] (omittable, capacity: 4096);       // kMaxProgramRoleRequirements (program_contract.cpp:224)
+}
+/// viewer (closed in v5, program.py:2309-2384).
+table FrameVisibility { frame:FrameReference (required); visible:bool; }
+table SceneResourceVisibility { scene_resource_id:string (key, required); visible:bool; }
+table ViewerDefaultView {
+  position_m:[double] (required, capacity: 3);
+  target_m:[double] (required, capacity: 3);
+}
+table ProgramViewer {
+  frame_visibility:[FrameVisibility] (omittable, capacity: 100000);                      // program.py:97
+  cell_frame_visible:bool = null (omittable);
+  frame_gizmo_size_m:double = null (omittable);
+  scene_resource_visibility:[SceneResourceVisibility] (omittable, json_map, capacity: 100000);
+  scene_resource_axes_visibility:[SceneResourceVisibility] (omittable, json_map, capacity: 100000);
+  object_axes_gizmo_size_m:double = null (omittable);
+  hidden_execution_groups:[string] (omittable, capacity: 100000);                        // program.py:97
+  default_view:ViewerDefaultView (omittable);
+}
+/// Top-level `execution_groups`: name -> {} (program_contract.cpp:470-480).
+table ExecutionGroupDefinitionBody {}
+table ExecutionGroupDefinition {
+  group_id:string (key, required);
+  definition:ExecutionGroupDefinitionBody (required);
+}
+/// The stored Program v5 document; content-identified by program_revision
+/// (computed by its producers over the canonical JSON, program_contract.cpp:3011-3019).
+table ProgramDocument {
+  api_version:string (required);              // manyforge.program.v5 (string: N§2 M7)
+  program_revision:string (required);
+  program_profile:string (required);
+  catalog:ProgramCatalogSelector (required);
+  compatibility:ProgramCompatibility (omittable);
+  viewer:ProgramViewer (omittable);
+  scene:[ProgramSceneResource] (omittable, capacity: 100000);           // program.py:97
+  parameters:[ProgramParameter] (omittable, capacity: 100000);          // program.py:97
+  blackboard:ProgramBlackboard (omittable);
+  execution_groups:[ExecutionGroupDefinition] (omittable, json_map, capacity: 4096);  // kMaxProgramExecutionGroups
+  tree:ProgramNode (required);
+  look_ahead_motions:long = null (omittable);         // 0..5 (program_contract.cpp:38)
+  min_background_cycle_s:double = null (omittable);   // 0.001..1 (program_contract.cpp:39-40)
+  value_capacity:ValueCapacitySetting (omittable);
+}
+
+// --- program_binding: manyforge.program_binding.v4 (core::ProgramBindingDTO
+//     program_binding.hpp:25-264; projection program_binding.cpp:2058-2286;
+//     closed parse 1081-1563). Capacities: RB/NRB/CB/PR =
+//     core::kMaxProgram{RoleBindings,NestedRoleBindings,CapabilityBindings,
+//     BindingProvenanceRecords} (core program_binding.hpp:19-22) --------
+
+enum RetainedSourceRecordKind : ubyte {                                      // core catalog.hpp:15-25
+  model_asset, runtime_profile, component_type, control_interface_contract,
+  controller_topology, provider_manifest, command_schema,
+  capability_definition, stop_evidence_policy
+}
+
+table ProgramModelRoleBinding {
+  model_instance_id:string (required);
+  model_revision:string (required);
+  model_role_id:string (required);
+}
+table ProgramComponentBinding {
+  component_id:string (required);
+  component_type_id:string (required);
+  component_type_revision:string (required);
+  model_bindings:[ProgramModelRoleBinding] (required, capacity: 4096);   // NRB
+}
+table ProgramFrameBinding {
+  compiled_frame_name:string (required);
+  model_instance_id:string (required);
+  model_revision:string (required);
+  reference:FrameReference (required);
+}
+table ProgramCollisionBodyBinding {
+  compiled_collision_body_names:[string] (required, capacity: 4096);     // NRB
+  model_instance_id:string (required);
+  model_revision:string (required);
+  reference:ComponentBodyRef (required);
+}
+table ProgramTargetFrameAssociation {
+  contact_body_role_ids:[string] (required, capacity: 4096);             // NRB
+  frame:FrameReference (required);
+}
+table ProgramResourceRoleBinding {
+  compiled_resource_names:[string] (required, capacity: 4096);           // NRB
+  resource_ids:[string] (required, capacity: 4096);                      // NRB
+  resource_role_id:string (required);
+}
+table ProgramControlBindingRef {
+  control_binding_id:string (required);
+  control_binding_revision:string (required);
+}
+table ProgramCapabilityProviderBindingRef {
+  capability_provider_binding_id:string (required);
+  capability_provider_binding_revision:string (required);
+}
+table ProgramCommandSchemaRef {
+  command_schema_id:string (required);
+  command_schema_revision:string (required);
+}
+table ProgramCapabilityBinding {
+  capability_definition_revision:string (required);
+  capability_id:string (required);
+  capability_provider_binding:ProgramCapabilityProviderBindingRef (nullable);
+  command_schema:ProgramCommandSchemaRef (nullable);
+  control_binding:ProgramControlBindingRef (nullable);
+}
+table ProgramPneumaticOutputBinding {
+  close_value:bool;
+  open_value:bool;
+  signal:SignalReference (required);
+}
+table ProgramPneumaticInputBinding {
+  input:PneumaticInputKind;
+  signal:SignalReference (required);
+}
+table ProgramPneumaticIoBinding {
+  // 1..2 outputs, <= 4 inputs: literals at program_binding.cpp:540, no named
+  // constant (decision N§8).
+  inputs:[ProgramPneumaticInputBinding] (required);
+  outputs:[ProgramPneumaticOutputBinding] (required);
+}
+table ProgramRobotTcpBinding {
+  component_default:bool;
+  contact_body_role_ids:[string] (required, capacity: 4096);             // NRB
+  end_effector:bool;
+  entry:TcpEntryReference (required);
+  frame:ProgramFrameBinding (required);
+}
+table ProgramTargetBinding {
+  capability_bindings:[ProgramCapabilityBinding] (required, capacity: 4096);       // CB
+  collision_body_references:[ComponentBodyRef] (required, capacity: 4096);         // NRB
+  default_tcp:TcpEntryReference (omittable);
+  frame_associations:[ProgramTargetFrameAssociation] (required, capacity: 4096);   // NRB
+  frame_references:[FrameReference] (required, capacity: 4096);                    // NRB
+  pneumatic_io:ProgramPneumaticIoBinding (omittable);
+  resource_role_bindings:[ProgramResourceRoleBinding] (required, capacity: 4096);  // NRB
+  /// Absent and empty differ (core program_binding.hpp:176-179).
+  robot_tcps:[ProgramRobotTcpBinding] (omittable, capacity: 4096);                 // NRB
+  signal_references:[SignalReference] (required, capacity: 4096);                  // NRB
+  target:TargetReference (required);
+}
+table ProgramCollisionRuleBodyBinding {
+  body:ComponentBodyRef (required);
+  collision_body_ids:[string] (required, capacity: 4096);                // NRB
+  model_instance_id:string (required);
+  model_revision:string (required);
+  model_role_id:string (nullable);
+}
+table ProgramSpringSliderBinding {
+  axis:[double] (required, capacity: 3);     // std::array<double, 3>
+  body:ComponentBodyRef (required);
+  max_compression_step_m:double;
+  stroke_m:double;
+}
+table RetainedSourceRecord {
+  record_id:string (required);
+  record_kind:RetainedSourceRecordKind;
+  revision:string (required);
+}
+table ProgramBindingProvenance {
+  binding_compiler_contract_digest:string (required);
+  resolved_output_records:[RetainedSourceRecord] (required, capacity: 16384);   // PR
+  source_records:[RetainedSourceRecord] (required, capacity: 16384);            // PR
+}
+/// The sealed Program binding (deployment::ProgramBinding::value()),
+/// content-identified by program_binding_id (program_binding.cpp:2289-2309).
+table ProgramBindingDocument {
+  api_version:string (required);
+  collision_body_bindings:[ProgramCollisionBodyBinding] (required, capacity: 4096);    // RB
+  collision_rule_bodies:[ProgramCollisionRuleBodyBinding] (required, capacity: 4096);  // RB
+  collision_rule_spring_sliders:[ProgramSpringSliderBinding] (omittable, capacity: 4096);  // RB; omitted when empty
+  component_bindings:[ProgramComponentBinding] (required, capacity: 4096);    // RB
+  frame_bindings:[ProgramFrameBinding] (required, capacity: 4096);            // RB
+  graph_revision:string (required);
+  node_environment:PackageEnvironment (required);
+  node_policies:[ProgramNodePolicy] (required, capacity: 100000);  // kMaxProgramNodePolicies (core program_contract.hpp:26)
+  program_binding_id:string (required);
+  program_revision:string (required);
+  provenance:ProgramBindingProvenance (required);
+  retained_bundle_id:string (required);
+  signal_bindings:[ProgramBindingSignal] (required, capacity: 4096);          // RB
+  target_bindings:[ProgramTargetBinding] (required, capacity: 4096);          // RB
+}
+
+// --- catalog: manyforge.node_catalog.v4 (installed catalog,
+//     node_environment_projection.cpp:179-250, 572; closed grammar catalog.py
+//     232-262, 1031-1460, catalog_schema.py 39-485; spec 440 §2-4), without
+//     the parameter and schema-node `default` values: catalog defaults are
+//     generated engine constants (OD-470 (y)) ---------------------------
+
+enum CatalogEntryKind : ubyte { leaf, decorator, composite }               // catalog.py:45
+enum CatalogStability : ubyte { stable, experimental, deprecated }        // catalog.py:46
+enum CapabilityScope : ubyte { target_binding, cell_global, control_domain }
+enum LaterMotionsDepend : ubyte { tool_or_scene, end_position }           // catalog.py:333
+enum CatalogMissingKey : ubyte { failure, wait }                          // catalog.py:1445
+enum CatalogOwnerContextKind : ubyte { current_operation, current_recovery_offer }
+/// _ALLOWED_SCHEMA_TYPES (catalog_schema.py:21-36).
+enum SchemaType : ubyte {
+  string_ (json: "string"), float_ (json: "float"), int_ (json: "int"),
+  bool_ (json: "bool"), enum_ (json: "enum"), array, object, key_value,
+  interrupt_condition, component_interrupt_condition
+}
+/// KEY_VALUE_TYPES (catalog_schema.py:37).
+enum KeyValueType : ubyte {
+  bool_ (json: "bool"), float64, int64, stored_pose, string_ (json: "string"), string_list
+}
+/// _SEMANTIC_TYPES (catalog_schema.py:71-86).
+enum SemanticType : ubyte {
+  blackboard_key, collision_body_role, component_role, frame_role, model_role,
+  parameter_ref, resource_role, scene_resource, source_joint, target_role,
+  target_reference, signal_reference, frame_reference, collision_body_reference
+}
+
+table SchemaConstraints {                    // catalog_schema.py:64-70
+  min_inclusive:double = null (omittable);
+  max_inclusive:double = null (omittable);
+  min_exclusive:double = null (omittable);
+  max_exclusive:double = null (omittable);
+  not_equal:double = null (omittable);
+}
+/// One `exactly_one` / `mutually_exclusive` group: JSON a bare string array (G2).
+table SchemaFieldGroup (json_bare) { fields:[string] (required); }   // G2; capacity: decision N§8
+/// A required_when / allowed_when value: one enum value, or any of several
+/// (catalog_schema.py:640-659); arm by JSON kind (G1).
+table SchemaConditionOne { value:string (required); }
+table SchemaConditionAnyOf { values:[string] (required); }   // capacity: decision N§8
+union SchemaConditionExpected { one:SchemaConditionOne, any_of:SchemaConditionAnyOf }
+table SchemaCondition {
+  field:string (key, required);
+  expected:SchemaConditionExpected (required, json_bare);
+}
+/// additional_properties: `false` or a schema (catalog_schema.py:413-418);
+/// arm by JSON kind (G1). `true` is refused by the producer.
+table SchemaClosed { value:bool; }
+union SchemaAdditionalProperties { closed:SchemaClosed, schema:CatalogSchemaNode }
+table CatalogSchemaProperty {
+  name:string (key, required);
+  schema:CatalogSchemaNode (required);
+}
+/// One constrained schema (spec 440 §3; key set _ALLOWED_INLINE_SCHEMA_KEYS
+/// catalog_schema.py:39-63 + default + schema_ref).
+/// nesting 64: kMaxArtifactNestingDepth (artifact_codec.hpp:14): the
+/// catalog is a JSON artifact, each schema level at least one JSON level.
+table CatalogSchemaNode (nesting: "64") {
+  type:SchemaType = null (omittable);       // absent in the schema_ref form
+  schema_ref:string (omittable);
+  description:string (omittable);
+  properties:[CatalogSchemaProperty] (omittable, json_map);                    // capacity: decision N§8
+  required_fields:[string] (omittable, json: "required");                     // capacity: decision N§8
+  additional_properties:SchemaAdditionalProperties (omittable, json_bare);
+  /// The `items: <type name>` string shorthand (catalog_schema.py:375-376) is
+  /// unused and not in spec 440: decision N§8.
+  items:CatalogSchemaNode (omittable);
+  length:ulong = null (omittable);
+  min_items:ulong = null (omittable);
+  max_items:ulong = null (omittable);
+  values:[string] (omittable);                                                 // capacity: decision N§8
+  constraints:SchemaConstraints (omittable);
+  exactly_one:[SchemaFieldGroup] (omittable);                                  // capacity: decision N§8
+  mutually_exclusive:[SchemaFieldGroup] (omittable);                           // capacity: decision N§8
+  required_when:[SchemaCondition] (omittable, json_map);                       // capacity: decision N§8
+  allowed_when:[SchemaCondition] (omittable, json_map);                        // capacity: decision N§8
+  resolves_to:string (omittable);
+  requires_current_value:bool = null (omittable);
+  semantic_type:SemanticType = null (omittable);
+  semantic_scope_parameter:string (omittable);
+  nullable_:bool = null (omittable, json: "nullable");
+  value_types:[KeyValueType] (omittable, capacity: 6);    // KEY_VALUE_TYPES (catalog_schema.py:37)
+  value_type_from_key:string (omittable);
+  // `default` (catalog_schema.py:181-185): typed, carried by the owning
+  // schema type's `defaults` (CatalogSchemaType below; the 16 schema-level
+  // defaults are all on schema_types' top-level properties).
+}
+table CatalogSchemaType {
+  name:string (key, required);
+  schema:CatalogSchemaNode (required);
+  /// The type's member defaults, typed (node_parameters.fbs
+  /// SchemaTypeDefaults, generated; OD-470 (bb), decision 8). JSON: spread
+  /// into `schema.properties.<member>.default` (common.fbs `json_spread`).
+  /// Set only on M3's full form (`node_environment`); absent on L2, whose
+  /// engine takes the generated constants (OD-470 (y)).
+  defaults:SchemaTypeDefaults (omittable, json_tag: "", json_discriminator: "name",
+                               json_spread: "schema.properties", json_spread_member: "default");
+}
+/// catalog.py:1043-1060 (exactly one of schema / schema_ref).
+table CatalogParameter {
+  id:string (required);
+  required_:bool (json: "required");
+  description:string (omittable);
+  schema:CatalogSchemaNode (omittable);
+  schema_ref:string (omittable);
+  // `default`: typed, carried by the entry's `defaults` (CatalogEntry below).
+}
+table CatalogCapabilityCondition { parameter:string (required); equals:string (required); }
+/// catalog.py:1127-1139.
+table CatalogCapabilityRequirement {
+  capability_id:string (required);
+  scope:CapabilityScope;
+  target_parameter:string (omittable);
+  target_item_field:string (omittable);
+  component_parameter:string (omittable);
+  when:CatalogCapabilityCondition (omittable);
+  effectful:bool = null (omittable);
+}
+table CatalogTiming {
+  accepted:[NodeTiming] (required, capacity: 5);   // TIMING_VALUES (catalog.py:324-330), duplicate-free
+  default_timing:NodeTiming (json: "default");
+}
+/// catalog.py:1291-1352.
+table CatalogExecution {
+  awaits_result:bool;
+  cancellable:bool;
+  owner_api:string (required);              // closed set of 23 (catalog.py:65-89); string: N§6
+  timing:CatalogTiming (omittable);
+  later_motions_depend:LaterMotionsDepend = null (omittable);
+}
+table CatalogRunner { implementation_id:string (required); }
+table CatalogRunners { program_engine:CatalogRunner (required); }   // catalog.py:38, 1354-1374
+table CatalogChildren {
+  children_min:ulong (json: "min");
+  children_max:ulong (json: "max");         // <= 4096 (catalog.py:782-785)
+}
+table CatalogProfiles { min_program_profile:string (required); }
+table CatalogBlackboardRead {
+  key_parameter:string (required);
+  value_type:string (required);
+  missing_key:CatalogMissingKey;
+}
+table CatalogBlackboardWrite { key_parameter:string (required); value_type:string (required); }
+table CatalogBlackboard {                   // catalog.py:1376-1460
+  reads:[CatalogBlackboardRead] (required);    // capacity: decision N§8
+  writes:[CatalogBlackboardWrite] (required);  // capacity: decision N§8
+}
+table CatalogOwnerContext {
+  kind:CatalogOwnerContextKind;
+  required_:bool (json: "required");
+}
+table CatalogOutcomes {                     // catalog.py:920-939
+  success:string (omittable);
+  failure:string (omittable);
+  interrupted:string (omittable);
+}
+table CatalogObservability { event_family:string (required); }
+table CatalogAssistant {}                   // must be {} (catalog.py:955-959)
+/// One entry (catalog.py:241-262; every sub-object closed, :379-391).
+table CatalogEntry {
+  id:string (required);
+  name:string (required);
+  category:string (required);
+  description:string (required);
+  kind:CatalogEntryKind;
+  children:CatalogChildren (required);
+  parameters:[CatalogParameter] (required);                         // capacity: decision N§8
+  required_capabilities:[CatalogCapabilityRequirement] (required);  // capacity: decision N§8
+  execution:CatalogExecution (required);
+  runners:CatalogRunners (required);
+  stability:CatalogStability = null (omittable);
+  tags:[string] (omittable);                                        // capacity: decision N§8
+  profiles:CatalogProfiles (omittable);
+  blackboard:CatalogBlackboard (omittable);
+  owner_context:CatalogOwnerContext (omittable);
+  outcomes:CatalogOutcomes (omittable);
+  observability:CatalogObservability (omittable);
+  assistant:CatalogAssistant (omittable);
+  /// The parameters' catalog defaults, typed (node_parameters.fbs
+  /// NodeCatalogDefaults, the arm named by `id`; generated; OD-470 (bb),
+  /// decision 8). JSON: spread into `parameters[id == <field>].default`
+  /// (common.fbs `json_spread`). Set only on M3's full form
+  /// (`node_environment`, Headless and Composer), encoded by the Manager from
+  /// the generated native defaults (node_parameters_native.generated.hpp
+  /// Defaults(), OD-493); absent on
+  /// L2: the engine takes those defaults itself (OD-493; today spliced
+  /// at attempt_inputs.cpp:114-116).
+  defaults:NodeCatalogDefaults (omittable, json_tag: "", json_discriminator: "id",
+                                json_spread: "parameters", json_spread_key: "id",
+                                json_spread_member: "default");
+}
+/// skill_cross_references rows: must be empty (catalog.py:735-741); the row
+/// shape is undefined (spec 440:234 defers to spec 460).
+table SkillCrossReference {}
+/// The installed node catalog; catalog_digest = sha256 over its canonical
+/// JSON without that member (spec 440 §2.1), computed by its producers only.
+table NodeCatalog {
+  api_version:string (required);            // manyforge.node_catalog.v4
+  content_version:string (required);
+  catalog_id:string (required);
+  catalog_digest:string (required);         // the stored value, verbatim
+  schema_types:[CatalogSchemaType] (required, json_map);                   // capacity: decision N§8
+  entries:[CatalogEntry] (required, capacity: 4096);   // kMaximumRegistryRows (node_environment_projection.cpp:33, applied :227)
+  skill_cross_references:[SkillCrossReference] (required, capacity: 0);    // catalog.py:735-741
+}
+
+// --- manifest: manyforge.node_environment_manifest.v1 (installed manifest,
+//     VerifyManifest node_environment_projection.cpp:267-368; spec 440 §6.1);
+//     content-identified by environment_digest. Row bounds:
+//     compiler_semantic_limits_internal.hpp:27-29 (= node_environment_projection.cpp:33-35).
+
+table NodeCatalogIdentity {
+  api_version:string (required);
+  catalog_id:string (required);
+  content_version:string (required);
+  catalog_digest:string (required);
+}
+table ExecutableRegistryRow {
+  node_id:string (required);
+  engine_id:string (required);
+  implementation_id:string (required);
+  executable_package_id:string (required);
+}
+table ExecutablePackageRow {
+  executable_package_id:string (required);
+  package_version:string (required);
+  package_format:string (required);
+  content_digest:string (required);
+}
+table SourceCoverageRow {
+  executable_package_id:string (required);
+  source_id:string (required);
+  content_digest:string (required);
+}
+table NodeEnvironmentManifest {
+  api_version:string (required);            // manyforge.node_environment_manifest.v1
+  environment_digest:string (required);
+  catalog:NodeCatalogIdentity (required);
+  executable_registry:[ExecutableRegistryRow] (required, capacity: 4096);  // kMaximumExecutableRegistryRows
+  executable_packages:[ExecutablePackageRow] (required, capacity: 256);    // kMaximumExecutablePackageRows
+  source_coverage:[SourceCoverageRow] (required, capacity: 65536);         // kMaximumSourceCoverageRows
+}
+
+// --- L2's reduced cell graph and Manager status (OD-470 (y): "L2 carries only
+//     what the engine uses"). Headless and Composer keep the full forms
+//     (manager_source.fbs CellGraph / ManagerSourcePayload on M3 and the
+//     Manager status stream). Engine readers: N§5.1, N§7.1. ----------------
+
+
+/// One controller profile, only its component (ControllerProfile
+/// ros2_control_execution_runtime_contract.hpp:102-103). Engine reader:
+/// run_starter.cpp:1463-1470, 1640-1660 (one profile per ROS-hosted component).
+table L2ControllerProfile {
+  controllable_component_id:string (required);
+}
+/// One gripper target, only the facts the engine reads for a lane-free
+/// pneumatic tool (run_starter.cpp:1646-1654): GripperTargetConfiguration
+/// (ros2_control_execution_runtime_contract.hpp:233-238; actuation_kind from
+/// execution_runtime_contract.hpp:86).
+table L2GripperTargetConfiguration {
+  controllable_component_id:string (required);
+  actuation_kind:GripperActuationKind;
+  output_mode:GripperOutputMode;
+  /// `pneumatic_io` present and not null (the typed std::optional<PneumaticIo>).
+  pneumatic_io_present:bool;
+}
+/// The typed subset of a ros2_control unit's configuration (N§7.1 D4 (i)+(ii)),
+/// encoded by the Manager from its typed
+/// ros2_control_execution_runtime_contract::Configuration (:83-259).
+table L2RuntimeConfiguration {
+  /// Closed schema max_items 256 (ros2_control_execution.v1.yaml:72-80).
+  controller_profiles:[L2ControllerProfile] (required, capacity: 256);
+  /// Optional in the closed schema (:621-628, max_items 256).
+  gripper_target_configurations:[L2GripperTargetConfiguration] (omittable, capacity: 256);
+}
+/// A runtime unit of L2's graph: manager_source.fbs RuntimeUnit's members with
+/// `configuration` reduced (cell_graph_codec.cpp:1045-1052).
+table L2RuntimeUnit {
+  runtime_unit_id:string (required);
+  runtime_profile_id:string (required);
+  runtime_profile_revision:string (required);
+  dependency_runtime_unit_ids:[string] (required, capacity: 32);   // kMaximumDependencies (runtime_observation.hpp:17)
+  /// Set only for units of profile manyforge.ros2_control_execution_runtime
+  /// (the engine's kRosProfile, run_starter.cpp:1462).
+  configuration:L2RuntimeConfiguration (omittable);
+}
+/// L2's cell graph: CellGraph's members unchanged except `runtime_units`
+/// (only that reduction is approved, OD-470 (y)).
+table L2CellGraph {
+  api_version:string (required);                       // manyforge.cell_graph.v2
+  graph_revision:string (required);
+  cell_id:string (required);
+  runtime_units:[L2RuntimeUnit] (required, capacity: 64);                     // kMaximumRuntimeUnits (runtime_observation.hpp:16)
+  model_instances:[ModelInstance] (required);                                 // capacity: decision N§8
+  controllable_components:[ControllableComponent] (required, capacity: 64);   // apply_fence_qualification.hpp:14 (cell_compiler.cpp:79-81)
+  control_domains:[ControlDomain] (required, capacity: 32);                   // apply_fence_qualification.hpp:16
+  control_bindings:[ControlBinding] (required, capacity: 64);                 // apply_fence_qualification.hpp:18
+  component_attachments:[ComponentAttachment] (required);                     // capacity: decision N§8
+}
+
+/// L2's `active` (owner_publication.cpp:814-835 reduced): the four members the
+/// engine reads (scene_preparation.cpp:593-641).
+table L2ManagerActive {
+  canonical_empty:bool;
+  publication:ActivePublication (required);
+  retained_bundle_id:string (required);
+  graph_revision:string (required);
+}
+/// L2's Manager status: manyforge.manager_source.v2 reduced to
+/// active.{canonical_empty, publication, retained_bundle_id, graph_revision}.
+table L2ManagerStatus {
+  active:L2ManagerActive (required);
+}
+
+// =========================================================================
+// manager element: the 12 run-start reads (O21; retained_model_map removed,
+// program_frame_facts added, OD-470 (x), (y))
+// Every result is RunStartReadResponse (manager_daemon.cpp:2794-2805) on the
+// link: `{read, value}`; consumer applied_reads.cpp:150-153 unwraps it.
+// On L2 the projections are always without artifacts (RunStartRead
+// manager_daemon.cpp:8464-8496 passes include_artifacts=false).
+// =========================================================================
+
+/// `read`: the read's own name (kRunStartReads, manager_daemon.cpp:634-638;
+/// OD-470 (x), (y)).
+enum RunStartRead : ubyte {
+  applied_binding, applied_program, applied_selection, applied_status,
+  cell_latch, committed_activation, component_frame_lookup, manager_graph,
+  manager_status, node_environment, program_frame_facts, run_readiness
+}
+
+// --- shared --------------------------------------------------------------
+
+
+/// program_frame_facts without the facts (WithoutFrameFacts,
+/// applied_program_projection.cpp:144-166).
+table FrameFactsIdentities {
+  graph_revision:string (required);
+  program_binding_id:string (required);
+  program_revision:string (required);
+  record_digest:string (required);
+  retained_bundle_id:string (required);
+}
+table FrameFactsReference {
+  identities:FrameFactsIdentities (required);
+}
+
+enum Freshness : ubyte { fresh, stale, unavailable }
+
+// --- applied_selection ---------------------------------------------------
+
+table ManagerAppliedSelectionCommand {}
+
+table SimulationSceneEntity {
+  entity:string (required);
+  scene_resource_id:string (required);
+}
+/// SimulationScene (applied_program_projection.cpp:307-353).
+table SimulationScene {
+  cell_frame_id:string (required);
+  scene_entities:[SimulationSceneEntity] (required);
+}
+table AppliedSelectionSource {
+  record_digest:string (required);
+  semantic_content_digest:string (required);
+  source_generation:ulong;
+  source_owner_id:string (required);
+}
+/// Selection (applied_program_projection.cpp:372-529) after WithoutArtifacts
+/// (`program` -> its program_revision, `program_binding` -> its id) and
+/// WithoutFrameFacts. Consumers: applied_reads.cpp:157, model_requests.cpp:36,
+/// run_starter.cpp:2125, cycle_owner.cpp.
+table AppliedSelection {
+  assistant_mode:AssistantMode;
+  // Value: the retained assistant projection (a content-digested artifact,
+  // manyforge.retained_assistant.v3, assistant_settings_codec.cpp:1088-1180)
+  // with `ai_models` appended (applied_program_projection.cpp:449-465). Its
+  // modes/instruments sub-schema is the assistant settings codec's; the
+  // engine validates it (run_starter.cpp:517-675).
+  assistant_projection:Value (nullable);
+  baseline_program_binding_id:string (required);
+  deployment_revision:string (required);
+  graph_revision:string (required);
+  node_environment_digest:string (required);
+  // The producer's four identities
+  // (manyforge_headless/src/applied_program_projection.cpp:497-503).
+  owner_identities:[OwnerIdentity] (required, capacity: 4);
+  preparation_digest:string (required);
+  /// The Program's identity (program_revision), not the Program.
+  program:string (required);
+  /// The binding's identity (program_binding_id), not the binding.
+  program_binding:string (required);
+  program_frame_facts:FrameFactsReference (required);
+  program_binding_id:string (required);
+  program_revision:string (required);
+  retained_bundle_id:string (required);
+  source_document_digest:string (required);
+  scenario_id:string (required);
+  project_path:string (required);
+  schema_version:string (required);
+  simulation_scene:SimulationScene (nullable);
+  source:AppliedSelectionSource (required);
+}
+table ManagerAppliedSelectionResult {
+  read:RunStartRead;
+  value:AppliedSelection (required);
+}
+
+// --- applied_status ------------------------------------------------------
+
+table ManagerAppliedStatusCommand {}
+
+/// Status (applied_program_projection.cpp:531-580) after WithoutArtifacts.
+table AppliedStatus {
+  deployment_revision:string (required);
+  executable:bool;
+  graph_revision:string (required);
+  message:string (nullable);
+  non_executable:NonExecutableOutcome (nullable);
+  /// program_revision text when non-executable, else null.
+  program:string (nullable);
+  program_binding_id:string (nullable);
+  program_revision:string (nullable);
+  record_digest:string (required);
+  retained_bundle_id:string (required);
+  origin:PreparedOrigin (required);
+  schema_version:string (required);
+}
+table ManagerAppliedStatusResult {
+  read:RunStartRead;
+  value:AppliedStatus (required);
+}
+
+// --- committed_activation ------------------------------------------------
+
+table ManagerCommittedActivationCommand {}
+
+/// CommittedActivation (applied_program_projection.cpp:582-678) after
+/// WithoutArtifacts and WithoutFrameFacts. Consumer scene_preparation.cpp:590.
+table CommittedActivation {
+  apply_generation:ulong;
+  apply_id:ulong;
+  /// program_revision text (from the record's prepared activation) or null.
+  program:string (nullable);
+  program_frame_facts:FrameFactsReference (nullable);
+  program_binding_id:string (nullable);
+  retained_bundle_id:string (required);
+  graph_revision:string (required);
+  publication_generation:ulong;
+  record_digest:string (required);
+  origin:PreparedOrigin (required);
+  scene_initialization:SceneInitialization;
+  schema_version:string (required);
+}
+table ManagerCommittedActivationResult {
+  read:RunStartRead;
+  value:CommittedActivation (required);
+}
+
+// --- applied_program / applied_binding ----------------------------------
+
+/// DecodeCommand manager_daemon.cpp:1836-1846; producer applied_reads.cpp:76,
+/// cycle_owner.cpp:579.
+table ManagerAppliedProgramCommand {
+  program_revision:string (required);
+}
+/// Program (applied_program_projection.cpp:802-825).
+table AppliedProgramArtifact {
+  /// The stored Program (normalized_program_root, content-addressed by
+  /// program_revision) without node/scene metadata (OD-470 (y)); the engine
+  /// splices it into the applied object (applied_reads.cpp:159-167).
+  program:ProgramDocument (required);
+  program_revision:string (required);
+}
+table ManagerAppliedProgramResult {
+  read:RunStartRead;
+  value:AppliedProgramArtifact (required);
+}
+
+/// Producer applied_reads.cpp:84, cycle_owner.cpp:598.
+table ManagerAppliedBindingCommand {
+  program_binding_id:string (required);
+}
+/// Binding (applied_program_projection.cpp:827-849).
+table AppliedBindingArtifact {
+  /// The stored Program binding (normalized_root, content-addressed by
+  /// program_binding_id), whole (applied_reads.cpp:169-177).
+  program_binding:ProgramBindingDocument (required);
+  program_binding_id:string (required);
+}
+table ManagerAppliedBindingResult {
+  read:RunStartRead;
+  value:AppliedBindingArtifact (required);
+}
+
+// --- program_frame_facts (OD-470 (x): "the Manager serves the computed facts
+//     on L2 through one new read") ------------------------------------------
+
+/// One frame fact: the frame and how many model frames match it (1 or 2;
+/// 0.3.1 ProgramFrameFacts.from_capture, manyforge_behavior/manyforge_behavior/
+/// program_frame_facts.py:31-44). The frame is ComponentFrameName's shape.
+table ProgramFrameFact {
+  reference:ComponentFrameName (required);
+  match_count:ulong;
+}
+/// The computed frame facts of the applied Program (0.3.1 program_frame_facts.py
+/// :15-46, closed 7 members; the Manager computes them,
+/// AppliedProgramProjection::FrameFacts applied_program_projection.cpp:956-974).
+/// The five identities equal the request's (`applied_record_digest` is its
+/// `record_digest`). `components` and `frames` sorted and unique.
+/// Capacities: none in 0.3.1 (decision N§8).
+table ProgramFrameFacts {
+  applied_record_digest:string (required);
+  program_binding_id:string (required);
+  program_revision:string (required);
+  retained_bundle_id:string (required);
+  graph_revision:string (required);
+  components:[string] (required);
+  frames:[ProgramFrameFact] (required);
+}
+/// The request is FrameFactsIdentities (the selection's `program_frame_facts.identities`).
+table ManagerProgramFrameFactsResult {
+  read:RunStartRead;
+  value:ProgramFrameFacts (required);
+}
+
+// --- cell_latch ----------------------------------------------------------
+
+table ManagerCellLatchCommand {}
+
+table ManagerCellLatchResult {
+  read:RunStartRead;
+  value:CellLatch (required);
+}
+
+// --- component_frame_lookup ----------------------------------------------
+
+table ComponentFrameName {
+  component_id:string (required);
+  frame_id:string (required);
+}
+/// DecodeCommand manager_daemon.cpp:1824-1831; checked by
+/// ComponentFrameLookup applied_program_projection.cpp:851-885. Not sent by
+/// the engine today (S2.6: the model receiver's pose-output check).
+table ManagerComponentFrameLookupCommand {
+  frame:ComponentFrameName (required);
+  graph_revision:string (required);
+  retained_bundle_id:string (required);
+  schema_version:string (required);
+}
+/// applied_program_projection.cpp:908-912 (`exists` is always true; a
+/// missing frame is a refusal).
+table ComponentFrameLookupResult {
+  exists:bool;
+  frame:ComponentFrameName (required);
+  graph_revision:string (required);
+  retained_bundle_id:string (required);
+  schema_version:string (required);
+}
+table ManagerComponentFrameLookupResult {
+  read:RunStartRead;
+  value:ComponentFrameLookupResult (required);
+}
+
+// --- manager_status / manager_graph --------------------------------------
+
+table ManagerManagerStatusCommand {}
+
+/// ManagerStatusProjection `source` (applied_program_projection.cpp:999-1008)
+/// from the runtime snapshot's projected section (runtime_snapshot.cpp:
+/// 378-418); a section without a payload is refused, so every member is set.
+table ManagerSectionSource {
+  available:bool;
+  freshness:Freshness;
+  known_gaps:[string] (required);
+  projection_generation:ulong;
+  receiver_age_ns:ulong = null (nullable);
+  source_content_digest:string (required);
+  source_generation:ulong;
+  source_owner_id:string (required);
+}
+/// ManagerStatusProjection (applied_program_projection.cpp:976-1011).
+table ManagerStatusProjection {
+  schema_version:string (required);
+  source:ManagerSectionSource (required);
+  /// The Manager source payload reduced for L2 (OD-470 (y)).
+  status:L2ManagerStatus (required);
+}
+table ManagerManagerStatusResult {
+  read:RunStartRead;
+  value:ManagerStatusProjection (required);
+}
+
+table ManagerManagerGraphCommand {}
+
+/// ManagerGraphProjection (applied_program_projection.cpp:1013-1036).
+table ManagerGraphProjection {
+  /// The active retained bundle's cell graph, runtime unit configurations
+  /// reduced (OD-470 (y)); the engine reads it for node availability
+  /// (applied_reads.cpp:181-184).
+  cell_graph:L2CellGraph (required);
+  graph_revision:string (required);
+  retained_bundle_id:string (required);
+  schema_version:string (required);
+  source:ManagerSectionSource (required);
+  component_simulator_dependencies:[ComponentSimulatorDependency] (omittable);
+}
+table ManagerManagerGraphResult {
+  read:RunStartRead;
+  value:ManagerGraphProjection (required);
+}
+
+// --- node_environment ----------------------------------------------------
+
+table ManagerNodeEnvironmentCommand {}
+
+/// Availability rows (node_environment_projection.cpp:443-455).
+table NodeImplementationAvailability {
+  adapter_build_qualified:bool;
+  authoring_available:bool;
+  binding_available:bool;
+  engine_id:string (required);
+  executable_package_id:string (required);
+  execution_available:bool;
+  implementation_id:string (required);
+  implementation_identity_resolved:bool;
+  node_id:string (required);
+  owner_health_available:bool;
+  reason_codes:[string] (required);
+}
+enum BindingContext : ubyte { unselected }
+/// node_environment_projection.cpp:464-471.
+table NodeAvailability {
+  binding_context:BindingContext;
+  execution_available:bool;
+  implementations:[NodeImplementationAvailability] (required);
+  manager_runtime_converged:bool;
+  portable_authoring_available:bool;
+  reason_codes:[string] (required);
+}
+/// NodeEnvironment `source` (applied_program_projection.cpp:774-798).
+table NodeEnvironmentSource {
+  available:bool;
+  freshness:Freshness;
+  known_gaps:[string] (required);
+  projection_generation:ulong;
+  receiver_age_ns:ulong = null (nullable);
+  selection_projection_generation:ulong;
+  selection_source_content_digest:string (required);
+  selection_source_generation:ulong;
+  selection_source_owner_id:string (required);
+  source_content_digest:string (required);
+  source_generation:ulong;
+  source_owner_id:string (required);
+  source_owner_kind:string (required);
+}
+/// Project (node_environment_projection.cpp:547-597) plus `source`
+/// (applied_program_projection.cpp:729-800), without the catalog and the
+/// manifest: the engine has its build's own catalog (node_parameters.fbs) and
+/// reads neither; their identity stays (catalog_id, content_version,
+/// catalog_digest, environment_digest; OD-493). Consumer applied_reads.cpp:178.
+table NodeEnvironmentProjection {
+  availability:NodeAvailability (required);
+  capability_offers:[string] (required);
+  catalog_digest:string (required);
+  catalog_id:string (required);
+  content_version:string (required);
+  environment_digest:string (required);
+  graph_revision:string (required);
+  package_environment:PackageEnvironment (required);
+  retained_bundle_id:string (required);
+  schema_version:string (required);
+  source:NodeEnvironmentSource (required);
+  /// The environment digest of the node environment installed in the
+  /// Manager's build (OD-470 (ay): the engine's palette check, with the
+  /// node-availability join moved into the engine). Set on L2; omittable so
+  /// M3's JSON view (Headless) keeps today's members.
+  installed_environment_digest:string (omittable);
+}
+table ManagerNodeEnvironmentResult {
+  read:RunStartRead;
+  value:NodeEnvironmentProjection (required);
+}
+
+// --- run_readiness -------------------------------------------------------
+
+/// The reader's own cycle facts (G2; DecodeCommand manager_daemon.cpp:1820-1827).
+table RunReadinessCycle {
+  resume_halt_allowed:bool;
+  state:ProgramCycleState;
+}
+/// `program_cycle` is sent by the engine (cycle_owner.cpp:662-664); a reader
+/// without it gets the relayed cycle.
+table ManagerRunReadinessCommand {
+  program_cycle:RunReadinessCycle (omittable);
+}
+/// Reason (run_readiness.cpp:100-105) with the id members a row carries
+/// (run_readiness.cpp:256-372).
+table ReadinessReason {
+  code:string (required);
+  message:string (required);
+  component_id:string (omittable);
+  signal_id:string (omittable);
+  rule_id:string (omittable);
+  scope:string (omittable);
+  component_ids:[string] (omittable);
+}
+/// RunReadiness (run_readiness.cpp:238-392); consumer cycle_owner.cpp:667-680.
+table RunReadiness {
+  blocked_reasons:[ReadinessReason] (required);
+  can_execute:bool;
+  can_resume:bool;
+  motion_clear:bool;
+}
+table ManagerRunReadinessResult {
+  read:RunStartRead;
+  value:RunReadiness (required);
+}
+
+// =========================================================================
+// F17 scene_revision (subject {})
+// =========================================================================
+
+/// F17's subject: `{}`.
+table SceneRevisionSubject {}
+
+/// One attachment F17 carries (engine_link.cpp:354-404, ordered by
+/// scene_resource_id; consumer node_actions.cpp DetachOperation).
+table SceneRevisionAttachment {
+  carried_object_attachment_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  carried_object_attachment_revision:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  command_target_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  controllable_component_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+  scene_resource_id:string (required, capacity: "identity");  // OD-491 (160), OD-487 item 27: identity
+}
+/// SceneRevisionValue (private_stream engine_link.hpp:310, engine_link.cpp:
+/// 354-404; pushed by scene_revision_fact_internal.hpp:30-80). Consumers:
+/// node_actions.cpp:1279-1281, 4446.
+table SceneRevisionValue {
+  attachments:[SceneRevisionAttachment] (required, capacity: "runtime:scene_resources");  // one per carried scene resource, ordered by scene_resource_id (engine_link.cpp:354-404)
+  projection_revision:ProjectionRevision (required);
+  scene_revision_id:ulong;
+}
+table SceneRevisionFact {
+  subject:SceneRevisionSubject (required);
+  value:SceneRevisionValue (required);
+}
+
+// =========================================================================
+// Catalog unions
+// =========================================================================
+
+// Catalog columns: the engine-receiver contract's where it defines them
+// (manyforge_specs docs/plans/industrial-execution/ENGINE-RECEIVER-CONTRACT.md
+// at 03b5319, "C:<line>"), else what 0.4.1 does (paths relative to
+// rebuild-042; MD = manyforge_headless/src/manager_daemon.cpp).
+// - e4 "completes" for every row: scene_commit (C:245), scene_pose_query
+//   (C:247); the others because the Manager sends no `accepted` and answers
+//   each request once (MD:2935-2983) and L2 has no cancel
+//   (manyforge_program_engine/src/node_actions.cpp:1268-1271).
+// - disposition: scene "line" (C:217, MD:8612-8617 on the command lane in
+//   arrival order); manager reads "at_once" on the command lane, run_readiness
+//   "workers" (the readiness worker, C:216, MD:8188-8193, 8794-8838).
+// - scope "run": node requests name their run (C:202): scene_commit,
+//   scene_pose_query (node_actions.cpp:1320, 1397), scene_runtime_owner_read
+//   and scene_runtime_latch_between_nodes (node_actions.cpp:4121, 4152).
+//   (The scene `close_run` row is deleted, OD-470 (z) W16.) scope "cycle":
+//   the cycle owner's and the scene preparation's own requests: the run-start
+//   reads (cycle_owner.cpp:504-664, scene_preparation.cpp:84-726) and
+//   scene_owner_read (scene_preparation.cpp:285-691). The Manager ignores the
+//   envelope's program_run_id (MD:8625-8628).
+// - capacity_class: "addressed" for the scene's node requests (C:217 "Scene
+//   nodes"); "uncounted" for the rest: the Manager counts no request
+//   (RouteEngineRequest MD:8578-8643 keeps no capacity row).
+// - attribution "none": the engine adds attribution on L1 only
+//   (manyforge_program_engine/src/event_loop.cpp:53).
+// Not derivable: component_frame_lookup's scope (the engine never sends it;
+// the model receiver uses it on M3).
+// - program_frame_facts (OD-470 (x)): new; columns as the other run-start
+//   reads. Its request is FrameFactsIdentities (the selection's identities).
+// - retained_model_map removed (OD-470 (y): the unread model_map read).
+union L2Request {
+  scene_scene_commit:SceneSceneCommitCommand (element: "scene", command: "scene_commit", e4: "completes", scope: "run", disposition: "line", capacity_class: "addressed", attribution: "none"),
+  scene_scene_owner_read:SceneSceneOwnerReadCommand (element: "scene", command: "scene_owner_read", e4: "completes", scope: "cycle", disposition: "line", capacity_class: "uncounted", attribution: "none"),
+  scene_scene_pose_query:SceneScenePoseQueryCommand (element: "scene", command: "scene_pose_query", e4: "completes", scope: "run", disposition: "line", capacity_class: "addressed", attribution: "none"),
+  scene_scene_runtime_owner_read:SceneSceneRuntimeOwnerReadCommand (element: "scene", command: "scene_runtime_owner_read", e4: "completes", scope: "run", disposition: "line", capacity_class: "uncounted", attribution: "none"),
+  scene_scene_runtime_latch_between_nodes:SceneSceneRuntimeLatchBetweenNodesCommand (element: "scene", command: "scene_runtime_latch_between_nodes", e4: "completes", scope: "run", disposition: "line", capacity_class: "uncounted", attribution: "none"),
+  manager_applied_binding:ManagerAppliedBindingCommand (element: "manager", command: "applied_binding", run_start_read: "true", e4: "completes", scope: "cycle", disposition: "at_once", capacity_class: "uncounted", attribution: "none"),
+  manager_applied_program:ManagerAppliedProgramCommand (element: "manager", command: "applied_program", run_start_read: "true", e4: "completes", scope: "cycle", disposition: "at_once", capacity_class: "uncounted", attribution: "none"),
+  manager_applied_selection:ManagerAppliedSelectionCommand (element: "manager", command: "applied_selection", run_start_read: "true", e4: "completes", scope: "cycle", disposition: "at_once", capacity_class: "uncounted", attribution: "none"),
+  manager_applied_status:ManagerAppliedStatusCommand (element: "manager", command: "applied_status", run_start_read: "true", e4: "completes", scope: "cycle", disposition: "at_once", capacity_class: "uncounted", attribution: "none"),
+  manager_cell_latch:ManagerCellLatchCommand (element: "manager", command: "cell_latch", run_start_read: "true", e4: "completes", scope: "cycle", disposition: "at_once", capacity_class: "uncounted", attribution: "none"),
+  manager_committed_activation:ManagerCommittedActivationCommand (element: "manager", command: "committed_activation", run_start_read: "true", e4: "completes", scope: "cycle", disposition: "at_once", capacity_class: "uncounted", attribution: "none"),
+  manager_component_frame_lookup:ManagerComponentFrameLookupCommand (element: "manager", command: "component_frame_lookup", run_start_read: "true", e4: "completes", disposition: "at_once", capacity_class: "uncounted", attribution: "none"),
+  manager_manager_graph:ManagerManagerGraphCommand (element: "manager", command: "manager_graph", run_start_read: "true", e4: "completes", scope: "cycle", disposition: "at_once", capacity_class: "uncounted", attribution: "none"),
+  manager_manager_status:ManagerManagerStatusCommand (element: "manager", command: "manager_status", run_start_read: "true", e4: "completes", scope: "cycle", disposition: "at_once", capacity_class: "uncounted", attribution: "none"),
+  manager_node_environment:ManagerNodeEnvironmentCommand (element: "manager", command: "node_environment", run_start_read: "true", e4: "completes", scope: "cycle", disposition: "at_once", capacity_class: "uncounted", attribution: "none"),
+  manager_program_frame_facts:FrameFactsIdentities (element: "manager", command: "program_frame_facts", run_start_read: "true", e4: "completes", scope: "cycle", disposition: "at_once", capacity_class: "uncounted", attribution: "none"),
+  manager_run_readiness:ManagerRunReadinessCommand (element: "manager", command: "run_readiness", run_start_read: "true", e4: "completes", scope: "cycle", disposition: "workers", capacity_class: "uncounted", attribution: "none")
+}
+
+union L2Result {
+  scene_scene_commit:SceneSceneCommitResult,
+  scene_scene_owner_read:SceneSceneOwnerReadResult,
+  scene_scene_pose_query:SceneScenePoseQueryResult,
+  scene_scene_runtime_owner_read:SceneSceneRuntimeOwnerReadResult,
+  scene_scene_runtime_latch_between_nodes:SceneSceneRuntimeLatchBetweenNodesResult,
+  manager_applied_binding:ManagerAppliedBindingResult,
+  manager_applied_program:ManagerAppliedProgramResult,
+  manager_applied_selection:ManagerAppliedSelectionResult,
+  manager_applied_status:ManagerAppliedStatusResult,
+  manager_cell_latch:ManagerCellLatchResult,
+  manager_committed_activation:ManagerCommittedActivationResult,
+  manager_component_frame_lookup:ManagerComponentFrameLookupResult,
+  manager_manager_graph:ManagerManagerGraphResult,
+  manager_manager_status:ManagerManagerStatusResult,
+  manager_node_environment:ManagerNodeEnvironmentResult,
+  manager_program_frame_facts:ManagerProgramFrameFactsResult,
+  manager_run_readiness:ManagerRunReadinessResult
+}
+
+union L2Fact {
+  scene_revision:SceneRevisionFact (edge_form: "latest", edge_capacity: "1")
+}

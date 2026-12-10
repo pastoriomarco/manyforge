@@ -1,7 +1,6 @@
 #include <gtest/gtest.h>
 
 #include <manyforge_core/io_signal_descriptor.hpp>
-#include <manyforge_core/prepared_participant_stop_plan_codec.hpp>
 #include <manyforge_deployment/artifact_codec.hpp>
 #include <manyforge_deployment/canonical_value.hpp>
 #include <manyforge_deployment/io_signal_catalog.hpp>
@@ -137,6 +136,14 @@ TEST(ProgramIoConditionCompilerTest,
     }
     ASSERT_TRUE(compiled.ok()) << compiled.error().message;
     ASSERT_EQ(compiled.value().condition->inputs().size(), 1U);
+    // OD-515 (A1): a node reads a rule's state from the Kernel rule table.
+    if (name.starts_with("interrupt_state.")) {
+      EXPECT_EQ(std::get<c::IoConditionRuleStateDTO>(
+                    compiled.value().condition->inputs().front().source)
+                    .rule_id,
+                c::InterruptPolicyId(name.substr(16U)));
+      continue;
+    }
     EXPECT_EQ(std::get<c::IoConditionBlackboardKeyDTO>(
                   compiled.value().condition->inputs().front().source)
                   .name,
@@ -279,28 +286,6 @@ TEST(ProgramIoConditionCompilerTest, DirectSignalRequiresUniqueExactBindingAndRe
   const auto old_role_selector = d::parse_strict_json_model_yaml(
       R"({"compare":{"operand":{"signal":{"target_role":"inputs","resource_role":"ready"}},"op":"==","value":true}})").root();
   EXPECT_FALSE(context.compile(old_role_selector).ok());
-}
-
-TEST(ProgramIoConditionCompilerTest,
-     ExistingProfileDecoderRefusesOpenOrNoncanonicalValues) {
-  const auto profile =
-      V(V::Object{{"profile_id", V("floor")},
-                  {"stop_mode", V("hard_deceleration")},
-                  {"allow_natural_completion_on_short_path", V(false)},
-                  {"require_backend_confirmation", V(true)},
-                  {"jerk_limits_enabled", V(false)}});
-  const auto decoded =
-      c::DecodeMotionInterruptStopProfile(d::canonical_json(profile));
-  ASSERT_TRUE(decoded.ok()) << decoded.error().message;
-  EXPECT_EQ(decoded.value().stop_mode,
-            c::MotionInterruptStopMode::kHardDeceleration);
-  auto unknown = profile.as_object();
-  unknown.emplace_back("unknown", V(true));
-  EXPECT_FALSE(
-      c::DecodeMotionInterruptStopProfile(d::canonical_json(V(unknown))).ok());
-  EXPECT_FALSE(
-      c::DecodeMotionInterruptStopProfile(" " + d::canonical_json(profile))
-          .ok());
 }
 
 TEST(ProgramIoConditionCompilerTest,

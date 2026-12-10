@@ -13,7 +13,8 @@ at one of these error-construction sites in non-test sources:
   `Exception`, or is one of the helpers in `_CALLS` or `_CPP_CALLS`; an
   `ErrorDTO{...}` initializer; a `kError*`/`k*ReasonCode` constant; a
   `{"code", ...}` canonical member; a closed `{"reason", "..."}` or
-  `{"reason_code", "..."}` pair. Per file: the listed argument of a
+  `{"reason_code", "..."}` pair; a generated catalog constant named through
+  its namespace (`codes::k<CamelCode>`, `error_codes::k<CamelCode>`). Per file: the listed argument of a
   `_MESSAGE_FIRST` helper (`reject<T>("message", "code")`) and a literal
   assigned to a `_REASON_VARS` variable.
 - Python: the first literal argument of a call whose name ends in `Error`,
@@ -127,6 +128,7 @@ _CPP_CALLS = (
     "PublishUnavailable",
     "source_unavailable",
     "RefusedBeforeEffect",
+    "RefuseKernel",
     "LatchAndThrow",
     "emit",
     "bb_error",
@@ -488,7 +490,7 @@ _PROGRAM_CYCLE_STATES = (  # control state v6 (control_protocol.py ProgramCycleS
     "terminal_awaiting_reset")
 _PROGRAM_RUN_STATES = (  # run_owner.cpp RunStateName
     "running", "intervention_required", "halting", "halted", "stopping",
-    "finalizing", "stopped", "succeeded", "failed")
+    "stopped", "succeeded", "failed")
 _STOP_STAGE_MODES = ("soft_on_path", "spring_back")  # participant_stop_stage_helper `mode`
 # ComponentOverviewFacts capture names (service.py) and the shell's required
 # sections (control_state.py).
@@ -549,6 +551,9 @@ _GENERATED = (
     "manyforge_headless_api/error_codes.py",
     "manyforge_composer/frontend/src/api/errorCatalog.generated.ts",
 )
+# A generated catalog constant (error_catalog.generated.hpp) named through
+# its namespace or an alias of it: `codes::kProgramRunAdmissionFailed`.
+_CATALOG_CONSTANT = re.compile(r"(?<![\w:])(?:\w+::)*(?:error_)?codes::(k[A-Z]\w*)")
 _VOCABULARY_REFERENCE = re.compile(r"\b(?:reason_codes::|ReasonCode\.)(\w+)")
 _QUOTED = re.compile(r"[\"'](" + _CODE + r")[\"']")
 _PATTERNS[".tsx"] = _PATTERNS[".ts"]
@@ -860,8 +865,18 @@ def _file_codes(relative: str, suffix: str, text: str,
         yield from _py_ast_codes(relative, text)
 
 
-def used_codes(root: Path = ROOT) -> dict[str, str]:
-    """Every used code with the first file that uses it."""
+def _camel(code: str) -> str:
+    """The C++ constant name generate_error_catalog.py gives `code`."""
+    return "k" + "".join(part[:1].upper() + part[1:] for part in code.split("_"))
+
+
+def used_codes(root: Path = ROOT, catalog: Path | None = None) -> dict[str, str]:
+    """Every used code with the first file that uses it; `catalog` (default:
+    the repository's, when `root` holds it) names the codes behind the
+    generated `k<CamelCode>` constants."""
+    catalog = catalog or root / CATALOG.relative_to(ROOT)
+    constants = ({_camel(code): code for code in catalog_codes(catalog)}
+                 if catalog.is_file() else {})
     found: dict[str, str] = {}
     quoted: set[str] = set()
     references: set[str] = set()
@@ -876,6 +891,10 @@ def used_codes(root: Path = ROOT) -> dict[str, str]:
         text = path.read_text(encoding="utf-8", errors="replace")
         for code in _file_codes(relative, path.suffix, text, header_helpers.get(path.stem)):
             found.setdefault(code, relative)
+        if path.suffix in {".cpp", ".hpp"} and relative not in _GENERATED:
+            for name in _CATALOG_CONSTANT.findall(text):
+                if name in constants:
+                    found.setdefault(constants[name], relative)
         if relative not in _CODE_VOCABULARIES and relative not in _GENERATED:
             quoted.update(_QUOTED.findall(text))
             references.update(_VOCABULARY_REFERENCE.findall(text))

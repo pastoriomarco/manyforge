@@ -13,6 +13,7 @@
 // Prepare/Dispatch. The Kernel's Stop-stage port is the real participant (its
 // Core Stop-stage helper), observed through a forwarding recorder.
 #include "held_program_run.hpp"
+#include "resolved_stop_base_plan_fixture.hpp"
 #include "ros2_control_fake_controller.hpp"
 
 #include <gtest/gtest.h>
@@ -41,10 +42,8 @@
 #include <chrono>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
 #include <functional>
 #include <future>
-#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -298,27 +297,14 @@ ExpectedDomain(const core::RuntimeParticipantBinding &binding) {
   return std::move(domain.value());
 }
 
-// The codec golden plan rebound to this binding. Its nominal stage becomes
+// The reference base plan rebound to this binding. Its nominal stage becomes
 // the exact controller-goal cancel the ros2_control Stop port realizes
 // (FollowJointTrajectory cancel + goal-terminal evidence); the retained
 // software-hard stage remains the escalation floor.
 [[nodiscard]] core::RuntimeParticipantStopReadiness
 StopReadiness(const core::RuntimeParticipantBinding &binding,
               const core::ControllerLifecycleExpectedDomain &domain) {
-  const auto golden =
-      std::filesystem::path(MANYFORGE_CORE_TEST_GOLDEN_DIR) /
-      "resolved_stop_base_plan.v1.json";
-  std::ifstream stream(golden);
-  std::string bytes{std::istreambuf_iterator<char>(stream),
-                    std::istreambuf_iterator<char>()};
-  if (bytes.ends_with('\n')) {
-    bytes.pop_back();
-  }
-  auto decoded = core::DecodeResolvedStopBasePlan(bytes);
-  if (!decoded.ok()) {
-    throw std::logic_error(decoded.error().message);
-  }
-  auto plan = std::move(decoded.value());
+  auto plan = core::stop_base_plan_fixture::GoldenResolvedStopBasePlan();
   const auto &value = binding.value();
   const auto &path = *value.control_path;
   plan.retained_bundle_id = value.retained_bundle_id;
@@ -620,7 +606,7 @@ public:
         request.containment.outcome !=
             core::ParticipantStopStageOutcomeDTO::kSucceeded ||
         !expected_disposition || stage.stop_event_id != request.stop_event_id ||
-        stage.stage_index >= stage.participant_stop_plan.stage_commands.size()) {
+        stage.stage_index >= stage.participant_stop_plan->stage_commands.size()) {
       return core::Result<core::AddressedParticipantStopSettlementDTO>::Err(
           {"addressed_motion_stop_execution_mismatch",
            "ros2_control addressed Stop identity is stale",
@@ -640,7 +626,7 @@ public:
     recovery_.retry_admissible = true;
     recovery_.stop_event_id = request.stop_event_id.value();
     recovery_.stop_phase = std::string(core::to_string(core::StopPhase::kStopped));
-    recovery_.containing_stage_id = stage.participant_stop_plan.stage_commands[stage.stage_index]
+    recovery_.containing_stage_id = stage.participant_stop_plan->stage_commands[stage.stage_index]
                                         .resolved_stage.stop_escalation_stage_id.value();
     recovery_.backend_stop_confirmed = true;
     recovery_.allowed_actions = {core::RecoveryAction::kReplanFromStoppedState,
@@ -682,10 +668,6 @@ public:
   [[nodiscard]] core::GripperCommandStatusDTO
   get_gripper_status(const std::string &) const override {
     return {};
-  }
-  [[nodiscard]] core::Result<std::uint64_t>
-  stop_gripper(const std::string &, std::uint64_t, std::uint64_t) override {
-    return Unsupported<std::uint64_t>();
   }
   [[nodiscard]] core::Result<void>
   reset_gripper(const std::string &, std::uint64_t, std::uint64_t) override {
@@ -947,15 +929,11 @@ private:
         binding.runtime_unit_epochs,
         control.stop_evidence_policy_id,
         control.stop_evidence_policy_revision,
-        *authority.ordinary_stop_plan,
+        authority.ordinary_stop_plan,
         std::move(payload),
-        authority.fault_stop_plan
-            ? std::optional<
-                  PreparedParticipantStopPlanDTO>{*authority.fault_stop_plan}
-            : std::nullopt};
+        authority.fault_stop_plan};
     return MakePreparedOperationParticipant(
-        std::move(candidate), authority.binding, authority.stop_readiness,
-        authority.retained_default_stop_limits, authority.stop_node_category);
+        std::move(candidate), authority.binding, authority.stop_readiness);
   }
 
   [[nodiscard]] std::uint64_t current_execution_id() const noexcept {
@@ -1127,15 +1105,30 @@ AdapterConfig(const std::string &controller) {
   config.lane_facts.feedback_rate_hz = 100.0;
   config.lane_facts.state_rate_hz = 100.0;
   config.lane_facts.controller_update_rate_hz = 100.0;
+  config.change_signal = std::make_shared<core::GenerationWake>();
   return config;
 }
 
-/// Sleeps until the deadline or the next controller sample period.
-[[nodiscard]] core::StopStageWaiter SamplePeriodWaiter(const core::IClock &clock) {
-  return [&clock](const core::TimePoint deadline, const std::stop_token &) {
-    std::this_thread::sleep_for(std::chrono::nanoseconds(
-        std::clamp<core::Duration>(deadline - clock.now(), 0, 10'000'000)));
-  };
+/// The production arm wait (OD-507 P5): until a controller report after the
+/// generation the participant read, or the deadline; no period. A Stop
+/// stage's end raises the same wake.
+[[nodiscard]] core::StopStageWaiter ControllerReportWaiter(
+    const core::IClock &clock, std::shared_ptr<core::GenerationWake> reports) {
+  return core::StopStageWaiter{
+      [reports] { return reports->Generation(); },
+      [&clock, reports](const core::WakeGeneration seen, const core::TimePoint deadline,
+                        const std::stop_token &cancellation) {
+        if (deadline == core::kNoWaitDeadline) {
+          static_cast<void>(reports->WaitAfter(seen, cancellation));
+          return;
+        }
+        static_cast<void>(reports->WaitAfter(
+            seen,
+            std::chrono::steady_clock::now() +
+                std::chrono::nanoseconds(std::max<core::Duration>(deadline - clock.now(), 0)),
+            cancellation));
+      },
+      [reports] { reports->Notify(); }};
 }
 
 /// The participant binding's compiled names over the controller's names (the
@@ -1205,7 +1198,9 @@ void RunStopDuringActiveRos2ControlMotion(const StopForm form) {
   auto resources = ros2_control_execution::Ros2TransportResources::create(
       "manyforge_kernel_ros2_control_stop_" + fake::unique_suffix(), "/", 3U, sink,
       "arm", clock);
-  Ros2ControlExecutionBackend adapter(resources, clock_owner, scheduler, AdapterConfig(controller));
+  auto adapter_config = AdapterConfig(controller);
+  const auto reports = adapter_config.change_signal;
+  Ros2ControlExecutionBackend adapter(resources, clock_owner, scheduler, std::move(adapter_config));
   // The component's Enable activated this binding (the readiness the host
   // feeds the adapter).
   adapter.ObserveReadiness({true, true, true, core::ExecutionBindingEpoch(1U)});
@@ -1216,7 +1211,7 @@ void RunStopDuringActiveRos2ControlMotion(const StopForm form) {
           core::ObservedRobotStateSourceKind::kCommandedState, "commanded_state",
           core::ObservedRobotStateAuthorityProfile::kCommandedSimulation, 0}}};
   core::ExecutionPortParticipant backend(
-      binding, port, clock, scheduler, SamplePeriodWaiter(clock),
+      binding, port, clock, scheduler, ControllerReportWaiter(clock, reports),
       {&publication, [] { return core::Result<void>::Ok(); }}, ParticipantConfig());
   RecordingRos2ControlStopPort stop_port(backend);
   Ros2ControlPreparedMotionEngine engine(backend);
@@ -1373,9 +1368,9 @@ void RunStopDuringActiveRos2ControlMotion(const StopForm form) {
     EXPECT_EQ(stage.control_binding_id, path.control_binding_id);
     EXPECT_EQ(stage.stage_index, 0U);
     ASSERT_LT(stage.stage_index,
-              stage.participant_stop_plan.stage_commands.size());
+              stage.participant_stop_plan->stage_commands.size());
     const auto &resolved_stage =
-        stage.participant_stop_plan.stage_commands[stage.stage_index]
+        stage.participant_stop_plan->stage_commands[stage.stage_index]
             .resolved_stage;
     EXPECT_EQ(resolved_stage.stage_kind, core::StopEscalationStageKind::kNominal);
     EXPECT_EQ(resolved_stage.containment_command.command_kind,
@@ -1527,7 +1522,7 @@ TEST(Ros2ControlKernelStopIntegrationTest,
                          [&](std::shared_ptr<core::IExecutionPort> port) {
                            return std::make_shared<core::ExecutionPortParticipant>(
                                binding, std::move(port), clock, scheduler,
-                               SamplePeriodWaiter(clock),
+                               ControllerReportWaiter(clock, arm.adapter.change_signal),
                                core::ExecutionPortParticipantStateAuthority{
                                    &publication, [] { return core::Result<void>::Ok(); }},
                                ParticipantConfig());
@@ -1727,7 +1722,7 @@ TEST(Ros2ControlKernelStopIntegrationTest,
                          [&](std::shared_ptr<core::IExecutionPort> port) {
                            return std::make_shared<core::ExecutionPortParticipant>(
                                binding, std::move(port), clock, scheduler,
-                               SamplePeriodWaiter(clock),
+                               ControllerReportWaiter(clock, arm.adapter.change_signal),
                                core::ExecutionPortParticipantStateAuthority{
                                    &publication, [] { return core::Result<void>::Ok(); }},
                                ParticipantConfig());

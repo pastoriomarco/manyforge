@@ -1,0 +1,518 @@
+// P1 program-command.sock / M1 manager-run.sock: the reply (p1.fbs has the
+// transport: since N8 P1 is one persistent connection, the engine's Hello
+// first, then one reply per request in request order; M1 one per connection).
+//
+// JSON today: {"api_version": "manyforge.program_command_response.v2",
+// "ok": true, "value": ...} or {..., "ok": false, "error": {code, details,
+// message, producer}} (engine_surface.cpp:395-424; Python check
+// program_link_bindings.cpp:44-91, I-025). The value's kind follows from the
+// request's command (json_tag ""), except prepare_applied_scene, whose first
+// answer is P1ScenePreparation and whose replay is P1ScenePreparationReplay
+// (I-080, I-081).
+//
+// Producers: the engine (engine_surface.cpp, cycle_owner.cpp, run_starter.cpp,
+// node_availability.cpp, scene_preparation.cpp); on M1 also the Manager: the
+// four status reads from its P2 state (OD-470 (w)), and its own refusals
+// (manager_run_relay_internal.hpp:63-65, 242-245; manager_daemon.cpp:8500-8569;
+// engine_silence_internal.hpp:41-145). Consumers: the Manager (run-start
+// check, run readiness, M1 relay), Headless program_runner_client.py:218-253
+// and program_cycle.py:206-245 (ProgramCommandReplyDTO). Paths: 0.4.1 tree.
+include "p1.fbs";
+include "p2.fbs";
+
+namespace manyforge.link;
+
+// --- health, diagnostic_health (engine; intake thread) ----------------------
+
+/// engine_surface.hpp:65-66 kProgramRunnerHealthSchema.
+enum P1HealthSchema : ubyte { v3 (json: "manyforge.program_runner_health.v3") }
+
+/// health (engine_surface.cpp:426-437, I-030). Consumer program_runner_client.py:260.
+table P1Health {
+  schema_version:P1HealthSchema;
+  owner_id:P2OwnerId;
+  /// The engine's application start `A`, 16 hex.
+  application_start_id:string (required);
+  /// Always true while it answers.
+  started:bool;
+  /// Always false while it answers.
+  closed:bool;
+}
+
+/// One delivery's health (Delivery engine_surface.cpp:134-145; OD-455).
+table P1DeliveryHealth {
+  delivery_failed:bool;
+  /// Decimal text (std::to_string), not saturated.
+  lost_count:string (required);
+  /// Saturated at 2^53-1.
+  enqueued_count:ulong;
+  /// Decimal text (std::to_string), not saturated.
+  sent_count:string (required);
+  /// The queue capacity (records_writer.hpp:80-88: 16 standalone, 512 batch).
+  capacity:ulong;
+  closed:bool;
+}
+
+/// engine_surface.hpp:72-73 kProgramNodeAttemptHealthSchema.
+enum P1NodeAttemptHealthSchema : ubyte { v1 (json: "manyforge.program_node_attempt_health.v1") }
+table P1NodeAttemptHealth {
+  schema_version:P1NodeAttemptHealthSchema;
+  delivery:P1DeliveryHealth (required, json_inline);
+}
+
+/// engine_surface.hpp:70-71 kProgramDiagnosticHealthSchema.
+enum P1DiagnosticHealthSchema : ubyte { v3 (json: "manyforge.program_diagnostic_health.v3") }
+
+/// diagnostic_health (engine_surface.cpp:439-448, I-031): the standalone
+/// records' delivery at the top level, the node attempts' beside it.
+table P1DiagnosticHealth {
+  schema_version:P1DiagnosticHealthSchema;
+  records:P1DeliveryHealth (required, json_inline);
+  node_attempts:P1NodeAttemptHealth (required);
+}
+
+// --- node_availability (loop) ----------------------------------------------
+
+/// cycle_owner.cpp:2799 `manyforge.program_node_availability.v2`.
+enum P1NodeAvailabilitySchema : ubyte { v2 (json: "manyforge.program_node_availability.v2") }
+/// node_availability.hpp:31 kNodeExecutionAvailabilityApi.
+enum P1NodeExecutionAvailabilitySchema : ubyte {
+  v2 (json: "manyforge.node_execution_availability.v2")
+}
+
+/// The owner ports (NodeOwnerPort, node_availability.cpp:76-111).
+enum P1NodeOwnerPort : ubyte {
+  assistant_requests, gripper_status, io_signals, io_watches, kernel_controls,
+  kernel_operations, model_queries, scene_transactions, simulator_control
+}
+
+/// One registry row (ProjectNodeAvailability node_availability.cpp:193-205).
+/// The Manager's l2.fbs NodeImplementationAvailability has the same rows
+/// without `owner_port_name`.
+table P1NodeImplementationAvailability {
+  node_id:string (required);
+  engine_id:string (required);
+  implementation_id:string (required);
+  executable_package_id:string (required);
+  authoring_available:bool;
+  adapter_build_qualified:bool;
+  binding_available:bool;
+  /// null: an owner-neutral node (the run serves it itself).
+  owner_port_name:P1NodeOwnerPort = null (nullable);
+  owner_health_available:bool;
+  execution_available:bool;
+  implementation_identity_resolved:bool;
+  /// Error codes (catalog codes), sorted and unique.
+  reason_codes:[string] (required);
+}
+
+/// node_availability.cpp:219-227.
+table P1NodeExecutionAvailability {
+  schema_version:P1NodeExecutionAvailabilitySchema;
+  environment_digest:string (nullable);
+  program_binding_id:string (nullable);
+  required_node_ids:[string] (required);
+  portable_authoring_available:bool;
+  execution_available:bool;
+  reason_codes:[string] (required);
+  implementations:[P1NodeImplementationAvailability] (required);
+}
+
+/// The facts it was computed from (cycle_owner.cpp:2797-2819).
+table P1NodeAvailabilitySource {
+  /// F8's, null before the first cell fact.
+  admission_generation:ulong = null (nullable);
+  applied_record_digest:string (required);
+  cycle_generation:ulong;
+  graph_revision:string (required);
+  node_environment_digest:string (required);
+  owner_id:P2OwnerId;
+  program_binding_id:string (required);
+  program_revision:string (required);
+  retained_bundle_id:string (required);
+  scenario_id:string (required);
+  /// sha256 of the canonical form of the members above plus `availability`
+  /// (cycle_owner.cpp:2815-2818).
+  content_digest:string (required);
+}
+
+/// node_availability answer (I-083). Consumers: manager_daemon.cpp:8546-8569
+/// (run-start check), Headless service.py.
+table P1NodeAvailability {
+  schema_version:P1NodeAvailabilitySchema;
+  source:P1NodeAvailabilitySource (required);
+  availability:P1NodeExecutionAvailability (required);
+}
+
+// --- preview_node_correction (loop) ----------------------------------------
+
+/// node_preview.hpp:42-43 kNodePreviewIntentSchema.
+enum P1NodePreviewIntentSchema : ubyte {
+  v3 (json: "manyforge.program_node_correction_preview_intent.v3")
+}
+
+/// Why no preview can be made now (run_starter.cpp:3040-3052;
+/// cycle_owner.cpp:2747-2753 `execution_owner_unavailable`).
+table P1PreviewUnavailable {
+  code:string (required);
+  /// `message[:1024] or code`, cut on a character boundary.
+  message:string (required);
+}
+
+/// run_starter.cpp:3054-3072 (I-085). Consumer Headless (models.py preview
+/// route). `target`/`operation` are null when `unavailable_reason` is set.
+table P1NodeCorrectionPreview {
+  schema_version:P1NodePreviewIntentSchema;
+  /// The request's key ("" when it named none, node_preview.cpp:122).
+  request_key:string (required);
+  program_run_id:ulong;
+  run_revision:ulong;
+  program_revision:string (required);
+  program_binding_id:string (required);
+  retained_bundle_id:string (required);
+  graph_revision:string (required);
+  node_instance_id:string (required);
+  node_attempt_id:ulong;
+  /// null while the inputs did not resolve.
+  node_id:string (nullable);
+  proposed_paths:[string] (required);
+  /// sha256 of the canonical resolved parameters.
+  parameters_digest:string (nullable);
+  target:TargetReference (nullable);
+  unavailable_reason:P1PreviewUnavailable (nullable);
+  /// The Kernel operation the preview would submit (node_preview.cpp:279-297).
+  operation:OperationIntent (nullable);
+}
+
+// --- read_runtime_blackboard (loop, OD-470 (w)) ------------------------------
+
+/// cycle_owner.cpp:2864.
+enum P1BlackboardValuesSchema : ubyte {
+  v1 (json: "manyforge.program_runtime_blackboard_values.v1")
+}
+/// value_store.hpp:160-166 CurrentValueRow `value_state`.
+enum P1ValueState : ubyte { value, no_value, omitted }
+
+/// One key (cycle_owner.cpp:2857-2862).
+table P1BlackboardKeyValue {
+  key:string (required);
+  type:ProgramValueType;
+  value_state:P1ValueState;
+  /// Present exactly when `value_state` is `value`.
+  value:ProgramValue (omittable, json_bare);
+}
+
+/// cycle_owner.cpp:2863-2870 (I-033). Consumer Headless runtime_blackboard_values.
+table P1RuntimeBlackboardValues {
+  schema_version:P1BlackboardValuesSchema;
+  owner_id:P2OwnerId;
+  program_run_id:ulong;
+  run_revision:ulong;
+  /// Today the run revision again (cycle_owner.cpp:2868).
+  node_status_revision:ulong;
+  keys:[P1BlackboardKeyValue] (required);
+}
+
+// --- read_persistent_values (loop, OD-470 (w)) -------------------------------
+
+/// cycle_owner.cpp:2910.
+enum P1PersistentValuesSchema : ubyte { v3 (json: "manyforge.persistent_key_values.v3") }
+
+/// One persistent key of the Applied Program (cycle_owner.cpp:2888-2902).
+table P1PersistentKey {
+  key:string (required);
+  type:ProgramValueType;
+  access:BlackboardAccess;
+  has_initial:bool;
+  /// null when the declaration has none.
+  initial:ProgramValue (nullable, json_bare);
+  stored:bool;
+  /// null unless stored.
+  value:ProgramValue (nullable, json_bare);
+  /// The register's sequence of the stored value; null unless stored.
+  sequence:long = null (nullable);
+}
+
+/// persistent_register.cpp:523-590 (the edit actions).
+enum P1PersistentEditAction : ubyte { set, reset, clear, dropped }
+/// persistent_register.hpp:70-72 (a dropped value's reason).
+enum P1PersistentDropReason : ubyte {
+  key_not_declared_persistent, key_declaration_changed, value_invalid
+}
+
+/// One register edit (Audit persistent_register.cpp:356-377; the last 256,
+/// kMaximumRegisterEdits persistent_register.hpp:62).
+table P1PersistentEdit {
+  action:P1PersistentEditAction;
+  application_start_id:string (required);
+  /// <= 512 bytes (kMaximumRegisterDetailBytes persistent_register.hpp:65).
+  detail:string (nullable);
+  /// null for `clear`.
+  key:string (nullable);
+  node_attempt_id:ulong = null (nullable);
+  node_instance_id:string (nullable);
+  program_run_id:ulong = null (nullable);
+  project_path:string (required);
+  /// Set only for `dropped`.
+  reason:P1PersistentDropReason = null (nullable);
+  request_key:string (nullable);
+  sequence:long;
+  source_label:string (required);
+}
+
+/// cycle_owner.cpp:2909-2918 (I-034). Consumer Headless persistent_values.
+table P1PersistentValues {
+  schema_version:P1PersistentValuesSchema;
+  scenario_id:string (required);
+  project_path:string (required);
+  program_revision:string (required);
+  /// The live run holding the values, else null.
+  program_run_id:ulong = null (nullable);
+  sequence:ulong;
+  keys:[P1PersistentKey] (required);
+  edits:[P1PersistentEdit] (required);
+}
+
+// --- prepare_applied_scene ---------------------------------------------------
+
+/// scene_preparation.cpp:569, 770.
+enum P1ScenePreparationSchema : ubyte { v1 (json: "manyforge.program_scene_preparation.v1") }
+enum P1ScenePreparationStatus : ubyte { prepared }
+
+/// The prepared scene's identity (Identity scene_preparation.cpp:195-205):
+/// the projection revision without its scene revision, plus its scene id.
+table P1SceneIdentity {
+  graph_revision:string (required);
+  retained_bundle_id:string (required);
+  scene_id:string (required);
+}
+
+/// `manyforge.prepared_program_scene.v1` (Proof scene_preparation.cpp:221-230).
+table P1PreparedProgramScene {
+  applied_record_digest:string (required);
+  program_revision:string (required);
+  program_binding_id:string (required);
+  retained_bundle_id:string (required);
+  graph_revision:string (required);
+  desired_scene_digest:string (required);
+  scene_identity:P1SceneIdentity (required);
+}
+
+/// A refused carried-object detach (scene_preparation.cpp:392).
+table P1SceneClearRefusal {
+  resource_id:string (required);
+  code:string (required);
+  message:string (required);
+}
+/// succeeded / partial (scene_preparation.cpp:749-751).
+table P1SceneClearDone {
+  last_observed_remaining:[string] (required);
+  refused:[P1SceneClearRefusal] (required);
+}
+/// scene_preparation.cpp:376-378 (`apply_status_unavailable`), 402-404 (an
+/// owner refusal: `reason` is its code), 744-746 (`scene_changed`, no
+/// `refused`).
+table P1SceneClearFailed {
+  /// A fixed reason or the refusing owner's error code (open code set).
+  reason:string (required);
+  message:string (required);
+  resource_id:string (omittable);
+  owner_refused:bool = null (omittable);
+  last_observed_remaining:[string] (required);
+  refused:[P1SceneClearRefusal] (omittable);
+}
+/// scene_preparation.cpp:387-390.
+table P1SceneClearUnknown {
+  resource_id:string (required);
+  /// Always `scene_outcome_unknown`.
+  reason:string (required);
+  message:string (required);
+  cause_code:string (required);
+  /// Value: the Manager's refusal details without `projection_status`
+  /// (open error details of another process).
+  cause_details:[Member] (required, json_map);
+  last_observed_remaining:[string] (required);
+  refused:[P1SceneClearRefusal] (required);
+}
+/// scene_preparation.cpp:649.
+table P1SceneClearSuperseded {
+  last_observed_remaining:[string] (required);
+}
+/// `state` (scene_preparation.cpp:376-751; Headless service.py:2152-2180).
+union P1SceneClearOutcome {
+  succeeded:P1SceneClearDone,
+  partial:P1SceneClearDone,
+  failed:P1SceneClearFailed,
+  unknown:P1SceneClearUnknown,
+  superseded:P1SceneClearSuperseded
+}
+/// `manyforge.empty_scene_clear.v1` (Finish scene_preparation.cpp:764-783).
+table P1EmptySceneClear {
+  outcome:P1SceneClearOutcome (required, json_tag: "state", json_inline);
+}
+
+/// `prepared_scene`, told apart by its `schema_version`.
+union P1PreparedScene {
+  program_scene:P1PreparedProgramScene (json: "manyforge.prepared_program_scene.v1"),
+  empty_scene_clear:P1EmptySceneClear (json: "manyforge.empty_scene_clear.v1")
+}
+
+/// The preparation's result (scene_preparation.cpp:569-580, 770-781): the
+/// first reply sends it at the end of the work, without `scene_revision`
+/// (cycle_owner.cpp:2047-2052, I-080); a replay's row keeps the whole result.
+/// Consumer Headless service.py:2125-2180.
+table P1ScenePreparation {
+  schema_version:P1ScenePreparationSchema;
+  status:P1ScenePreparationStatus;
+  applied_record_digest:string (nullable);
+  /// null in clear mode.
+  program_revision:string (nullable);
+  /// F8's, null before the first cell fact.
+  admission_generation:ulong = null (nullable);
+  prepared_scene:P1PreparedScene (required, json_tag: "schema_version");
+  /// Only in a replay's `result` and only after a program-scene preparation
+  /// (What a Reset's History row names, OD-305).
+  scene_revision:SceneRevision (omittable);
+}
+
+/// The scene preparation's raw step (scene_preparation.cpp:81, 411, 690).
+enum P1ScenePreparationStep : ubyte { preparing_scene, waiting_for_scene_authoring }
+enum P1ScenePreparationKind : ubyte { prepare_applied_scene }
+enum P1ScenePreparationEndOutcome : ubyte { succeeded, refused }
+
+/// View's `end` (cycle_owner.cpp:2087-2090).
+table P1ScenePreparationEnd {
+  /// Wall-clock ns, int64 as `accepted_at_ns` (OD-499 (62) B8: one integer
+  /// ns representation).
+  finished_at_ns:long;
+  outcome:P1ScenePreparationEndOutcome;
+  /// ErrorObject (cycle_owner.cpp:62-67); never has a prior failure.
+  error:P2CycleError (nullable);
+}
+
+/// The scene preparation's own row (View cycle_owner.cpp:2080-2100, I-081).
+table P1ScenePreparationView {
+  kind:P1ScenePreparationKind;
+  request_key:string (nullable);
+  accepted_at_ns:long = null (nullable);   // wall-clock ns, int64 (OD-470 (bb): one width); JSON decimal text as today
+  step:P1ScenePreparationStep = null (nullable);
+  result:P1ScenePreparation (nullable);
+  end:P1ScenePreparationEnd (nullable);
+}
+
+// --- candidate_value_capacity (OD-470 (ap)) ----------------------------------
+
+/// Which bound a stored value passes (program_values.cpp CheckValueCapacity:
+/// `limit`, the Program setting's member name).
+enum P1CapacityLimit : ubyte { text_bytes, list_items }
+/// One stored value beyond the candidate's capacity: CheckValueCapacity's
+/// details {capacity, key, limit, size} (program_values.cpp:907-910).
+table P1CapacityExcessValue {
+  capacity:ulong;
+  key:string (required);
+  limit:P1CapacityLimit;
+  size:ulong;
+}
+enum P1CapacityExcessProblem : ubyte { stored_value_exceeds_capacity }
+/// StoredValuesBeyondCapacity's error (program_values.cpp:914-932), typed:
+/// code `program_value_capacity_exceeded` (the run-start backstop's code,
+/// OD-470 (o)), its message, details {problem, values}.
+table P1CapacityExcess {
+  code:string (required);
+  message:string (required);
+  problem:P1CapacityExcessProblem;
+  values:[P1CapacityExcessValue] (required);
+}
+/// The answer: `excess` null when no stored value passes the candidate's
+/// capacity, else the warning Composer lists (reset to initial values, or
+/// cancel; OD-470 (o), (ap)).
+table P1CandidateCapacity {
+  excess:P1CapacityExcess (nullable);
+}
+
+// --- command replies (loop; R3 replay) --------------------------------------
+
+/// engine_surface.hpp:60-61 kProgramCommandReplySchema.
+enum P1CommandReplySchema : ubyte { v1 (json: "manyforge.program_command_reply.v1") }
+
+/// An accepted command, or a replayed one (Accepted engine_surface.cpp:380-385,
+/// CO:315-334): its row as `runner_commands` shows it (StatusRow
+/// cycle_owner.cpp:2156-2186, I-038..I-041). Consumer program_cycle.py:206-245.
+table P1CommandReply {
+  schema_version:P1CommandReplySchema;
+  command:P2RunnerCommandRow (required);
+}
+
+/// A replayed prepare_applied_scene (I-081).
+table P1ScenePreparationReplay {
+  schema_version:P1CommandReplySchema;
+  command:P1ScenePreparationView (required);
+}
+
+// --- the reply ---------------------------------------------------------------
+
+/// `value` by the request's command.
+union P1Answer {
+  health:P1Health,                                    // health
+  diagnostic_health:P1DiagnosticHealth,               // diagnostic_health
+  node_availability:P1NodeAvailability,               // node_availability
+  node_correction_preview:P1NodeCorrectionPreview,    // preview_node_correction
+  runtime_blackboard_values:P1RuntimeBlackboardValues,// read_runtime_blackboard
+  persistent_values:P1PersistentValues,               // read_persistent_values
+  scene_preparation:P1ScenePreparation,               // prepare_applied_scene (first)
+  scene_preparation_replay:P1ScenePreparationReplay,  // prepare_applied_scene (replay)
+  command_reply:P1CommandReply,                       // every other loop command
+  program_cycle:P2ProgramCycle,                       // cycle_status (Manager)
+  run_status:P2RunStatus,                             // read_run (Manager)
+  runtime_controls:P2RuntimeControlsProjection,       // read_runtime_controls (Manager)
+  run_index:P2RunIndex,                               // runs (Manager)
+  candidate_value_capacity:P1CandidateCapacity        // candidate_value_capacity (OD-470 (ap))
+}
+
+/// A reply frame: JSON `{ok, value | error}` as today, plus `status_sequence`
+/// and, on P1, `request_id`.
+table P1ReplyFrame {
+  /// P1: the request's id echoed unchanged (p1.fbs P1RequestId; OD-470 (bd)
+  /// 95). Absent on M1 (one request per connection).
+  request_id:P1RequestId (omittable);
+  /// M10 (OD-470 (w), N-INDEPENDENT-REACTION-042.md rev. 2 §3): the P2
+  /// sequence (p2.fbs P2Delta.sequence / P2Snapshot.sequence) of the last
+  /// message the engine sent on P2 before this reply. Before forwarding the
+  /// reply the Manager drains P2 up to it (a non-blocking read of what is
+  /// already in its socket buffer), so a reply's row is in the Manager's
+  /// state first (OD-467 (1)). On M1 the Manager's own answers carry the
+  /// sequence of the P2 state they were answered from. New member (no 0.4.1
+  /// JSON counterpart).
+  status_sequence:ulong;
+  ok:bool;
+  /// ok true only; the value names the request's reply (p1.fbs `reply`).
+  value:P1Answer (omittable, json_tag: "");
+  /// ok false only: the refusal. Producer `program_runner` when the cause has
+  /// none (engine_surface.cpp:411-424), `manager` for the Manager's own
+  /// refusals on M1 (I-145, I-146).
+  error:LinkError (omittable);
+}
+
+/// Engine (or Manager on M1) -> client: its Hello, then one reply per request
+/// in request order. An error frame ends the connection (a schema version
+/// mismatch, OD-470 (v)).
+union P1ReplyMessage {
+  hello:Hello,
+  reply:P1ReplyFrame,
+  error:ErrorFrame
+}
+
+/// answer_bytes: kMaximumProgramCommandReplyBytes
+/// (manyforge_headless/include/manyforge_headless/program_link.hpp:96-97,
+/// 32 MiB; Headless's reply bound, PL:803, 819-821).
+/// path "cold": as P1Request.
+/// schema_version 2: its P2 answers (run status, program_cycle) lose the
+/// `finalizing` values of P2RunState and P2CommandDisabledReason (OD-516 (2)).
+table P1Reply (schema_version: "2", json_api_version: "manyforge.program_command_response.v2",
+               answer_bytes: "33554432", path: "cold") {
+  /// JSON: the frame's members inline beside `api_version` (today's shape).
+  message:P1ReplyMessage (required, json_tag: "", json_inline);
+}
+
+root_type P1Reply;
+file_identifier "MFPR";

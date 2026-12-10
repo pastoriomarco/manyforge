@@ -1,0 +1,1275 @@
+include "execution_command.fbs";
+include "operation_journal.fbs";
+
+namespace manyforge.link;
+// The execution command socket's REPLIES (C7, OD-470).
+// Producers: manyforge_roboplan/src/execution_host_surface.cpp (S),
+// execution_host_responses.cpp (R), execution_host_surface_engine.cpp,
+// execution_host_planning_jobs.cpp, cell_admission_command_codec.cpp.
+// Each `<Camel>Reply` is the ok:true reply object WITHOUT api_version,
+// command and ok (the reply is flat: `json_inline`). Line numbers as read on
+// 2026-12-03 (0.4.1 base).
+
+// ===========================================================================
+// Shared error shape
+// ===========================================================================
+
+// ok:true reply values (reply minus api_version, command,
+// ok) of status, identity, targets, control_state, observation, events,
+// read_component_model, query_target, query_operation,
+// reset_robot_position_capability, read_volatile_motion_trace,
+// read_program_execution_scope (manyforge.execution_command_response.v7).
+// Paths below are relative to worktrees/rebuild-042.
+// S = manyforge_roboplan/src/execution_host_surface.cpp
+// R = manyforge_roboplan/src/execution_host_responses.cpp
+
+// ===========================================================================
+// Closed string sets
+// ===========================================================================
+
+/// to_string(RuntimeScaleApplicationState), core/types/runtime_scale.hpp:121.
+enum RuntimeScaleApplicationState : ubyte { pending, applied, rejected, failed }
+
+// GlobalRuleStateKind: shared.fbs (the operation journal reuses it).
+
+/// InterruptRuleEventMetadataFields, R:2134 (absent for a ready catalog).
+enum InterruptRuleCatalogStatus : ubyte { waiting_for_program, verified_empty }
+
+/// InterruptRuleEventMetadataFields, R:2134.
+enum InterruptRuleBaselineStatus : ubyte { projection_pending, ready }
+
+/// SignalSampleValue, R:2445.
+enum SignalSampleSource : ubyte { device, manyforge_write, outside, not_readable }
+
+/// BuildObservationProjection, S:2324 / S:2517.
+enum ObservedCoordinateKind : ubyte { angular, linear }
+
+/// manyforge_ros2_control_execution/src/volatile_motion_trace_file.cpp:139.
+enum MotionTraceFileStatus : ubyte { complete, partial }
+/// volatile_motion_trace.cpp:490.
+enum TraceOmissionReason : ubyte { response_allowance, payload_not_retained }
+
+// ===========================================================================
+// Shared small shapes
+// ===========================================================================
+
+// ===========================================================================
+// identity
+// ===========================================================================
+
+/// identity: IdentityResponse S:1757 (with or without a physical composition:
+/// ExecuteLogicalProduct S:3824). No product at all: refusal
+/// ExecutionOwnerNotReadyIdentityResponse R:64 (see notes, ok:false extras).
+table IdentityReply {
+  identity:ExecutionIdentity (required);
+}
+
+// ===========================================================================
+// targets
+// ===========================================================================
+
+// ===========================================================================
+// control_state (and the operation state it embeds)
+// ===========================================================================
+
+/// CellStopActionValue R:1363.
+table CellStopLastCompleted {
+  event_id:ulong;
+  applied:StopKind;
+  result:StopEventResult;
+  escalated:bool;
+  completed_at_ns:ulong;
+}
+
+/// CellStopActionValue R:1360.
+table CellStopAction {
+  available:bool;  // always true today
+  last_event_id:ulong = null (nullable);
+  last_completed:CellStopLastCompleted (nullable);
+  // Value: always JSON null today (R:1377); its non-null shape is not defined.
+  unavailable_reason:Value (required);
+}
+
+/// RuntimeScaleControlStatusValue R:1561.
+table RuntimeScaleGroupMember {
+  active_control_configuration_generation:ulong;
+  active_control_configuration_id:string (required);
+  control_binding_id:string (required);
+  control_binding_revision:string (required);
+  control_domain_id:string (required);
+  control_domain_revision:string (required);
+  scaling_domain_id:string (required);
+  component_id:string (required);
+  command_target_id:string (required);
+}
+
+/// RuntimeScaleControlStatusValue R:1556.
+table RuntimeScaleControlStatus {
+  active_control_configuration_generation:ulong = null (nullable);
+  active_control_configuration_id:string (nullable);
+  active_operation_id:ulong = null (nullable);
+  active_operation_revision:ulong = null (nullable);
+  active_operation_scale_generation:ulong = null (nullable);
+  application_state:RuntimeScaleApplicationState = null (nullable);
+  control_binding_id:string (nullable);
+  control_binding_revision:string (nullable);
+  control_domain_id:string (nullable);
+  control_domain_revision:string (nullable);
+  control_generation:ulong;
+  effective_scale:double = null (nullable);
+  frozen:bool;
+  reason:ExecutionError (nullable);
+  requested_scale:double;
+  scaling_domain_id:string (nullable);
+  selector:RuntimeScaleControlSelector (required);
+  supported:bool;
+  group_members:[RuntimeScaleGroupMember] (omittable);
+}
+
+/// ControlStateResponse S:2147. Consumer run_readiness.cpp:225 reads
+/// manual_operations[].resident.
+table ManualOperationRow {
+  operation:OperationState (required);
+  resident:bool;
+}
+
+/// ActiveTcpStatusValue S:3353.
+table ActiveTcpStatus {
+  display:string (nullable);
+  entry:TcpEntryReference (nullable);
+  registration_generation:ulong;
+  sequence:ulong;
+}
+
+/// DirectControlObservedValue S:1458.
+table TcpPoseRow {
+  entry:TcpEntryReference (required);  // copied from the descriptor's tcps row
+  pose:Pose (required);
+}
+
+/// DirectControlObservedValue S:1467 (+ kind "joint_positions", S:2165).
+table JointPositionsObserved {
+  complete:bool;
+  current_tcp_pose:Pose (nullable);
+  positions_rad:[double] (required);
+  sequence:ulong;
+  source_epoch:string (required);
+  source_joint_names:[string] (required);
+  tcp_poses:[TcpPoseRow] (required);
+}
+
+/// DirectControlGripperObservedValue S:1600 (+ kind "coordinate", S:2190).
+table CoordinateObserved {
+  complete:bool;
+  position:CoordinatePosition (required, json_tag: "kind");
+  sequence:ulong;
+  source_coordinate_name:string (required);
+  source_epoch:string (required);
+}
+
+/// json_tag "kind".
+union ObservedState { joint_positions: JointPositionsObserved, coordinate: CoordinateObserved }
+
+/// A motion row's own members (BATCH-050-ROWS-2 B2, OD-499 (59)):
+/// `active_tcp` present, JSON null when the robot has no ROS runtime handle.
+table MotionTargetRowMembers {
+  active_tcp:ActiveTcpStatus (nullable);
+}
+
+/// A gripper row has no `active_tcp` member (finding T3).
+table GripperTargetRowMembers {}
+
+/// The row's kind: its members are written inline, without a tag (the
+/// reader takes the first arm that accepts: a motion row has `active_tcp`).
+union ObservedTargetKind { motion: MotionTargetRowMembers, gripper: GripperTargetRowMembers }
+
+/// ControlStateResponse S:2170 (motion) / S:2194 (gripper).
+table ObservedTargetRow {
+  controllable_component_id:string (required);
+  command_target_id:string (required);
+  operation_capability_id:string (required);
+  target_kind:ObservedTargetKind (required, json_tag: "", json_inline);
+  observed:ObservedState (nullable, json_tag: "kind");
+}
+
+/// ControlStateResponse S:2228 ("manyforge.execution_control_state.v8");
+/// logical product S:3831 (empty rows, runtime_scale_control null).
+table ExecutionControlState {
+  cell_stop_action:CellStopAction (required);
+  manual_operations:[ManualOperationRow] (required);
+  observed_targets:[ObservedTargetRow] (required);
+  runtime_scale_control:RuntimeScaleControlStatus (nullable);
+  schema_version:string (required);
+}
+
+/// control_state: ControlStateResponse S:2224; ExecuteLogicalProduct S:3842.
+/// Consumer: manager_daemon.cpp:8458 -> run_readiness.cpp:225.
+table ControlStateReply {
+  control_state:ExecutionControlState (required);
+  identity:ExecutionIdentity (required);
+}
+
+// ===========================================================================
+// status
+// ===========================================================================
+
+/// RuntimeCollisionChecksRowValue R:1904.
+table RuntimeCollisionCheckRow {
+  check_period_ns:ulong;
+  checks_late:ulong;
+  checks_run:ulong;
+  controllable_component_id:string (required);
+  periods_skipped:ulong;
+}
+
+/// StatusResponse S:1743 / ExecuteLogicalProduct S:3851
+/// ("manyforge.execution_status.v4").
+table ExecutionStatus {
+  schema_version:string (required);
+  identity:ExecutionIdentity (required);
+  targets:ExecutionTargets (required);
+  control_state:ExecutionControlState (required);
+  runtime_collision_checks:[RuntimeCollisionCheckRow] (required);
+}
+
+/// status. Consumer: execution.py:686 `diagnostics` (passed through).
+table StatusReply {
+  status:ExecutionStatus (required);
+}
+
+// ===========================================================================
+// observation
+// ===========================================================================
+
+/// BuildObservationProjection S:2338 (measured), S:2380 (pneumatic),
+/// S:2547 (commanded).
+table ObservationTargetRow {
+  command_target_id:string (required);
+  compiled_joint_names:[string] (required);
+  controllable_component_id:string (required);
+  operation_capability_id:string (required);
+  coordinate_kinds:[ObservedCoordinateKind] (required);
+  positions_si:[double] (required);
+  source_epoch:string (required);
+  source_joint_names:[string] (required);
+  source_sequence:ulong;
+}
+
+table SpringComponentLinkSide {
+  component_id:string (required);
+  link:string (required);
+}
+table SpringSceneObjectSide {
+  scene_resource_id:string (required);
+}
+/// S:2649 (json_tag "kind").
+union SpringSide { component_link: SpringComponentLinkSide, scene_object: SpringSceneObjectSide }
+
+/// S:2661 (OD-358; <= 64, S:2287).
+table SpringCompression {
+  a:SpringSide (required, json_tag: "kind");
+  depth_m:double;
+  push_direction:[double] (required);
+  rule_id:string (required);
+}
+
+/// S:2668 ("manyforge.execution_observation.v5").
+table ExecutionObservation {
+  application_start_id:string (required);
+  cell_id:string (required);
+  graph_revision:string (required);
+  measured_targets:[ObservationTargetRow] (required);
+  retained_bundle_id:string (required);
+  schema_version:string (required);
+  source_epoch:string (required);
+  source_sequence:ulong;
+  spring_compressions:[SpringCompression] (omittable);
+  targets:[ObservationTargetRow] (required);
+}
+
+/// observation: one-shot ObservationResponse S:2699 and the long-poll
+/// ObservationResponseAfter S:2704 return the same projection. Consumer:
+/// execution.py:548 (requires command == "observation" and an object).
+table ObservationReply {
+  observation:ExecutionObservation (required);
+}
+
+// ===========================================================================
+// read_component_model (and the component-model members of events)
+// ===========================================================================
+
+/// SignalSampleValue R:2435.
+table SignalSample {
+  fresh:bool;
+  signal_id:string (required);  // "<component>/<signal>"
+  source:SignalSampleSource;
+  // Value: the sample's value is a JSON bool, number or null (R:2438-2443,
+  // std::variant<bool,double>); FlatBuffers has no scalar union.
+  value:Value (required);
+  /// Control read only (read_component_model), S:2909 `control`.
+  age_ns:ulong = null (omittable);
+  /// Output signals only.
+  controller_owned:bool = null (omittable);
+}
+
+/// read_component_model: ReadComponentModelResponse S:2928 /
+/// ComponentModelFields(kControl) S:2846. Consumers: manager_daemon.cpp:8409
+/// (HostComponentModel), run_readiness.cpp:238 (RunReadiness),
+/// execution.py:1191 (passed through).
+table ReadComponentModelReply {
+  cell_latch:CellLatch (required);
+  component_states:[ComponentState] (required);
+  rule_holds:[ExecutionError] (required);
+  execution_blocks:[ExecutionError] (required);
+  required_signal_ids:[string] (required);
+  program_motion_component_ids:[string] (required);
+  signal_samples:[SignalSample] (required);
+}
+
+// ===========================================================================
+// events
+// ===========================================================================
+
+/// CarriedObjectLastLossesValue S:105.
+table CarriedObjectLastLoss {
+  command_target_id:string (required);
+  controllable_component_id:string (required);
+  loss_event_id:string (required);
+  set_key:string (required);
+}
+
+/// CarriedObjectLostSignalsValue S:119.
+table CarriedObjectLostSignal {
+  carried_object_attachment_id:string (required);
+  command_target_id:string (required);
+  controllable_component_id:string (required);
+  lost:bool;  // always true
+  loss_event_id:string (required);
+  scene_resource_id:string (required);
+  set_key:string (nullable);
+  signal_name:string (required);
+}
+
+/// OperationEventPageValue R:1940.
+table OperationEvent {
+  occurred_at_ns:ulong;
+  occurred_at_wall:string (required);
+  operation_id:ulong = null (nullable);
+  operation_revision:ulong = null (nullable);
+  /// The durable journal row's payload (canonical JSON stored by the journal
+  /// writer, identity-digested by payload_digest): typed by `record_kind`,
+  /// the same tables History's runtime events carry (operation_journal.fbs,
+  /// generated; OD-470 (bh) 117). The host's encoder (S5) writes the typed
+  /// row; payload_digest stays computed by the journal over today's bytes.
+  payload:HistJournalPayload (required, json_tag: "", json_discriminator: "record_kind");
+  payload_digest:string (required);
+  record_kind:string (required);
+  request_key:string (nullable);
+  sequence:ulong;
+}
+
+/// OperationEventPageValue R:1921 ("manyforge.execution_event_page.v3";
+/// <= kMaximumEventPage = 16 rows, execution_host_config.hpp:51).
+table OperationEventPage {
+  events:[OperationEvent] (required);
+  has_more:bool;
+  next_after_sequence:ulong;
+  schema_version:string (required);
+}
+
+/// OperationProgressValue S:3662.
+table OperationProgress {
+  operation_id:ulong;
+  operation_revision:ulong;
+  progress:double;
+}
+
+/// InterruptRuleEventMetadataFields R:2185.
+table WaitingRule {
+  rule_id:string (required);
+  keys:[string] (required);
+}
+
+/// interrupt_rule_catalog: three forms (R:2190 waiting, R:2202 verified
+/// empty, R:2230 actual catalog: no `status`).
+table InterruptRuleCatalog {
+  status:InterruptRuleCatalogStatus = null (omittable);
+  catalog_generation:string (omittable);  // decimal text; actual catalog only
+  active_publication_generation:ulong;
+  bundle:string (required);
+  graph:string (required);
+  rule_ids:[string] (omittable);
+  waiting_for_program:[WaitingRule] (omittable);
+  referenced_program_blackboard_keys:[string] (omittable);
+}
+
+// IoSourceCursor, RuleTriggeringAcquisition: shared.fbs (the operation
+// journal reuses them).
+
+table GlobalRuleState {
+  rule_id:string (required);
+  state:GlobalRuleStateKind;
+  triggering_acquisition:RuleTriggeringAcquisition (nullable);
+  unavailable_reason:ExecutionError (omittable);
+}
+
+/// R:2259.
+table InterruptRuleSnapshot {
+  catalog_generation:string (required);
+  active_publication_generation:ulong;
+  retained_bundle_id:string (required);
+  graph_revision:string (required);
+  states:[GlobalRuleState] (required);
+}
+
+/// interrupt_rule_state_baseline (R:2194, R:2253, R:2257).
+table InterruptRuleStateBaseline {
+  status:InterruptRuleBaselineStatus;
+  snapshot:InterruptRuleSnapshot (omittable);
+}
+
+/// events: EventsResponse S:3236 (ok:true at S:3297). Members of
+/// ComponentModelFields(kState) (S:2846: no required_signal_ids /
+/// program_motion_component_ids) and AppendStopStreamFacts (R:877) are
+/// flattened in. Consumer: none in tree reads this reply's members by name;
+/// the Python pump reads the same facts from the event-stream `state`
+/// (execution.py:1257 _events_page), see notes.
+table EventsReply {
+  active_tcp_baseline:[ActiveTcpRobot] (required);
+  admission_generation:ulong;
+  carried_object_last_losses:[CarriedObjectLastLoss] (required);
+  carried_object_lost_signals:[CarriedObjectLostSignal] (required);
+  cell_latch:CellLatch (required);
+  component_states:[ComponentState] (required);
+  event_page:OperationEventPage (required);
+  execution_blocks:[ExecutionError] (required);
+  execution_owner_ready:bool;
+  interrupt_rule_catalog:InterruptRuleCatalog (nullable);
+  interrupt_rule_state_baseline:InterruptRuleStateBaseline (nullable);
+  last_stop_event_id:ulong = null (nullable);
+  operation_progress:[OperationProgress] (required);
+  program_run_hold:ProgramRunHold (nullable);
+  rule_holds:[ExecutionError] (required);
+  runtime_faults:RuntimeFaults (required);
+  signal_samples:[SignalSample] (required);
+  stop_progress_sequence:ulong;
+}
+
+// ===========================================================================
+// query_target
+// ===========================================================================
+
+// ===========================================================================
+// query_operation
+// ===========================================================================
+
+/// QueryOperationResponse S:1365.
+table OperationRuntimeScale {
+  generation:ulong;
+  state:RuntimeScaleApplicationState;
+  requested_scale:double;
+  effective_scale:double;
+}
+
+/// query_operation: QueryOperationResponse S:1317.
+table QueryOperationReply {
+  operation:OperationState (required);
+  runtime_scale:OperationRuntimeScale (nullable);  // S:1360 default value = null
+  target:TargetReference (required);
+}
+
+// ===========================================================================
+// reset_robot_position_capability
+// ===========================================================================
+
+table ResetRobotPositionCapability {
+  available:bool;
+  reason:string (nullable);  // non-null iff !available (S:3207)
+}
+
+/// reset_robot_position_capability: ResetRobotPositionCapabilityResponse
+/// S:3197.
+table ResetRobotPositionCapabilityReply {
+  identity:ExecutionIdentity (required);
+  reset_robot_position:ResetRobotPositionCapability (required);
+}
+
+// ===========================================================================
+// read_volatile_motion_trace
+// ===========================================================================
+
+/// volatile_motion_trace.cpp:466.
+table MotionTraceRetention {
+  goal_limit:ulong;
+  goal_byte_limit:ulong;
+  sample_limit:ulong;
+  sample_byte_limit:ulong;
+  scale_event_limit:ulong;
+}
+
+/// key_value, volatile_motion_trace.cpp:34.
+table MotionTraceGoalKey {
+  action:string (required);
+  binding_epoch:ulong;
+  controller_goal_id:ControllerGoalId (required);
+}
+
+table MotionTraceOmittedGoal {
+  goal:MotionTraceGoalKey (required);
+  reason:TraceOmissionReason;
+}
+
+/// volatile_motion_trace.cpp:472.
+table MotionTraceCoverage {
+  truncated:bool;
+  evicted_goals:ulong;
+  omitted_captures:ulong;
+  omitted_goals:[MotionTraceOmittedGoal] (required);
+  dropped_samples:ulong;
+  omitted_samples:ulong;
+  evicted_scale_events:ulong;
+  omitted_scale_events:ulong;
+  capture_failures:ulong;
+  association_missing:ulong;
+  node_scope_unavailable:ulong;
+  exported_bytes:ulong;
+}
+
+/// VolatileMotionTrace::Snapshot, manyforge_ros2_control_execution/src/
+/// volatile_motion_trace.cpp:414 ("manyforge.volatile_motion_trace.v2").
+table VolatileMotionTrace {
+  schema_version:string (required);
+  application_start_id:string (required);
+  volatile:bool;  // always true
+  retention:MotionTraceRetention (required);
+  coverage:MotionTraceCoverage (required);
+  // Value: diagnostic goal rows (controller goal, send, replacement policy,
+  // payload ...), built by volatile_motion_trace.cpp:500+; a cold diagnostic
+  // dump, top level typed only (notes U3).
+  goals:[Value] (required);
+  // Value: controller sample rows (volatile_motion_trace.cpp), see goals.
+  controller_samples:[Value] (required);
+  // Value: scale event rows (volatile_motion_trace.cpp), see goals.
+  scale_events:[Value] (required);
+}
+
+/// VolatileMotionTrace::SnapshotFile, volatile_motion_trace_file.cpp:194
+/// ("manyforge.motion_trace_file.v2"). Consumer: execution.py:600
+/// _motion_trace_file_metadata (exact 5 members).
+table MotionTraceFile {
+  bytes:ulong;
+  file:string (required);
+  schema_version:string (required);
+  sha256:string (required);
+  status:MotionTraceFileStatus;
+}
+
+/// read_volatile_motion_trace: ReadVolatileMotionTrace S:5177; exactly one
+/// of trace (no MANYFORGE_MOTION_TRACE_DIR) or trace_file. Consumer:
+/// execution.py:995-1027.
+table ReadVolatileMotionTraceReply {
+  trace:VolatileMotionTrace (omittable);
+  trace_file:MotionTraceFile (omittable);
+}
+
+// ===========================================================================
+// read_program_execution_scope
+// ===========================================================================
+
+/// read_program_execution_scope: ExecuteProgramCommand S:3713.
+table ReadProgramExecutionScopeReply {
+  scope:ProgramExecutionScope (required);
+}
+
+// Today's execution-command replies (ok:true value, the
+// reply WITHOUT api_version/command/ok) of the operation, Stop, recovery and
+// speed-scaling commands. Paths: execution_host_surface.cpp Execute (3860+),
+// ExecuteStop (2763), ReadStop (2828), SetRuntimeScaleControlResponse (3085,
+// runtime_scale_lane_ via RunDeferredLane 5313), ExecuteProgramCommand
+// release_halt (3789), ResetRobotPositionResponse (3220, submission-ordered
+// lane via DeferredResponse 5210); execution_host_responses.cpp encoders.
+
+// --- closed string sets ---------------------------------------------------
+
+// --- shared sub-types -----------------------------------------------------
+
+// OperationAccepted: shared.fbs (the operation journal reuses it).
+
+/// StopEventStatusValue `covered` row, execution_host_responses.cpp:1323.
+table StopCoveredStatus {
+  operation_id:ulong;
+  participant_ordinal:ulong;
+  started:bool;
+  done:bool;
+  phase:StopPhase;
+  containing_stage_index:ulong = null (nullable);
+  escalated:bool;
+  stop_path_collision:bool;
+  error_code:string (nullable);
+}
+
+/// StopEventStatusValue, execution_host_responses.cpp:1319
+/// (schema_version core::kExecutionStopStatusSchema,
+/// "manyforge.execution_stop_status.v2", stop_event.hpp:20).
+/// Consumer: manager_daemon.cpp:6747 (stop_status.state == "complete").
+table StopEventStatus {
+  schema_version:string (required);
+  event_id:ulong;
+  request_key:string (required);
+  requested:StopKind;
+  applied:StopKind;
+  widen_reason:StopWidenReason;
+  state:StopStatusState;
+  result:StopEventResult;
+  covered:[StopCoveredStatus] (required);
+  accepted_at_ns:long;   // int64 on every link (OD-470 (bb): one width)
+  completed_at_ns:ulong = null (nullable);
+}
+
+/// RuntimeScaleControlAcceptedValue, execution_host_responses.cpp:1527.
+table RuntimeScaleControlAccepted {
+  accepted_at_ns:long;   // int64 on every link (OD-470 (bb): one width)
+  active_operation_id:ulong = null (nullable);
+  active_operation_revision:ulong = null (nullable);
+  active_operation_scale_generation:ulong = null (nullable);
+  control_generation:ulong;
+  replay_status:RequestReplayStatus;
+  request_key:string (required);
+  requested_scale:double;
+  selector:RuntimeScaleControlSelector (required);
+}
+
+// --- replies ----------------------------------------------------------------
+
+/// `submit`: execution_host_surface.cpp:4262. Consumers:
+/// execution_host_engine_elements.cpp:284,700 (accepted + active_tcp, drops
+/// operations_change); execution.py:744 (passes through).
+table SubmitReply {
+  accepted:OperationAccepted (required);
+  active_tcp:[ActiveTcpRobot] (required);
+  /// OD-213 P4: the operations table's change counter after the acceptance.
+  operations_change:ulong;
+}
+
+/// `read`: execution_host_surface.cpp:3966. Consumers: execution.py:993
+/// (passes through); gateway_events.cpp:270-284 synthesizes this shape from
+/// the pushed table (see notes).
+table ReadReply {
+  active_tcp:[ActiveTcpRobot] (required);
+  operation:OperationState (required);
+  resident:bool;
+  last_control:OperationControlAccepted (nullable);
+  control_pending:bool;
+}
+
+/// `read_stop`: ExecuteStop lane ReadStop, execution_host_surface.cpp:2828.
+/// Consumer: manager_daemon.cpp:6747.
+table ReadStopReply {
+  stop_status:StopEventStatus (required);
+}
+
+/// `get_operation_recovery`: execution_host_surface.cpp:3998.
+/// Consumer: execution_host_engine_elements.cpp:251-276.
+table GetOperationRecoveryReply {
+  operation_revision:ulong;
+  stop_event_id:ulong = null (nullable);
+  participants:[RecoveryParticipant] (required);
+  recovery_assessment:RecoveryAssessment (required);
+}
+
+/// `stop_all`: execution_host_surface.cpp:2808.
+table StopAllReply { accepted:StopAccepted (required); }
+/// `halt`: execution_host_surface.cpp:2810. Consumer: manager_daemon.cpp:6727.
+table HaltReply { accepted:StopAccepted (required); }
+
+/// `recognized_stop`: execution_host_surface.cpp:2816.
+table RecognizedStopReply { accepted:StopAccepted (required); }
+
+/// `get_runtime_scale_control`: execution_host_surface.cpp:4284.
+table GetRuntimeScaleControlReply {
+  runtime_scale_control:RuntimeScaleControlStatus (required);
+}
+
+/// `set_runtime_scale_control`: SetRuntimeScaleControlResponse,
+/// execution_host_surface.cpp:3108 (runtime_scale_lane_).
+table SetRuntimeScaleControlReply {
+  accepted:RuntimeScaleControlAccepted (required);
+}
+
+// --- ok:false members beyond api_version/error/ok --------------------------
+
+// ok:true reply values (members other than api_version,
+// command, ok) of preview_motion, read_manual_handover,
+// preview_capability_command, plan_pick, plan_place, read_planning_job,
+// cancel_planning_job, release_planning_job, read_active_tcp,
+// reset_active_tcp, resolve_attach_active_tcp.
+// Paths: roboplan/src = manyforge_roboplan/src.
+
+// --- shared geometry / revisions ---------------------------------------
+
+/// A collision world revision (no scene_id). MotionPreviewReceiptValue
+/// (execution_host_responses.cpp:264); consumer execution.py:861-866
+/// (exactly {content_hash, revision_id}, revision_id >= 1).
+table CollisionWorldRevision {
+  content_hash:string (required);
+  revision_id:ulong;
+}
+
+// --- motion specs (MotionSpecValue, execution_host_responses.cpp:403) ----
+
+// --- preview_motion ----------------------------------------------------
+
+enum MotionPreviewContactDisposition : ubyte { allowed, refused, unknown }
+enum MotionPreviewSampleStatus : ubyte { checked, unknown }
+enum MotionPreviewDiagnosticKind : ubyte {
+  validated_path, collision_disabled_path, collision_disabled_ik_pose,
+  collision_disabled_ik_path
+}
+enum PreviewTcpSource : ubyte { active_tcp, explicit_entry, joint_flange_fallback }
+
+/// MotionPathPreviewValue (execution_host_responses.cpp:131); consumer
+/// _motion_path_preview_valid (execution.py:121-151).
+table MotionPreviewPair {
+  body_a:string (required);
+  body_b:string (required);
+}
+
+/// execution_host_responses.cpp:165; consumer execution.py:180-189.
+table MotionPreviewContact {
+  disposition:MotionPreviewContactDisposition;
+  pair_index:ulong;
+}
+
+/// Diagnostic only (execution_host_responses.cpp:181-192); consumer
+/// execution.py:190-203.
+table MotionPreviewClearanceViolation {
+  distance_m:double;
+  pair_index:ulong;
+  required_clearance_m:double;
+}
+
+/// One sample (execution_host_responses.cpp:175-193); consumer
+/// execution.py:171-203. `clearance_violations` is written only in the
+/// diagnostic form (ok:false `diagnostic_preview`).
+table MotionPreviewSample {
+  contacts:[MotionPreviewContact] (required);
+  positions_rad:[double] (required);
+  status:MotionPreviewSampleStatus;
+  time_from_start_s:double;
+  clearance_violations:[MotionPreviewClearanceViolation] (omittable);
+}
+
+/// The display-only path preview. MotionPathPreviewValue
+/// (execution_host_responses.cpp:105); consumer _motion_path_preview_valid
+/// (execution.py:121). The diagnostic members (schema_version
+/// "manyforge.motion_preview_diagnostic.v2", kind, reason) are written only
+/// in the ok:false `diagnostic_preview` (execution_host_surface.cpp:4148).
+table MotionPathPreview {
+  pairs:[MotionPreviewPair] (required);
+  samples:[MotionPreviewSample] (required);
+  source_joint_names:[string] (required);
+  schema_version:string (omittable);
+  kind:MotionPreviewDiagnosticKind = null (omittable);
+  reason:string (omittable);
+}
+
+/// The receipt's exact TCP capture. execution_host_responses.cpp:300-311;
+/// consumer ResolvedPreviewTcp (manyforge_headless_api/models.py:2531).
+table ResolvedPreviewTcp {
+  entry:TcpEntryReference (required);
+  registration_generation:ulong;
+  sequence:ulong;
+  source:PreviewTcpSource;
+}
+
+/// MotionPreviewReceiptValue (execution_host_responses.cpp:222), schema
+/// "manyforge.direct_control_motion_preview.v5"; consumer
+/// execution.py:794-900 (MOTION_PREVIEW_V2_RECEIPT_KEYS, exact set) and
+/// composer parsers/execution.ts:2273-2308.
+table MotionPreviewReceipt {
+  collision_world_revision:CollisionWorldRevision (required);
+  commit_eligible:bool;
+  final_positions_rad:[double] (required);
+  final_tcp_pose:Pose (required);
+  graph_revision:string (required);
+  intent_digest:string (required);
+  path_preview:MotionPathPreview (required);
+  program_binding_id:string (required);
+  program_revision:string (required);
+  /// RunValue (execution_host_responses.hpp:212): null for manual work.
+  program_run_id:ulong = null (nullable);
+  receipt_digest:string (required);
+  request_key:string (required);
+  required_capability_id:string (required);
+  resolved_tcp:ResolvedPreviewTcp (required);
+  retained_bundle_id:string (required);
+  scene_revision:SceneRevision (required);
+  schema_version:string (required);
+  source_joint_names:[string] (required);
+  start_positions_rad:[double] (required);
+  target:TargetReference (required);
+}
+
+/// preview_motion. Execute (execution_host_surface.cpp:4177-4186, reached
+/// directly or via the scene-read/submission-ordered deferred lanes);
+/// consumer execution.py:767-901 (MOTION_PREVIEW_RESPONSE_KEYS: exactly
+/// api_version, command, ok, preview_receipt).
+table PreviewMotionReply {
+  preview_receipt:MotionPreviewReceipt (required);
+}
+
+// --- preview_capability_command ----------------------------------------
+
+enum CoordinateKindName : ubyte { angular_rad, linear_m }
+enum CapabilityPreviewSourceKind : ubyte { model_role, component_local }
+
+/// CapabilityCommandPreviewReceiptValue (execution_host_responses.cpp:325),
+/// schema "manyforge.direct_control_capability_command_preview.v3"; consumer
+/// execution.py:903-990 (CAPABILITY_COMMAND_PREVIEW_RECEIPT_KEYS, exact) and
+/// composer parsers/execution.ts:2480-2520.
+table CapabilityCommandPreviewReceipt {
+  command_schema_id:string (required);
+  command_schema_revision:string (required);
+  commit_eligible:bool;
+  coordinate_kind:CoordinateKindName;
+  graph_revision:string (required);
+  intent_digest:string (required);
+  /// null when component_local (no retained limits).
+  max_position:double = null (nullable);
+  min_position:double = null (nullable);
+  program_binding_id:string (required);
+  program_revision:string (required);
+  program_run_id:ulong = null (nullable);
+  receipt_digest:string (required);
+  request_key:string (required);
+  required_capability_id:string (required);
+  retained_bundle_id:string (required);
+  schema_version:string (required);
+  source_coordinate_name:string (required);
+  source_kind:CapabilityPreviewSourceKind;
+  target:TargetReference (required);
+  target_position:double;
+}
+
+/// preview_capability_command. Execute (execution_host_surface.cpp:4039-4050);
+/// consumer execution.py:903-990.
+table PreviewCapabilityCommandReply {
+  preview_receipt:CapabilityCommandPreviewReceipt (required);
+}
+
+// --- read_manual_handover ----------------------------------------------
+
+// --- plan_pick / plan_place / planning jobs ------------------------------
+
+/// plan_pick: AcceptPlanningJob (execution_host_surface.cpp:5082-5117),
+/// answered at acceptance (state "accepted"); consumer execution.py:1049
+/// (pass-through), node_actions.cpp:3464 on the L1 path.
+table PlanPickReply {
+  planning_job:PlanningJob (required);
+}
+
+/// plan_place: as PlanPickReply (execution_host_surface.cpp:5113).
+table PlanPlaceReply {
+  planning_job:PlanningJob (required);
+}
+
+/// read_planning_job: PlanningJobResponse (execution_host_surface.cpp:5146-5151),
+/// Stop control socket; consumer execution.py:1071 (pass-through).
+table ReadPlanningJobReply {
+  planning_job:PlanningJob (required);
+}
+
+/// cancel_planning_job: the job after the cancel
+/// (execution_host_surface.cpp:5146-5151); consumer execution.py:1078.
+table CancelPlanningJobReply {
+  planning_job:PlanningJob (required);
+}
+
+// --- Active TCP ----------------------------------------------------------
+
+/// read_active_tcp: ActiveTcpResponse (execution_host_surface.cpp:3337-3351),
+/// from Execute (:3915), ExecuteLogicalProduct (:3819, always []), and the
+/// submission-ordered lane (kReadActiveTcpOrdered). No consumer parses the
+/// socket reply (gateway_core.cpp:47 forwards it).
+table ReadActiveTcpReply {
+  robots:[ActiveTcpRobot] (required);
+}
+
+/// resolve_attach_active_tcp: execution_host_surface.cpp:3889-3913.
+/// Consumer: gateway_core.cpp:46 forwards; no parser found.
+table ResolveAttachActiveTcpReply {
+  frame:FrameReference (required);
+}
+
+// ok:true reply values (the reply object without
+// api_version, command and ok) of the Program/I/O/component/rule commands and
+// of the six cell-admission commands on the execution command sockets.
+// Paths below are relative to manyforge_roboplan/src unless stated.
+//
+// Integer note: fields filled by content_identity::nonnegative_int64_value
+// (manyforge_content_identity/src/canonical_value.cpp:20) are a JSON number
+// up to 2^53-1 and a decimal STRING above it. They are typed ulong here and
+// marked "int64 text above 2^53" (see notes: not exactly expressible).
+
+// ---------------------------------------------------------------- enums
+
+/// IoWatchState (execution_host_responses.cpp:2084).
+enum IoWatchState : ubyte { pending, matched, released }
+
+/// The recovery preflight cause code: a FaultCode name
+/// (manyforge_core/src/component_state.cpp:58-71) or the ComponentStopCode "estop"
+/// (execution_host_surface.cpp:984-998).
+enum RecoveryCauseCode : ubyte {
+  fault_protective_stop,
+  fault_safeguard_stop,
+  fault_limit_violation,
+  fault_self_collision,
+  fault_motion_invalid,
+  fault_drive,
+  fault_communication,
+  fault_external_control,
+  fault_stream_stale,
+  fault_process_exited,
+  fault_vendor,
+  component_owner_stalled,
+  fault_ros_transport_failed,
+  estop
+}
+
+/// RecoveryFact eligibility (manyforge_core/src/component_coordinator.cpp:199-226).
+enum RecoveryEligibility : ubyte { ready, recover, blocked, unknown, excluded }
+
+/// CellAdmissionRecoveryReceiptStatusDTO (manyforge_core/src/cell_admission.cpp:255).
+enum CellAdmissionRecoveryReceiptStatus : ubyte {
+  unknown, conflicting, held_exact, released_exact
+}
+
+// ---------------------------------------------------------- sub-types
+
+/// IoWatchResultValue (execution_host_responses.cpp:2083); consumer
+/// EngineIoWatchMatchValue (execution_host_responses.cpp:1114).
+table IoWatchResult {
+  state:IoWatchState;
+  observation:IoSignalObservation (nullable);
+  matched_sample:IoMatchedSample (nullable);
+}
+
+/// The preflight cause (execution_host_surface.cpp:984-1000); consumer
+/// models.py:3637 RecoveryCause.
+table RecoveryCause {
+  code:RecoveryCauseCode;
+  message:string (required);
+  clearable:bool;
+  operator_action:FaultOperatorAction;
+  concerns:[string] (required);
+  vendor_code:string (omittable);
+  vendor_text:string (omittable);
+}
+
+/// One preflight component row (execution_host_surface.cpp:978); consumer
+/// models.py:3665 RecoveryComponent.
+table RecoveryComponent {
+  component_id:string (required);
+  owner_id:string (omittable);
+  stop:ComponentStop (omittable);
+  eligibility:RecoveryEligibility;
+  cause:RecoveryCause (nullable);
+}
+
+/// The recovery preflight (execution_host_surface.cpp:1012); consumer
+/// models.py:3680 RecoveryPreflightProjection, execution.py:1205.
+table RecoveryPreflight {
+  snapshot_id:string (required);
+  /// The owner (when any) then the member: at most 2 (S:3005-3007).
+  components:[RecoveryComponent] (required, capacity: 2);
+}
+
+/// The accepted component action (execution_host_surface.cpp:3074).
+table ComponentActionAccepted {
+  action:ComponentAction;
+  component_id:string (required);
+  /// int64 text above 2^53.
+  started_at_ns:ulong;
+}
+
+/// RecoveryReceiptValue (cell_admission_command_codec.cpp:517).
+table CellAdmissionRecoveryReceipt {
+  admission_generation:ulong;
+  held_claims:[CellAdmissionClaim] (required);
+  matched_claim:CellAdmissionClaim (nullable);
+  matched_release:CellAdmissionClaimRelease (nullable);  // ReleaseValue (cell_admission_command_codec.cpp:502): execution_command.fbs's shape
+  status:CellAdmissionRecoveryReceiptStatus;
+}
+
+/// The accepted operator-alarm attention (cell_admission_command_codec.cpp:665).
+table OperatorAlarmAttentionAccepted {
+  generation:ulong;
+}
+
+// -------------------------------------------------------------- replies
+
+/// end_mock_io_node_simulation: MockNodeSimulationResponse
+/// (execution_host_surface.cpp:1027-1040). Fixture end.ack.example.json.
+table EndMockIoNodeSimulationReply {
+  program_binding_id:string (required);
+  claim_generation:ulong;
+  program_run_id:ulong;
+  node_instance_id:string (required);
+  node_attempt_id:ulong;
+  /// uint64 decimal text.
+  node_start_index:string (required);
+}
+
+/// set_mock_io_input: MockIoInputResponse (execution_host_surface.cpp:835-869).
+/// Consumers ioSignals.ts:96-135, manyforge_headless_api/execution.py:728.
+table SetMockIoInputReply {
+  /// The io_signal arm of query_target's observation (same JSON, `kind`
+  /// "io_signal" written beside the members).
+  target_observation:IoTargetObservation (required, json_tag: "kind");
+  model_value:bool;
+  published_cursor:IoSourceCursor (nullable);
+  publication_error:ExecutionError (omittable);
+}
+
+/// set_carried_object_lost: CarriedObjectLostResponse
+/// (execution_host_surface.cpp:82-100). Consumer
+/// manyforge_headless/src/manager_daemon.cpp:6819-6840.
+table SetCarriedObjectLostReply {
+  level:bool;
+  publication_error:ExecutionError (nullable);
+}
+
+/// register_io_watch: IoWatchResponse (execution_host_surface.cpp:1079-1098).
+table RegisterIoWatchReply {
+  registration:IoWatchRegistration (required);
+  result:IoWatchResult (required);
+}
+
+/// read_io_watch: IoWatchResponse (execution_host_surface.cpp:1099-1110).
+table ReadIoWatchReply {
+  result:IoWatchResult (required);
+}
+
+/// release_io_watch: IoWatchResponse (execution_host_surface.cpp:1111-1123).
+table ReleaseIoWatchReply {}
+
+/// register_program_run_capture: ExecuteProgramCommand
+/// (execution_host_surface.cpp:3727-3752).
+table RegisterProgramRunCaptureReply {
+  program_run_id:ulong;
+  claim_generation:ulong;
+}
+
+/// component_recovery_preflight: ComponentRecoveryPreflightResponse
+/// (execution_host_surface.cpp:966-1016). Consumer execution.py:1205-1215.
+table ComponentRecoveryPreflightReply {
+  preflight:RecoveryPreflight (required);
+}
+
+/// component_action: ComponentActionResponse (execution_host_surface.cpp:3018-3083).
+/// Consumer execution.py:1193 (passes it on).
+table ComponentActionReply {
+  accepted:ComponentActionAccepted (required);
+}
+
+/// cell_admission_get: CellAdmissionResponseValue
+/// (cell_admission_command_codec.cpp:640-674), GetAuthoringAdmission.
+table CellAdmissionGetReply {
+  authoring_admission:AuthoringAdmission (required);
+}
+
+/// cell_admission_update_readiness: CellAdmissionResponseValue,
+/// UpdateCellAdmissionReadiness -> AuthoringAdmissionDTO.
+table CellAdmissionUpdateReadinessReply {
+  authoring_admission:AuthoringAdmission (required);
+}
+
+/// cell_admission_recovery_receipt: CellAdmissionResponseValue (recovery_receipt).
+table CellAdmissionRecoveryReceiptReply {
+  recovery_receipt:CellAdmissionRecoveryReceipt (required);
+}
+
+/// cell_admission_publish_operator_alarm_attention: CellAdmissionResponseValue.
+/// Consumer cell_admission.py:150-168 (generation).
+table CellAdmissionPublishOperatorAlarmAttentionReply {
+  operator_alarm_attention:OperatorAlarmAttentionAccepted (required);
+}
+
+// ===========================================================================
+// Envelope
+// ===========================================================================
+
+/// The reply's api_version: every reply writes
+/// "manyforge.execution_command_response.v7" (execution_host_config.hpp:28),
+/// except the six cell-admission replies, which write ".v5"
+/// (cell_admission_command_codec.hpp:14). Consumers: gateway_core.hpp:113
+/// (v7), cell_admission.py:37/152 (v5).
+enum ResponseApiVersion : ubyte {
+  v7 (json: "manyforge.execution_command_response.v7"),
+  v5 (json: "manyforge.execution_command_response.v5")
+}
+
+/// The commands whose REFUSAL still names the command: `events`
+/// (EventsResponse failure S:3247-3273) and the six cell-admission commands
+/// (CellAdmissionResponseValue cell_admission_command_codec.cpp:646-651).
+/// Every other refusal has no `command` member.
+enum RefusedCommand : ubyte {
+  events,
+  cell_admission_get,
+  cell_admission_update_readiness,
+  cell_admission_acquire,
+  cell_admission_release,
+  cell_admission_recovery_receipt,
+  cell_admission_publish_operator_alarm_attention
+}
+
+/// `events` refused (page read failed or threw, S:3258-3306): the owner
+/// facts read before the failure stay beside `error` (EventsReply without
+/// admission_generation, event_page, operation_progress). The interrupt-rule
+/// members and active_tcp_baseline are left out when the throw came before
+/// S:3281-3285; when written, the two interrupt-rule members may be null
+/// (nullable AND omittable today: modelled omittable; reported defect).
+table EventsRefusalFacts {
+  active_tcp_baseline:[ActiveTcpRobot] (omittable);
+  carried_object_last_losses:[CarriedObjectLastLoss] (required);
+  carried_object_lost_signals:[CarriedObjectLostSignal] (required);
+  cell_latch:CellLatch (required);
+  component_states:[ComponentState] (required);
+  execution_blocks:[ExecutionError] (required);
+  execution_owner_ready:bool;
+  interrupt_rule_catalog:InterruptRuleCatalog (omittable);
+  interrupt_rule_state_baseline:InterruptRuleStateBaseline (omittable);
+  last_stop_event_id:ulong = null (nullable);
+  program_run_hold:ProgramRunHold (nullable);
+  rule_holds:[ExecutionError] (required);
+  runtime_faults:RuntimeFaults (required);
+  signal_samples:[SignalSample] (required);
+  stop_progress_sequence:ulong;
+}
+
+/// The ok:true reply value, discriminated by the JSON `command` string.
+/// Value names = the JSON command strings. Note: a set_io_outputs reply
+/// says "command":"set_io_output" (R:1016 reused at S:3181), so it decodes
+/// as the set_io_output arm (identical JSON shape; reported defect).
+union Reply {
+  publish_program_bbkeys: PublishProgramBbkeysReply,
+  set_mock_io_run_paused: SetMockIoRunPausedReply,
+  start_mock_io_node_simulation: StartMockIoNodeSimulationReply,
+  end_mock_io_node_simulation: EndMockIoNodeSimulationReply,
+  set_mock_io_input: SetMockIoInputReply,
+  set_carried_object_lost: SetCarriedObjectLostReply,
+  register_io_watch: RegisterIoWatchReply,
+  read_io_watch: ReadIoWatchReply,
+  release_io_watch: ReleaseIoWatchReply,
+  register_program_run_capture: RegisterProgramRunCaptureReply,
+  start_program_selection: StartProgramSelectionReply,
+  release_program_selection: ReleaseProgramSelectionReply,
+  stop_program_selection: StopProgramSelectionReply,
+  check_program_node_motion_attention: CheckProgramNodeMotionAttentionReply,
+  read_volatile_motion_trace: ReadVolatileMotionTraceReply,
+  read_program_execution_scope: ReadProgramExecutionScopeReply,
+  status: StatusReply,
+  identity: IdentityReply,
+  reset_robot_position_capability: ResetRobotPositionCapabilityReply,
+  reset_robot_position: ResetRobotPositionReply,
+  targets: TargetsReply,
+  resolve_attach_active_tcp: ResolveAttachActiveTcpReply,
+  read_active_tcp: ReadActiveTcpReply,
+  reset_active_tcp: ResetActiveTcpReply,
+  query_target: QueryTargetReply,
+  query_operation: QueryOperationReply,
+  control_state: ControlStateReply,
+  observation: ObservationReply,
+  events: EventsReply,
+  read: ReadReply,
+  read_stop: ReadStopReply,
+  get_operation_recovery: GetOperationRecoveryReply,
+  apply_operation_recovery: ApplyOperationRecoveryReply,
+  get_runtime_scale_control: GetRuntimeScaleControlReply,
+  set_runtime_scale_control: SetRuntimeScaleControlReply,
+  submit: SubmitReply,
+  preview_motion: PreviewMotionReply,
+  read_manual_handover: ReadManualHandoverReply,
+  preview_capability_command: PreviewCapabilityCommandReply,
+  plan_pick: PlanPickReply,
+  plan_place: PlanPlaceReply,
+  read_planning_job: ReadPlanningJobReply,
+  cancel_planning_job: CancelPlanningJobReply,
+  release_planning_job: ReleasePlanningJobReply,
+  stop: StopReply,
+  stop_program_run: StopProgramRunReply,
+  release_halt: ReleaseHaltReply,
+  stop_all: StopAllReply,
+  halt: HaltReply,
+  cell_stop: CellStopReply,
+  recognized_stop: RecognizedStopReply,
+  read_component_model: ReadComponentModelReply,
+  component_recovery_preflight: ComponentRecoveryPreflightReply,
+  component_action: ComponentActionReply,
+  set_rule_active: SetRuleActiveReply,
+  reset_rule_activation: ResetRuleActivationReply,
+  clear_outside_change: ClearOutsideChangeReply,
+  set_io_output: SetIoOutputReply,
+  set_io_outputs: SetIoOutputsReply,
+  reset: ResetReply,
+  cell_admission_get: CellAdmissionGetReply,
+  cell_admission_update_readiness: CellAdmissionUpdateReadinessReply,
+  cell_admission_acquire: CellAdmissionAcquireReply,
+  cell_admission_release: CellAdmissionReleaseReply,
+  cell_admission_recovery_receipt: CellAdmissionRecoveryReceiptReply,
+  cell_admission_publish_operator_alarm_attention: CellAdmissionPublishOperatorAlarmAttentionReply
+}
+
+/// One reply on the execution command sockets (ordinary, Stop control,
+/// component, observation), one per connection request (ServeRequest
+/// S:4636, SendResponse S:4932).
+/// JSON forms:
+///   ok:true   {api_version, command, ok:true, <members of the Reply arm>}
+///   ok:false  {api_version, error, ok:false}
+///             + `command` (events, cell admission: refused_command)
+///             + `admission_generation` (identity owner-not-ready, R:64-78)
+///             + `active_tcp` (submit refused after an admitted immediate
+///               step, S:4240-4250)
+///             + `diagnostic_preview` (preview_motion, S:4139-4155)
+///             + the events facts (events, S:3247-3273)
+/// `reply` is present iff ok is true; `error` iff ok is false.
+/// Consumers: execution_host_engine_elements.cpp:339 AnswerOf (keeps every
+/// member but api_version/command/ok as the L1 value; reads only `error` of a
+/// refusal), manyforge_headless_api/execution.py:676 (_raise_error_response),
+/// cell_admission.py:152, manyforge_headless/src/gateway_core.cpp:31-101.
+/// ok:false: the refusal and the members some refusals keep beside it.
+table ExecutionRefusal {
+  error:ExecutionError (required);
+  /// The refusals that keep `command`.
+  refused_command:RefusedCommand = null (omittable, json: "command");
+  /// identity with no product (ExecutionOwnerNotReadyIdentityResponse R:64).
+  admission_generation:ulong = null (omittable);
+  /// submit after an admitted immediate step (S:4240-4250).
+  active_tcp:[ActiveTcpRobot] (omittable);
+  /// preview_motion: the diagnostic preview when the reply fits 48 KiB
+  /// (S:4139-4155; consumer execution.py:777-789).
+  diagnostic_preview:MotionPathPreview (omittable);
+  /// events: the owner facts read before the failure.
+  events_facts:EventsRefusalFacts (omittable, json_inline);
+}
+
+/// answer_bytes: kMaximumExecutionResponseBytes
+/// (manyforge_headless/include/manyforge_headless/gateway_core.hpp:123).
+/// path "hot": the replies to stop, halt and cell_stop
+/// (manyforge_headless/src/gateway_core.cpp:82-89).
+table ExecutionReply (schema_version: "1",
+                      json_api_version: "manyforge.execution_command_response.v7",
+                      answer_bytes: "4194304", path: "hot") {
+  /// OD-470 (j): the link's schema version (as ManagerCommandReply).
+  schema_version:uint;
+  /// See ResponseApiVersion (two values on one socket).
+  api_version:ResponseApiVersion;
+  ok:bool;
+  /// ok:true only: the value, tag `command`, members inline.
+  reply:Reply (omittable, json_tag: "command", json_inline);
+  /// ok:false only.
+  refusal:ExecutionRefusal (omittable, json_inline);
+}
+
+root_type ExecutionReply;
+file_identifier "MFXR";

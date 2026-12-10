@@ -1,5 +1,6 @@
--- ManyForge I4 typed canonical-empty bootstrap journal, version 2.
+-- ManyForge I4 typed canonical-empty bootstrap journal, version 3.
 --
+-- Version 3: record digests use the shared content-identity scheme (OD-470).
 -- Version 2: metadata records_lost, set by the record writer when records of
 -- this start were not written.
 --
@@ -9,12 +10,12 @@
 -- robot semantic.
 
 PRAGMA application_id = 1296450122;
-PRAGMA user_version = 2;
+PRAGMA user_version = 3;
 
 CREATE TABLE IF NOT EXISTS bootstrap_journal_metadata (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     schema_id TEXT NOT NULL,
-    schema_version INTEGER NOT NULL CHECK (schema_version = 2),
+    schema_version INTEGER NOT NULL CHECK (schema_version = 3),
     schema_artifact_digest TEXT NOT NULL,
     cell_id TEXT NOT NULL,
     maximum_bootstrap_attempts INTEGER NOT NULL

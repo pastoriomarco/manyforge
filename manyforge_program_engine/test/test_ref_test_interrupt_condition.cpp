@@ -31,7 +31,7 @@ namespace {
 
 [[nodiscard]] CanonicalValue::Object InterruptParameters(CanonicalValue::Object extra = {}) {
   CanonicalValue::Object parameters{{"target", Target()},
-                                    {"base_frame", Obj({{"kind", Text("target_frame")}})},
+                                    {"base_frame", Obj({{"component_id", Text("arm")}, {"frame_id", Text("base")}})},
                                     {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
                                     {"goal", Pose()},
                                     {"velocity_scale", Num(1.0)},
@@ -42,7 +42,6 @@ namespace {
                                     {"planning_timeout_s", Num(2.0)},
                                     {"execution_timeout_s", Num(10.0)},
                                     {"cache_mode", Text("default")},
-                                    {"preempted_result", Text("failure")},
                                     {"stop_mode", Text("soft_on_path")}};
   for (auto &member : extra)
     parameters.push_back(std::move(member));
@@ -54,7 +53,7 @@ namespace {
 /// the operation's terminal error when it has one.
 [[nodiscard]] CanonicalValue::Object HostResult(const std::string &outcome, const CanonicalValue &ended_by,
                                                 const std::string &error_code = {}) {
-  CanonicalValue::Object result{{"outcome", Text(outcome)}, {"ended_by", ended_by}};
+  CanonicalValue::Object result{{"outcome", Text(outcome)}, {"ended_by", ended_by}, {"caused_by", CanonicalValue{}}};
   if (!error_code.empty())
     result.emplace_back("terminal_error",
                         Obj({{"code", Text(error_code)}, {"message", Text("")}, {"details", Obj({})}}));
@@ -69,8 +68,12 @@ struct Answered {
       : rig({OutcomeKey()}) {
     action = rig.Make(node_id, InterruptParameters(std::move(extra)));
     auto context = rig.Context();
-    EXPECT_TRUE(action->Enter(context).running());
-    step = action->Resume(context, ResultOf(context.LastRef(), std::move(result)));
+    // A refused Enter sends nothing: stop before reading a request that is absent.
+    const bool running = action->Enter(context).running();
+    EXPECT_TRUE(running);
+    if (!running)
+      return;
+    step = JudgeAct(*action, context, ResultOf(context, context.LastRef(), std::move(result)));
   }
   Rig rig;
   std::unique_ptr<LeafAction> action;
@@ -134,7 +137,7 @@ TEST(InterruptConditionReference, TypedResultsMapToNodeResultsAFailedRuleEndFail
     Answered move("motion.move_until_signal", HostResult("failed", kNoEnd, code),
                   {{"success_through_stage_id", Text("controller_goal_cancel")}});
     ASSERT_TRUE(move.step.failed());
-    EXPECT_EQ(move.step.failure()->code, code);
+    EXPECT_EQ(move.step.failure()->code(), code);
     EXPECT_EQ(OutcomeOf(*move.rig.store), "failed");
   }
 }
@@ -157,7 +160,7 @@ TEST(InterruptConditionReference, RuleOwnPlanMapsNominalAndEscalatedTrips) {
     Answered beyond("motion.move_until_signal",
                     HostResult("interrupted", kNoEnd, "motion_interrupt_backend_stop_failed"), threshold);
     ASSERT_TRUE(beyond.step.failed());
-    EXPECT_EQ(beyond.step.failure()->code, "motion_interrupt_stop_failed");
+    EXPECT_EQ(beyond.step.failure()->code(), "motion_interrupt_stop_failed");
   }
 }
 
@@ -177,7 +180,7 @@ TEST(InterruptConditionReference, AFailedParticipantFailsWithTheRowsErrorCode) {
   Answered move("motion.move_until_signal", HostResult("failed", kNoEnd, "participant_stop_cascade_exhausted"),
                 {{"success_through_stage_id", Text("controller_goal_cancel")}});
   ASSERT_TRUE(move.step.failed());
-  EXPECT_EQ(move.step.failure()->code, "participant_stop_cascade_exhausted");
+  EXPECT_EQ(move.step.failure()->code(), "participant_stop_cascade_exhausted");
 }
 
 // KEEP-AS-REFERENCE test_interrupt_condition.py::test_failure_reasons_and_effect_uncertainty
@@ -188,13 +191,13 @@ TEST(InterruptConditionReference, FailureReasonsAreTheKernelsTypedCodes) {
   {
     Answered loss("motion.move_until_signal", HostResult("failed", kNoEnd, "interrupt_source_unavailable"));
     ASSERT_TRUE(loss.step.failed());
-    EXPECT_EQ(loss.step.failure()->code, "interrupt_source_unavailable");
+    EXPECT_EQ(loss.step.failure()->code(), "interrupt_source_unavailable");
   }
   {
     Answered uncontained("motion.move_until_signal",
                          HostResult("failed", kNoEnd, "motion_interrupt_backend_stop_failed"));
     ASSERT_TRUE(uncontained.step.failed());
-    EXPECT_EQ(uncontained.step.failure()->code, "motion_interrupt_backend_stop_failed");
+    EXPECT_EQ(uncontained.step.failure()->code(), "motion_interrupt_backend_stop_failed");
   }
 }
 
@@ -223,7 +226,7 @@ TEST(InterruptConditionReference, ARefusedArmKeepsTheMotionsOwnFailure) {
   for (const std::string node_id : {"motion.move_until_signal", "motion.probe_search"}) {
     Answered move(node_id, HostResult("failed", kNoEnd, "io_rule_signal_already_active"));
     ASSERT_TRUE(move.step.failed()) << node_id;
-    EXPECT_EQ(move.step.failure()->code, "io_rule_signal_already_active");
+    EXPECT_EQ(move.step.failure()->code(), "io_rule_signal_already_active");
   }
 }
 
@@ -238,7 +241,7 @@ TEST(InterruptConditionReference, ACancelledTakeoversRemovedRuleKeepsTheOrdinary
   {
     Answered failed("motion.move_until_signal", HostResult("failed", kNoEnd, "operation_failed_by_owner"));
     ASSERT_TRUE(failed.step.failed());
-    EXPECT_EQ(failed.step.failure()->code, "operation_failed_by_owner");
+    EXPECT_EQ(failed.step.failure()->code(), "operation_failed_by_owner");
   }
 }
 
@@ -249,7 +252,7 @@ TEST(InterruptConditionReference, ACancelledTakeoversRemovedRuleKeepsTheOrdinary
 TEST(InterruptConditionReference, ACompletedMotionWithoutARuleResultIsStillMissing) {
   Answered move("motion.move_until_signal", HostResult("succeeded", Text("target")));
   ASSERT_TRUE(move.step.failed());
-  EXPECT_EQ(move.step.failure()->code, "motion_interrupt_result_missing");
+  EXPECT_EQ(move.step.failure()->code(), "motion_interrupt_result_missing");
 }
 
 // KEEP-AS-REFERENCE test_interrupt_condition.py::test_interrupted_fault_is_a_failure_never_a_trip_success:
@@ -259,7 +262,7 @@ TEST(InterruptConditionReference, InterruptedFaultIsAFailureNeverATripSuccess) {
   Answered move("motion.move_until_signal", HostResult("failed", kNoEnd, "motion_interrupted_fault"),
                 {{"success_through_stage_id", Text("software_hard_stop")}});
   ASSERT_TRUE(move.step.failed());
-  EXPECT_EQ(move.step.failure()->code, "motion_interrupted_fault");
+  EXPECT_EQ(move.step.failure()->code(), "motion_interrupted_fault");
   EXPECT_EQ(OutcomeOf(*move.rig.store), "failed");
 }
 

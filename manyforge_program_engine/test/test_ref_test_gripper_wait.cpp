@@ -25,18 +25,15 @@ namespace {
           {"generation", Int(1)},
           {"grasp_confirmed", CanonicalValue(nullptr)},
           {"revision", Int(1)},
-          {"source_epoch", Int(1)},
+          {"source_epoch", Text("1")},
           {"source_id", Text("jaw_source")},
-          {"source_revision", Int(1)},
+          {"source_revision", Text("1")},
           {"state", Text(state)}};
 }
 
-[[nodiscard]] RunEvent Status(const std::string &state) {
-  el::Fact fact;
-  fact.fact = std::string(el::kFactGripperStatus);
-  fact.subject = {{"component_id", Text("gripper")}, {"command_target_id", Text("jaw")}};
-  fact.value = StatusValue(state);
-  return LinkFrame{LinkId::kExecutionHost, fact};
+[[nodiscard]] HeldEvent Status(const std::string &state) {
+  return FactFrameOf(LinkId::kExecutionHost, "gripper_status",
+                     {{"component_id", Text("gripper")}, {"command_target_id", Text("jaw")}}, StatusValue(state));
 }
 
 // KEEP-AS-REFERENCE test_gripper_wait.py::test_failed_command_is_not_hidden_as_waiting.
@@ -45,9 +42,9 @@ TEST(GripperWaitReference, FailedCommandIsNotHiddenAsWaiting) {
   auto action = rig.Make("gripper.wait_for_status", Waiting());
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep failed = action->Resume(context, Status("failed"));
+  const LeafStep failed = JudgeAct(*action, context, Status("failed"));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "gripper_status_not_matched");
+  EXPECT_EQ(failed.failure()->code(), "gripper_status_not_matched");
 }
 
 // KEEP-AS-REFERENCE test_gripper_wait.py::test_operator_stop_hold_does_not_turn_into_a_timeout_failure:
@@ -59,13 +56,13 @@ TEST(GripperWaitReference, OperatorStopHoldDoesNotTurnIntoATimeoutFailure) {
   ASSERT_TRUE(action->Enter(context).running());
   rig.held.held = 5 * kSecond;  // held well past the 1 s timeout
   context.now = 5 * kSecond + kSecond / 2;
-  const LeafStep still = action->Resume(context, DeadlineReached{kSecond});
+  const LeafStep still = JudgeAct(*action, context, DeadlineReached{kSecond});
   ASSERT_TRUE(still.running());
   EXPECT_EQ(*still.wait()->deadline(), 6 * kSecond);
   context.now = 6 * kSecond;  // 1 s of unheld waiting
-  const LeafStep failed = action->Resume(context, DeadlineReached{6 * kSecond});
+  const LeafStep failed = JudgeAct(*action, context, DeadlineReached{6 * kSecond});
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "gripper_wait_timeout");
+  EXPECT_EQ(failed.failure()->code(), "gripper_wait_timeout");
 }
 
 // KEEP-AS-REFERENCE test_gripper_wait.py::test_count_mode_counts_operator_stop_held_time.
@@ -76,9 +73,9 @@ TEST(GripperWaitReference, CountModeCountsOperatorStopHeldTime) {
   ASSERT_TRUE(action->Enter(context).running());
   rig.held.held = 5 * kSecond;
   context.now = 5 * kSecond;
-  const LeafStep failed = action->Resume(context, DeadlineReached{kSecond});
+  const LeafStep failed = JudgeAct(*action, context, DeadlineReached{kSecond});
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "gripper_wait_timeout");
+  EXPECT_EQ(failed.failure()->code(), "gripper_wait_timeout");
 }
 
 // KEEP-AS-REFERENCE test_gripper_wait.py::test_halted_program_time_never_counts_and_the_same_attempt_continues
@@ -93,11 +90,11 @@ TEST(GripperWaitReference, HaltedProgramTimeNeverCountsAndTheSameAttemptContinue
     // The Halt: 60 s pass while Program time stands still; then Execute.
     ASSERT_TRUE(action->ResumeAfterHalt(context).running()) << mode;
     context.now = kSecond * 9 / 10;
-    ASSERT_TRUE(action->Resume(context, Status("executing")).running()) << mode;
+    ASSERT_TRUE(JudgeAct(*action, context, Status("executing")).running()) << mode;
     context.now = kSecond;
-    const LeafStep failed = action->Resume(context, DeadlineReached{kSecond});
+    const LeafStep failed = JudgeAct(*action, context, DeadlineReached{kSecond});
     ASSERT_TRUE(failed.failed()) << mode;
-    EXPECT_EQ(failed.failure()->code, "gripper_wait_timeout");
+    EXPECT_EQ(failed.failure()->code(), "gripper_wait_timeout");
     EXPECT_TRUE(context.sent.empty());
   }
 }
@@ -116,9 +113,9 @@ TEST(GripperWaitReference, TimeoutSendsNothingAndEndingTheWaitIsOnlyLocal) {
   auto next = rig.Context();
   ASSERT_TRUE(again->Enter(next).running());
   next.now = kSecond;
-  const LeafStep failed = again->Resume(next, DeadlineReached{kSecond});
+  const LeafStep failed = JudgeAct(*again, next, DeadlineReached{kSecond});
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "gripper_wait_timeout");
+  EXPECT_EQ(failed.failure()->code(), "gripper_wait_timeout");
   EXPECT_TRUE(next.sent.empty());
 }
 
@@ -132,9 +129,9 @@ TEST(GripperWaitReference, ALateStatusCannotReportLateSuccess) {
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   context.now = kSecond + kSecond / 10;
-  const LeafStep late = action->Resume(context, Status("completed"));
+  const LeafStep late = JudgeAct(*action, context, Status("completed"));
   ASSERT_TRUE(late.failed());
-  EXPECT_EQ(late.failure()->code, "gripper_wait_timeout");
+  EXPECT_EQ(late.failure()->code(), "gripper_wait_timeout");
 }
 
 }  // namespace

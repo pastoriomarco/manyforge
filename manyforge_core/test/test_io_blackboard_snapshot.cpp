@@ -27,7 +27,6 @@ IoProgramBlackboardPublicationDTO baseline(const IoProgramBlackboardSourceBindin
   return {source.scope,
           PublicationKind::kBaseline,
           1U,
-          0U,
           {{"text", Kind::kString, IoConditionValueDTO{std::string("hello")}},
            {"flag", Kind::kBoolean, IoConditionValueDTO{false}},
            {"count", Kind::kInt64, IoConditionValueDTO{std::int64_t(-9)}},
@@ -47,7 +46,7 @@ std::shared_ptr<const Snapshot> start(const IoProgramBlackboardSourceBindingDTO&
 IoProgramBlackboardPublicationDTO update(const IoProgramBlackboardSourceBindingDTO& source,
                                          std::vector<IoBlackboardValueDTO> values,
                                          std::uint64_t sequence = 2U) {
-  return {source.scope, PublicationKind::kUpdate, sequence, sequence - 1U, std::move(values), 20};
+  return {source.scope, PublicationKind::kUpdate, sequence, std::move(values), 20};
 }
 
 const IoBlackboardValueDTO& key(const Snapshot& snapshot, std::string name) {
@@ -105,7 +104,7 @@ TEST(ProgramBlackboardSnapshot, UpdateIsWholeSnapshotAtomicAndUnsetIsPerKey) {
   EXPECT_EQ(previous->message_sequence, 1U);
 }
 
-TEST(ProgramBlackboardSnapshot, BaselineMustBeFirstExactUnionAtOneZero) {
+TEST(ProgramBlackboardSnapshot, BaselineMustBeFirstExactUnionAtOne) {
   const auto source = binding();
   auto frame = baseline(source);
   frame.kind = PublicationKind::kUpdate;
@@ -113,7 +112,6 @@ TEST(ProgramBlackboardSnapshot, BaselineMustBeFirstExactUnionAtOneZero) {
                 "program_bb_baseline_required");
   frame = baseline(source);
   frame.message_sequence = 2;
-  frame.previous_sequence = 1;
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, {}, frame),
                 "program_bb_baseline_required");
   frame = baseline(source);
@@ -130,48 +128,20 @@ TEST(ProgramBlackboardSnapshot, BaselineMustBeFirstExactUnionAtOneZero) {
                 "program_bb_duplicate_key");
 }
 
-TEST(ProgramBlackboardSnapshot, UpdatesRequireExactNextSequenceAndNeverRebaseline) {
+TEST(ProgramBlackboardSnapshot, UpdatesNeverRebaselineAndCompareNoSequence) {
   const auto source = binding();
   const auto previous = start(source);
   ASSERT_NE(previous, nullptr);
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, previous, baseline(source)),
                 "program_bb_update_required");
-  for (const auto sequence : {0U, 1U, 3U}) {
-    auto frame = update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}}});
-    frame.message_sequence = sequence;
-    expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, previous, frame),
-                  "program_bb_sequence_mismatch");
-  }
-  auto frame = update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}}});
-  frame.previous_sequence = 0;
-  expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, previous, frame),
-                "program_bb_sequence_mismatch");
   expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, previous, update(source, {})),
                 "program_bb_key_union_mismatch");
+  // Frames come in link order (model §8.1, C22): the sequence only names the
+  // frame; no gap or order is checked.
   const auto next = ValidateAndBuildProgramBlackboardSnapshot(
-      source, previous, update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}}}));
+      source, previous, update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}}}, 3U));
   ASSERT_TRUE(next.ok());
-  expect_reason(ValidateAndBuildProgramBlackboardSnapshot(
-                    source, next.value(),
-                    update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}}})),
-                "program_bb_sequence_mismatch");
-}
-
-TEST(ProgramBlackboardSnapshot, FullWidthSequenceIsExactAndCannotWrap) {
-  const auto source = binding();
-  const auto initial = start(source);
-  ASSERT_NE(initial, nullptr);
-  auto late = std::make_shared<Snapshot>(*initial);
-  late->message_sequence = std::numeric_limits<std::uint64_t>::max() - 1U;
-  auto frame = update(source, {{"flag", Kind::kBoolean, IoConditionValueDTO{true}}},
-                      std::numeric_limits<std::uint64_t>::max());
-  const auto last = ValidateAndBuildProgramBlackboardSnapshot(source, late, frame);
-  ASSERT_TRUE(last.ok());
-  EXPECT_EQ(last.value()->message_sequence, std::numeric_limits<std::uint64_t>::max());
-  frame.message_sequence = 0;
-  frame.previous_sequence = std::numeric_limits<std::uint64_t>::max();
-  expect_reason(ValidateAndBuildProgramBlackboardSnapshot(source, last.value(), frame),
-                "program_bb_sequence_exhausted");
+  EXPECT_EQ(next.value()->message_sequence, 3U);
 }
 
 TEST(ProgramBlackboardSnapshot, EveryScopeFieldAndPreviousSourceAreFenced) {

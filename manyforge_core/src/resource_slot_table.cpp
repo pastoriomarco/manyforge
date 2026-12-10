@@ -502,51 +502,6 @@ Result<std::vector<ResourceSlotOwnerDTO>> ResourceSlotTable::revise_owner_batch(
   return Result<std::vector<ResourceSlotOwnerDTO>>::Ok(std::move(revised_owners));
 }
 
-Result<ResourceSlotOwnerDTO> ResourceSlotTable::transition_and_revise_owner(
-    const ResourceSlotOwnerDTO& owner, const std::vector<ResourceId>& resources,
-    ResourceSlotState next_state, OperationRevision next_operation_revision) {
-  if (!owner.valid() || !next_operation_revision.nonzero() ||
-      next_operation_revision <= owner.operation_revision) {
-    return Result<ResourceSlotOwnerDTO>::Err(
-        ErrorDTO{std::string(to_string(ErrorCode::kInvalidRequest)),
-                 "resource owner revision must advance monotonically",
-                 {{"reason", "resource_owner_revision_invalid"}}});
-  }
-  std::lock_guard lock(data_mutex_);
-  std::vector<std::size_t> indices;
-  auto validation = validate_resource_set_locked(resources, indices);
-  if (!validation.ok()) {
-    return Result<ResourceSlotOwnerDTO>::Err(validation.error());
-  }
-  for (const auto index : indices) {
-    const auto& slot = slots_[index];
-    if (!slot.owner.has_value() || *slot.owner != owner) {
-      return Result<ResourceSlotOwnerDTO>::Err(
-          ErrorDTO{std::string(to_string(ErrorCode::kExecutionRejected)),
-                   "resource transition owner does not match the slot",
-                   {{"reason", "resource_owner_mismatch"}}});
-    }
-    if (!legal_transition(slot.state, next_state)) {
-      return Result<ResourceSlotOwnerDTO>::Err(
-          ErrorDTO{std::string(to_string(ErrorCode::kInvalidStateTransition)),
-                   "resource transition is illegal",
-                   {{"reason", "resource_transition_illegal"}}});
-    }
-  }
-  auto generation = require_generation_available_locked();
-  if (!generation.ok()) {
-    return Result<ResourceSlotOwnerDTO>::Err(generation.error());
-  }
-  auto revised = owner;
-  revised.operation_revision = next_operation_revision;
-  for (const auto index : indices) {
-    slots_[index].state = next_state;
-    slots_[index].owner = revised;
-  }
-  advance_generation_locked();
-  return Result<ResourceSlotOwnerDTO>::Ok(std::move(revised));
-}
-
 std::optional<std::string_view> ResourceSlotTable::stop_fence_batch(
     const StopEventId stop_event_id, ResourceSlotStopFenceScratch& scratch) noexcept {
   const std::span<const ResourceSlotStopFenceRow> rows(scratch.rows);

@@ -26,6 +26,7 @@
 #include <utility>
 #include <vector>
 
+#include "manyforge_component_manager/kernel_cell_admission_rpc_internal.hpp"
 #include "manyforge_component_manager/manager_apply_journal.hpp"
 #include "manyforge_component_manager/manager_runtime_convergence_coordinator.hpp"
 #include <manyforge_deployment/apply_affected_scope.hpp>
@@ -1767,6 +1768,42 @@ TEST(ManagerApplyJournal, PersistsExactParentAuthoringClaimAcrossRestart) {
       reopened.ReadIntent(ApplyId(1U), ApplyGeneration(1U));
   ASSERT_TRUE(record.has_value());
   EXPECT_EQ(record->intent, intent);
+  EXPECT_EQ(reopened.VerifyIntegrity().apply_intent_count, 1);
+}
+
+// The stored claim is the binary cell-admission packet, not text: an Apply
+// whose claim packet is not valid UTF-8 is accepted, and its digest binds the
+// exact claim bytes.
+TEST(ManagerApplyJournal, AcceptsAParentAuthoringClaimWhosePacketIsNotUtf8) {
+  TemporaryDirectory directory;
+  const auto path = directory.path() / "binary-claim-apply.sqlite3";
+  auto intent = ParentClaimIntent();
+  intent.parent_authoring_claim->accepted_at_ns =
+      std::numeric_limits<std::int64_t>::max();
+  const auto packet = detail::EncodeKernelCellAdmissionRpcResponse(
+      "cell_admission_acquire", *intent.parent_authoring_claim);
+  // 0xFF never occurs in UTF-8.
+  ASSERT_NE(packet.find('\xFF'), std::string::npos);
+
+  ContentDigest digest("unset");
+  {
+    SqliteManagerApplyJournal journal(path, CellId("cell-1"));
+    const auto inserted = journal.EnsureIntent(intent);
+    ASSERT_TRUE(inserted.inserted);
+    EXPECT_EQ(inserted.record.intent, intent);
+    digest = inserted.record.intent_digest;
+    EXPECT_EQ(digest, ComputeManagerApplyIntentDigest(intent));
+
+    auto other = intent;
+    other.parent_authoring_claim->accepted_at_ns -= 1;
+    EXPECT_NE(ComputeManagerApplyIntentDigest(other), digest);
+  }
+
+  SqliteManagerApplyJournal reopened(path, CellId("cell-1"));
+  const auto record = reopened.ReadIntent(ApplyId(1U), ApplyGeneration(1U));
+  ASSERT_TRUE(record.has_value());
+  EXPECT_EQ(record->intent, intent);
+  EXPECT_EQ(record->intent_digest, digest);
   EXPECT_EQ(reopened.VerifyIntegrity().apply_intent_count, 1);
 }
 
@@ -3623,7 +3660,7 @@ TEST(ManagerApplyJournalIntegrity,
     const std::string message(error.what());
     EXPECT_NE(message.find(path.string()), std::string::npos);
     EXPECT_NE(message.find("version 20"), std::string::npos);
-    EXPECT_NE(message.find("v25"), std::string::npos);
+    EXPECT_NE(message.find("v26"), std::string::npos);
     EXPECT_NE(message.find("Preserve"), std::string::npos);
     EXPECT_NE(message.find("interrupted"), std::string::npos);
     EXPECT_NE(message.find("reconcile"), std::string::npos);

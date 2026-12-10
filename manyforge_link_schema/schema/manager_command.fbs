@@ -1,0 +1,342 @@
+include "l2.fbs";
+
+namespace manyforge.link;
+// M3 manager-command.sock REQUESTS (manyforge.manager_command.v5; C7,
+// OD-470 (p)): Headless/operator/host/pose-source/model-receiver -> Manager.
+// The reply schema is manager_command_reply.fbs ("MFMC").
+//
+// Transport (today, kept): AF_UNIX SOCK_SEQPACKET, ONE request per connection,
+// one reply, then close (MD:4019-4080; inventory I-155..I-175). So the request
+// root's first field is `schema_version` (OD-470 (j), (v)): a request of
+// another version is answered with the typed refusal
+// `link_schema_version_mismatch`.
+//
+// Senders today: Headless gateway (gateway_core.cpp:300-460 via pybind
+// gateway_bindings.cpp:150-255, manager.py:182), the execution host
+// (execution_host_posix.cpp:563, execution_host_scene_bridge.cpp:22-330:
+// scene_commit, scene_owner_read, scene_pose_query, both latches), ROS pose
+// sources (manager_scene_runtime.py:284-288, 545-550), the model receiver
+// (manyforge_model_receiver/scene.py:56-85: component_frame_lookup), the
+// operator (manyforge_operator/application_processes.py:47,134-145:
+// shutdown_runtime). Receiver: DecodeCommand (MD:1634-1905).
+//
+// Abbreviations (paths relative to the 0.4.1 tree, worktrees/e2e-fix-1203):
+//   MD   manyforge_headless/src/manager_daemon.cpp
+//   APP  manyforge_headless/src/applied_program_projection.cpp
+//   SRP  manyforge_headless/src/scene_runtime_pose_projector.cpp
+//
+// Strings: every RequiredString of DecodeCommand is non-empty and at most
+// kMaximumCommandIdentityBytes bytes: `capacity: "identity"` (128 B, one
+// constant with the links, OD-487 item 27; OD-507 (P7)) marks those the
+// receiver refuses above it. Reused L2 command tables (l2.fbs) are the same
+// members as on L2.
+//
+// NOT here: `scene_candidate_preview` (MD:1708-1716). STOPPED: no production
+// sender (the host previews locally, execution_host_scene_bridge.cpp:76-90;
+// inventory I-212); proposed for deletion under OD-470 (z) W16 ("unreachable
+// messages"), see the hand-back.
+
+// =========================================================================
+// Apply family
+// =========================================================================
+
+/// `expected_current` (MD:1658-1665, 1863-1868): exactly 2 members.
+table ManagerExpectedCurrent {
+  graph_revision:string (required, capacity: "identity");
+  retained_bundle_id:string (required, capacity: "identity");
+}
+
+/// `deployment_candidate_preview` (MD:1650-1680): 8 members with the
+/// envelope. Producer: manager.py:240-253 via gateway_core.cpp:103-132.
+/// deployment_revision and prepared_activation_id are canonical lowercase
+/// SHA-256 (MD:1655, 1674-1678).
+table DeploymentCandidatePreviewCommand {
+  candidate_graph_revision:string (required, capacity: "identity");
+  candidate_retained_bundle_id:string (required, capacity: "identity");
+  deployment_revision:string (required, capacity: "identity");
+  expected_admission_generation:ulong;   // >= 1 (RequiredUnsigned MD:1445-1456)
+  expected_current:ManagerExpectedCurrent (required);
+  prepared_activation_id:string (required, capacity: "identity");
+}
+
+/// manyforge.manager_deployment_candidate_receipt.v3 (payload MD:775-801,
+/// value MD:812-818, decode MD:820-855): exactly 10 members. The Manager
+/// computes and checks `receipt_digest` (sha256 over the canonical receipt
+/// without itself, MD:803-810) and `impact_digest` (sha256 over the canonical
+/// impact, MD:2593-2596); clients only echo the receipt (I-196). The digests
+/// stay computed over today's canonical JSON form (OD-470 (i)).
+/// Producer: the preview reply (MD:2599-2612); consumer: `apply` (MD:1874).
+table DeploymentCandidateReceipt {
+  candidate_graph_revision:string (required, capacity: "identity");
+  candidate_retained_bundle_id:string (required, capacity: "identity");
+  deployment_revision:string (required, capacity: "identity");
+  destructive_impact:bool;
+  expected_admission_generation:ulong;   // >= 1
+  expected_current:ManagerExpectedCurrent (required);
+  impact_digest:string (required, capacity: "identity");
+  prepared_activation_id:string (required, capacity: "identity");
+  receipt_digest:string (required, capacity: "identity");
+  schema_version:string (required, capacity: "identity");   // manyforge.manager_deployment_candidate_receipt.v3
+}
+
+/// admission_context `direct` (MD:1893-1899): exactly {kind, expected_admission_generation}.
+table ApplyDirectAdmission {
+  expected_admission_generation:ulong;   // >= 1
+}
+/// admission_context `parent_authoring_claim` (MD:1900-1904): exactly
+/// {kind, claim}; the claim decoded by RequiredParentAuthoringClaim
+/// (MD:1472-1527): 4 members, an 8-member authoring_mutation intent by
+/// authoring_owner with null evidences, the cell-global empty scope and a
+/// null owner_transaction_id; `accepted_at_ns` a number or decimal text
+/// (canonical_value.cpp:29-45; I-198).
+table ApplyParentAuthoringClaimAdmission {
+  claim:CellAdmissionClaim (required);
+}
+/// `admission_context`, discriminated by `kind` (MD:1866, 1893-1904).
+union ApplyAdmissionContext {
+  direct:ApplyDirectAdmission,
+  parent_authoring_claim:ApplyParentAuthoringClaimAdmission
+}
+
+/// `apply` (MD:1858-1905): 12 members with the envelope. Producer: Headless
+/// Apply coordinator (manager.py:255-287 via gateway_core.cpp:103-132).
+/// `prepared_activation` is the 12-member prepared_activation_input.v8
+/// summary without activation_payload (MD:860-941), byte-exactly equal to the
+/// stored summary's canonical JSON (MD:951-970, I-199).
+table ApplyCommand {
+  /// null: no destructive impact accepted (MD:1872-1877, I-197); else
+  /// canonical SHA-256.
+  accepted_impact_digest:string (nullable, capacity: "identity");
+  admission_context:ApplyAdmissionContext (required, json_tag: "kind");
+  candidate_receipt:DeploymentCandidateReceipt (required);
+  deployment_revision:string (required, capacity: "identity");
+  expected_current:ManagerExpectedCurrent (required);
+  prepared_activation:PreparedActivationReceipt (required);
+  /// Must be true (MD:1869-1870: refused otherwise).
+  reject_if_affected_busy:bool;
+  request_key:string (required);   // 32 hex (core::ParseRequestKey, request_key.hpp:96-104)
+  scene_initialization:SceneInitialization;
+  source_label:string (required, capacity: "identity");
+}
+
+/// `apply_status` (MD:1784-1800): exactly 4 members with the envelope.
+/// Producer: manager.py:289-333 (observe_apply).
+table ApplyStatusCommand {
+  apply_generation:ulong;   // >= 1
+  apply_id:ulong;           // >= 1
+}
+
+/// `apply_acknowledge` (MD:1784-1814): exactly 5 members with the envelope;
+/// a decode failure is `invalid_request` with details effect:"none"
+/// (MD:1806-1813). Producer: manager.py:335-347.
+table ApplyAcknowledgeCommand {
+  apply_generation:ulong;
+  apply_id:ulong;
+  request_context:RequestContext (required);   // exactly {request_key, source_label} (MD:1043-1048)
+}
+
+/// `apply_release_for_new` (MD:1784-1814): exactly 3 members with the
+/// envelope. Producer: manager.py:349-364.
+table ApplyReleaseForNewCommand {
+  request_context:RequestContext (required);
+}
+
+// =========================================================================
+// Scene and pose-source commands
+// =========================================================================
+
+/// `scene_runtime_latch_before_planning` (MD:1767-1784): exactly
+/// {expected_runtime_identity} (no scene_resource_ids, unlike the
+/// between-nodes latch). Producer: execution_host_scene_bridge.cpp:254-330.
+table SceneRuntimeLatchBeforePlanningCommand {
+  expected_runtime_identity:SceneRuntimeIdentity (required);
+}
+
+/// One pose observer binding (RequiredPoseObserverBindings MD:1603-1632):
+/// exactly 3 members; an eligible binding's policy is "scene", at most one
+/// eligible binding per object, rows unique and ordered by (object_id,
+/// policy_id). Also the observer-open reply's rows (MD:2102-2128).
+table PoseObserverBinding {
+  eligible:bool;
+  object_id:string (required, capacity: "identity");
+  policy_id:string (required, capacity: "identity");
+}
+
+/// `scene_runtime_observer_open` (MD:1726-1738): exactly 6 members with the
+/// envelope. Producer: manager_scene_runtime.py:284-288 (client caps the
+/// bindings at 128, manager_scene_runtime.py:342).
+table SceneRuntimeObserverOpenCommand {
+  /// At least one. No capacity in the schema (OD-470 (be) 108): the Manager
+  /// keeps the sessions in a table (pose_observer_sessions_, MD:7945; the
+  /// scene runtime's observation keys, scene_runtime_state_owner.hpp:22),
+  /// whose size comes from configuration (the Deployment's pose sources and
+  /// their bindings), not 0.4.1's fixed 4096 (MD:161-162); a request beyond it
+  /// keeps today's refusal (MD:1606).
+  bindings:[PoseObserverBinding] (required);
+  expected_runtime_identity:SceneRuntimeIdentity (required);
+  source_epoch:string (required, capacity: "identity");
+  source_id:string (required, capacity: "identity");
+}
+
+/// `payload_quality` (MD:1754-1758; ToString scene_runtime_state_owner.cpp:236-243).
+enum PoseSourceQuality : ubyte { good, unknown }
+
+/// Detection3D source (ValidateSource SRP:106-128): exactly 5 members;
+/// confidence in [0, 1], variance >= 0.
+table Detection3dPoseSource {
+  class_id:string (required, capacity: 1024);          // may be empty
+  confidence:double;
+  detection_id:string (required, capacity: 1024);      // may be empty
+  max_position_variance_m2:double;
+  topic:string (required, capacity: 1024);
+}
+/// Simulation source (SRP:107-111): exactly {entity}.
+table SimulationPoseSource {
+  entity:string (required, capacity: 1024);
+}
+
+
+/// The observed pose (DecodePose SRP:240-250, DecodeRigidPose SRP:146-176):
+/// exactly 5 members, a unit quaternion (|q|^2 within 1e-6).
+/// Text bound kMaximumTextBytes = 1024 (SRP:41), NFC.
+table ObservedPose {
+  frame_id:string (required, capacity: 1024);
+  frame_kind:ObservedPoseFrameKind;
+  orientation_xyzw:[double] (required, capacity: 4);
+  position_m:[double] (required, capacity: 3);
+  /// int64 >= 0 or null (SourceTimestampNs SRP:99-104).
+  source_stamp_ns:ulong = null (nullable);
+}
+
+/// One reference-relative pose (DecodeReference SRP:178-222): exactly 8
+/// members; references unique by (controllable_component_id,
+/// command_target_id).
+table ObservedPoseReference {
+  coherent:bool;
+  command_target_id:string (required, capacity: 1024);
+  controllable_component_id:string (required, capacity: 1024);
+  entity:string (required, capacity: 1024);
+  gripper_link:string (required, capacity: 1024);
+  link:string (required, capacity: 1024);
+  /// Exactly {position_m[3], orientation_xyzw[4]} or null.
+  pose_in_reference:PlacementPose (nullable);
+  source_header_frame_id:string (required, capacity: 1024);
+}
+
+table Detection3dPoseObservation {
+  pose:ObservedPose (required);
+  source:Detection3dPoseSource (required);
+}
+table SimulationEntityPoseObservation {
+  pose:ObservedPose (required);
+  source:SimulationPoseSource (required);
+}
+table ReferencedSimulationEntityPoseObservation {
+  pose:ObservedPose (required);
+  references:[ObservedPoseReference] (required);   // non-empty
+  source:SimulationPoseSource (required);
+}
+/// The observation kind (SRP:226-240), discriminated by `kind`.
+union PoseObservationKind {
+  detection3d_pose:Detection3dPoseObservation,
+  simulation_entity_pose:SimulationEntityPoseObservation,
+  simulation_entity_pose_with_references:ReferencedSimulationEntityPoseObservation (json: "simulation_entity_pose_with_references.v1")
+}
+
+/// manyforge.ros_pose_observation.v2 (SRP:31-32, DecodePose SRP:224-250):
+/// 4 members, 5 with references. Producer: ROS pose sources
+/// (manager_scene_runtime.py:55-72, 545-550). Today the Manager stores the
+/// payload unread and decodes it only when it is applied
+/// (scene_runtime_pose_projector.cpp:224-250; I-216); typed, a malformed
+/// payload is refused at decode (OD-470 (s)).
+/// Also carried back in the status stream's pose_sources rows
+/// (scene_runtime_state_owner.cpp:156-178).
+table RosPoseObservationPayload {
+  api_version:string (required, capacity: 1024);   // manyforge.ros_pose_observation.v2
+  observation:PoseObservationKind (required, json_tag: "kind", json_inline);
+}
+
+/// `scene_runtime_observe` (MD:1739-1766): exactly 12 members with the
+/// envelope. Producer: manager_scene_runtime.py:545-550.
+table SceneRuntimeObserveCommand {
+  eligible:bool;
+  expected_runtime_identity:SceneRuntimeIdentity (required);
+  /// 1..kMaximumPoseObservationLifetimeNs = 60e9 (MD:159-160, 1749-1752).
+  lifetime_ns:ulong;
+  object_id:string (required, capacity: "identity");
+  payload:RosPoseObservationPayload (required);
+  payload_quality:PoseSourceQuality;
+  policy_id:string (required, capacity: "identity");
+  source_epoch:string (required, capacity: "identity");
+  source_id:string (required, capacity: "identity");
+  source_sequence:ulong;   // >= 1
+}
+
+// =========================================================================
+// Shutdown
+// =========================================================================
+
+/// `shutdown_runtime` (MD:1681-1684): exactly {api_version, command}.
+/// Producer: manyforge_operator/application_processes.py:47,134-145 (today
+/// hand-written bytes; generated codec instead, S7).
+table ShutdownRuntimeCommand {}
+
+// =========================================================================
+// The request
+// =========================================================================
+
+/// One M3 command, discriminated by `command` (DecodeCommand MD:1649-1905).
+/// The run-start reads (kRunStartReads MD:634-638) reuse L2's request
+/// tables (l2.fbs): the same members on both Manager surfaces (I-176).
+/// `retained_model_map` is removed with the read itself (OD-470 (y); no M3
+/// sender in 0.4.1); L2's new `program_frame_facts` is not an M3 command.
+/// The scene commands reuse L2's (same DecodeCommand branches).
+/// Catalog columns: none (M3 has no element catalog; the receiver's lane is
+/// MD:4011-4080 for every command, run_readiness on its worker MD:8794-8838).
+union ManagerCommandBody (reply_union: "ManagerCommandResult") {
+  deployment_candidate_preview:DeploymentCandidatePreviewCommand,
+  apply:ApplyCommand,
+  apply_status:ApplyStatusCommand,
+  apply_acknowledge:ApplyAcknowledgeCommand,
+  apply_release_for_new:ApplyReleaseForNewCommand,
+  scene_commit:SceneSceneCommitCommand,
+  scene_owner_read:SceneSceneOwnerReadCommand,
+  scene_pose_query:SceneScenePoseQueryCommand,
+  scene_runtime_owner_read:SceneSceneRuntimeOwnerReadCommand,
+  scene_runtime_observer_open:SceneRuntimeObserverOpenCommand,
+  scene_runtime_observe:SceneRuntimeObserveCommand,
+  scene_runtime_latch_before_planning:SceneRuntimeLatchBeforePlanningCommand,
+  scene_runtime_latch_between_nodes:SceneSceneRuntimeLatchBetweenNodesCommand,
+  shutdown_runtime:ShutdownRuntimeCommand,
+  applied_binding:ManagerAppliedBindingCommand,
+  applied_program:ManagerAppliedProgramCommand,
+  applied_selection:ManagerAppliedSelectionCommand,
+  applied_status:ManagerAppliedStatusCommand,
+  cell_latch:ManagerCellLatchCommand,
+  committed_activation:ManagerCommittedActivationCommand,
+  component_frame_lookup:ManagerComponentFrameLookupCommand,
+  manager_graph:ManagerManagerGraphCommand,
+  manager_status:ManagerManagerStatusCommand,
+  node_environment:ManagerNodeEnvironmentCommand,
+  run_readiness:ManagerRunReadinessCommand
+}
+
+/// The M3 request. The JSON is flat: {"api_version", "command": "<name>",
+/// ...members of the command's table}.
+/// request_bytes: kMaximumCommandBytes = 264 KiB (MD:150; a larger packet is
+/// dropped with no reply, MD:2809-2819, I-168). The clients' own smaller
+/// bounds (gateway 132 KiB, gateway_core.hpp:124-125) stay client limits.
+/// path "cold": no M3 command is a Stop, cancel or feedback; M3 carries
+/// Apply, run-start reads, scene edits, pose-source observations (paced by the
+/// sources, 2 s per step, manager_scene_runtime.py:33) and shutdown, all
+/// served on the Manager's command lane after the turn's L2 frames
+/// (MD:4011-4080, I-174); the engine's own run-start reads go over L2.
+table ManagerCommandRequest (schema_version: "1", json_api_version: "manyforge.manager_command.v5",
+                             request_bytes: "270336", path: "cold") {
+  /// OD-470 (j): the link's schema version (one request per connection).
+  schema_version:uint;
+  command:ManagerCommandBody (required, json_tag: "command", json_inline);
+}
+
+root_type ManagerCommandRequest;
+file_identifier "MFM3";

@@ -14,15 +14,18 @@
 #include <cstdio>
 #include <ctime>
 #include <exception>
+#include <initializer_list>
 #include <iostream>
 #include <cstdint>
 #include <limits>
 #include <set>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_private_stream/history_record.hpp>
 
 namespace manyforge::headless {
 
@@ -160,27 +163,41 @@ void ValidateEvent(const HistorianEvent &event) {
           "occurred_at_ns must be nonnegative");
   ValidateText(event.occurred_at_wall, "occurred_at_wall",
                kMaximumWallTimeBytes);
-  const auto payload = content_identity::canonical_json(event.payload);
-  Require(payload.size() <= kMaximumHistorianPayloadBytes,
+  // M13: the bytes encoded when the event was made (never empty: canonical
+  // JSON of any value has at least one byte).
+  Require(!event.payload_json.empty() &&
+              event.payload_json.size() <= kMaximumHistorianPayloadBytes,
           "historian_event_invalid", "event payload exceeds 256 KiB");
 }
 
-CanonicalValue EventIdentityValue(const std::string &component,
-                                  const std::string &event_type,
-                                  const std::string &severity,
-                                  const std::int64_t occurred_at_ns,
-                                  const std::string &occurred_at_wall,
-                                  const CanonicalValue &payload) {
-  return CanonicalValue(CanonicalValue::Object{
-      {"component", CanonicalValue(component)},
-      {"event_type", CanonicalValue(event_type)},
-      {"occurred_at_ns", PersistedNanoseconds(occurred_at_ns)},
-      {"occurred_at_wall", CanonicalValue(occurred_at_wall)},
-      {"payload", payload},
-      {"severity", CanonicalValue(severity)},
-  });
+std::string Json(const CanonicalValue &value) {
+  return content_identity::canonical_json(value);
 }
 
+/// RFC 8785 canonical JSON of an object whose members are given in canonical
+/// order (their names plain ASCII, sorted) with values that are already
+/// canonical JSON: an envelope written around an encoded payload without
+/// encoding it again.
+std::string ObjectJson(
+    const std::initializer_list<std::pair<std::string_view, std::string_view>> members) {
+  std::size_t size = 2U;
+  for (const auto &[name, value] : members) size += name.size() + value.size() + 4U;
+  std::string text;
+  text.reserve(size);
+  text += '{';
+  for (const auto &[name, value] : members) {
+    if (text.size() > 1U) text += ',';
+    text += '"';
+    text += name;
+    text += "\":";
+    text += value;
+  }
+  text += '}';
+  return text;
+}
+
+/// The generic event identity's canonical JSON: {component, event_type,
+/// occurred_at_ns, occurred_at_wall, payload, severity}.
 // A model attempt's identity names its application start too: run numbers
 // and node-attempt counters restart in every start, the historian outlives
 // starts.
@@ -402,11 +419,13 @@ const std::string &EventHistorianError::code() const noexcept {
   return manyforge::core::TypedError::code();
 }
 
-HistorianEvent MakeHistorianEvent(std::string component, std::string event_type,
-                                  std::string severity,
-                                  const std::int64_t occurred_at_ns,
-                                  std::string occurred_at_wall,
-                                  CanonicalValue payload) {
+namespace {
+
+/// `payload_json`: the payload's canonical JSON when the caller holds it,
+/// else encoded here, once, where the identity first needs it.
+HistorianEvent MakeEvent(std::string component, std::string event_type, std::string severity,
+                         const std::int64_t occurred_at_ns, std::string occurred_at_wall,
+                         CanonicalValue payload, std::optional<std::string> encoded) {
   ValidateText(component, "component", kMaximumIdentityBytes);
   ValidateText(event_type, "event_type", kMaximumIdentityBytes);
   ValidateText(occurred_at_wall, "occurred_at_wall", kMaximumWallTimeBytes);
@@ -419,33 +438,55 @@ HistorianEvent MakeHistorianEvent(std::string component, std::string event_type,
   Require(!session_report || (session_id != nullptr &&
               std::holds_alternative<std::string>(session_id->storage())),
           "historian_event_invalid", "previous-session report identity is absent");
-  const auto identity =
-      session_report ? CanonicalValue(CanonicalValue::Object{
-                           {"session_id", *session_id},
-                       }) : dedicated_identity.has_value()
-          ? *dedicated_identity
-          : EventIdentityValue(component, event_type, severity, occurred_at_ns,
-                               occurred_at_wall, payload);
-  const auto digest = content_identity::framed_sha256(
-      session_report ? "manyforge-workbench-previous-session-report-event" :
-      dedicated_identity.has_value() ? "manyforge-program-model-attempt-event"
-                                     : "manyforge-historian-event",
-      session_report || dedicated_identity.has_value() ||
-              static_cast<std::uint64_t>(occurred_at_ns) <= kMaximumSafeInteger
-          ? "v1"
-          : "v2",
-      identity);
+  auto payload_json = encoded ? std::move(*encoded) : content_identity::canonical_json(payload);
+  // The generic rule is the writers' shared one (history_record.hpp: the
+  // execution host mints its records' ids by it too, OD-506 (77) S1).
+  std::string event_id;
+  if (session_report || dedicated_identity.has_value()) {
+    const auto digest = content_identity::framed_sha256_of_canonical_json(
+        session_report ? "manyforge-workbench-previous-session-report-event"
+                       : "manyforge-program-model-attempt-event",
+        "v1",
+        session_report ? Json(CanonicalValue(CanonicalValue::Object{{"session_id", *session_id}}))
+                       : Json(*dedicated_identity));
+    event_id = "event-" + digest.substr(7U, 32U);
+  } else {
+    event_id = private_stream::history::HistoryEventId(component, event_type, severity, occurred_at_ns,
+                                                       occurred_at_wall, payload_json);
+  }
   HistorianEvent event{
-      "event-" + digest.substr(7U, 32U),
+      std::move(event_id),
       std::move(component),
       std::move(event_type),
       std::move(severity),
       occurred_at_ns,
       std::move(occurred_at_wall),
       std::move(payload),
+      std::move(payload_json),
   };
   ValidateEvent(event);
   return event;
+}
+
+}  // namespace
+
+HistorianEvent MakeHistorianEvent(std::string component, std::string event_type,
+                                  std::string severity,
+                                  const std::int64_t occurred_at_ns,
+                                  std::string occurred_at_wall,
+                                  CanonicalValue payload) {
+  return MakeEvent(std::move(component), std::move(event_type), std::move(severity),
+                   occurred_at_ns, std::move(occurred_at_wall), std::move(payload), std::nullopt);
+}
+
+HistorianEvent MakeHistorianEvent(std::string component, std::string event_type,
+                                  std::string severity,
+                                  const std::int64_t occurred_at_ns,
+                                  std::string occurred_at_wall,
+                                  CanonicalValue payload, std::string payload_json) {
+  return MakeEvent(std::move(component), std::move(event_type), std::move(severity),
+                   occurred_at_ns, std::move(occurred_at_wall), std::move(payload),
+                   std::move(payload_json));
 }
 
 HistorianEvent
@@ -473,22 +514,27 @@ CanonicalValue HistorianEventValue(const HistorianEvent &event) {
   });
 }
 
-CanonicalValue HistorianPersistenceValue(const HistorianEvent &event) {
+std::string HistorianPersistenceJson(const HistorianEvent &event) {
   ValidateEvent(event);
   const bool legacy =
       static_cast<std::uint64_t>(event.occurred_at_ns) <= kMaximumSafeInteger;
-  return CanonicalValue(CanonicalValue::Object{
-      {"component", CanonicalValue(event.component)},
-      {"event_id", CanonicalValue(event.event_id)},
-      {"event_type", CanonicalValue(event.event_type)},
-      {"occurred_at_ns", PersistedNanoseconds(event.occurred_at_ns)},
-      {"occurred_at_wall", CanonicalValue(event.occurred_at_wall)},
-      {"payload", event.payload},
+  return ObjectJson({
+      {"component", Json(CanonicalValue(event.component))},
+      {"event_id", Json(CanonicalValue(event.event_id))},
+      {"event_type", Json(CanonicalValue(event.event_type))},
+      {"occurred_at_ns", Json(PersistedNanoseconds(event.occurred_at_ns))},
+      {"occurred_at_wall", Json(CanonicalValue(event.occurred_at_wall))},
+      {"payload", event.payload_json},
       {"schema_version",
-       CanonicalValue(std::string(legacy ? kHistorianEventV1
-                                         : kHistorianEventSchemaVersion))},
-      {"severity", CanonicalValue(event.severity)},
+       Json(CanonicalValue(std::string(legacy ? kHistorianEventV1
+                                              : kHistorianEventSchemaVersion)))},
+      {"severity", Json(CanonicalValue(event.severity))},
   });
+}
+
+bool IsHistorianStopRecord(const HistorianEvent &event) noexcept {
+  return event.event_type == "stop_event_accepted" ||
+         event.event_type == "stop_event_completed";
 }
 
 CanonicalValue HistorianPageValue(const HistorianPage &page) {
@@ -586,7 +632,7 @@ CanonicalValue HistorianExportPageValue(const HistorianPage &page) {
         {"sequence", Number(stored.sequence, "sequence")},
         {"event", HistorianEventValue(stored.event)},
         {"persistence_digest", CanonicalValue(content_identity::sha256_digest(
-            content_identity::canonical_json(HistorianPersistenceValue(stored.event))))},
+            HistorianPersistenceJson(stored.event)))},
         {"clock_owner", OptionalString(stored.clock_owner)},
         {"occurred_at_utc_ns", stored.occurred_at_utc_ns
             ? CanonicalValue(std::to_string(*stored.occurred_at_utc_ns)) : CanonicalValue(nullptr)},
@@ -797,6 +843,15 @@ std::string UtcText(const std::int64_t utc_ns) {
   return std::string(output.data(), static_cast<std::size_t>(count));
 }
 
+}  // namespace
+
+HistorianRecordTime HostHistorianRecordTime() {
+  const auto now = HostTimes();
+  return {now.first, UtcText(now.second)};
+}
+
+namespace {
+
 /// The History row that places one ended loss episode in the sequence.
 HistorianEvent LossRecord(const std::uint64_t lost, const std::string &cause,
                           const std::pair<std::int64_t, std::int64_t> &first,
@@ -863,14 +918,22 @@ bool AsyncEventHistorian::TryEnqueue(HistorianEvent event) {
         });
     Require(duplicate != queue_.end(), "historian_internal_failure",
             "queued historian identity index is inconsistent");
-    Require(content_identity::canonical_json(HistorianEventValue(*duplicate)) ==
-                content_identity::canonical_json(HistorianEventValue(event)),
+    // The same content: every member, the payload by its encoded bytes.
+    Require(duplicate->component == event.component &&
+                duplicate->event_type == event.event_type &&
+                duplicate->severity == event.severity &&
+                duplicate->occurred_at_ns == event.occurred_at_ns &&
+                duplicate->occurred_at_wall == event.occurred_at_wall &&
+                duplicate->payload_json == event.payload_json,
             "historian_event_identity_conflict",
             "one event identity names conflicting content");
     Advance(duplicate_count_);
     return true;
   }
-  if (queue_.size() >= queue_capacity_) {
+  // OD-495 (8 rule 2), C17: a Stop record may also take the Stop share,
+  // which ordinary records never fill.
+  if (queue_.size() >=
+      queue_capacity_ + (IsHistorianStopRecord(event) ? core::kJournalQueueStopReserve : 0U)) {
     Advance(overflow_count_);
     queue_full_ = true;
     MarkLossLocked("historian_queue_overflow",
@@ -894,7 +957,7 @@ AsyncHistorianHealth AsyncEventHistorian::Health() const {
       error_code_,
       error_message_,
       queue_.size(),
-      queue_capacity_,
+      queue_capacity_ + core::kJournalQueueStopReserve,
       write_in_flight_,
       accepted_count_,
       delivered_count_,

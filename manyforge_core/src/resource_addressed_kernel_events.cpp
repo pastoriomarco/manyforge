@@ -286,6 +286,7 @@ Result<bool> ResourceAddressedExecutionKernel::confirm_prepared_command_no_effec
     if (participant && operation->commit_mutex == resident && participant->preparation_id == preparation_id &&
         participant->prepared_motion_engine == prepared_engine) {
       participant->prepared_advance_in_flight = false;
+      participant->settle_reconcile_owed();
       settle_completed_control_locked(operation_id);
       wake_stop_after_preparation_borrow_locked(operation_id);
     }
@@ -378,7 +379,15 @@ Result<void> ResourceAddressedExecutionKernel::discard_uncommitted_ordinary_prep
                             ErrorCode::kInvariantViolation);
       if ((terminal(row->state) && participant.slot_state == ResourceSlotState::kTerminal) ||
           participant.prepare_in_flight || participant.prepared_advance_in_flight ||
-          participant.reconciliation_in_flight) continue;
+          participant.reconciliation_in_flight) {
+        // OD-499 (57) F11: when only a claim blocks it, the claim's holder
+        // leaves this cancellation to a later reconcile pass; its clear
+        // raises the change signal (`prepare_in_flight` raises at its own).
+        if (!participant.prepare_in_flight &&
+            !(terminal(row->state) && participant.slot_state == ResourceSlotState::kTerminal))
+          participant.owe_reconcile();
+        continue;
+      }
       participant.prepared_advance_in_flight = true;
       targets.push_back({participant.engine, participant.prepared_motion_engine, participant.payload_kind,
                          participant.non_motion_transaction(), participant.preparation_id,
@@ -398,6 +407,7 @@ Result<void> ResourceAddressedExecutionKernel::discard_uncommitted_ordinary_prep
       auto* participant = operation ? operation->participant_for(target.engine) : nullptr;
       if (!participant || participant->preparation_id != target.preparation_id) continue;
       participant->prepared_advance_in_flight = false;
+      participant->settle_reconcile_owed();
       if (!cancelled.ok()) participant->last_subordinate_error = cancelled.error();
     }
     if (cancelled.ok() && target.pneumatic &&
@@ -505,6 +515,7 @@ Result<void> ResourceAddressedExecutionKernel::fail_pre_dispatch(
   auto* operation = find_active_operation_locked(operation_id);
   if (operation == nullptr) return Result<void>::Ok();
   operation->pre_dispatch_cancellation_in_flight = false;
+  NotifyExecutionEventChange();  // OD-499 (57) F11: the reconcile lane retries
   if (operation->state.stop_event_id) {
     // Stop may also arrive while the refusal's provider cancellations are
     // out. Finish only the ordinary rows through their actual owner
@@ -598,8 +609,8 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_motion(
     RuntimeParticipantStopReadiness readiness;
     std::vector<HardStopResourceLimitDTO> retained_default_stop_limits;
     MotionInterruptNodeCategory stop_node_category{MotionInterruptNodeCategory::kGeneric};
-    std::shared_ptr<const PreparedParticipantStopPlanDTO> ordinary_stop_plan;
-    std::shared_ptr<const PreparedParticipantStopPlanDTO> fault_stop_plan;
+    VerifiedParticipantStopPlan ordinary_stop_plan;
+    std::optional<VerifiedParticipantStopPlan> fault_stop_plan;
   };
   std::optional<Target> target;
   {
@@ -613,6 +624,11 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_motion(
         participant->prepared_advance_in_flight || participant->prepared_participant.has_value() ||
         operation->dispatch_barrier_released ||
         (operation->ended() && !operation->state.stop_event_id.has_value())) {
+      // OD-499 (57) F11: another advance holds the claim; its clear owes the
+      // next reconcile pass (only this cause: the pass's own claim never
+      // owes itself, E7).
+      if (participant != nullptr && participant->prepared_advance_in_flight)
+        participant->reconcile_owed = true;
       return Result<void>::Ok();
     }
     if (!operation->pending_motion_takeover.empty() && operation->state.preemption &&
@@ -632,6 +648,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_motion(
     auto* participant = operation == nullptr ? nullptr : operation->participant_for(target->engine);
     if (participant != nullptr && participant->subordinate_id == target->subordinate_id) {
       participant->prepared_advance_in_flight = false;
+      participant->settle_reconcile_owed();
       settle_completed_control_locked(operation_id);
       wake_stop_after_preparation_borrow_locked(operation_id);
     }
@@ -671,6 +688,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_motion(
           operation == nullptr ? nullptr : operation->participant_for(target->engine);
       if (participant != nullptr) {
         participant->prepared_advance_in_flight = false;
+        participant->settle_reconcile_owed();
         participant->last_subordinate_error = failure;
         stop_owns_terminal = participant->stop_owns_reconciliation();
         if (stop_owns_terminal) {
@@ -694,7 +712,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_motion(
     return reject<void>("prepared execution observation has an invalid state shape",
                         "prepared_motion_observation_invalid", ErrorCode::kInvariantViolation);
   }
-  if (snapshot.value().participant->controller().ordinary_stop_plan != *target->ordinary_stop_plan ||
+  if (snapshot.value().participant->controller().ordinary_stop_plan != target->ordinary_stop_plan ||
       !prepared_fault_stop_plan_matches(snapshot.value().participant->controller().fault_stop_plan,
                                         target->fault_stop_plan) ||
       prepare_participant_result_field_error(*snapshot.value().backend_prepare_result,
@@ -817,6 +835,8 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
     std::uint64_t preparation_id, const PreparedOperationParticipantDTO& participant_product) {
   // OD-450: completions this call recorded or released are retired after its locks.
   const ScopeExit retire_completed([this] { retire_completed_operations(); });
+  // OD-515 (A1): rule states this call changed reach node conditions after its locks.
+  const ScopeExit rule_states_after([this] { notify_rule_states_owed(); });
   struct DispatchTarget final {
     OperationParticipantId participant_id;
     OperationParticipantPayloadKind payload_kind{OperationParticipantPayloadKind::kMotion};
@@ -847,6 +867,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
     auto* participant = operation == nullptr ? nullptr : operation->participant_for(engine);
     if (participant != nullptr && participant->preparation_id == preparation_id) {
       participant->prepared_advance_in_flight = false;
+      participant->settle_reconcile_owed();
       settle_completed_control_locked(operation_id);
       // The Stop branch below wakes its Stop while this read still holds the
       // borrow; that pass can only wait. Wake it again now that it has ended.
@@ -867,6 +888,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
       // Newcomer acceptance precedes the asynchronous no-effect drain. The
       // existing addressed barrier must never release this superseded source.
       participant->prepared_advance_in_flight = false;
+      participant->settle_reconcile_owed();
       return Result<void>::Ok();
     }
     fence_held_prepared_program_commands_locked(operation->state.program_run_id, io_stop_handoff);
@@ -929,7 +951,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
       }
       if (!durable.value()) {
         participant = operation->participant_for(engine);
-        if (participant) participant->prepared_advance_in_flight = false;
+        if (participant) { participant->prepared_advance_in_flight = false; participant->settle_reconcile_owed(); }
         return Result<void>::Ok();
       }
       fence_held_prepared_program_commands_locked(operation->state.program_run_id, io_stop_handoff);
@@ -953,6 +975,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
           auto* row = current ? current->participant_for(cancelled_engine) : nullptr;
           if (row && current->commit_mutex == resident && row->preparation_id == cancelled_id) {
             row->prepared_advance_in_flight = false;
+            row->settle_reconcile_owed();
             settle_completed_control_locked(operation_id);
             wake_stop_after_preparation_borrow_locked(operation_id);
           }
@@ -975,7 +998,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
       // not kept resident behind it (OD-258).
       const auto refuse_before_dispatch = [&](ErrorDTO refusal) {
         participant = operation->participant_for(engine);
-        if (participant != nullptr) participant->prepared_advance_in_flight = false;
+        if (participant != nullptr) { participant->prepared_advance_in_flight = false; participant->settle_reconcile_owed(); }
         state_lock.unlock();
         commit.release();
         return fail_pre_dispatch(operation_id, std::move(refusal));
@@ -1103,6 +1126,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
       auto* participant = operation == nullptr ? nullptr : operation->participant_for(engine);
       if (participant != nullptr && participant->subordinate_id == preparation_id) {
         participant->prepared_advance_in_flight = false;
+        participant->settle_reconcile_owed();
         wake_stop_after_preparation_borrow_locked(operation_id);
         if (cancelled.ok()) {
           settle_completed_control_locked(operation_id);
@@ -1166,8 +1190,10 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
         if (!ended.ok()) return ended;
         participant->slot_state = ResourceSlotState::kTerminal;
         operation->dispatch_barrier_released = false;
-        if (auto* advancing = operation->participant_for(engine))
+        if (auto* advancing = operation->participant_for(engine)) {
           advancing->prepared_advance_in_flight = false;
+          advancing->settle_reconcile_owed();
+        }
       } else {
         fence_held_prepared_program_commands_locked(operation->state.program_run_id, io_stop_handoff);
         cancelled_before_provider = participant->non_motion_transaction() &&
@@ -1221,7 +1247,13 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
         auto* participant = operation ? operation->participant_for(dispatch_target.engine) : nullptr;
         if (!participant || participant->preparation_id != dispatch_target.preparation_id ||
             participant->dispatch_effect_in_flight || participant->prepare_in_flight ||
-            (participant->prepared_advance_in_flight && dispatch_target.engine != engine)) continue;
+            (participant->prepared_advance_in_flight && dispatch_target.engine != engine)) {
+          // OD-499 (57) F11: left to a later reconcile pass after that claim.
+          if (participant && participant->prepared_advance_in_flight &&
+              dispatch_target.engine != engine)
+            participant->reconcile_owed = true;
+          continue;
+        }
         resident = operation->commit_mutex;
         cause = participant->last_subordinate_error;
         own_claim = !participant->prepared_advance_in_flight;
@@ -1235,6 +1267,7 @@ Result<void> ResourceAddressedExecutionKernel::release_prepared_dispatch_barrier
         if (participant && operation->commit_mutex == resident &&
             participant->preparation_id == dispatch_target.preparation_id) {
           participant->prepared_advance_in_flight = false;
+          participant->settle_reconcile_owed();
           settle_completed_control_locked(operation_id);
           wake_stop_after_preparation_borrow_locked(operation_id);
         }
@@ -1471,6 +1504,14 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_comma
       cancelled_engine = participant->prepared_motion_engine;
       cancelled_resident = operation->commit_mutex;
       participant->prepared_advance_in_flight = true;
+    } else if (participant && participant->non_motion_transaction() &&
+               participant->stop_cancelled_pre_dispatch && participant->preparation_id &&
+               !participant->prepare_in_flight && !participant->dispatch_effect_in_flight &&
+               !operation->pending_control && !operation->recovery_effect_in_flight &&
+               participant->prepared_motion_engine) {
+      // OD-499 (57) F11: the cancellation waits for a claim (another
+      // advance, or the pass that called this); its clear owes the next pass.
+      participant->owe_reconcile();
     }
   }
   if (cancelled_preparation) {
@@ -1489,6 +1530,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_comma
                 participant->prepared_motion_engine == cancelled_engine;
       if (current) {
         participant->prepared_advance_in_flight = false;
+        participant->settle_reconcile_owed();
         if (!cancelled.ok()) participant->last_subordinate_error = cancelled.error();
         cancellation_cause = participant->last_subordinate_error;
         settle_completed_control_locked(operation_id);
@@ -1509,7 +1551,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_comma
     std::optional<RuntimeParticipantStopReadiness> readiness;
     std::vector<HardStopResourceLimitDTO> retained_default_stop_limits;
     MotionInterruptNodeCategory stop_node_category{MotionInterruptNodeCategory::kGeneric};
-    std::shared_ptr<const PreparedParticipantStopPlanDTO> ordinary_stop_plan;
+    VerifiedParticipantStopPlan ordinary_stop_plan;
   };
 
   std::optional<Target> target;
@@ -1524,6 +1566,9 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_comma
         participant->prepared_advance_in_flight || participant->prepared_participant.has_value() ||
         operation->dispatch_barrier_released ||
         (operation->ended() && !operation->state.stop_event_id.has_value())) {
+      // OD-499 (57) F11: as advance_prepared_motion.
+      if (participant != nullptr && participant->prepared_advance_in_flight)
+        participant->reconcile_owed = true;
       return Result<void>::Ok();
     }
     const auto state_row =
@@ -1548,6 +1593,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_comma
     auto* participant = operation == nullptr ? nullptr : operation->participant_for(target->engine);
     if (participant != nullptr && participant->subordinate_id == target->preparation_id) {
       participant->prepared_advance_in_flight = false;
+      participant->settle_reconcile_owed();
       settle_completed_control_locked(operation_id);
       wake_stop_after_preparation_borrow_locked(operation_id);
     }
@@ -1582,6 +1628,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_comma
           operation == nullptr ? nullptr : operation->participant_for(target->engine);
       if (participant != nullptr) {
         participant->prepared_advance_in_flight = false;
+        participant->settle_reconcile_owed();
         participant->last_subordinate_error = failure;
         stop_owns_terminal = participant->stop_owns_reconciliation();
         if (stop_owns_terminal) {
@@ -1617,7 +1664,7 @@ Result<void> ResourceAddressedExecutionKernel::advance_prepared_capability_comma
                         "prepared_command_observation_invalid", ErrorCode::kInvariantViolation);
   }
   if (snapshot.value().participant->controller().ordinary_stop_plan !=
-          *target->ordinary_stop_plan ||
+          target->ordinary_stop_plan ||
       prepare_participant_result_field_error(*snapshot.value().backend_prepare_result,
                                              *snapshot.value().participant)
           .has_value()) {
@@ -2436,6 +2483,9 @@ Result<void> ResourceAddressedExecutionKernel::reconcile_subordinate_state() {
         if (participant.stop_owns_reconciliation() || participant.reconciliation_in_flight || participant.prepare_in_flight ||
             participant.dispatch_effect_in_flight || participant.subordinate_id == 0U ||
             participant.handover_source_execution_id != 0U) {
+          // OD-499 (57) F11: a concurrent pass's claim owes the next pass.
+          // The other causes raise the signal at their own clears.
+          if (participant.reconciliation_in_flight) participant.reconcile_owed = true;
           continue;
         }
         const auto public_participant =
@@ -2524,8 +2574,10 @@ Result<void> ResourceAddressedExecutionKernel::reconcile_subordinate_state() {
       if (target.cancelled_preparation_pending) {
         std::lock_guard lock(state_mutex_);
         auto* operation = find_active_operation_locked(target.operation_id);
-        if (auto* participant = operation ? operation->participant_for(target.engine) : nullptr)
+        if (auto* participant = operation ? operation->participant_for(target.engine) : nullptr) {
           participant->reconciliation_in_flight = false;
+          participant->settle_reconcile_owed();
+        }
       }
       applied = advance_prepared_capability_command(target.operation_id, target.engine);
     } else {
@@ -2542,6 +2594,7 @@ Result<void> ResourceAddressedExecutionKernel::reconcile_subordinate_state() {
         auto* participant = active_operation->participant_for(target.engine);
         if (participant != nullptr) {
           participant->reconciliation_in_flight = false;
+          participant->settle_reconcile_owed();
           settle_completed_control_locked(target.operation_id);
         }
       }

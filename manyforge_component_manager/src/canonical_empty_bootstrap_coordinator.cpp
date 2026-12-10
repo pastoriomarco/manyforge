@@ -1,18 +1,18 @@
 #include "manyforge_component_manager/canonical_empty_bootstrap_coordinator.hpp"
 
-#include <openssl/evp.h>
 #include <openssl/rand.h>
 
 #include <array>
 #include <cstdint>
 #include <cstddef>
 #include <exception>
-#include <span>
+#include <limits>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include <manyforge_content_identity/content_identity.hpp>
 #include <manyforge_deployment/canonical_empty_admission.hpp>
 
 namespace manyforge::component_manager {
@@ -44,6 +44,8 @@ inline constexpr std::string_view kBootstrapIdPrefix = "bootstrap-";
 inline constexpr std::string_view kMaterializationDigestDomain =
     "manyforge.component-manager.canonical-empty."
     "private-materialization.v1";
+inline constexpr std::string_view kSemanticDigestApiVersion =
+    "manyforge.component-manager.canonical-empty.v2";
 
 [[noreturn]] void Fail(const std::string& detail) {
   throw CanonicalEmptyBootstrapCoordinatorError(detail);
@@ -85,93 +87,47 @@ BootstrapId MintBootstrapId() {
   return BootstrapId(std::move(value));
 }
 
-void AppendSemanticField(
-    std::string& record,
-    const std::string_view name,
-    const std::string_view value) {
-  record.append(std::to_string(name.size()));
-  record.push_back(':');
-  record.append(name);
-  record.push_back('=');
-  record.append(std::to_string(value.size()));
-  record.push_back(':');
-  record.append(value);
-  record.push_back('\n');
-}
-
-std::string Hex(const std::span<const unsigned char> bytes) {
-  constexpr std::array<char, 16> kHex{
-      '0', '1', '2', '3', '4', '5', '6', '7',
-      '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
-  };
-  std::string result;
-  result.reserve(bytes.size() * 2U);
-  for (const auto byte : bytes) {
-    result.push_back(kHex[byte >> 4U]);
-    result.push_back(kHex[byte & 0x0fU]);
-  }
-  return result;
-}
-
-ContentDigest SemanticDigest(const std::string_view record) {
-  std::array<unsigned char, EVP_MAX_MD_SIZE> output{};
-  unsigned int output_length = 0U;
-  auto* context = EVP_MD_CTX_new();
-  if (context == nullptr) {
-    Fail("cannot allocate canonical-empty publication digest context");
-  }
-  const auto release = [&]() { EVP_MD_CTX_free(context); };
-  if (EVP_DigestInit_ex(context, EVP_sha256(), nullptr) != 1 ||
-      EVP_DigestUpdate(context, record.data(), record.size()) != 1 ||
-      EVP_DigestFinal_ex(context, output.data(), &output_length) != 1) {
-    release();
-    Fail("canonical-empty publication digest computation failed");
-  }
-  release();
-  return ContentDigest(
-      "sha256:" +
-      Hex(std::span<const unsigned char>(output.data(), output_length)));
-}
-
 ContentDigest BootstrapSemanticDigest(
     const std::string_view domain,
     const deployment::CanonicalEmptyRetainedBundleAdmission& admission,
     const ManagerBootstrapIntentDTO& intent,
     const core::ProjectionRevisionDTO& target,
     const std::string_view semantic_count_name) {
-  std::string record;
-  record.reserve(1024U);
-  AppendSemanticField(record, "domain", domain);
-  AppendSemanticField(
-      record, "admission_digest", admission.admission_digest().value());
-  AppendSemanticField(record, "cell_id", admission.cell_id().value());
-  AppendSemanticField(
-      record, "retained_bundle_id", admission.retained_bundle_id().value());
-  AppendSemanticField(
-      record, "graph_revision", admission.graph_revision().value());
-  AppendSemanticField(
-      record, "bootstrap_id", intent.bootstrap_id.value());
-  AppendSemanticField(
-      record,
-      "bootstrap_generation",
-      std::to_string(intent.bootstrap_generation.value()));
-  AppendSemanticField(
-      record, "target_retained_bundle_id",
-      target.retained_bundle_id.value());
-  AppendSemanticField(
-      record, "target_graph_revision", target.graph_revision.value());
-  AppendSemanticField(
-      record, "target_scene_id", target.scene_revision.scene_id.value());
-  AppendSemanticField(
-      record,
-      "target_scene_revision",
-      std::to_string(target.scene_revision.revision_id));
-  AppendSemanticField(
-      record,
-      "target_scene_content_digest",
-      target.scene_revision.content_hash.value());
-  AppendSemanticField(record, semantic_count_name, "0");
-  return SemanticDigest(record);
+  using content_identity::CanonicalValue;
+  using content_identity::nonnegative_int64_value;
+  const auto text = [](const std::string_view value) {
+    return CanonicalValue(std::string(value));
+  };
+  // Generations and revisions are positive int64 by the DTO contracts; one
+  // outside that range is this coordinator's own failure, as before.
+  const auto count = [](const auto value, const char *label) {
+    if (std::cmp_less(value, 0) ||
+        std::cmp_greater(value, std::numeric_limits<std::int64_t>::max()))
+      Fail(std::string("canonical-empty publication ") + label +
+           " exceeds the int64 range");
+    return nonnegative_int64_value(static_cast<std::int64_t>(value));
+  };
+  return ContentDigest(content_identity::framed_sha256(
+      domain,
+      kSemanticDigestApiVersion,
+      CanonicalValue(CanonicalValue::Object{
+          {"admission_digest", text(admission.admission_digest().value())},
+          {"cell_id", text(admission.cell_id().value())},
+          {"retained_bundle_id", text(admission.retained_bundle_id().value())},
+          {"graph_revision", text(admission.graph_revision().value())},
+          {"bootstrap_id", text(intent.bootstrap_id.value())},
+          {"bootstrap_generation",
+           count(intent.bootstrap_generation.value(), "bootstrap_generation")},
+          {"target_retained_bundle_id",
+           text(target.retained_bundle_id.value())},
+          {"target_graph_revision", text(target.graph_revision.value())},
+          {"target_scene_id", text(target.scene_revision.scene_id.value())},
+          {"target_scene_revision",
+           count(target.scene_revision.revision_id, "target_scene_revision")},
+          {"target_scene_content_digest",
+           text(target.scene_revision.content_hash.value())},
+          {std::string(semantic_count_name), nonnegative_int64_value(0)},
+      })));
 }
 
 ProjectionBootstrapPrerequisiteQueryDTO AdmissionQuery(

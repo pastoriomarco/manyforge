@@ -1,9 +1,8 @@
 #include <algorithm>
 #include <cmath>
 #include <manyforge_content_identity/content_identity.hpp>
-#include <manyforge_core/prepared_participant_stop_plan_codec.hpp>
-#include <manyforge_core/resolved_stop_base_plan_codec.hpp>
 #include <manyforge_core/runtime_participant_binding.hpp>
+#include <manyforge_core/runtime_participant_stop_readiness.hpp>
 #include <manyforge_core/types/operation_member_id_json.hpp>
 #include <manyforge_core/types/participant_stop_stage.hpp>
 #include <set>
@@ -149,99 +148,11 @@ template <typename ProviderPath>
 
 [[nodiscard]] const PreparedStopStageCommandDTO* selected_command(
     const ResolvedParticipantStopStageDTO& stage) noexcept {
-  if (stage.stage_index >= stage.participant_stop_plan.stage_commands.size()) {
+  if (!stage.participant_stop_plan ||
+      stage.stage_index >= stage.participant_stop_plan->stage_commands.size()) {
     return nullptr;
   }
-  return &stage.participant_stop_plan.stage_commands[stage.stage_index];
-}
-
-[[nodiscard]] CanonicalValue safe_unsigned(std::uint64_t value) {
-  if (value > kMaximumIJsonInteger) {
-    throw std::invalid_argument("I-JSON integer overflow");
-  }
-  return CanonicalValue(static_cast<double>(value));
-}
-
-[[nodiscard]] CanonicalValue provider_contract_value(const ProviderContractRefDTO& value) {
-  return CanonicalValue(CanonicalValue::Object{
-      {"provider_contract_role_id", CanonicalValue(value.provider_contract_role_id.value())},
-      {"contract_schema_id", CanonicalValue(value.contract_schema_id.value())},
-      {"contract_schema_revision", CanonicalValue(value.contract_schema_revision.value())}});
-}
-
-[[nodiscard]] CanonicalValue containment_command_value(const StopContainmentCommandDTO& value) {
-  CanonicalValue::Object fields{
-      {"command_kind", CanonicalValue(std::string(to_string(value.command_kind)))}};
-  if (value.provider_contract_ref.has_value()) {
-    fields.emplace_back("provider_contract_ref",
-                        provider_contract_value(*value.provider_contract_ref));
-  }
-  if (value.registered_command_kind_id.has_value()) {
-    fields.emplace_back("registered_command_kind_id",
-                        CanonicalValue(value.registered_command_kind_id->value()));
-  }
-  return CanonicalValue(std::move(fields));
-}
-
-[[nodiscard]] CanonicalValue digest_projection(const ResolvedParticipantStopStageDTO& stage) {
-  const auto* command = selected_command(stage);
-  if (command == nullptr ||
-      stage.capability_provider_binding_id.has_value() !=
-          stage.capability_provider_binding_revision.has_value() ||
-      to_string(stage.containment_granularity).empty() ||
-      to_string(command->resolved_stage.stage_kind).empty() ||
-      to_string(command->resolved_stage.containment_command.command_kind).empty()) {
-    throw std::invalid_argument("selected stage is not known");
-  }
-  CanonicalValue::Array resources;
-  resources.reserve(stage.resources.size());
-  for (const auto& resource : stage.resources) {
-    resources.emplace_back(resource.value());
-  }
-  CanonicalValue::Object fields{
-      {"api_version", CanonicalValue(std::string(kResolvedParticipantStopScopePolicyApiVersion))},
-      {"operation_id", safe_unsigned(stage.operation_id.value())},
-      {"operation_revision", safe_unsigned(stage.operation_revision.value())},
-      {"participant_id", OperationParticipantIdValue(stage.participant_id)},
-      {"controllable_component_id", CanonicalValue(stage.controllable_component_id.value())},
-      {"command_target_id", CanonicalValue(stage.command_target_id.value())},
-      {"capability_id", CanonicalValue(stage.capability_id.value())},
-      {"control_domain_id", CanonicalValue(stage.control_domain_id.value())},
-      {"control_domain_revision", CanonicalValue(stage.control_domain_revision.value())},
-      {"control_binding_id", CanonicalValue(stage.control_binding_id.value())},
-      {"control_binding_revision", CanonicalValue(stage.control_binding_revision.value())},
-      {"active_control_configuration_id",
-       CanonicalValue(stage.active_control_configuration_id.value())},
-      {"active_control_configuration_generation",
-       safe_unsigned(stage.active_control_configuration_generation.value())},
-      {"controller_topology_id", CanonicalValue(stage.controller_topology_id.value())},
-      {"topology_revision", CanonicalValue(stage.topology_revision.value())},
-      {"control_route_id", CanonicalValue(stage.control_route_id.value())},
-      {"controller_goal_id", ControllerGoalIdValue(stage.controller_goal_id)},
-      {"provider_runtime_epoch", CanonicalValue(stage.provider_runtime_epoch.value())},
-      {"resources", CanonicalValue(std::move(resources))},
-      {"containment_granularity",
-       CanonicalValue(std::string(to_string(stage.containment_granularity)))},
-      {"stop_evidence_policy_id", CanonicalValue(stage.stop_evidence_policy_id.value())},
-      {"stop_evidence_policy_revision",
-       CanonicalValue(stage.stop_evidence_policy_revision.value())},
-      {"resolved_stop_base_plan_id",
-       CanonicalValue(stage.participant_stop_plan.resolved_stop_base_plan_id.value())},
-      {"participant_stop_invocation_plan_digest",
-       CanonicalValue(stage.participant_stop_plan.participant_stop_invocation_plan_digest.value())},
-      {"stage_index", safe_unsigned(stage.stage_index)},
-      {"stop_escalation_stage_id",
-       CanonicalValue(command->resolved_stage.stop_escalation_stage_id.value())},
-      {"stage_kind", CanonicalValue(std::string(to_string(command->resolved_stage.stage_kind)))},
-      {"containment_command",
-       containment_command_value(command->resolved_stage.containment_command)}};
-  if (stage.capability_provider_binding_id.has_value()) {
-    fields.emplace_back("capability_provider_binding_id",
-                        CanonicalValue(stage.capability_provider_binding_id->value()));
-    fields.emplace_back("capability_provider_binding_revision",
-                        CanonicalValue(stage.capability_provider_binding_revision->value()));
-  }
-  return CanonicalValue(std::move(fields));
+  return &stage.participant_stop_plan->stage_commands[stage.stage_index];
 }
 
 [[nodiscard]] CanonicalValue evidence_value(const JsonValueDTO& value, std::size_t depth,
@@ -338,9 +249,7 @@ template <typename ProviderPath>
       !identity(stage.controller_topology_id) || !identity(stage.topology_revision) ||
       !identity(stage.control_route_id) || !identity(stage.provider_runtime_epoch) ||
       !identity(stage.stop_evidence_policy_id) || !identity(stage.stop_evidence_policy_revision) ||
-      !known(stage.containment_granularity) || !canonical_resources(stage.resources) ||
-      !manyforge::content_identity::is_sha256_digest(
-          stage.resolved_stop_scope_policy_digest.value())) {
+      !known(stage.containment_granularity) || !canonical_resources(stage.resources)) {
     return invalid("participant_stop_stage_identity_invalid");
   }
   if (stage.capability_provider_binding_id.has_value() !=
@@ -350,10 +259,12 @@ template <typename ProviderPath>
         !identity(*stage.capability_provider_binding_revision)))) {
     return invalid("participant_stop_stage_provider_binding_invalid");
   }
-  const auto& plan = stage.participant_stop_plan;
   const auto* command = selected_command(stage);
-  if (command == nullptr ||
-      !manyforge::content_identity::is_sha256_digest(
+  if (command == nullptr) {
+    return invalid("participant_stop_plan_join_invalid");
+  }
+  const auto& plan = *stage.participant_stop_plan;
+  if (!manyforge::content_identity::is_sha256_digest(
           plan.participant_stop_invocation_plan_digest.value()) ||
       !identity(plan.resolved_stop_base_plan_id) || plan.operation_id != stage.operation_id ||
       plan.operation_revision != stage.operation_revision ||
@@ -371,11 +282,12 @@ template <typename ProviderPath>
   return Result<void>::Ok();
 }
 
-[[nodiscard]] Result<void> validate_stage_referents(
-    const ResolvedParticipantStopStageDTO& stage, const ResolvedStopBasePlanDTO& verified_base_plan,
+// Memory-only joins of one stage against the participant's sealed referents
+// (OD-496 F1): the base plan is verified by its readiness type, the prepared
+// plan at admission; neither is re-derived here.
+[[nodiscard]] Result<void> validate_stage_joins(
+    const ResolvedParticipantStopStageDTO& stage, const RuntimeParticipantStopReadiness& readiness,
     const RuntimeParticipantBinding& verified_participant,
-    std::span<const HardStopResourceLimitDTO> retained_default_limits,
-    MotionInterruptNodeCategory node_category,
     std::span<const ResourceId> expanded_scope_resources) {
   auto shape = validate_stage_shape(stage);
   if (!shape.ok()) {
@@ -386,22 +298,14 @@ template <typename ProviderPath>
                   expanded_scope_resources.end())) {
     return invalid("participant_stop_stage_expanded_scope_invalid");
   }
-  if (!VerifyResolvedStopBasePlan(verified_base_plan).ok()) {
-    return invalid("participant_stop_base_plan_unverified");
-  }
+  const auto& verified_base_plan = readiness.value().resolved_stop_base_plan;
   const auto& binding = verified_participant.value();
   if (!binding.control_path.has_value()) {
     return invalid("participant_stop_control_path_missing");
   }
   const auto& path = *binding.control_path;
-  const auto& plan = stage.participant_stop_plan;
+  const auto& plan = *stage.participant_stop_plan;
   const auto* command = selected_command(stage);
-  if (command == nullptr ||
-      !VerifyPreparedParticipantStopPlan(verified_base_plan, plan, binding.resources,
-                                         retained_default_limits, node_category)
-           .ok()) {
-    return invalid("participant_stop_plan_unverified");
-  }
   if (plan.program_revision != binding.program_revision ||
       plan.program_binding_id != binding.program_binding_id ||
       plan.resolved_stop_base_plan_id != verified_base_plan.resolved_stop_base_plan_id ||
@@ -527,10 +431,6 @@ template <typename ProviderPath>
       return invalid("participant_stop_stage_scope_omits_participant_resource");
     }
   }
-  const auto digest = ComputeResolvedParticipantStopScopePolicyDigest(stage);
-  if (!digest.ok() || digest.value() != stage.resolved_stop_scope_policy_digest) {
-    return invalid("participant_stop_scope_policy_digest_mismatch");
-  }
   return Result<void>::Ok();
 }
 
@@ -558,48 +458,30 @@ template <typename ProviderPath>
 
 }  // namespace
 
-Result<ContentDigest> ComputeResolvedParticipantStopScopePolicyDigest(
-    const ResolvedParticipantStopStageDTO& stage) {
-  try {
-    return Result<ContentDigest>::Ok(ContentDigest(content_identity::framed_sha256(
-        kResolvedParticipantStopScopePolicyIdentityDomain,
-        kResolvedParticipantStopScopePolicyApiVersion, digest_projection(stage))));
-  } catch (const std::exception&) {
-    return invalid_value<ContentDigest>("participant_stop_scope_policy_projection_invalid");
-  }
-}
-
 Result<ResolvedParticipantStopStageDTO> MakeResolvedParticipantStopStage(
     ResolvedParticipantStopStageDTO stage, const RemainingStopBudgetDTO& budget,
-    const ResolvedStopBasePlanDTO& verified_base_plan,
+    const RuntimeParticipantStopReadiness& stop_readiness,
     const RuntimeParticipantBinding& verified_participant,
-    std::span<const HardStopResourceLimitDTO> retained_default_limits,
-    MotionInterruptNodeCategory node_category,
     std::span<const ResourceId> expanded_scope_resources) {
-  auto digest = ComputeResolvedParticipantStopScopePolicyDigest(stage);
-  if (!digest.ok()) {
-    return Result<ResolvedParticipantStopStageDTO>::Err(digest.error());
+  auto joins =
+      validate_stage_joins(stage, stop_readiness, verified_participant, expanded_scope_resources);
+  if (!joins.ok()) {
+    return Result<ResolvedParticipantStopStageDTO>::Err(joins.error());
   }
-  stage.resolved_stop_scope_policy_digest = std::move(digest.value());
-  auto valid = ValidateResolvedParticipantStopStage(stage, budget, verified_base_plan,
-                                                    verified_participant, retained_default_limits,
-                                                    node_category, expanded_scope_resources);
-  if (!valid.ok()) {
-    return Result<ResolvedParticipantStopStageDTO>::Err(valid.error());
+  auto budget_valid = validate_budget(stage, budget);
+  if (!budget_valid.ok()) {
+    return Result<ResolvedParticipantStopStageDTO>::Err(budget_valid.error());
   }
   return Result<ResolvedParticipantStopStageDTO>::Ok(std::move(stage));
 }
 
 Result<void> ValidateResolvedParticipantStopStage(
     const ResolvedParticipantStopStageDTO& stage, const RemainingStopBudgetDTO& budget,
-    const ResolvedStopBasePlanDTO& verified_base_plan,
+    const RuntimeParticipantStopReadiness& stop_readiness,
     const RuntimeParticipantBinding& verified_participant,
-    std::span<const HardStopResourceLimitDTO> retained_default_limits,
-    MotionInterruptNodeCategory node_category,
     std::span<const ResourceId> expanded_scope_resources) {
-  auto stage_valid =
-      validate_stage_referents(stage, verified_base_plan, verified_participant,
-                               retained_default_limits, node_category, expanded_scope_resources);
+  auto stage_valid = validate_stage_joins(stage, stop_readiness, verified_participant,
+                                              expanded_scope_resources);
   if (!stage_valid.ok()) {
     return stage_valid;
   }
@@ -607,14 +489,12 @@ Result<void> ValidateResolvedParticipantStopStage(
 }
 
 Result<void> ValidateParticipantStopStageResult(
-    const ParticipantStopStageResultDTO& result, const ResolvedStopBasePlanDTO& verified_base_plan,
+    const ParticipantStopStageResultDTO& result,
+    const RuntimeParticipantStopReadiness& stop_readiness,
     const RuntimeParticipantBinding& verified_participant,
-    std::span<const HardStopResourceLimitDTO> retained_default_limits,
-    MotionInterruptNodeCategory node_category,
     std::span<const ResourceId> expanded_scope_resources) {
-  auto shape =
-      validate_stage_referents(result.request, verified_base_plan, verified_participant,
-                               retained_default_limits, node_category, expanded_scope_resources);
+  auto shape = validate_stage_joins(result.request, stop_readiness, verified_participant,
+                                        expanded_scope_resources);
   if (!shape.ok()) {
     return shape;
   }
@@ -664,7 +544,7 @@ Result<void> ValidateParticipantStopStageResult(
       const auto& contract =
           command->resolved_stage.command_qualification
               .controlled_substitution_contract;
-      const auto& profile = result.request.participant_stop_plan.participant_stop_profile;
+      const auto& profile = result.request.participant_stop_plan->participant_stop_profile;
       const auto actual = *result.actual_provider_contract_mode;
       if (!result.recoverable_substitution_reason.has_value() || !contract.has_value() ||
           !profile.has_value() ||

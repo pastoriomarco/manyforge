@@ -23,11 +23,4 @@ inline constexpr std::string_view kResolvedStopBasePlanIdentityDomain =
 /// Emit the complete RFC-8785 bytes including the verified own ID.
 [[nodiscard]] Result<std::string> EncodeResolvedStopBasePlan(const ResolvedStopBasePlanDTO& plan);
 
-/// Parse one exact canonical wire object and repeat all closed-shape,
-/// normalization, cross-reference, bound, and own-ID checks. Non-canonical
-/// JSON spellings, explicit null optionals, and unknown/missing members fail
-/// closed.
-[[nodiscard]] Result<ResolvedStopBasePlanDTO> DecodeResolvedStopBasePlan(
-    std::string_view canonical_bytes);
-
 }  // namespace manyforge::core

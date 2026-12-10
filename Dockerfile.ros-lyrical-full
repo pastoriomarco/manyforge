@@ -360,6 +360,8 @@ ENV VIRTUAL_ENV=/opt/manyforge/venv
 ENV PATH=/opt/manyforge/venv/bin:$PATH
 ENV LD_LIBRARY_PATH=/usr/local/lib
 
+# stress-ng: the stress and slow/loaded-machine edge tests load the machine
+# with it (OD-470 (aj), (ab); tests/ stress suites, per push short, nightly).
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
@@ -389,6 +391,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         libyaml-cpp-dev \
         liburdfdom-dev \
         liboctomap-dev \
+        stress-ng \
     && cd /usr/src/googletest && cmake . && make \
     && cp lib/*.a /usr/lib/ \
     && rm -rf /var/lib/apt/lists/*
@@ -618,6 +621,27 @@ RUN --mount=type=bind,source=.docker/roboplan,target=/tmp/roboplan,rw \
          /tmp/build-roboplan-source-stack.sh /tmp/build-roboplan-source-closure.sh \
          /tmp/verify-external-source-closure.py /tmp/external-delta-ledger.v1.json \
          /tmp/check-roboplan-dependency-stack.py /tmp/native-xml-needed.txt /tmp/native-xml-symbols.txt
+
+# FlatBuffers 25.12.19 (OD-470): flatc, which generates the link schemas'
+# readers at build time, and the header-only runtime, under
+# /opt/manyforge/flatbuffers-25.12.19 (manyforge_link_schema's
+# MANYFORGE_FLATBUFFERS_ROOT). Prepared on the host by scripts/setup-docker.sh.
+COPY scripts/ci/verify-external-source-closure.py /tmp/verify-external-source-closure.py
+COPY third_party/external_delta_ledger.v1.json /tmp/external-delta-ledger.v1.json
+RUN --mount=type=bind,source=.docker/flatbuffers,target=/tmp/flatbuffers \
+    python /tmp/verify-external-source-closure.py \
+      --ledger /tmp/external-delta-ledger.v1.json \
+      --source-id flatbuffers_25_12_19_dependency --root /tmp/flatbuffers \
+      --content-kind source --allow-stripped-git \
+    && cmake -S /tmp/flatbuffers -B /tmp/flatbuffers-build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+         -DFLATBUFFERS_BUILD_TESTS=OFF -DFLATBUFFERS_BUILD_FLATHASH=OFF \
+         -DCMAKE_INSTALL_PREFIX=/opt/manyforge/flatbuffers-25.12.19 \
+    && cmake --build /tmp/flatbuffers-build --target flatc flatbuffers \
+    && cmake --install /tmp/flatbuffers-build \
+    && install -d /usr/share/licenses/manyforge-image/flatbuffers \
+    && cp /tmp/flatbuffers/LICENSE /usr/share/licenses/manyforge-image/flatbuffers/LICENSE \
+    && rm -rf /tmp/flatbuffers-build /tmp/verify-external-source-closure.py \
+         /tmp/external-delta-ledger.v1.json
 
 # ROS workspaces built in the clean stage above (no venv/cmeel on any path).
 COPY --from=ros-workspaces --chown=1000:1000 /opt/manyforge/topic_based_ros2_control /opt/manyforge/topic_based_ros2_control

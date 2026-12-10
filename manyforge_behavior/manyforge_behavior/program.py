@@ -2206,6 +2206,7 @@ _TOP_LEVEL_FIELDS: Final = frozenset(
         "tree",
         "look_ahead_motions",
         "min_background_cycle_s",
+        "value_capacity",
     }
 )
 # The Program settings of format v5 (spec 420 §9.2): constant during a run,
@@ -2214,6 +2215,9 @@ LOOK_AHEAD_MOTIONS_DEFAULT: Final = 2
 LOOK_AHEAD_MOTIONS_MAXIMUM: Final = 5
 MIN_BACKGROUND_CYCLE_S_DEFAULT: Final = 0.01
 MIN_BACKGROUND_CYCLE_S_RANGE: Final = (0.001, 1.0)
+# value_capacity (OD-470 (c)): the engine's ranges (program_values.hpp
+# kValueCapacity*), held for the maintainer's decision on the numbers.
+VALUE_CAPACITY_RANGES: Final = {"text_bytes": (64, 1048576), "list_items": (1, 65536)}
 # Motion kinds whose end is their result: a trigger point is measured from
 # their start only (spec 420 §9.2).
 # Value writes (spec 410 §4.11): they declare `in_flow`, and the compiler
@@ -4819,8 +4823,9 @@ def _validate_motion_triggers(
 
 
 def _validate_program_settings(root: Mapping[str, Any], *, source: str) -> None:
-    """``look_ahead_motions`` (int64, 0 to 5) and ``min_background_cycle_s``
-    (float64, 1 ms to 1 s), both optional (spec 420 §9.2)."""
+    """``look_ahead_motions`` (int64, 0 to 5), ``min_background_cycle_s``
+    (float64, 1 ms to 1 s) and ``value_capacity`` ({text_bytes, list_items},
+    integers in their ranges), all optional (spec 420 §9.2)."""
 
     if "look_ahead_motions" in root:
         value = root["look_ahead_motions"]
@@ -4839,6 +4844,22 @@ def _validate_program_settings(root: Mapping[str, Any], *, source: str) -> None:
                 f"{source}.min_background_cycle_s",
                 f"must be from {low:g} to {high:g} seconds",
             )
+    if "value_capacity" in root:
+        setting = _program_mapping(root["value_capacity"], path=f"{source}.value_capacity")
+        _program_closed(
+            setting,
+            required=frozenset(),
+            optional=frozenset(VALUE_CAPACITY_RANGES),
+            path=f"{source}.value_capacity",
+        )
+        for name, (low, high) in VALUE_CAPACITY_RANGES.items():
+            if name in setting:
+                value = setting[name]
+                if type(value) is not int or not low <= value <= high:
+                    _program_error(
+                        f"{source}.value_capacity.{name}",
+                        f"must be an integer from {low} to {high}",
+                    )
 
 
 def program_value_declarations(

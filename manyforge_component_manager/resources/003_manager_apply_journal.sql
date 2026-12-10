@@ -1,5 +1,6 @@
--- ManyForge UA4 typed named-Apply journal, version 25.
+-- ManyForge UA4 typed named-Apply journal, version 26.
 --
+-- Version 26: record digests use the shared content-identity scheme (OD-470).
 -- Version 25: no Deployment artifact id; the Deployment revision identifies
 -- the candidate (OD-369).
 -- Version 24: metadata records_lost, set by the record writer when records of
@@ -30,12 +31,12 @@
 -- with every row it owns. accepted_sequence orders Applies for that choice.
 
 PRAGMA application_id = 1296450128;
-PRAGMA user_version = 25;
+PRAGMA user_version = 26;
 
 CREATE TABLE IF NOT EXISTS apply_journal_metadata (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     schema_id TEXT NOT NULL,
-    schema_version INTEGER NOT NULL CHECK (schema_version = 25),
+    schema_version INTEGER NOT NULL CHECK (schema_version = 26),
     schema_artifact_digest TEXT NOT NULL,
     cell_id TEXT NOT NULL,
     maximum_apply_intents INTEGER NOT NULL

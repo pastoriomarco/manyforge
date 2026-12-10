@@ -361,9 +361,6 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   GripperCommandResultDTO command_gripper(const GripperCommandRequestDTO& request) override;
   Result<void> validate_gripper_command(const GripperCommandRequestDTO& request) const override;
   GripperCommandStatusDTO get_gripper_status(const std::string& gripper_id) const override;
-  Result<std::uint64_t> stop_gripper(const std::string& gripper_id,
-                                     std::uint64_t expected_command_id,
-                                     std::uint64_t expected_generation) override;
   Result<void> reset_gripper(const std::string& gripper_id, std::uint64_t expected_command_id,
                              std::uint64_t expected_generation) override;
   /// Motion-free retirement of a computed-completion fact; returns to Idle.
@@ -768,8 +765,6 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   KernelRecoveryAssessmentDTO publish_recovery_assessment_locked(RecoveryAuthorityCapture capture,
                                                                  const char* trigger);
   void schedule_recovery_assessment_refresh(const char* trigger) noexcept;
-  std::uint64_t begin_operator_stop_owner_generation(std::uint64_t execution_id);
-  std::uint64_t operator_stop_owner_generation_for_execution(std::uint64_t execution_id) const;
   void schedule_recovery_freshness_deadline_locked(const KernelRecoveryAssessmentDTO& assessment);
   void schedule_recovery_observation_poll_locked(const KernelRecoveryAssessmentDTO& assessment);
   KernelRecoveryActionResultDTO apply_recovery_action_impl(KernelRecoveryActionRequestDTO request);
@@ -968,7 +963,7 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   // Recovery authority state. Lock order (documented at the admission
   // site): lifecycle_mutex_ -> exactly one of
   // {recovery_certificate_mutex_, recovery_assessment_mutex_,
-  //  recovery_refresh_mutex_, operator_stop_identity_mutex_}; the leaf
+  //  recovery_refresh_mutex_}; the leaf
   // locks are never nested and no
   // publisher takes lifecycle_mutex_ while holding one. The refresh scheduler
   // may take recovery_refresh_mutex_ alone before its callback later acquires
@@ -986,12 +981,6 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   ScheduleHandle recovery_freshness_deadline_handle_ = 0;  // lifecycle-guarded
   std::int64_t recovery_freshness_deadline_ns_ = 0;        // lifecycle-guarded
   ScheduleHandle recovery_observation_poll_handle_ = 0;    // lifecycle-guarded
-  // One coherent operator-stop identity. The generation counter is global,
-  // while the selected generation is bound to exactly one execution. Keeping
-  // the pair under a leaf mutex prevents a capture from combining a new
-  // generation with an older execution during deferred stop admission.
-  mutable std::mutex operator_stop_identity_mutex_;
-  StopOwnerIdentityTracker operator_stop_identity_;
   // Process-local reference to the addressed owner's aggregate Stop. This is
   // recovery evidence only; the participant never publishes a second
   // certificate for the same physical containment.
@@ -1101,6 +1090,8 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   // Protected by lifecycle_mutex_: preserve exact member identity while joined
   // outside the lock, so observations do not mistake a moved worker for idle.
   bool execution_worker_retiring_{false};
+  // Requested at detach: ends a Reset's wait for backend quiescence.
+  std::stop_source reset_wait_teardown_;
   bool replacement_worker_retiring_{false};
   std::size_t lookahead_retiring_{0};
   [[nodiscard]] bool worker_retirement_in_progress_locked() const noexcept {
@@ -1126,6 +1117,16 @@ class ExecutionKernel : public IResolvedParticipantExecutionEngine,
   std::shared_ptr<PreparedMotionSession> pending_prepared_motion_session_;
   ActiveMotionExecution* active_motion_execution_{};  // same mutex; existing worker's stack
   std::jthread replacement_preparation_thread_;  // computation only; never a physical presenter
+  /// W12 (OD-470 (az)): the last successful motion preview of this robot,
+  /// reused by the next submit of the same resolved intent from an unchanged
+  /// robot state and scene; guarded by lifecycle_mutex_.
+  struct PreviewedTrajectory final {
+    std::string intent_identity;
+    ProjectionRevisionDTO scene_revision;
+    TrajectoryDTO trajectory;
+    std::uint32_t planning_attempt_index{};
+  };
+  std::optional<PreviewedTrajectory> previewed_trajectory_;
 
   // Declared last so its destructor runs first after the kernel destructor body.
   // The destructor body already stops/drains it explicitly; this member order is

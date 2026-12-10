@@ -9,6 +9,10 @@
 
 #include "manyforge_headless/gateway_core.hpp"
 
+#include <manyforge_link_schema/encoder.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/p4_encode.generated.hpp>
+
 #include <gtest/gtest.h>
 
 #include <poll.h>
@@ -76,6 +80,43 @@ std::optional<std::string> Receive(const int fd, const std::chrono::milliseconds
   return packet;
 }
 
+/// The engine's Hello as the publisher is given it (its bytes are the
+/// engine's; the publisher forwards them unchanged).
+const std::string kEngineHello = "the engine's hello";
+
+/// The Manager's P4 Hello (manager_records_reader_internal.hpp Follow).
+std::string ManagerHello(const std::uint32_t version = link::catalog::kP4FrameSchemaVersion) {
+  link::HelloIn hello;
+  hello.role = link::Role::manager;
+  hello.application_start_id = "0123456789abcdef";
+  hello.schema_version = version;
+  link::P4FrameIn root;
+  root.message = {link::P4Message::hello, &hello};
+  link::Encoder encoder(link::catalog::kP4FrameRequestBytes, link::catalog::kP4FrameRequestOffsets, false);
+  encoder.Begin();
+  const auto bytes = encoder.Finish(link::Encode(encoder, root), link::P4FrameIdentifier());
+  return std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+}
+
+/// Sends `message` on a raw connection as one last packet (its marker first).
+bool SendPacket(const int fd, const std::string &message) {
+  const std::string packet = std::string(1U, '\x02') + message;
+  return ::send(fd, packet.data(), packet.size(), MSG_NOSIGNAL) ==
+         static_cast<ssize_t>(packet.size());
+}
+
+/// The error code of a P4 error frame packet (its marker first), else empty.
+std::string ErrorCode(const std::optional<std::string> &packet) {
+  if (!packet.has_value() || packet->size() < 2U)
+    return {};
+  const std::string message = packet->substr(1U);
+  flatbuffers::Verifier verifier(reinterpret_cast<const std::uint8_t *>(message.data()), message.size());
+  if (!link::VerifyP4FrameBuffer(verifier))
+    return {};
+  const auto *error = link::GetP4Frame(message.data())->message_as_error();
+  return error != nullptr ? error->error()->code()->str() : std::string();
+}
+
 /// Sends until `publisher` has a subscriber (the acceptor admits it on its
 /// own thread); bounded.
 bool AwaitSubscribed(const ProgramRecordsPublisher &publisher) {
@@ -92,11 +133,13 @@ bool AwaitSubscribed(const ProgramRecordsPublisher &publisher) {
 // ---------------------------------------------------------------------------
 
 TEST_F(ProgramEngineSocketsTest, RecordsReachTheOneSubscriberInOrderAndWhole) {
-  ProgramRecordsPublisher publisher(root_);
+  ProgramRecordsPublisher publisher(root_, kEngineHello);
   publisher.Start();
   const auto link = RecordsReader();
-  const auto subscription = link.SubscribeStatus();
+  const auto subscription = link.SubscribeStatus(ManagerHello());
   ASSERT_TRUE(AwaitSubscribed(publisher));
+  // OD-470 (j): the engine's Hello answers the Manager's, before any record.
+  EXPECT_EQ(subscription->Next(5000ms), std::optional<std::string>(kEngineHello));
   // Above one packet on every kernel: it goes as continuation packets.
   const std::string large = "{\"record\":\"" + std::string(3U * 1024U * 1024U, 'x') + "\"}";
   std::thread sender([&] {
@@ -114,7 +157,7 @@ TEST_F(ProgramEngineSocketsTest, RecordsReachTheOneSubscriberInOrderAndWhole) {
 }
 
 TEST_F(ProgramEngineSocketsTest, WithoutASubscriberARecordIsNotDelivered) {
-  ProgramRecordsPublisher publisher(root_);
+  ProgramRecordsPublisher publisher(root_, kEngineHello);
   publisher.Start();
   // The records writer counts it lost (OD-215).
   EXPECT_FALSE(publisher.Send("{\"record\":1}"));
@@ -123,35 +166,58 @@ TEST_F(ProgramEngineSocketsTest, WithoutASubscriberARecordIsNotDelivered) {
 }
 
 TEST_F(ProgramEngineSocketsTest, ASecondSubscriberIsRefusedAndAGoneOneFreesItsPlace) {
-  ProgramRecordsPublisher publisher(root_);
+  ProgramRecordsPublisher publisher(root_, kEngineHello);
   publisher.Start();
   {
     const auto link = RecordsReader();
-    const auto first = link.SubscribeStatus();
+    const auto first = link.SubscribeStatus(ManagerHello());
     ASSERT_TRUE(AwaitSubscribed(publisher));
+    EXPECT_EQ(first->Next(5000ms), std::optional<std::string>(kEngineHello));
     const int second = Connect(root_ / "program-records.sock");
     ASSERT_GE(second, 0);
-    const auto refusal = Receive(second, 5000ms);
-    ASSERT_TRUE(refusal.has_value());
-    EXPECT_NE(refusal->find("\"program_runner_unavailable\""), std::string::npos);
-    EXPECT_NE(refusal->find("\"type\":\"error\""), std::string::npos);
+    EXPECT_EQ(ErrorCode(Receive(second, 5000ms)), "program_runner_unavailable");
     ::close(second);
   }  // The first subscriber leaves: its place is freed without a send.
   for (int i = 0; i < 500 && publisher.subscribed(); ++i)
     std::this_thread::sleep_for(10ms);
   EXPECT_FALSE(publisher.subscribed());
   const auto link = RecordsReader();
-  const auto next = link.SubscribeStatus();
+  const auto next = link.SubscribeStatus(ManagerHello());
   ASSERT_TRUE(AwaitSubscribed(publisher));
+  EXPECT_EQ(next->Next(5000ms), std::optional<std::string>(kEngineHello));
   EXPECT_TRUE(publisher.Send("{\"record\":2}"));
   EXPECT_EQ(next->Next(5000ms), std::optional<std::string>("{\"record\":2}"));
 }
 
+TEST_F(ProgramEngineSocketsTest, AFirstMessageThatIsNotTheManagersHelloEndsTheConnectionWithP4sErrorFrame) {
+  ProgramRecordsPublisher publisher(root_, kEngineHello);
+  publisher.Start();
+  // Another schema version (OD-470 (j), (v)).
+  const int other_version = Connect(root_ / "program-records.sock");
+  ASSERT_GE(other_version, 0);
+  ASSERT_TRUE(SendPacket(other_version, ManagerHello(link::catalog::kP4FrameSchemaVersion + 1U)));
+  EXPECT_EQ(ErrorCode(Receive(other_version, 5000ms)), "link_schema_version_mismatch");
+  ::close(other_version);
+  // Not a Hello.
+  const int not_hello = Connect(root_ / "program-records.sock");
+  ASSERT_GE(not_hello, 0);
+  ASSERT_TRUE(SendPacket(not_hello, "{\"record\":1}"));
+  EXPECT_EQ(ErrorCode(Receive(not_hello, 5000ms)), "program_records_frame_invalid");
+  ::close(not_hello);
+  EXPECT_FALSE(publisher.subscribed());
+  // The Manager's Hello still opens the subscription.
+  const auto link = RecordsReader();
+  const auto subscription = link.SubscribeStatus(ManagerHello());
+  ASSERT_TRUE(AwaitSubscribed(publisher));
+  EXPECT_EQ(subscription->Next(5000ms), std::optional<std::string>(kEngineHello));
+}
+
 TEST_F(ProgramEngineSocketsTest, CloseEndsASendWaitingForRoom) {
-  ProgramRecordsPublisher publisher(root_);
+  ProgramRecordsPublisher publisher(root_, kEngineHello);
   publisher.Start();
   const int reader = Connect(root_ / "program-records.sock");
   ASSERT_GE(reader, 0);
+  ASSERT_TRUE(SendPacket(reader, ManagerHello()));
   ASSERT_TRUE(AwaitSubscribed(publisher));
   // The subscriber reads nothing: the sends fill its socket, then one waits
   // for room without a time limit until Close.
@@ -171,9 +237,9 @@ TEST_F(ProgramEngineSocketsTest, CloseEndsASendWaitingForRoom) {
 }
 
 TEST_F(ProgramEngineSocketsTest, ASecondEngineOnTheSameSocketsIsRefusedByCode) {
-  ProgramRecordsPublisher first(root_);
+  ProgramRecordsPublisher first(root_, kEngineHello);
   first.Start();
-  ProgramRecordsPublisher second(root_);
+  ProgramRecordsPublisher second(root_, kEngineHello);
   try {
     second.Start();
     FAIL() << "a second server of the records socket was started";

@@ -917,33 +917,30 @@ public:
     return Presence(query);
   }
 
-  [[nodiscard]] std::uint64_t ProgressRequestMark() override { return 0U; }
-
+  // An Apply's evidence (OD-470 (bh) 115), scripted by the knobs below.
   [[nodiscard]] std::optional<RuntimeUnitSourceReport>
-  ObserveProgress(const RuntimeUnitConvergenceQueryDTO &query,
-                  const RuntimeEpoch &runtime_epoch, std::uint64_t) override {
-    ++progress_calls;
+  EnsuredReadiness(const RuntimeUnitConvergenceQueryDTO &query) override {
+    ++readiness_calls;
     if (!report_available) {
       return std::nullopt;
     }
+    last_report = Report(query, 1U);
+    return last_report;
+  }
+
+  // The steady-state observation's status slot: like the adapter's one
+  // status reply, each report is consumed by the observation that reads it;
+  // the next one is there `status_replies` times.
+  [[nodiscard]] std::optional<RuntimeUnitSourceReport>
+  ObserveProgress(const RuntimeUnitConvergenceQueryDTO &query,
+                  const RuntimeEpoch &runtime_epoch) override {
+    ++status_reads;
     if (runtime_epoch.value() != process_incarnation_) {
       throw std::runtime_error("progress query has the wrong runtime epoch");
     }
-    std::vector<std::string> roles;
-    for (const auto &role : query.plan.required_runtime_role_ids) {
-      roles.push_back(role.value());
-    }
-    last_report = RuntimeUnitSourceReport(
-        query.plan.runtime_unit_id.value(),
-        progress_report_incarnation.value_or(process_incarnation_), 1U, 1U,
-        RuntimeSourcePhase::kServing, RuntimeSourceHealth::kHealthy,
-        query.plan.product_identity.value(),
-        progress_configuration_identity.value_or(
-            query.plan.configuration_identity.value()),
-        std::move(roles), ManagedCommandSurfaceState::kClosedNoActiveEffect, {},
-        progress_offer_digest.value_or(
-            query.plan.runtime_contract_offer_digest.value()));
-    return last_report;
+    if (status_replies == 0U) return std::nullopt;
+    --status_replies;
+    return Report(query, ++status_sequence_);
   }
 
   void ReplaceProcess(std::string process_incarnation) {
@@ -968,14 +965,36 @@ public:
   std::optional<std::string> progress_configuration_identity;
   std::optional<std::string> progress_offer_digest;
   std::optional<RuntimeUnitSourceReport> last_report;
+  // Status replies the steady-state observation still finds.
+  std::uint64_t status_replies{0U};
   int observe_calls{0};
   int ensure_calls{0};
   int start_effect_calls{0};
-  int progress_calls{0};
+  int readiness_calls{0};
+  int status_reads{0};
   int stop_calls{0};
   std::optional<RuntimeUnitConvergenceQueryDTO> last_query;
 
 private:
+  [[nodiscard]] RuntimeUnitSourceReport
+  Report(const RuntimeUnitConvergenceQueryDTO &query,
+         const std::uint64_t sequence) const {
+    std::vector<std::string> roles;
+    for (const auto &role : query.plan.required_runtime_role_ids) {
+      roles.push_back(role.value());
+    }
+    return RuntimeUnitSourceReport(
+        query.plan.runtime_unit_id.value(),
+        progress_report_incarnation.value_or(process_incarnation_), sequence,
+        1U, RuntimeSourcePhase::kServing, RuntimeSourceHealth::kHealthy,
+        query.plan.product_identity.value(),
+        progress_configuration_identity.value_or(
+            query.plan.configuration_identity.value()),
+        std::move(roles), ManagedCommandSurfaceState::kClosedNoActiveEffect, {},
+        progress_offer_digest.value_or(
+            query.plan.runtime_contract_offer_digest.value()));
+  }
+
   [[nodiscard]] ProcessPresenceObservation
   Presence(const RuntimeUnitConvergenceQueryDTO &query) const {
     return ProcessPresenceObservation(
@@ -987,6 +1006,7 @@ private:
   SqliteManagerApplyJournal &independent_reader_;
   ProcessPresenceState state_{ProcessPresenceState::kAbsent};
   std::uint64_t observation_sequence_{1U};
+  std::uint64_t status_sequence_{0U};
   std::string process_incarnation_{"process-epoch-1"};
 };
 
@@ -1454,6 +1474,43 @@ TEST(ManagerApplyRuntimeConvergenceCoordinator,
   EXPECT_EQ(fixture.kernel.acquire_calls, 1);
 }
 
+// OD-470 (bh) 115 (the E1 race): an Apply pass after its staged-ready record
+// needed a status reply newer than its mark, from the same slot the periodic
+// observation consumes; an observation between two passes failed the Apply.
+// The Apply now takes its evidence from its EnsureRunning (ready handshake,
+// Prepare replies) and never reads the status slot.
+TEST(ManagerApplyRuntimeConvergenceCoordinator,
+     ObservationConsumingTheStatusReplyBetweenPassesDoesNotFailTheApply) {
+  ScopedPackageRoot root;
+  CoordinatorFixture fixture(root.path());
+  FixedActiveRuntimePlanSource active_plan_source(
+      PredecessorPublication(fixture.apply_intent),
+      BuildVerifiedRuntimeConvergencePlan(
+          *fixture.package.bundle, *fixture.package.artifact_source, "linux",
+          {std::string(deployment::ros2_control_execution_runtime_contract::
+                           kLaunchEnvironmentContract)}));
+  ManagerActiveRuntimeCoordinator active_runtime(
+      active_plan_source, fixture.runtime_ports, fixture.runtime_ports,
+      [] { return 1'000U; });
+
+  const auto first = fixture.Run();
+  ASSERT_EQ(first.state, ManagerRuntimeConvergenceResultState::kStagedReady);
+  ASSERT_TRUE(first.durable_staged_ready.has_value());
+  // The one status reply there is: the periodic observation takes it.
+  fixture.runtime_ports.status_replies = 1U;
+  static_cast<void>(active_runtime.Observe());
+  EXPECT_EQ(fixture.runtime_ports.status_replies, 0U);
+
+  const auto second = fixture.Run();
+  EXPECT_EQ(second.state, ManagerRuntimeConvergenceResultState::kStagedReady);
+  ASSERT_TRUE(second.durable_staged_ready.has_value());
+  EXPECT_FALSE(second.durable_staged_ready->inserted);
+  EXPECT_EQ(second.durable_staged_ready->record,
+            first.durable_staged_ready->record);
+  EXPECT_EQ(fixture.runtime_ports.readiness_calls, 2);
+  EXPECT_EQ(fixture.runtime_ports.status_reads, 1);
+}
+
 // OD-270: the adapter's typed answer keeps its code and details through the
 // Ensure boundary, so it reaches the Apply record's cause.
 TEST(ManagerApplyRuntimeConvergenceCoordinator,
@@ -1539,7 +1596,7 @@ TEST(ManagerApplyRuntimeConvergenceCoordinator,
   EXPECT_EQ(fixture.kernel.acquire_calls, 1);
   EXPECT_EQ(fixture.runtime_ports.ensure_calls, 1);
   EXPECT_EQ(fixture.runtime_ports.start_effect_calls, 1);
-  EXPECT_EQ(fixture.runtime_ports.progress_calls, 1);
+  EXPECT_EQ(fixture.runtime_ports.readiness_calls, 1);
   EXPECT_TRUE(
       fixture.journal
           .ReadRuntimeConvergenceIntent(ApplyId(1U), ApplyGeneration(1U))
@@ -1603,7 +1660,7 @@ TEST(ManagerApplyRuntimeConvergenceCoordinator,
   EXPECT_EQ(fixture.kernel.acquire_calls, 1);
   EXPECT_EQ(fixture.runtime_ports.ensure_calls, 2);
   EXPECT_EQ(fixture.runtime_ports.start_effect_calls, 1);
-  EXPECT_EQ(fixture.runtime_ports.progress_calls, 2);
+  EXPECT_EQ(fixture.runtime_ports.readiness_calls, 2);
   const auto intent = fixture.journal.ReadRuntimeConvergenceIntent(
       ApplyId(1U), ApplyGeneration(1U));
   ASSERT_TRUE(intent.has_value());
@@ -1689,7 +1746,7 @@ TEST(ManagerApplyRuntimeConvergenceCoordinator,
   EXPECT_EQ(fixture.kernel.reconcile_calls, 0);
   EXPECT_EQ(fixture.runtime_ports.observe_calls, 0);
   EXPECT_EQ(fixture.runtime_ports.ensure_calls, 0);
-  EXPECT_EQ(fixture.runtime_ports.progress_calls, 0);
+  EXPECT_EQ(fixture.runtime_ports.readiness_calls, 0);
   EXPECT_FALSE(fixture.runtime_ports.last_query.has_value());
   EXPECT_FALSE(
       fixture.journal.ReadIntent(ApplyId(1U), ApplyGeneration(1U))
@@ -1913,14 +1970,11 @@ TEST(ManagerNamedApplyCoordinator,
       active_plan_source, maintenance_gate);
   ManagerNamedApplyCoordinator coordinator(
       journal, active_plan_source, *package.bundle_source,
-      *package.artifact_source, publication_store, scene_owner, nullptr,
+      *package.artifact_source, publication_store, scene_owner,
       kernel_fence, cell_admission, runtime_composition, runtime_ports,
       runtime_ports, planned_maintenance,
       "linux", {std::string(deployment::ros2_control_execution_runtime_contract::kLaunchEnvironmentContract)},
-      [] { return 1'000U; }, [] { return ApplyId(1U); },
-      [](const auto &, const auto &) {
-        return std::vector<core::AddObjectRequestDTO>{};
-      });
+      [] { return 1'000U; }, [] { return ApplyId(1U); });
   // The caller previewed against a predecessor that is no longer active.
   auto stale_bundle =
       predecessor.request.candidate_retained_bundle_id.value();
@@ -1976,10 +2030,9 @@ TEST(ManagerNamedApplyCoordinator,
   ManagerPlannedMaintenanceCoordinator maintenance(plan, gate);
   ManagerNamedApplyCoordinator coordinator(
       journal, plan, *package.bundle_source, *package.artifact_source,
-      publication, scene, nullptr, fence, admission, composition, runtime, runtime,
+      publication, scene, fence, admission, composition, runtime, runtime,
       maintenance, "linux", {std::string(deployment::ros2_control_execution_runtime_contract::kLaunchEnvironmentContract)},
-      [] { return 1'000U; }, [] { return ApplyId(1U); },
-      [](const auto &, const auto &) { return std::vector<AddObjectRequestDTO>{}; });
+      [] { return 1'000U; }, [] { return ApplyId(1U); });
   const ManagerNamedApplyRequestDTO request{
       prototype.request_context,
       package.bundle->value().deployment_revision, package.bundle->retained_bundle_id(),
@@ -2052,10 +2105,9 @@ TEST(ManagerNamedApplyCoordinator,
     ManagerPlannedMaintenanceCoordinator maintenance(plan, gate);
     ManagerNamedApplyCoordinator coordinator(
         journal, plan, *package.bundle_source, *package.artifact_source,
-        publication, scene, nullptr, fence, admission, composition, runtime, runtime,
+        publication, scene, fence, admission, composition, runtime, runtime,
         maintenance, "linux", {std::string(deployment::ros2_control_execution_runtime_contract::kLaunchEnvironmentContract)},
-        [] { return 1'000U; }, [] { return ApplyId(1U); },
-        [](const auto &, const auto &) { return std::vector<AddObjectRequestDTO>{}; });
+        [] { return 1'000U; }, [] { return ApplyId(1U); });
     ManagerNamedApplyRequestDTO request{
         prototype.request_context,
         package.bundle->value().deployment_revision, package.bundle->retained_bundle_id(),
@@ -2233,10 +2285,9 @@ TEST(ManagerNamedApplyCoordinator,
       EXPECT_FALSE(retained->acknowledged);
       ManagerNamedApplyCoordinator restarted(
           reopened, plan, *package.bundle_source, *package.artifact_source,
-          publication, scene, nullptr, fence, admission, composition, runtime, runtime,
+          publication, scene, fence, admission, composition, runtime, runtime,
           maintenance, "linux", {std::string(deployment::ros2_control_execution_runtime_contract::kLaunchEnvironmentContract)},
-          [] { return 1'000U; }, [] { return ApplyId(1U); },
-          [](const auto &, const auto &) { return std::vector<AddObjectRequestDTO>{}; });
+          [] { return 1'000U; }, [] { return ApplyId(1U); });
       EXPECT_EQ(restarted.FailedApplyAcknowledgementStatus(accepted.apply_id, accepted.apply_generation),
                 FailedApplyAcknowledgementState::kUnavailable);
       EXPECT_THROW(restarted.AcknowledgeFailedApply(accepted.apply_id, accepted.apply_generation,
@@ -2649,7 +2700,6 @@ TEST(ManagerNamedApplyCoordinator,
     AlwaysIdleMaintenanceGate maintenance_gate;
     ManagerPlannedMaintenanceCoordinator planned_maintenance(
         active_plan_source, maintenance_gate);
-    int authored_scene_reads = 0;
     // Release calls the Kernel refused; a refused release leaves the
     // settlement pending and the next heartbeat proves it again (OD-188 P1).
     int refused_release_calls = 0;
@@ -2662,19 +2712,13 @@ TEST(ManagerNamedApplyCoordinator,
     std::vector<ManagerNamedApplyResult> replays_in_window;
     ManagerNamedApplyCoordinator coordinator(
         journal, active_plan_source, bundle_source,
-        *package.artifact_source, publication_store, scene_owner, nullptr,
+        *package.artifact_source, publication_store, scene_owner,
         kernel_fence, cell_admission, runtime_composition, runtime_ports,
         runtime_ports, planned_maintenance, "linux",
         {std::string(deployment::ros2_control_execution_runtime_contract::kLaunchEnvironmentContract)},
         [] { return 1'000U; },
         [] { return ApplyId(1U); },
-        [&](const auto &, const auto &) {
-          ++authored_scene_reads;
-          return std::vector<core::AddObjectRequestDTO>{
-              {core::SceneResourceId("invalid"), core::SphereShapeDTO{-0.1},
-               core::Pose3DTO{}, core::CellSceneFrameRefDTO{
-                   package.bundle->value().cell_graph.cell_id}, {}}};
-        }, {}, {},
+        {}, {},
         [&](const ManagerApplyIntentDTO &intent,
             const ManagerApplySettlementAttempt attempt) {
           settlement_attempts.push_back(attempt);
@@ -2740,7 +2784,6 @@ TEST(ManagerNamedApplyCoordinator,
         });
     EXPECT_EQ(pending_replay.state, ManagerNamedApplyResultState::kPending);
     EXPECT_TRUE(pending_replay.request_replayed);
-    EXPECT_EQ(authored_scene_reads, 0);
     EXPECT_EQ(prepare_acknowledgements, 0);
     EXPECT_EQ(runtime_ports.ensure_calls, 0);
     EXPECT_EQ(scene_owner.begin_calls, 0);
@@ -2952,7 +2995,6 @@ TEST(ManagerNamedApplyCoordinator,
     EXPECT_EQ(scene_owner.complete_calls, 1);
     EXPECT_EQ(scene_owner.stage_calls, 1);
     EXPECT_EQ(scene_owner.ordinary_begin_calls, 0);
-    EXPECT_EQ(authored_scene_reads, 0);
     EXPECT_EQ(scene::EncodeLogicalSceneSnapshot(*actual_scene.owner.LogicalSnapshot()),
               actual_scene.snapshot_bytes);
     // One host Apply, before publication; no Finalize.
@@ -2996,7 +3038,6 @@ TEST(ManagerNamedApplyCoordinator,
     EXPECT_EQ(scene_owner.complete_calls, 1);
     EXPECT_EQ(scene_owner.stage_calls, 1);
     EXPECT_EQ(scene_owner.ordinary_begin_calls, 0);
-    EXPECT_EQ(authored_scene_reads, 0);
     EXPECT_EQ(scene::EncodeLogicalSceneSnapshot(*actual_scene.owner.LogicalSnapshot()),
               actual_scene.snapshot_bytes);
     EXPECT_EQ(runtime_composition.calls, 1);  // Replay repeats no effect.
@@ -3180,15 +3221,12 @@ TEST(ManagerNamedApplyCoordinator,
         active_plan_source, maintenance_gate);
     ManagerNamedApplyCoordinator coordinator(
         journal, active_plan_source, *package.bundle_source,
-        *package.artifact_source, publication_store, scene_owner, nullptr,
+        *package.artifact_source, publication_store, scene_owner,
         kernel_fence, cell_admission, runtime_composition, runtime_ports,
         runtime_ports, planned_maintenance, "linux",
         {std::string(deployment::ros2_control_execution_runtime_contract::kLaunchEnvironmentContract)},
         [] { return 1'000U; },
-        [] { return ApplyId(1U); },
-        [](const auto &, const auto &) {
-          return std::vector<core::AddObjectRequestDTO>{};
-        });
+        [] { return ApplyId(1U); });
     const ManagerNamedApplyRequestDTO request{
         intent_template.request_context,
         package.bundle->value().deployment_revision,
@@ -3596,14 +3634,12 @@ void ExerciseOriginalConfigurationScene(const bool lose_stage_response, const in
     };
     AlwaysIdleMaintenanceGate maintenance_gate;
     ManagerPlannedMaintenanceCoordinator planned_maintenance(active_plan_source, maintenance_gate);
-    int authored_scene_reads = 0;
     ManagerNamedApplyCoordinator coordinator(
         journal, active_plan_source, *package.bundle_source, *package.artifact_source,
-        publication_store, scene_owner, nullptr, kernel_fence, cell_admission,
+        publication_store, scene_owner, kernel_fence, cell_admission,
         runtime_composition, runtime_ports, runtime_ports, planned_maintenance, "linux",
         {std::string(deployment::ros2_control_execution_runtime_contract::kLaunchEnvironmentContract)},
-        [] { return 1'000U; }, [] { return ApplyId(1U); },
-        [&](const auto &, const auto &) { ++authored_scene_reads; return std::vector<AddObjectRequestDTO>{}; });
+        [] { return 1'000U; }, [] { return ApplyId(1U); });
     std::optional<CellAdmissionClaimDTO> parent;
     if (eligibility == 2) {
       const CellAdmissionClaimIntentDTO intent{CellAdmissionClaimKindDTO::kAuthoringMutation,
@@ -3744,7 +3780,6 @@ void ExerciseOriginalConfigurationScene(const bool lose_stage_response, const in
     EXPECT_EQ(scene_owner.ordinary_begin_calls, 0);
     EXPECT_EQ(scene_owner.ordinary_install_calls, 0);
     EXPECT_EQ(scene_owner.ordinary_complete_calls, 0);
-    EXPECT_EQ(authored_scene_reads, 0);
     const auto snapshot = actual_scene.ReadActiveSnapshot();
     ASSERT_TRUE(snapshot);
     EXPECT_EQ(scene::EncodeLogicalSceneSnapshot(*snapshot->shared()), preserved_bytes);
@@ -3773,11 +3808,10 @@ void ExerciseOriginalConfigurationScene(const bool lose_stage_response, const in
     const auto prior_lookup_calls = cell_admission.lookup_intents.size();
     ManagerNamedApplyCoordinator replacement(
         journal, active_plan_source, *package.bundle_source, *package.artifact_source,
-        publication_store, scene_owner, nullptr, kernel_fence, cell_admission,
+        publication_store, scene_owner, kernel_fence, cell_admission,
         runtime_composition, runtime_ports, runtime_ports, planned_maintenance, "linux",
         {std::string(deployment::ros2_control_execution_runtime_contract::kLaunchEnvironmentContract)},
-        [] { return 1'000U; }, [] { return ApplyId(999U); },
-        [&](const auto &, const auto &) { ++authored_scene_reads; return std::vector<AddObjectRequestDTO>{}; });
+        [] { return 1'000U; }, [] { return ApplyId(999U); });
     const auto replay = replacement.AcceptOrReplay(request);
     EXPECT_TRUE(replay.request_replayed);
     EXPECT_EQ(replay.state, ManagerNamedApplyResultState::kUnknownEffect);
@@ -4112,11 +4146,10 @@ TEST(ManagerNamedApplyCoordinator, NoneInstalledOwnerRetainReplaceRemoveUsesExac
     AlwaysIdleMaintenanceGate gate;
     ManagerPlannedMaintenanceCoordinator maintenance(plan, gate);
     ManagerNamedApplyCoordinator coordinator(journal, plan, *candidate.bundle_source, *candidate.artifact_source,
-        publication, scene_owner, nullptr, fence, admission, composition, runtime, runtime, maintenance,
+        publication, scene_owner, fence, admission, composition, runtime, runtime, maintenance,
         "linux",
         {std::string(deployment::ros2_control_execution_runtime_contract::kLaunchEnvironmentContract)},
-        [] { return 1'000U; }, [] { return ApplyId(1U); },
-        [](const auto &, const auto &) { return std::vector<AddObjectRequestDTO>{}; });
+        [] { return 1'000U; }, [] { return ApplyId(1U); });
     auto prototype = ApplyIntent(*candidate.bundle);
     const ManagerNamedApplyRequestDTO request{prototype.request_context, candidate.bundle->value().deployment_revision,
         previous.bundle->retained_bundle_id(), previous.bundle->value().cell_graph.graph_revision,
@@ -4185,11 +4218,10 @@ TEST(ManagerNamedApplyCoordinator, NoneInventoryForeignEpochOrBindingStopsBefore
     AlwaysIdleMaintenanceGate gate;
     ManagerPlannedMaintenanceCoordinator maintenance(plan, gate);
     ManagerNamedApplyCoordinator coordinator(journal, plan, *package.bundle_source, *package.artifact_source,
-        publication, scene_owner, nullptr, fence, admission, composition, runtime, runtime, maintenance,
+        publication, scene_owner, fence, admission, composition, runtime, runtime, maintenance,
         "linux",
         {std::string(deployment::ros2_control_execution_runtime_contract::kLaunchEnvironmentContract)},
-        [] { return 1'000U; }, [] { return ApplyId(1U); },
-        [](const auto &, const auto &) { return std::vector<AddObjectRequestDTO>{}; });
+        [] { return 1'000U; }, [] { return ApplyId(1U); });
     const auto prototype = ApplyIntent(*package.bundle);
     const ManagerNamedApplyRequestDTO request{prototype.request_context, package.bundle->value().deployment_revision,
         package.bundle->retained_bundle_id(), package.bundle->value().cell_graph.graph_revision,
@@ -4249,11 +4281,11 @@ struct PendingAfterFenceFixture final {
         scene_owner(predecessor.request.candidate_projection_revision),
         maintenance(plan, gate),
         coordinator(journal, plan, *candidate.bundle_source, *candidate.artifact_source,
-            publication, scene_owner, nullptr, fence, admission, composition, runtime, runtime,
+            publication, scene_owner, fence, admission, composition, runtime, runtime,
             maintenance, "linux",
             {std::string(deployment::ros2_control_execution_runtime_contract::kLaunchEnvironmentContract)},
             [this] { return now; }, [this] { return ApplyId(++next_apply); },
-            [](const auto &, const auto &) { return std::vector<AddObjectRequestDTO>{}; }, {},
+            {},
             [this](const ManagerApplyIntentDTO &) { if (step_hook) step_hook(); }) {
     runtime.ReplaceProcess(inventory.runtime_epoch.value());
     runtime.report_available = false;  // Pending at host convergence, after the fence.
@@ -4829,11 +4861,10 @@ TEST(ManagerNamedApplyCoordinator, NewReleasesAFailureAfterThePublicationReceipt
   ManagerPlannedMaintenanceCoordinator planned_maintenance(active_plan_source, maintenance_gate);
   ManagerNamedApplyCoordinator coordinator(
       journal, active_plan_source, *package.bundle_source, *package.artifact_source,
-      publication_store, scene_owner, nullptr, kernel_fence, cell_admission, runtime_composition,
+      publication_store, scene_owner, kernel_fence, cell_admission, runtime_composition,
       runtime_ports, runtime_ports, planned_maintenance, "linux",
       {std::string(deployment::ros2_control_execution_runtime_contract::kLaunchEnvironmentContract)},
-      [] { return 1'000U; }, [] { return ApplyId(1U); },
-      [](const auto &, const auto &) { return std::vector<core::AddObjectRequestDTO>{}; });
+      [] { return 1'000U; }, [] { return ApplyId(1U); });
   const ManagerNamedApplyRequestDTO request{
       intent_template.request_context,
       package.bundle->value().deployment_revision, predecessor.request.candidate_retained_bundle_id,
@@ -4931,11 +4962,10 @@ TEST(ManagerNamedApplyCoordinator, FailureAfterTheSceneCompletionCommitEndsItsAd
   ManagerPlannedMaintenanceCoordinator planned_maintenance(active_plan_source, maintenance_gate);
   ManagerNamedApplyCoordinator coordinator(
       journal, active_plan_source, *package.bundle_source, *package.artifact_source,
-      publication_store, scene_owner, nullptr, kernel_fence, cell_admission, runtime_composition,
+      publication_store, scene_owner, kernel_fence, cell_admission, runtime_composition,
       runtime_ports, runtime_ports, planned_maintenance, "linux",
       {std::string(deployment::ros2_control_execution_runtime_contract::kLaunchEnvironmentContract)},
-      [] { return 1'000U; }, [] { return ApplyId(1U); },
-      [](const auto &, const auto &) { return std::vector<core::AddObjectRequestDTO>{}; });
+      [] { return 1'000U; }, [] { return ApplyId(1U); });
   const ManagerNamedApplyRequestDTO request{
       intent_template.request_context,
       package.bundle->value().deployment_revision, predecessor.request.candidate_retained_bundle_id,

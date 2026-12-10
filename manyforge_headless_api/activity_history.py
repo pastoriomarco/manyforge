@@ -34,7 +34,9 @@ from .control_protocol import is_stop_command
 from .execution_control import ExecutionControlBusyError
 from .identity import format_request_key, http_request_key, websocket_request_key
 
-SCHEMA_VERSION: Final = "manyforge.activity_event.v4"
+# The version the native History check accepts (history_records.hpp
+# kActivityEventSchemaVersion, OD-510 (5): one bump for all 0.5.0 rows).
+SCHEMA_VERSION: Final = "manyforge.activity_event.v5"
 APPLY_KINDS: Final = frozenset({
     "scenario_load", "scenario_new", "deployment_apply", "deployment_revert",
     "program_apply", "program_revert",

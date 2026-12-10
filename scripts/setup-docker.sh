@@ -23,6 +23,7 @@ PROXSUITE_DIR="$SOURCE_ROOT/proxsuite"
 JRL_CMAKEMODULES_DIR="$SOURCE_ROOT/jrl-cmakemodules"
 TOPPRA_DIR="$SOURCE_ROOT/toppra"
 NANOFLANN_DIR="$SOURCE_ROOT/nanoflann"
+FLATBUFFERS_DIR="$SOURCE_ROOT/flatbuffers"
 
 ROBOPLAN_URL="https://github.com/open-planning/roboplan.git"
 ROBOPLAN_PINNED_REF="2a6b447e648b1a3337f10cbab995cda0c0a71d55"
@@ -35,6 +36,9 @@ TOPPRA_URL="https://github.com/hungpham2511/toppra.git"
 TOPPRA_PINNED_REF="8121e9af72f5aa589b515aa15e0dc408344c3220"
 NANOFLANN_URL="https://github.com/jlblancoc/nanoflann.git"
 NANOFLANN_PINNED_REF="18f4edf753e813644a7a12711a86139777a8ef00"
+# FlatBuffers v25.12.19 (OD-470): the link schemas' flatc and runtime headers.
+FLATBUFFERS_URL="https://github.com/google/flatbuffers.git"
+FLATBUFFERS_PINNED_REF="7e163021e59cca4f8e1e35a7c828b5c6b7915953"
 
 ROBOPLAN_SOURCE_LEDGER="$REPO_DIR/third_party/external_delta_ledger.v1.json"
 ROBOPLAN_SOURCE_VERIFIER="$REPO_DIR/scripts/ci/verify-external-source-closure.py"
@@ -106,6 +110,7 @@ materialize_source jrl-cmakemodules "$JRL_CMAKEMODULES_URL" \
     "$JRL_CMAKEMODULES_PINNED_REF" "$JRL_CMAKEMODULES_DIR"
 materialize_source TOPPRA "$TOPPRA_URL" "$TOPPRA_PINNED_REF" "$TOPPRA_DIR"
 materialize_source nanoflann "$NANOFLANN_URL" "$NANOFLANN_PINNED_REF" "$NANOFLANN_DIR"
+materialize_source FlatBuffers "$FLATBUFFERS_URL" "$FLATBUFFERS_PINNED_REF" "$FLATBUFFERS_DIR"
 
 python3 "$ROBOPLAN_SOURCE_VERIFIER" \
     --ledger "$ROBOPLAN_SOURCE_LEDGER" \
@@ -127,6 +132,11 @@ python3 "$ROBOPLAN_SOURCE_VERIFIER" \
     --source-id nanoflann_2_0_1_dependency \
     --root "$NANOFLANN_DIR" --content-kind source \
     || fail "nanoflann source identity/license preflight failed."
+python3 "$ROBOPLAN_SOURCE_VERIFIER" \
+    --ledger "$ROBOPLAN_SOURCE_LEDGER" \
+    --source-id flatbuffers_25_12_19_dependency \
+    --root "$FLATBUFFERS_DIR" --content-kind source \
+    || fail "FlatBuffers source identity/license preflight failed."
 
 ROBOPLAN_SOURCE_MODE=qualified
 if [ "$ROBOPLAN_REF" = "$ROBOPLAN_PINNED_REF" ]; then

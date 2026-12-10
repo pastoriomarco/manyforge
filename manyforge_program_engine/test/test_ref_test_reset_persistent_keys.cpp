@@ -10,8 +10,9 @@ namespace manyforge::program_engine::test {
 namespace {
 
 [[nodiscard]] TypedError StorageRefusal() {
-  return TypedError{"program_cycle_reset_persistent_keys_failed", "read-only file system",
-                    {{"cause_code", Text("persistent_key_storage_unavailable")}}, {}};
+  link::HistErrorDetailsProgramCycleResetPersistentKeysFailedIn details;
+  details.cause_code = "persistent_key_storage_unavailable";
+  return TypedError::Encode("program_cycle_reset_persistent_keys_failed", "read-only file system", details);
 }
 
 [[nodiscard]] bool ManagerReadsTheAppliedScene(const CycleRig &rig, const std::size_t from) {

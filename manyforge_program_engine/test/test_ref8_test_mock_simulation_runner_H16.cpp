@@ -37,9 +37,11 @@ namespace {
 
 /// test_ref_test_motion_automatic_retry.cpp `InterruptParameters` with the
 /// reference's Mock rows (as in test_ref_test_mock_simulation_runner.cpp).
+/// Move until signal has no automatic retry and no preempted_result
+/// (node_parameters.fbs MotionMoveUntilSignalParameters).
 [[nodiscard]] CanonicalValue::Object MotionParameters() {
   return {{"target", Target()},
-          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+          {"base_frame", Obj({{"component_id", Text("arm")}, {"frame_id", Text("base")}})},
           {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
           {"goal", Pose()},
           {"velocity_scale", Num(1.0)},
@@ -50,14 +52,11 @@ namespace {
           {"planning_timeout_s", Num(2.0)},
           {"execution_timeout_s", Num(10.0)},
           {"cache_mode", Text("default")},
-          {"automatic_retries", Num(3.0)},
-          {"automatic_retry_delay_s", Num(1.0)},
-          {"preempted_result", Text("failure")},
           {"stop_mode", Text("soft_on_path")},
           {"mock_simulation", Rows()}};
 }
 
-[[nodiscard]] const CanonicalValue *ScriptOf(const OutgoingRequest &request) {
+[[nodiscard]] const CanonicalValue *ScriptOf(const SentRequest &request) {
   for (const auto &[name, value] : request.members)
     if (name == "mock_simulation")
       return &value;
@@ -115,29 +114,25 @@ TEST(MockSimulationRunnerH16, AWaitingMotionWhoseParentEndsSendsItsScriptOnce) {
   EXPECT_EQ(scripted, 1U);
 }
 
-// KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_a_refused_resume_is_resent_identically_without_a_new_revision
-// (the resend and the settled state). ENGINE DIVERGENCE: the engine drops a
-// refused run pause (run_owner.cpp, `case Pending::For::kStopGroups: return;`)
-// and records the snapshot as sent (run_owner.cpp SendMockPause, mock_pause_sent_),
-// so the refused Resume (revision 3) is never sent again and the host stays
-// halted. The expectation below is the runner's: the same revision 3 is sent
-// again, once, and nothing more after that.
-// DX 2026-11-27: disabled, analysis pending (ledger H16/171).
-TEST(MockSimulationRunnerH16, DISABLED_ARefusedResumeIsResentIdenticallyWithoutANewRevision) {
+// OD-470 (bd) H16 (replaces the runner's resend,
+// test_mock_simulation_runner.py::test_a_refused_resume_is_resent_identically_without_a_new_revision):
+// a refused Mock Resume is not sent again, and the run fails with the host's
+// typed refusal (before: dropped silently, the Mock stayed halted).
+TEST(MockSimulationRunnerH16, ARefusedResumeIsNotResentAndTheRunFailsWithTheHostsCode) {
   OwnerRig rig = MockRig();
+  // OD-497 (29c): one pause in flight; each is answered before the next.
+  rig.AnswerMockPauses();
   rig.Scope({}, {}, 2U, "halt");  // Halt: revision 2, paused.
+  rig.AnswerMockPauses();
   rig.Scope({}, {}, 3U, "none");  // Resume: revision 3.
   const auto before = rig.Sent("set_mock_io_run_paused");
   ASSERT_EQ(before.size(), 3U);
   ASSERT_NE(before.back(), nullptr);
   rig.Refuse(before.back()->request_id, "stale_generation");
-  rig.Scope({}, {}, 3U, "none");  // The next snapshot tick: the refused Resume again.
-  EXPECT_EQ(Pauses(rig), (std::vector<Pause>{{"1", false, {}},
-                                             {"2", true, {}},
-                                             {"3", false, {}},
-                                             {"3", false, {}}}));
-  rig.Scope({}, {}, 3U, "none");  // Settled: no second revision, no resend.
-  EXPECT_EQ(Pauses(rig).size(), 4U);
+  rig.Scope({}, {}, 3U, "none");  // The same snapshot again: nothing is resent.
+  EXPECT_EQ(Pauses(rig), (std::vector<Pause>{{"1", false, {}}, {"2", true, {}}, {"3", false, {}}}));
+  EXPECT_EQ(Member(rig.owner->StatusObject(), "reason_code").as_string(), "stale_generation");
+  EXPECT_NE(rig.owner->state(), RunState::kRunning);
 }
 
 // KEEP-AS-REFERENCE test_mock_simulation_runner.py::test_a_stale_pause_refusal_is_logged_and_not_retried
@@ -153,6 +148,24 @@ TEST(MockSimulationRunnerH16, AStalePauseRefusalIsNotRetried) {
   rig.Refuse(sent.front()->request_id, "stale_generation");
   rig.Scope({}, {}, 2U, "none");  // An unchanged snapshot: nothing is sent again.
   EXPECT_EQ(Pauses(rig), (std::vector<Pause>{{"1", false, {}}}));
+}
+
+// OD-497 (29c): one Mock pause in flight; the snapshots that change while
+// it is in flight are not sent, the latest goes at its answer (here the same
+// as the one sent: nothing more), and the next change is sent at once.
+TEST(MockSimulationRunnerH16, OnePauseInFlightAndTheLatestSnapshotGoesAtItsAnswer_OD497_29c) {
+  OwnerRig rig = MockRig();  // The first pause (revision 1), in flight.
+  ASSERT_EQ(rig.Sent("set_mock_io_run_paused").size(), 1U);
+  rig.Scope({}, {}, 2U, "halt");
+  rig.Scope({}, {}, 3U, "none");
+  EXPECT_EQ(rig.Sent("set_mock_io_run_paused").size(), 1U);  // waiting for the answer
+  rig.AnswerMockPauses();
+  EXPECT_EQ(Pauses(rig), (std::vector<Pause>{{"1", false, {}}}));  // the latest is the one sent
+  rig.Scope({}, {}, 4U, "halt");  // none in flight: sent at once
+  rig.Scope({}, {}, 5U, "none");  // in flight again: due
+  EXPECT_EQ(Pauses(rig), (std::vector<Pause>{{"1", false, {}}, {"2", true, {}}}));
+  rig.AnswerMockPauses();
+  EXPECT_EQ(Pauses(rig), (std::vector<Pause>{{"1", false, {}}, {"2", true, {}}, {"3", false, {}}}));
 }
 
 }  // namespace

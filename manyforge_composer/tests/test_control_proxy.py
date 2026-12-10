@@ -58,7 +58,8 @@ def _owner_snapshot() -> str:
 
 def test_source_only_enriches_owner_frames_and_performs_no_http_reads() -> None:
     source = _source()
-    first = json.loads(source.enrich(_owner_snapshot()))
+    enriched, header = source.enrich(_owner_snapshot())
+    first = json.loads(enriched)
     second_value = json.loads(_owner_snapshot())
     second_value["message_kind"] = "delta"
     second_payload = json.dumps(second_value)
@@ -76,14 +77,20 @@ def test_source_only_enriches_owner_frames_and_performs_no_http_reads() -> None:
     assert first["shell"]["authoring_workspace"]["program_draft_revision"] == 0
     assert first["shell"]["authoring_workspace"]["workspace_revision"] == 1
     assert first["shell"]["complete"] is True
-    assert source.enrich(second_payload) == second_payload
+    # The session header the local deltas copy (no state frame parsed again).
+    owner = json.loads(_owner_snapshot())
+    assert header == {
+        name: owner[name]
+        for name in ("schema_version", "control_session_number", "server_sequence")
+    }
+    assert source.enrich(second_payload) == (second_payload, None)
 
 
 def test_source_forwards_receipts_without_reencoding_them() -> None:
     source = _source()
     receipt = '{ "schema_version":"manyforge.execution_control.v6", "message_kind":"command_receipt" }'
 
-    assert source.enrich(receipt) == receipt
+    assert source.enrich(receipt) == (receipt, None)
 
 
 def test_actual_local_delta_matches_the_public_dto_without_an_owner_claim() -> None:
@@ -91,7 +98,7 @@ def test_actual_local_delta_matches_the_public_dto_without_an_owner_claim() -> N
     template = json.loads(_owner_snapshot())
     template["state_sequence"] = "7"
     template["received_client_sequence"] = "11"
-    local = json.loads(source.local_delta(json.dumps(template)))
+    local = json.loads(source.local_delta(template))
     assert ExecutionControlDeltaDTO.model_validate(local).model_dump(mode="json") == local
     assert "state_sequence" not in local
     assert "received_client_sequence" not in local

@@ -139,6 +139,16 @@ bool reads_program_keys(const IoActivationRulePolicyBindingDTO& rule) {
                      });
 }
 
+/// OD-515 (A1): one rule-state slot per catalog rule in the I/O service,
+/// reserved at Apply before any Kernel lock (slot index = rule index).
+Result<void> reserve_rule_states(const IoActivationRuleCatalogDTO& catalog,
+                                 IIoSignalService& service) {
+  std::vector<InterruptPolicyId> rules;
+  rules.reserve(catalog.rules.size());
+  for (const auto& rule : catalog.rules) rules.push_back(rule.policy_id);
+  return service.ReserveRuleStates(rules);
+}
+
 bool qualification_reason_is(const std::optional<ErrorDTO>& error, std::string_view reason) {
   if (!error) return false;
   const auto found = error->details.find("reason");
@@ -166,6 +176,10 @@ Result<void> ResourceAddressedExecutionKernel::StageGlobalIoRuleCatalog(
     return Result<void>::Err(global_rule_error("io_global_rule_candidate_invalid"));
   const auto valid = validate_global_installation(context, catalog, service, waiting_for_program);
   if (!valid.ok()) return valid;
+  if (catalog) {
+    const auto reserved = reserve_rule_states(*catalog, *service);
+    if (!reserved.ok()) return reserved;
+  }
   auto staged = std::make_unique<StagedGlobalIoRuleCatalog>(StagedGlobalIoRuleCatalog{
       std::move(context), std::move(catalog), std::move(service), held_fence, actual_parent_claim,
       {}, std::move(waiting_for_program)});
@@ -276,6 +290,10 @@ Result<void> ResourceAddressedExecutionKernel::RestoreGlobalIoRuleCatalog(
   const auto valid = validate_global_installation(actual_applied_context, catalog, service,
                                                    waiting_for_program);
   if (!valid.ok()) return valid;
+  if (catalog) {
+    const auto reserved = reserve_rule_states(*catalog, *service);
+    if (!reserved.ok()) return reserved;
+  }
   StagedGlobalIoRuleCatalog candidate{std::move(actual_applied_context), std::move(catalog),
                                      std::move(service), std::nullopt, std::nullopt, {},
                                      std::move(waiting_for_program)};
@@ -408,6 +426,12 @@ Result<void> ResourceAddressedExecutionKernel::install_global_io_rule_catalog_lo
   global_io_rule_service_ = expected_service;
   io_signal_service_ = expected_service;
   global_io_rules_ = std::move(rows);
+  // OD-515 (A1): every row's first state is owed to the I/O service.
+  rule_states_owed_.assign(global_io_rules_.size(), std::nullopt);
+  rule_state_handover_ = std::make_shared<RuleStateHandover>();
+  rule_state_handover_->states.reserve(global_io_rules_.size());
+  for (std::size_t index = 0; index < global_io_rules_.size(); ++index)
+    owe_rule_state_locked(index);
   std::erase_if(planned_disabled_io_sources_, [&](const auto& source) {
     return !global_io_rule_catalog_ ||
            std::none_of(global_io_rule_catalog_->rules.begin(),
@@ -600,9 +624,63 @@ void ResourceAddressedExecutionKernel::set_global_io_rule_state_locked(
   post_journal_record_locked(
       JournalRecord{IoRuleStateChangeDTO{global_io_rule_catalog_->context, next, clock_.now()},
                     "interrupt_rule_state_changed", std::nullopt, false, false});
+  // OD-515 (A1): node conditions read it from the I/O service's slot, handed
+  // over after the unlock (no second lock under the Kernel's).
+  owe_rule_state_locked(index);
   // State key and readiness changed; raised at the section's unlock, so no
   // second lock is taken under the Kernel's (S1.6).
   state_mutex_.owe_change_signal();
+}
+
+void ResourceAddressedExecutionKernel::owe_rule_state_locked(const std::size_t index) {
+  const auto& row = global_io_rules_[index];
+  rule_states_owed_[index] = IoRuleStateSlotDTO{index, row.state.state, row.state_sequence,
+                                                row.state.unavailable_reason};
+  rule_states_owed_any_.store(true, std::memory_order_release);
+}
+
+Result<void> ResourceAddressedExecutionKernel::hand_over_rule_states() {
+  if (!rule_states_owed_any_.load(std::memory_order_acquire)) return Result<void>::Ok();
+  std::shared_ptr<RuleStateHandover> buffer;
+  std::shared_ptr<IIoSignalService> service;
+  {
+    std::lock_guard lock(state_mutex_);
+    buffer = rule_state_handover_;
+    // One hand-over at a time, never waited for: a busy one leaves the
+    // states owed and schedules the next pass when it ends.
+    if (!buffer || buffer->busy.exchange(true, std::memory_order_acq_rel))
+      return Result<void>::Ok();
+    if (!rule_states_owed_any_.exchange(false, std::memory_order_acq_rel)) {
+      buffer->busy.store(false, std::memory_order_release);
+      return Result<void>::Ok();
+    }
+    service = io_signal_service_;
+    // Moves into the capacity reserved at install: no allocation (C2).
+    buffer->states.clear();
+    for (auto& owed : rule_states_owed_) {
+      if (!owed) continue;
+      buffer->states.push_back(std::move(*owed));
+      owed.reset();
+    }
+  }
+  // After the unlock: the service's own lock only. An older state from a
+  // replaced buffer is inert there (a newer state_sequence wins).
+  auto handed = service && !buffer->states.empty()
+                    ? service->UpdateRuleStates(buffer->states)
+                    : Result<void>::Ok();
+  buffer->busy.store(false, std::memory_order_release);
+  notify_rule_states_owed();
+  return handed;
+}
+
+void ResourceAddressedExecutionKernel::notify_rule_states_owed() {
+  if (!rule_states_owed_any_.load(std::memory_order_acquire)) return;
+  std::shared_ptr<IIoSignalService> service;
+  {
+    std::lock_guard lock(state_mutex_);
+    service = io_signal_service_;
+  }
+  (void)notify_io_rule_evidence_processing(service);
 }
 
 Result<void> ResourceAddressedExecutionKernel::unwatch_global_io_rule_locked(
@@ -746,6 +824,8 @@ Result<IoRuleRegistrationDTO> ResourceAddressedExecutionKernel::arm_global_io_ru
 Result<void> ResourceAddressedExecutionKernel::SetGlobalIoSourcesPlannedDisabled(
     const std::shared_ptr<IIoSignalService>& expected_service,
     std::span<const InterruptSourceId> sources, bool disabled) {
+  // OD-515 (A1): a rule this withdraws reaches node conditions after the unlock.
+  const ScopeExit rule_states_after([this] { notify_rule_states_owed(); });
   std::lock_guard submit_lock(submission_mutex_);
   std::lock_guard admission_lock(admission_lock_);
   std::lock_guard lock(state_mutex_);
@@ -981,19 +1061,16 @@ Result<void> ResourceAddressedExecutionKernel::process_global_io_rule_evidence_l
         if (unsent) {
           // Nothing moves yet: no rule outcome row, only the Stop's cover
           // with the rule's entry into its sealed plan.
-          if (!participant.ordinary_stop_plan)
-            return Result<void>::Err(global_rule_error("io_global_rule_response_membership_stale"));
           const auto entry = ResolvePreparedIoRuleStopEntry(*participant.ordinary_stop_plan,
                                                             policy.stop_entry_stage_id);
           if (!entry.ok()) return Result<void>::Err(entry.error());
           interrupt_selections.push_back(StopInterruptSelection{
               operation_id, participant.slot_owner.participant_id.ordinal - 1U,
-              participant.ordinary_stop_plan.get(),
+              &participant.ordinary_stop_plan,
               static_cast<std::uint8_t>(entry.value().stage_index), kNoStopStage});
           continue;
         }
-        if (!participant.prepared_participant || !participant.ordinary_stop_plan ||
-            !public_row->command_id.nonzero())
+        if (!participant.prepared_participant || !public_row->command_id.nonzero())
           return Result<void>::Err(global_rule_error("io_global_rule_response_membership_stale"));
         const auto entry = ResolvePreparedIoRuleStopEntry(*participant.ordinary_stop_plan,
                                                           policy.stop_entry_stage_id);
@@ -1001,10 +1078,10 @@ Result<void> ResourceAddressedExecutionKernel::process_global_io_rule_evidence_l
         selection.participants.push_back({operation_id, participant.slot_owner.participant_id,
             participant.preparation_id, participant.prepared_participant->prepared_contract_digest,
             public_row->command_id,
-            *participant.ordinary_stop_plan, entry.value()});
+            participant.ordinary_stop_plan, entry.value()});
         interrupt_selections.push_back(StopInterruptSelection{
             operation_id, participant.slot_owner.participant_id.ordinal - 1U,
-            participant.ordinary_stop_plan.get(),
+            &participant.ordinary_stop_plan,
             static_cast<std::uint8_t>(entry.value().stage_index), kNoStopStage});
       }
     }
@@ -1176,17 +1253,17 @@ Result<void> ResourceAddressedExecutionKernel::validate_global_io_rule_stop_lock
     const auto public_row = std::find_if(operation->state.participants.begin(), operation->state.participants.end(),
         [&](const auto& value) { return value.participant_id == selected.participant_id; });
     if (participant == operation->participants.end() || participant->ownership_transferred ||
-        !participant->prepared_participant || !participant->ordinary_stop_plan ||
+        !participant->prepared_participant ||
         participant->payload_kind != OperationParticipantPayloadKind::kMotion ||
         participant->binding.value().capability_id.value() != "execution.trajectory.execute" ||
         !global_io_rule_applies_locked(*policy, participant->binding.value()) ||
         participant->preparation_id != selected.preparation_id ||
         participant->prepared_participant->prepared_contract_digest != selected.prepared_contract_digest ||
-        *participant->ordinary_stop_plan != selected.plan ||
+        participant->ordinary_stop_plan != selected.plan ||
         public_row == operation->state.participants.end() ||
         public_row->command_id != selected.controller_goal_id)
       return Result<void>::Err(global_rule_error("io_global_rule_response_membership_stale"));
-    const auto entry = ResolvePreparedIoRuleStopEntry(selected.plan, policy->stop_entry_stage_id);
+    const auto entry = ResolvePreparedIoRuleStopEntry(*selected.plan, policy->stop_entry_stage_id);
     if (!entry.ok() || entry.value() != selected.stop_entry)
       return Result<void>::Err(global_rule_error("io_global_rule_response_plan_stale"));
   }

@@ -39,6 +39,12 @@ class HostComponentRuntime::RouteOpeningAdapter final : public core::IComponentA
     return state;
   }
 
+  /// A stall's end is reported (`Ros2TransportResources`); the adapter's
+  /// own time-based facts otherwise.
+  [[nodiscard]] std::optional<std::int64_t> NextStateChangeAt(const std::int64_t now_ns) const override {
+    return adapter_->NextStateChangeAt(now_ns);
+  }
+
   [[nodiscard]] bool CanRecoverSharedOwner() const override {
     if (hooks_.shared_transport_fault) {
       const auto fault = hooks_.shared_transport_fault(component_id_);
@@ -157,6 +163,15 @@ class HostComponentRuntime::RouteOpeningAdapter final : public core::IComponentA
   void MarkTransportConsumer(bool value) noexcept {
     if (value) transport_consumer_.store(true);
   }
+  /// OD-330 (a): the token of this component's current output-write Stop
+  /// epoch; a requested epoch is followed by a new one. Under the runtime's
+  /// lock (memory only).
+  [[nodiscard]] std::stop_token WriteStopEpoch() {
+    if (write_stop_.stop_requested()) write_stop_ = std::stop_source{};
+    return write_stop_.get_token();
+  }
+  /// The current epoch's source, to request outside the runtime's lock.
+  [[nodiscard]] std::stop_source WriteStopSource() const noexcept { return write_stop_; }
 
  private:
   std::string component_id_;
@@ -164,10 +179,31 @@ class HostComponentRuntime::RouteOpeningAdapter final : public core::IComponentA
   const Hooks &hooks_;
   std::atomic<bool> transport_consumer_;
   std::atomic<bool> adapter_transport_consumer_{false};
+  std::stop_source write_stop_;
 };
 
+namespace {
+
+/// Whether the Stop's component set names `component_id` (bit i names
+/// `(*table)[i]`, the applied cell's sorted controllable components; no id
+/// string is copied).
+[[nodiscard]] bool Names(const core::StopComponentInterrupts &components,
+                         const std::string_view component_id) {
+  if (components.all || components.table == nullptr) return true;
+  const auto &table = *components.table;
+  const auto row = std::lower_bound(
+      table.begin(), table.end(), component_id,
+      [](const auto &candidate, const std::string_view id) { return candidate.value() < id; });
+  if (row == table.end() || row->value() != component_id) return false;
+  const auto index = static_cast<std::size_t>(row - table.begin());
+  return index / 64U < components.bits.size() &&
+         ((components.bits[index / 64U] >> (index % 64U)) & 1U) != 0U;
+}
+
+}  // namespace
+
 HostComponentRuntime::HostComponentRuntime(core::IClock &clock, Hooks hooks)
-    : hooks_(std::move(hooks)),
+    : clock_(clock), hooks_(std::move(hooks)),
       coordinator_(clock, [this](const std::vector<core::ComponentState> &states) {
         Publish(states);
       }) {}
@@ -224,45 +260,44 @@ core::Result<core::ComponentActionInProgress> HostComponentRuntime::SubmitRecove
 }
 
 void HostComponentRuntime::InterruptActions(const core::StopComponentInterrupts &interrupts) {
+  // OD-330 (a): each named component's output-write Stop epoch ends. The
+  // source is copied under the lock and requested after it (its callbacks
+  // run on this thread); the walk resumes after the last key.
+  const core::IComponentAdapter *after = nullptr;
+  for (bool first = true;; first = false) {
+    std::stop_source epoch(std::nostopstate);
+    {
+      std::lock_guard lock(mutex_);
+      auto next = first ? wrappers_.begin() : wrappers_.upper_bound(after);
+      while (next != wrappers_.end() && !Names(interrupts, next->second->component_id())) ++next;
+      if (next == wrappers_.end()) break;
+      after = next->first;
+      epoch = next->second->WriteStopSource();
+    }
+    epoch.request_stop();
+  }
   if (interrupts.all) {
     coordinator_.InterruptActions();
     return;
   }
-  // Bit i of the event's set names (*table)[i] (the applied cell's sorted
-  // controllable components); no id string is copied.
-  const auto &table = *interrupts.table;
-  coordinator_.InterruptActionsOf([&](const std::string_view component_id) {
-    const auto row = std::lower_bound(
-        table.begin(), table.end(), component_id,
-        [](const auto &candidate, const std::string_view id) { return candidate.value() < id; });
-    if (row == table.end() || row->value() != component_id) return false;
-    const auto index = static_cast<std::size_t>(row - table.begin());
-    return index / 64U < interrupts.bits.size() &&
-           ((interrupts.bits[index / 64U] >> (index % 64U)) & 1U) != 0U;
-  });
+  coordinator_.InterruptActionsOf(
+      [&](const std::string_view component_id) { return Names(interrupts, component_id); });
 }
 
 void HostComponentRuntime::ForwardNextStates(const core::StopComponentInterrupts &components) {
-  if (components.all || components.table == nullptr) {
-    coordinator_.ForwardNextStateOf([](const std::string_view) { return true; });
-    return;
-  }
-  // Bit i names (*table)[i], as for InterruptActions.
-  const auto &table = *components.table;
-  coordinator_.ForwardNextStateOf([&](const std::string_view component_id) {
-    const auto row = std::lower_bound(
-        table.begin(), table.end(), component_id,
-        [](const auto &candidate, const std::string_view id) { return candidate.value() < id; });
-    if (row == table.end() || row->value() != component_id) return false;
-    const auto index = static_cast<std::size_t>(row - table.begin());
-    return index / 64U < components.bits.size() &&
-           ((components.bits[index / 64U] >> (index % 64U)) & 1U) != 0U;
-  });
+  coordinator_.ForwardNextStateOf(
+      [&](const std::string_view component_id) { return Names(components, component_id); });
 }
 
-void HostComponentRuntime::Refresh() {
-  if (hooks_.refresh_shared_transport) hooks_.refresh_shared_transport();
-  coordinator_.Refresh();
+std::optional<std::chrono::steady_clock::time_point> HostComponentRuntime::Refresh() {
+  std::optional<std::int64_t> next;
+  if (hooks_.refresh_shared_transport) next = hooks_.refresh_shared_transport();
+  if (const auto adapters = coordinator_.Refresh(); adapters && (!next || *adapters < *next))
+    next = adapters;
+  if (!next) return std::nullopt;
+  // The adapters' clock to the steady clock the host waits on.
+  return std::chrono::steady_clock::now() +
+         std::chrono::nanoseconds(std::max<std::int64_t>(*next - clock_.now(), 0));
 }
 
 std::optional<std::string> HostComponentRuntime::ReserveForApply(
@@ -293,7 +328,8 @@ HostComponentRuntime::EffectAdapter HostComponentRuntime::AdapterForEffect(
   std::lock_guard lock(mutex_);
   for (const auto &[key, wrapper] : wrappers_)
     if (wrapper->component_id() == component_id)
-      return {wrapper->adapter(), wrapper->transport_consumer(), wrapper->adapter_transport_consumer()};
+      return {wrapper->adapter(), wrapper->transport_consumer(), wrapper->adapter_transport_consumer(),
+              wrapper->WriteStopEpoch()};
   return {};
 }
 

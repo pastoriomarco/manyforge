@@ -376,8 +376,8 @@ def test_a_refused_alarm_acknowledgement_is_recorded() -> None:
 
 
 def _ws_ingress(disposition: str, code: str) -> ExecutionControlIngress:
-    def dispatch(request, stamp):
-        del request, stamp
+    def dispatch(request, stamp, cycle):
+        del request, stamp, cycle
         return (
             ExecutionIngressResult(
                 disposition=disposition, code=code, execution_control_revision=4,
@@ -387,7 +387,7 @@ def _ws_ingress(disposition: str, code: str) -> ExecutionControlIngress:
         )
 
     return ExecutionControlIngress(
-        projection=lambda: 4,
+        projection=lambda: {"execution_control_revision": 4},
         dispatch=dispatch,
         application_start_id=APPLICATION_START_ID,
         authority=ControlFreshnessAuthority(secret=b"x" * 32),
@@ -435,8 +435,8 @@ def test_a_stale_websocket_command_answers_its_typed_refusal_details() -> None:
     core = _Core()
     revision = [4]
     ingress = ExecutionControlIngress(
-        projection=lambda: revision[0],
-        dispatch=lambda request, stamp: (_ for _ in ()).throw(AssertionError("dispatched")),
+        projection=lambda: {"execution_control_revision": revision[0]},
+        dispatch=lambda request, stamp, cycle: (_ for _ in ()).throw(AssertionError("dispatched")),
         application_start_id=APPLICATION_START_ID,
         authority=ControlFreshnessAuthority(secret=b"x" * 32),
     )
@@ -512,8 +512,8 @@ def test_an_accepted_websocket_runtime_scale_is_recorded_with_its_scale() -> Non
 
     core = _Core()
     ingress = ExecutionControlIngress(
-        projection=lambda: 4,
-        dispatch=lambda request, stamp: (ExecutionIngressResult(
+        projection=lambda: {"execution_control_revision": 4},
+        dispatch=lambda request, stamp, cycle: (ExecutionIngressResult(
             disposition="received", code="runtime_scale_received",
             execution_control_revision=4,
         ), {"accepted": True}),

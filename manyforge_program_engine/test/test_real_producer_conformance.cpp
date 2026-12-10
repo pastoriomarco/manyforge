@@ -4,72 +4,222 @@
 // and checked for freshness by ctest `RealProducerFixturesFresh`.
 
 #include "cycle_rig_support.hpp"
+#include "p1_request_support.hpp"
 #include "real_producer_fixtures.hpp"
 
-#include "manyforge_program_engine/engine_surface.hpp"
 #include "manyforge_program_engine/node_preview.hpp"
+#include "manyforge_program_engine/program_command_port.hpp"
 #include "manyforge_program_engine/scene_preparation.hpp"
 
-#include <manyforge_private_stream/engine_link.hpp>
+#include <manyforge_link_schema/encoder.hpp>
+#include <manyforge_link_schema/l2_link_encode.generated.hpp>
+#include <manyforge_link_schema/l2_link_generated.h>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/p1_generated.h>
+#include <manyforge_link_schema/p1_reply_generated.h>
+#include <manyforge_private_stream/packet_framing.hpp>
 
 #include <gtest/gtest.h>
 
+#include <sys/epoll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+
+#include <array>
+#include <cerrno>
+#include <cstring>
+#include <filesystem>
+#include <functional>
 #include <memory>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
 namespace manyforge::program_engine::test {
 namespace {
 
-namespace el = engine_link;
 namespace fx = test_fixtures;
 
-class RecordingTransport final : public CommandTransport {
+/// P1 (program_command_port.hpp) over a real listening SEQPACKET socket in a
+/// private temp directory, its values the given source (as the engine wires
+/// CycleOwner::CurrentValues); no sleep. (Before S9b: ProgramCommandIntake
+/// over SurfaceState, OD-470 (w).)
+class P1Port {
  public:
-  std::optional<CommandRequest> Next() override { return std::nullopt; }
-  void Reply(const std::uint64_t token, std::string bytes) override {
-    auto parsed = json_text::Parse(bytes, 4U * 1024U * 1024U);
-    ASSERT_TRUE(std::holds_alternative<CanonicalValue>(parsed));
-    replies[token] = std::move(std::get<CanonicalValue>(parsed));
+  P1Port(EventLoop &loop, LogSink &log, ProgramCommandPort::CurrentValues values)
+      : loop_(loop),
+        port_(socket_.fd, loop, fence_, latch_, sequence_,
+              SurfaceFacts{"3f9a00000000002a", [] { return DeliveryHealth{}; }, [] { return DeliveryHealth{}; }},
+              std::move(values), log) {}
+  ~P1Port() {
+    if (client_ >= 0)
+      static_cast<void>(::close(client_));
   }
-  std::map<std::uint64_t, CanonicalValue> replies;
-};
+  P1Port(const P1Port &) = delete;
+  P1Port &operator=(const P1Port &) = delete;
 
-class OpenFence final : public CommandFence {
- public:
-  std::optional<TypedError> Refusal() const override { return std::nullopt; }
-};
-
-struct IntakeHarness {
-  IntakeHarness()
-      : intake(transport,
-               [this](OperatorCommand command) { posted.push_back(std::move(command)); },
-               state, fence,
-               SurfaceFacts{"3f9a00000000002a", {}, {}}) {}
-
-  OperatorCommand DispatchFixtureCommand(const std::string_view fixture_name,
-                                         const std::uint64_t token = 1U) {
-    const std::size_t before = posted.size();
-    intake.Dispatch(CommandRequest{token, fx::ReadFixtureText("p1", fixture_name)});
-    intake.SendQueued();
-    EXPECT_EQ(posted.size(), before + 1U) << "fixture: " << fixture_name;
-    EXPECT_FALSE(transport.replies.contains(token)) << "fixture refused: " << fixture_name;
-    return posted.back();
+  /// Connects and greets as the Manager (the engine's Hello taken).
+  void Greet() {
+    client_ = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    const sockaddr_un address = socket_.Address();
+    ASSERT_EQ(::connect(client_, reinterpret_cast<const sockaddr *>(&address), sizeof(address)), 0);
+    Pump();
+    ASSERT_TRUE(Receive());
+    ASSERT_NE(link::GetP1Reply(inbox_.data())->message_as_hello(), nullptr);
+    flatbuffers::FlatBufferBuilder fbb;
+    const auto start = fbb.CreateString("3f9a00000000002a");
+    const auto hello = link::CreateHello(fbb, link::Role::manager, start, link::catalog::kP1RequestSchemaVersion);
+    link::FinishP1RequestBuffer(fbb, link::CreateP1Request(fbb, link::P1RequestMessage::hello, hello.Union()));
+    Send({fbb.GetBufferPointer(), fbb.GetBufferPointer() + fbb.GetSize()});
+  }
+  /// One request (today's JSON `request` of `command`) and its reply frame
+  /// (null when none came).
+  const link::P1ReplyFrame *Call(const std::string &command, const CanonicalValue &request) {
+    Send(P1RequestBytes(P1CommandOf(command), request, 1U, ++generation_));
+    if (!Receive())
+      return nullptr;
+    return link::GetP1Reply(inbox_.data())->message_as_reply();
   }
 
-  RecordingTransport transport;
-  SurfaceState state;
-  OpenFence fence;
-  std::vector<OperatorCommand> posted;
-  ProgramCommandIntake intake;
+ private:
+  class Fence final : public CommandFence {
+   public:
+    [[nodiscard]] std::optional<TypedError> Refusal() const override { return std::nullopt; }
+  };
+  class Latch final : public PublicationFaultLatch {
+   public:
+    std::optional<std::string> LatchPublicationFault(std::string) override { return std::nullopt; }
+    bool ClearPublicationFault(std::string_view) override { return false; }
+    void LatchLinkFault(LinkId, std::string) override {}
+  };
+  class Sequence final : public StatusSequence {
+   public:
+    [[nodiscard]] std::uint64_t last_sent() const noexcept override { return 0U; }
+  };
+
+  /// The gateway's bound socket (outlives the port).
+  struct Socket {
+    Socket() {
+      std::string pattern = (std::filesystem::temp_directory_path() / "mf-p1-XXXXXX").string();
+      if (::mkdtemp(pattern.data()) == nullptr)
+        throw std::runtime_error("mkdtemp failed");
+      directory = pattern;
+      path = directory + "/program-command.sock";
+      fd = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+      const sockaddr_un address = Address();
+      if (fd < 0 || ::bind(fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0 ||
+          ::listen(fd, 8) != 0)
+        throw std::runtime_error(std::string("listen failed: ") + std::strerror(errno));
+    }
+    ~Socket() {
+      static_cast<void>(::close(fd));
+      static_cast<void>(::unlink(path.c_str()));
+      static_cast<void>(::rmdir(directory.c_str()));
+    }
+    Socket(const Socket &) = delete;
+    Socket &operator=(const Socket &) = delete;
+    [[nodiscard]] sockaddr_un Address() const {
+      sockaddr_un address{};
+      address.sun_family = AF_UNIX;
+      std::memcpy(address.sun_path, path.c_str(), path.size() + 1U);
+      return address;
+    }
+    std::string directory;
+    std::string path;
+    int fd{-1};
+  };
+  /// Serves every ready source of the loop's epoll set until none is ready.
+  void Pump() {
+    std::array<epoll_event, 8> ready{};
+    for (int round = 0; round < 10000; ++round) {
+      const int count = ::epoll_wait(loop_.epoll_fd(), ready.data(), static_cast<int>(ready.size()), 0);
+      if (count <= 0)
+        return;
+      for (int i = 0; i < count; ++i) {
+        const epoll_event &event = ready[static_cast<std::size_t>(i)];
+        auto *source = static_cast<LoopSource *>(event.data.ptr);
+        if (source == nullptr)
+          continue;
+        if ((event.events & ~static_cast<std::uint32_t>(EPOLLOUT)) != 0U)
+          source->OnReadable(loop_);
+        if ((event.events & EPOLLOUT) != 0U)
+          source->OnWritable(loop_);
+      }
+    }
+    ADD_FAILURE() << "the loop's sources did not settle";
+  }
+  /// `bytes` as one message in one last-marked packet, then served.
+  void Send(const std::vector<std::uint8_t> &bytes) {
+    std::vector<std::uint8_t> packet{static_cast<std::uint8_t>(private_stream::kLastPacket)};
+    packet.insert(packet.end(), bytes.begin(), bytes.end());
+    ASSERT_EQ(::send(client_, packet.data(), packet.size(), MSG_NOSIGNAL), static_cast<ssize_t>(packet.size()));
+    Pump();
+  }
+  /// The next whole message (never waits); false when none.
+  bool Receive() {
+    inbox_.clear();
+    std::vector<std::uint8_t> packet(link::catalog::kP1ReplyAnswerBytes / 4U + 1U);
+    for (;;) {
+      const auto size = ::recv(client_, packet.data(), packet.size(), MSG_DONTWAIT);
+      if (size <= 0)
+        return false;
+      inbox_.insert(inbox_.end(), packet.begin() + 1, packet.begin() + size);
+      if (static_cast<char>(packet[0]) != private_stream::kMorePacket)
+        break;
+    }
+    flatbuffers::Verifier verifier(inbox_.data(), inbox_.size());
+    EXPECT_TRUE(link::VerifyP1ReplyBuffer(verifier));
+    return true;
+  }
+
+  EventLoop &loop_;
+  Socket socket_;
+  Fence fence_;
+  Latch latch_;
+  Sequence sequence_;
+  ProgramCommandPort port_;
+  int client_{-1};
+  std::uint64_t generation_{0U};
+  std::vector<std::uint8_t> inbox_;
 };
+
+/// A fixture's command through the wire and the P1 port's decoder (OD-470
+/// (bj) 130: typed).
+[[nodiscard]] OperatorCommand FixtureCommand(const std::string_view fixture_name) {
+  SCOPED_TRACE(std::string("fixture: ") + std::string(fixture_name));
+  return DecodeP1Fixture(fx::LoadFixtureValue("p1", fixture_name));
+}
+
+/// F3 for run 1 (`frozen`: the hold's): the host's settled F3 (its
+/// producer's fixture), held by no rule and after no Stop.
+void Scope(CycleRig &rig, const std::int64_t revision, CanonicalValue::Array held, CanonicalValue::Array ready,
+           const std::string &frozen) {
+  const CanonicalValue none(CanonicalValue::Array{});
+  rig.PostFact("run_scope", {{"program_run_id", IntegerValue(1)}},
+               fx::L1FixtureValue(
+                   "run_scope_settled",
+                   {{"scope", CanonicalValue(Object{{"program_run_id", IntegerValue(1)},
+                                                    {"hold_revision", IntegerValue(revision)},
+                                                    {"held_node_indices", CanonicalValue(std::move(held))},
+                                                    {"ready_node_indices", CanonicalValue(std::move(ready))},
+                                                    {"stopping_node_indices", none},
+                                                    {"faulted_node_indices", none},
+                                                    {"program_held_nodes", none},
+                                                    {"stopped_by", CanonicalValue()},
+                                                    {"rule_id", CanonicalValue()}})},
+                    {"program_run_hold", CanonicalValue(Object{{"program_run_id", IntegerValue(1)},
+                                                               {"hold_revision", IntegerValue(revision)},
+                                                               {"frozen", Text(frozen)}})},
+                    {"last_stop_event_id", CanonicalValue()},
+                    {"stop_progress_sequence", IntegerValue(0)}}));
+}
 
 // ---------------------------------------------------------------------------
-// P1 — Every real-producer command envelope decodes through ProgramCommandIntake
+// P1 — Every real-producer command envelope decodes to its typed command
 // ---------------------------------------------------------------------------
 
-TEST(RealProducerP1Conformance, AllCommandFixturesDecodeThroughProgramCommandIntake) {
-  IntakeHarness harness;
+TEST(RealProducerP1Conformance, AllCommandFixturesDecodeThroughTheP1Port) {
   for (const char *name : {
            "start_run",
            "reset_cycle",
@@ -88,51 +238,58 @@ TEST(RealProducerP1Conformance, AllCommandFixturesDecodeThroughProgramCommandInt
            "node_availability",
            "reconcile_persistent_values",
        }) {
-    const OperatorCommand cmd = harness.DispatchFixtureCommand(name);
-    EXPECT_FALSE(cmd.kind.empty()) << name;
+    const OperatorCommand cmd = FixtureCommand(name);
+    EXPECT_NE(cmd.kind, link::P1Command::NONE) << name;
   }
 }
 
-TEST(RealProducerP1Conformance, AllReadFixturesDecodeThroughProgramCommandIntake) {
-  IntakeHarness harness;
-  // Seed a minimal frame so cycle_status / runs / read_run / read_runtime_controls answer ok.
-  auto frame = std::make_shared<CycleFrame>();
-  frame->program_cycle = CanonicalValue(Object{
-      {"program_run_id", IntegerValue(7)},
-      {"run", CanonicalValue(Object{{"state", Text("running")}})},
-      {"runtime_controls", CanonicalValue(Object{{"program_run_id", IntegerValue(7)}})},
-  });
-  harness.state.SetFrame(std::move(frame));
-  harness.state.PublishValues(Object{
+// Every read fixture through the P1 port (OD-470 (w): health and
+// diagnostic_health from the surface facts, the value reads fresh from the
+// cycle owner's values; the four status reads are the Manager's own,
+// answered from its P2 state, and the engine refuses them; before:
+// ProgramCommandIntake answered all eight).
+TEST(RealProducerP1Conformance, AllReadFixturesDecodeThroughTheP1Port) {
+  Engine engine;
+  const Object values{
       {"persistent_register_configured", CanonicalValue(true)},
-      {"runtime_blackboard", CanonicalValue(Object{{"program_run_id", IntegerValue(7)}})},
-      {"persistent_values", CanonicalValue(Object{{"keys", CanonicalValue(CanonicalValue::Array{})}})},
-  });
-  std::uint64_t token = 100U;
-  for (const char *name : {
-           "health",
-           "diagnostic_health",
-           "cycle_status",
-           "runs",
-           "read_run",
-           "read_runtime_controls",
-           "read_runtime_blackboard",
-           "read_persistent_values",
-       }) {
-    ++token;
-    harness.intake.Dispatch(CommandRequest{token, fx::ReadFixtureText("p1", name)});
-    harness.intake.SendQueued();
-    ASSERT_TRUE(harness.transport.replies.contains(token)) << name;
-    const CanonicalValue *ok = harness.transport.replies[token].find_object_member("ok");
-    ASSERT_NE(ok, nullptr) << name;
-    EXPECT_TRUE(ok->is_bool() && ok->as_bool()) << name;
+      {"runtime_blackboard", CanonicalValue(Object{{"schema_version", Text("manyforge.program_runtime_blackboard_values.v1")},
+                                                   {"owner_id", Text("program-runner")},
+                                                   {"program_run_id", IntegerValue(7)},
+                                                   {"run_revision", IntegerValue(2)},
+                                                   {"node_status_revision", IntegerValue(2)},
+                                                   {"keys", CanonicalValue(CanonicalValue::Array{})}})},
+      {"persistent_values", CanonicalValue(Object{{"schema_version", Text("manyforge.persistent_key_values.v3")},
+                                                  {"scenario_id", Text("cell")},
+                                                  {"project_path", Text("/projects/cell")},
+                                                  {"program_revision", Text("sha256:program")},
+                                                  {"program_run_id", CanonicalValue()},
+                                                  {"sequence", IntegerValue(0)},
+                                                  {"keys", CanonicalValue(CanonicalValue::Array{})},
+                                                  {"edits", CanonicalValue(CanonicalValue::Array{})}})}};
+  P1Port port(engine.loop, engine.log, [&values] { return values; });
+  port.Greet();
+  for (const char *name : {"health", "diagnostic_health", "read_runtime_blackboard", "read_persistent_values"}) {
+    const CanonicalValue envelope = fx::LoadFixtureValue("p1", name);
+    const auto *reply = port.Call(envelope.find_object_member("command")->as_string(),
+                                  *envelope.find_object_member("request"));
+    ASSERT_NE(reply, nullptr) << name;
+    EXPECT_TRUE(reply->ok()) << name << ": "
+                             << (reply->error() != nullptr ? reply->error()->code()->str() : std::string());
+  }
+  for (const char *name : {"cycle_status", "runs", "read_run", "read_runtime_controls"}) {
+    const CanonicalValue envelope = fx::LoadFixtureValue("p1", name);
+    const auto *reply = port.Call(envelope.find_object_member("command")->as_string(),
+                                  *envelope.find_object_member("request"));
+    ASSERT_NE(reply, nullptr) << name;
+    EXPECT_FALSE(reply->ok()) << name;
+    ASSERT_NE(reply->error(), nullptr) << name;
+    EXPECT_EQ(reply->error()->code()->str(), "program_engine_request_invalid") << name;
   }
 }
 
 TEST(RealProducerP1Conformance, ResetCycleFixtureResolvesAllThreeNonDefaultOptions) {
-  IntakeHarness harness;
-  OperatorCommand cmd = harness.DispatchFixtureCommand("reset_cycle");
-  ASSERT_EQ(cmd.kind, "reset_cycle");
+  OperatorCommand cmd = FixtureCommand("reset_cycle");
+  ASSERT_EQ(cmd.kind, link::P1Command::reset_cycle);
 
   // Every Reset option in the real ProgramCycleResetRequest fixture is True (non-default).
   // Feeding it to CycleOwner without F19 reset-position capability must refuse
@@ -142,32 +299,32 @@ TEST(RealProducerP1Conformance, ResetCycleFixtureResolvesAllThreeNonDefaultOptio
   rig.WithHistory();
   // Match the idle cycle's generation (1) and clear run/claim/terminal fences
   // on a derived copy of the real fixture.
-  for (auto &[k, v] : cmd.members) {
-    if (k == "expected_cycle_generation")
-      v = IntegerValue(1);
-    else if (k == "program_run_id" || k == "expected_claim_generation" ||
-             k == "terminal_reference" || k == "settlement_evidence_digest")
-      v = CanonicalValue();
-  }
-  rig.PostRaw(cmd.reply_id, cmd.kind, cmd.members, cmd.request_key.value_or(""));
+  auto &reset = std::get<ResetCycleRequest>(cmd.request);
+  reset.expected_cycle_generation = 1U;
+  reset.program_run_id.reset();
+  reset.expected_claim_generation.reset();
+  reset.terminal_reference.reset();
+  reset.settlement_evidence_digest.reset();
+  const std::string key = cmd.request_key.value_or("");
+  rig.PostRaw(1U, std::move(cmd), key);
   ASSERT_EQ(rig.replies.refused.size(), 1U);
-  EXPECT_EQ(rig.replies.refused.front().second.code, "program_cycle_reset_position_unavailable");
+  EXPECT_EQ(rig.replies.refused.front().second.code(), "program_cycle_reset_position_unavailable");
   ASSERT_EQ(rig.ResetRecords().size(), 1U);
-  const CanonicalValue *reset = rig.ResetRecords()[0].find_object_member("reset");
-  ASSERT_NE(reset, nullptr);
-  ASSERT_TRUE(reset->is_object());
-  EXPECT_EQ(*reset->find_object_member("reload_initial_scene"), CanonicalValue(true));
-  EXPECT_EQ(*reset->find_object_member("reset_robot_position"), CanonicalValue(true));
-  EXPECT_EQ(*reset->find_object_member("reset_stored_values"), CanonicalValue(true));
+  const CanonicalValue *recorded = rig.ResetRecords()[0].find_object_member("reset");
+  ASSERT_NE(recorded, nullptr);
+  ASSERT_TRUE(recorded->is_object());
+  EXPECT_EQ(*recorded->find_object_member("reload_initial_scene"), CanonicalValue(true));
+  EXPECT_EQ(*recorded->find_object_member("reset_robot_position"), CanonicalValue(true));
+  EXPECT_EQ(*recorded->find_object_member("reset_stored_values"), CanonicalValue(true));
 }
 
 TEST(RealProducerP1Conformance, PreviewNodeCorrectionFixtureDecodesAllFields) {
-  IntakeHarness harness;
-  const OperatorCommand cmd = harness.DispatchFixtureCommand("preview_node_correction");
-  ASSERT_EQ(cmd.kind, "preview_node_correction");
+  const OperatorCommand cmd = FixtureCommand("preview_node_correction");
+  ASSERT_EQ(cmd.kind, link::P1Command::preview_node_correction);
   ASSERT_EQ(cmd.program_run_id, std::optional<RunId>(7U));
-  const auto decoded = DecodeNodePreviewRequest(*cmd.program_run_id, cmd.members);
-  ASSERT_TRUE(decoded.has_value());
+  const auto *decoded = std::get_if<NodePreviewRequest>(&cmd.request);
+  ASSERT_NE(decoded, nullptr);
+  EXPECT_TRUE(ValidNodePreviewRequest(*decoded));
   EXPECT_EQ(decoded->program_run_id, 7U);
   EXPECT_EQ(decoded->node_instance_id, "move_a");
   EXPECT_EQ(decoded->node_attempt_id, 2U);
@@ -177,44 +334,45 @@ TEST(RealProducerP1Conformance, PreviewNodeCorrectionFixtureDecodesAllFields) {
 }
 
 TEST(RealProducerP1Conformance, ResetCycleFixtureEnforcesAllCycleFences) {
-  IntakeHarness harness;
-  const OperatorCommand base = harness.DispatchFixtureCommand("reset_cycle");
-  const auto with_overrides = [&](std::vector<std::pair<std::string, CanonicalValue>> overrides,
-                                  const std::string &drop = "") {
-    Object members;
-    for (const auto &[k, v] : base.members) {
-      if (k == drop)
-        continue;
-      CanonicalValue val = v;
-      for (const auto &[ok, ov] : overrides)
-        if (ok == k)
-          val = ov;
-      members.emplace_back(k, std::move(val));
-    }
-    return members;
+  const OperatorCommand base = FixtureCommand("reset_cycle");
+  ASSERT_TRUE(std::holds_alternative<ResetCycleRequest>(base.request));
+  /// The fixture's Reset with `change` applied.
+  const auto with = [&base](const std::function<void(ResetCycleRequest &)> &change) {
+    OperatorCommand command = base;
+    change(std::get<ResetCycleRequest>(command.request));
+    return command;
+  };
+  const auto idle_fences = [](ResetCycleRequest &reset) {
+    reset.program_run_id.reset();
+    reset.expected_claim_generation.reset();
+    reset.terminal_reference.reset();
+    reset.settlement_evidence_digest.reset();
+  };
+  const auto no_options = [](ResetCycleRequest &reset) {
+    reset.reload_initial_scene = false;
+    reset.reset_robot_position = false;
+    reset.reset_stored_values = false;
   };
 
   // 1. Idle cycle: absent expected_cycle_generation -> program_cycle_reset_stale.
   {
     CycleRig rig;
-    rig.PostRaw(1U, "reset_cycle",
-                with_overrides({{"program_run_id", CanonicalValue()},
-                                {"expected_claim_generation", CanonicalValue()},
-                                {"terminal_reference", CanonicalValue()},
-                                {"settlement_evidence_digest", CanonicalValue()}},
-                               "expected_cycle_generation"),
+    rig.PostRaw(1U, with([&](ResetCycleRequest &reset) {
+                  idle_fences(reset);
+                  reset.expected_cycle_generation.reset();
+                }),
                 "40000000000000010000000000000001");
     ASSERT_EQ(rig.replies.refused.size(), 1U);
-    EXPECT_EQ(rig.replies.refused.back().second.code, "program_cycle_reset_stale");
+    EXPECT_EQ(rig.replies.refused.back().second.code(), "program_cycle_reset_stale");
   }
 
   // 2. Idle cycle: populated run/claim/terminal fields from fixture -> program_cycle_reset_stale.
   {
     CycleRig rig;
-    rig.PostRaw(2U, "reset_cycle", with_overrides({{"expected_cycle_generation", IntegerValue(1)}}),
+    rig.PostRaw(2U, with([](ResetCycleRequest &reset) { reset.expected_cycle_generation = 1U; }),
                 "40000000000000010000000000000002");
     ASSERT_EQ(rig.replies.refused.size(), 1U);
-    EXPECT_EQ(rig.replies.refused.back().second.code, "program_cycle_reset_stale");
+    EXPECT_EQ(rig.replies.refused.back().second.code(), "program_cycle_reset_stale");
   }
 
   // 3. Running cycle: mismatched program_run_id, expected_claim_generation, or non-null terminal_reference.
@@ -222,122 +380,91 @@ TEST(RealProducerP1Conformance, ResetCycleFixtureEnforcesAllCycleFences) {
     CycleRig rig;
     rig.Start();
     // Wrong program_run_id (fixture has 7, running has 1)
-    rig.PostRaw(3U, "reset_cycle",
-                with_overrides({{"expected_cycle_generation", IntegerValue(1)},
-                                {"expected_claim_generation", IntegerValue(1)},
-                                {"terminal_reference", CanonicalValue()},
-                                {"settlement_evidence_digest", CanonicalValue()},
-                                {"reload_initial_scene", CanonicalValue(false)},
-                                {"reset_robot_position", CanonicalValue(false)},
-                                {"reset_stored_values", CanonicalValue(false)}}),
+    rig.PostRaw(3U, with([&](ResetCycleRequest &reset) {
+                  reset.expected_cycle_generation = 1U;
+                  reset.expected_claim_generation = 1U;
+                  reset.terminal_reference.reset();
+                  reset.settlement_evidence_digest.reset();
+                  no_options(reset);
+                }),
                 "40000000000000010000000000000003");
     ASSERT_FALSE(rig.replies.refused.empty());
-    EXPECT_EQ(rig.replies.refused.back().second.code, "program_cycle_reset_stale");
+    EXPECT_EQ(rig.replies.refused.back().second.code(), "program_cycle_reset_stale");
 
     // Wrong expected_claim_generation (fixture has 3, running has 1)
-    rig.PostRaw(4U, "reset_cycle",
-                with_overrides({{"expected_cycle_generation", IntegerValue(1)},
-                                {"program_run_id", IntegerValue(1)},
-                                {"terminal_reference", CanonicalValue()},
-                                {"settlement_evidence_digest", CanonicalValue()},
-                                {"reload_initial_scene", CanonicalValue(false)},
-                                {"reset_robot_position", CanonicalValue(false)},
-                                {"reset_stored_values", CanonicalValue(false)}}),
+    rig.PostRaw(4U, with([&](ResetCycleRequest &reset) {
+                  reset.expected_cycle_generation = 1U;
+                  reset.program_run_id = 1U;
+                  reset.terminal_reference.reset();
+                  reset.settlement_evidence_digest.reset();
+                  no_options(reset);
+                }),
                 "40000000000000010000000000000004");
-    EXPECT_EQ(rig.replies.refused.back().second.code, "program_cycle_reset_stale");
+    EXPECT_EQ(rig.replies.refused.back().second.code(), "program_cycle_reset_stale");
 
     // Non-null terminal_reference while running -> stale
-    rig.PostRaw(5U, "reset_cycle",
-                with_overrides({{"expected_cycle_generation", IntegerValue(1)},
-                                {"program_run_id", IntegerValue(1)},
-                                {"expected_claim_generation", IntegerValue(1)},
-                                {"reload_initial_scene", CanonicalValue(false)},
-                                {"reset_robot_position", CanonicalValue(false)},
-                                {"reset_stored_values", CanonicalValue(false)}}),
+    rig.PostRaw(5U, with([&](ResetCycleRequest &reset) {
+                  reset.expected_cycle_generation = 1U;
+                  reset.program_run_id = 1U;
+                  reset.expected_claim_generation = 1U;
+                  no_options(reset);
+                }),
                 "40000000000000010000000000000005");
-    EXPECT_EQ(rig.replies.refused.back().second.code, "program_cycle_reset_stale");
+    EXPECT_EQ(rig.replies.refused.back().second.code(), "program_cycle_reset_stale");
   }
 }
 
 TEST(RealProducerP1Conformance, ResumeHaltFixtureFencesOnExpectedRunRevisionAndCarriesReason) {
-  IntakeHarness harness;
-  const OperatorCommand base = harness.DispatchFixtureCommand("resume_halt");
-  ASSERT_EQ(base.kind, "resume_halt");
+  const OperatorCommand base = FixtureCommand("resume_halt");
+  ASSERT_EQ(base.kind, link::P1Command::resume_halt);
 
   CycleRig rig;
   rig.Start();
   // Put the running run into halted state via F3.
-  rig.engine.inbox.PostFrame(
-      LinkId::kExecutionHost,
-      el::Fact{++rig.engine.seq,
-               std::string(el::kFactRunScope),
-               {{"program_run_id", IntegerValue(1)}},
-               {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(2)},
-                                                {"held_node_indices", CanonicalValue(CanonicalValue::Array{IntegerValue(0)})},
-                                                {"ready_node_indices", CanonicalValue(CanonicalValue::Array{})},
-                                                {"stopping_node_indices", CanonicalValue(CanonicalValue::Array{})},
-                                                {"faulted_node_indices", CanonicalValue(CanonicalValue::Array{})}})},
-                {"program_run_hold", CanonicalValue(Object{{"frozen", Text("halt")}})}}});
-  rig.engine.Settle();
+  Scope(rig, 2, {IntegerValue(0)}, {}, "halt");
 
   // Fixture has expected_run_revision=9; current run revision is 2 -> stale before acceptance.
-  rig.PostRaw(10U, base.kind, base.members, "40000000000000020000000000000001");
+  rig.PostRaw(10U, base, "40000000000000020000000000000001");
   ASSERT_FALSE(rig.replies.refused.empty());
   EXPECT_EQ(rig.replies.refused.back().first, 10U);
-  EXPECT_EQ(rig.replies.refused.back().second.code, "program_runtime_control_stale");
-  EXPECT_EQ(Member(rig.replies.refused.back().second.details, "expected_run_revision"), IntegerValue(9));
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "program_runtime_control_stale");
+  EXPECT_EQ(Member(PresentedDetails(rig.replies.refused.back().second), "expected_run_revision"), IntegerValue(9));
 
   // Matching expected_run_revision succeeds and sends release_halt.
   const Object frame = FrameOf(rig.owner);
   const auto &current_rev = Member(Member(frame, "run").as_object(), "run_revision");
-  Object matching = base.members;
-  for (auto &[k, v] : matching)
-    if (k == "expected_run_revision")
-      v = current_rev;
-  rig.PostRaw(11U, base.kind, matching, "40000000000000020000000000000002");
+  OperatorCommand matching = base;
+  std::get<ResumeHaltRequest>(matching.request).expected_run_revision =
+      static_cast<std::uint64_t>(current_rev.as_number());
+  rig.PostRaw(11U, std::move(matching), "40000000000000020000000000000002");
   ASSERT_NE(rig.Last("release_halt"), nullptr);
 }
 
 TEST(RealProducerP1Conformance, WriteRuntimeBlackboardAndManualResultEnforcePathMismatchAndRevisionFence) {
-  // 1. Path mismatch on program_run_id at ProgramCommandIntake.
+  // 1. Path mismatch on program_run_id at the P1 port's decoding.
   for (const char *name : {"write_runtime_blackboard", "stage_manual_result"}) {
-    IntakeHarness harness;
-    Object mutated = fx::LoadFixtureObject("p1", name);
     // Change request.program_run_id from 7 to 99 while request.body keeps program_run_id=7.
-    for (auto &[k, v] : mutated) {
-      if (k == "request" && v.is_object()) {
-        Object req = v.as_object();
-        for (auto &[rk, rv] : req)
-          if (rk == "program_run_id")
-            rv = IntegerValue(99);
-        v = CanonicalValue(std::move(req));
-      }
-    }
-    const std::string encoded = content_identity::canonical_json(CanonicalValue(std::move(mutated)));
-    harness.intake.Dispatch(CommandRequest{42U, encoded});
-    harness.intake.SendQueued();
-    ASSERT_TRUE(harness.transport.replies.contains(42U)) << name;
-    const CanonicalValue &reply = harness.transport.replies[42U];
-    EXPECT_FALSE(reply.find_object_member("ok")->as_bool()) << name;
-    const CanonicalValue *err = reply.find_object_member("error");
+    Object request = fx::LoadFixtureValue("p1", name).find_object_member("request")->as_object();
+    fx::ReplaceFixtureMember(request, "program_run_id", IntegerValue(99));
+    const auto decoded = DecodeP1(name, CanonicalValue(std::move(request)));
+    const auto *err = std::get_if<TypedError>(&decoded);
     ASSERT_NE(err, nullptr) << name;
-    EXPECT_EQ(err->find_object_member("code")->as_string(), "program_run_path_invalid") << name;
+    EXPECT_EQ(err->code(), "program_run_path_invalid") << name;
   }
 
   // 2. Stale expected_run_revision refused before acceptance for both commands.
-  IntakeHarness harness;
-  const OperatorCommand write_cmd = harness.DispatchFixtureCommand("write_runtime_blackboard");
-  const OperatorCommand manual_cmd = harness.DispatchFixtureCommand("stage_manual_result");
+  const OperatorCommand write_cmd = FixtureCommand("write_runtime_blackboard");
+  const OperatorCommand manual_cmd = FixtureCommand("stage_manual_result");
   CycleRig rig;
   rig.Start();
-  rig.PostRaw(20U, write_cmd.kind, write_cmd.members, "40000000000000030000000000000001");
+  rig.PostRaw(20U, write_cmd, "40000000000000030000000000000001");
   ASSERT_FALSE(rig.replies.refused.empty());
   EXPECT_EQ(rig.replies.refused.back().first, 20U);
-  EXPECT_EQ(rig.replies.refused.back().second.code, "program_runtime_control_stale");
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "program_runtime_control_stale");
 
-  rig.PostRaw(21U, manual_cmd.kind, manual_cmd.members, "40000000000000030000000000000002");
+  rig.PostRaw(21U, manual_cmd, "40000000000000030000000000000002");
   EXPECT_EQ(rig.replies.refused.back().first, 21U);
-  EXPECT_EQ(rig.replies.refused.back().second.code, "program_runtime_control_stale");
+  EXPECT_EQ(rig.replies.refused.back().second.code(), "program_runtime_control_stale");
 }
 
 TEST(RealProducerP1Conformance, GroupStateUsesInitialReadyMembershipAndHaltPhase) {
@@ -346,18 +473,7 @@ TEST(RealProducerP1Conformance, GroupStateUsesInitialReadyMembershipAndHaltPhase
   CycleRig rig;
   rig.starter.two_leaves = true;
   rig.Start();
-  rig.engine.inbox.PostFrame(
-      LinkId::kExecutionHost,
-      el::Fact{++rig.engine.seq,
-               std::string(el::kFactRunScope),
-               {{"program_run_id", IntegerValue(1)}},
-               {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(1)},
-                                                {"held_node_indices", CanonicalValue(CanonicalValue::Array{IntegerValue(0)})},
-                                                {"ready_node_indices", CanonicalValue(CanonicalValue::Array{IntegerValue(0)})},
-                                                {"stopping_node_indices", CanonicalValue(CanonicalValue::Array{})},
-                                                {"faulted_node_indices", CanonicalValue(CanonicalValue::Array{})}})},
-                {"program_run_hold", CanonicalValue(Object{{"frozen", Text("none")}})}}});
-  rig.engine.Settle();
+  Scope(rig, 1, {IntegerValue(0)}, {IntegerValue(0)}, "none");
   const Object frame = FrameOf(rig.owner);
   const Object &controls = Member(frame, "runtime_controls").as_object();
   const Object &selections = Member(controls, "execution_selections").as_object();
@@ -367,18 +483,7 @@ TEST(RealProducerP1Conformance, GroupStateUsesInitialReadyMembershipAndHaltPhase
 
   // BX-18 (2): after Halt followed by terminal stop, `_halt_phase` is false
   // even if cached `frozen_` was "halt", so selection state is "unavailable".
-  rig.engine.inbox.PostFrame(
-      LinkId::kExecutionHost,
-      el::Fact{++rig.engine.seq,
-               std::string(el::kFactRunScope),
-               {{"program_run_id", IntegerValue(1)}},
-               {{"scope", CanonicalValue(Object{{"hold_revision", IntegerValue(2)},
-                                                {"held_node_indices", CanonicalValue(CanonicalValue::Array{IntegerValue(0)})},
-                                                {"ready_node_indices", CanonicalValue(CanonicalValue::Array{})},
-                                                {"stopping_node_indices", CanonicalValue(CanonicalValue::Array{})},
-                                                {"faulted_node_indices", CanonicalValue(CanonicalValue::Array{})}})},
-                {"program_run_hold", CanonicalValue(Object{{"frozen", Text("halt")}})}}});
-  rig.engine.Settle();
+  Scope(rig, 2, {IntegerValue(0)}, {}, "halt");
   rig.ProgramEnd();
   const Object ended_frame = FrameOf(rig.owner);
   const Object &ended_sel =
@@ -393,12 +498,11 @@ TEST(RealProducerP1Conformance, GroupStateUsesInitialReadyMembershipAndHaltPhase
 // ---------------------------------------------------------------------------
 
 TEST(RealProducerL2Conformance, DirectEmptySceneClearReadsRealManagerStatusProjectionNesting) {
-  IntakeHarness harness;
-  const OperatorCommand cmd = harness.DispatchFixtureCommand("prepare_applied_scene_clear");
-  ASSERT_EQ(cmd.kind, "prepare_applied_scene");
+  const OperatorCommand cmd = FixtureCommand("prepare_applied_scene_clear");
+  ASSERT_EQ(cmd.kind, link::P1Command::prepare_applied_scene);
 
   CycleRig rig;
-  rig.Post(cmd.reply_id, cmd.kind, cmd.members, cmd.request_key.value_or(""));
+  rig.PostRaw(1U, cmd, cmd.request_key.value_or(""));
   ASSERT_EQ(rig.manager.sent.size(), 1U);
   EXPECT_EQ(rig.manager.sent.back().command, "manager_status");
 
@@ -412,13 +516,19 @@ TEST(RealProducerL2Conformance, DirectEmptySceneClearReadsRealManagerStatusProje
            {"source", CanonicalValue(Object{{"available", CanonicalValue(true)}, {"freshness", Text("fresh")}})},
            {"status",
             CanonicalValue(Object{
-                {"api_version", Text("manyforge.manager_source.v2")},
+                // L2ManagerStatus is `active` only (l2.fbs, OD-470 (y)).
                 {"active",
                  CanonicalValue(Object{
                      {"canonical_empty", CanonicalValue(true)},
                      {"retained_bundle_id", Text("bundle")},
                      {"graph_revision", Text("graph")},
-                     {"publication", CanonicalValue(Object{{"publication_generation", IntegerValue(3)}})},
+                     // ActivePublication's required union (shared.fbs PublicationTransaction,
+                     // json_tag "kind"): the completion leaves unions to the test.
+                     {"publication", CanonicalValue(Object{{"publication_generation", IntegerValue(3)},
+                                                           {"transaction", CanonicalValue(Object{
+                                                                               {"kind", Text("named_apply")},
+                                                                               {"apply_generation", IntegerValue(3)},
+                                                                               {"apply_id", IntegerValue(3)}})}})},
                  })},
             })},
        })},
@@ -431,24 +541,44 @@ TEST(RealProducerL2Conformance, DirectEmptySceneClearReadsRealManagerStatusProje
   EXPECT_EQ(rig.manager.sent.back().command, "scene_owner_read");
 }
 
+// F17 as its real producer builds it (manyforge_headless
+// scene_revision_fact_internal.hpp SceneRevisionFact::Encode: the generated
+// L2 encoder, OD-470 (b); before: engine_link::SceneRevisionValue JSON): the
+// frame verifies and carries the projection revision the scene action reads.
 TEST(RealProducerL2Conformance, SceneRevisionFactFromRealEncoderFeedsSceneAction) {
-  // Real C++ producer: engine_link::SceneRevisionValue (used by Manager's SceneRevisionFact::Push).
-  const el::ProjectionRevisionFields projection{
-      .retained_bundle_id = "bundle",
-      .graph_revision = "graph",
-      .scene_id = "scene-1",
-      .content_hash = "sha256:rev1",
-      .revision_id = 4U,
-  };
-  const Object fact_value = el::SceneRevisionValue(4U, projection, {});
-  const CanonicalValue *proj = nullptr;
-  for (const auto &[k, v] : fact_value)
-    if (k == "projection_revision")
-      proj = &v;
-  ASSERT_NE(proj, nullptr);
-  ASSERT_TRUE(proj->is_object());
-  EXPECT_EQ(proj->find_object_member("retained_bundle_id")->as_string(), "bundle");
-  EXPECT_EQ(proj->find_object_member("graph_revision")->as_string(), "graph");
+  link::SceneRevisionIn scene;
+  scene.content_hash = "sha256:rev1";
+  scene.revision_id = 4U;
+  scene.scene_id = "scene-1";
+  link::ProjectionRevisionIn projection;
+  projection.graph_revision = "graph";
+  projection.retained_bundle_id = "bundle";
+  projection.scene_revision = &scene;
+  link::SceneRevisionValueIn value;
+  value.projection_revision = &projection;
+  value.scene_revision_id = 4U;
+  const link::SceneRevisionSubjectIn subject{};
+  link::SceneRevisionFactIn fact;
+  fact.subject = &subject;
+  fact.value = &value;
+  link::L2FactFrameIn frame;
+  frame.fact = {link::L2Fact::scene_revision, &fact};
+  link::L2FrameIn root;
+  root.message = {link::L2Message::fact, &frame};
+  link::Encoder encoder{link::catalog::kL2FrameAnswerBytes, link::catalog::kL2FrameAnswerOffsets, false};
+  encoder.Begin();
+  const auto bytes = encoder.Finish(link::Encode(encoder, root), link::L2FrameIdentifier());
+  ASSERT_FALSE(encoder.failed());
+  ASSERT_FALSE(bytes.empty());
+  flatbuffers::Verifier verifier(bytes.data(), bytes.size());
+  ASSERT_TRUE(link::VerifyL2FrameBuffer(verifier));
+  const auto *pushed = link::GetL2Frame(bytes.data())->message_as_fact();
+  ASSERT_NE(pushed, nullptr);
+  const auto *revision = pushed->fact_as_scene_revision();
+  ASSERT_NE(revision, nullptr);
+  EXPECT_EQ(revision->value()->scene_revision_id(), 4U);
+  EXPECT_EQ(revision->value()->projection_revision()->retained_bundle_id()->str(), "bundle");
+  EXPECT_EQ(revision->value()->projection_revision()->graph_revision()->str(), "graph");
 }
 
 }  // namespace

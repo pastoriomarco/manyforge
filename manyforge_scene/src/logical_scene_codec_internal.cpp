@@ -241,9 +241,7 @@ DecodeShape(const CanonicalValue &value,
     if (has_digest) {
       content_digest =
           String(Member(value, "mesh_content_digest"), "mesh_content_digest");
-      if (!core::IsExactLowercaseSha256Digest(content_digest)) {
-        Fail("mesh_content_digest must be an exact sha256 digest");
-      }
+      CheckMeshContentDigest(content_digest);
     }
     return core::MeshShapeDTO{
         String(Member(value, "mesh_resource_uri"), "mesh_resource_uri"),
@@ -527,11 +525,7 @@ double DecodeMass(const CanonicalValue &value) {
   if (mass == nullptr) {
     return 0.0;
   }
-  const auto result = Number(*mass, "mass_kg");
-  if (result <= 0.0) {
-    Fail("mass_kg must be positive when present");
-  }
-  return result;
+  return CheckedMass(Number(*mass, "mass_kg"));
 }
 
 std::size_t MassFieldCount(const CanonicalValue &value) {
@@ -634,13 +628,7 @@ core::GraspLostResponseDTO DecodeGraspLostResponse(const CanonicalValue &value) 
                     : std::optional(String(key, "on_grasp_lost.set_key")),
       Boolean(Member(value, "detach"), "on_grasp_lost.detach"),
   };
-  if (result.is_default()) {
-    Fail("on_grasp_lost equal to the defaults must be omitted");
-  }
-  if (!result.valid()) {
-    Fail("on_grasp_lost raise_alarm requires stop_motion and set_key must be "
-         "a non-empty key name");
-  }
+  CheckGraspLostResponse(result);
   return result;
 }
 
@@ -748,11 +736,7 @@ CanonicalValue RequestKeyValue(const core::RequestKey &key) {
 // A request key (contract 1.4): exactly 32 lowercase hexadecimal characters.
 core::RequestKey DecodeRequestKey(const CanonicalValue &value,
                                   const std::string_view label) {
-  const auto key = core::ParseRequestKey(String(value, label));
-  if (!key.has_value()) {
-    Fail(std::string(label) + " is not a request key");
-  }
-  return *key;
+  return CheckedRequestKey(String(value, label), label);
 }
 
 CanonicalValue RequestContext(const core::PublicRequestContextDTO &value) {
@@ -779,20 +763,12 @@ DecodeSceneRequestContext(const CanonicalValue &value,
               "request context");
   if (request_id != nullptr) {
     const auto &text = String(*request_id, "request_id");
-    if (text.empty() || text.size() > 64U ||
-        !std::all_of(text.begin(), text.end(), [](const char c) {
-          return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
-                 (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
-        })) {
-      Fail("request context request_id is invalid");
-    }
+    CheckRequestId(text);
     request.request_id = text;
   }
   if (transport != nullptr) {
     const auto &text = String(*transport, "transport");
-    if (text != "http" && text != "ws" && text != "mcp") {
-      Fail("request context transport is unsupported");
-    }
+    CheckRequestTransport(text);
     request.request_transport = text;
   }
   return {
@@ -835,40 +811,14 @@ CanonicalValue Attribution(const core::RequestAttributionDTO &value) {
 
 core::RequestAttributionDTO DecodeAttribution(const CanonicalValue &value) {
   ExactObject(value, 3U, "request attribution");
-  const auto transport_text = String(Member(value, "transport"), "transport");
-  const auto assurance_text = String(Member(value, "assurance"), "assurance");
-  core::RequestTransportDTO transport;
-  if (transport_text == "ros") {
-    transport = core::RequestTransportDTO::kRos;
-  } else if (transport_text == "http") {
-    transport = core::RequestTransportDTO::kHttp;
-  } else if (transport_text == "internal") {
-    transport = core::RequestTransportDTO::kInternal;
-  } else {
-    Fail("request attribution transport is invalid");
-  }
-  core::RequestAssuranceDTO assurance;
-  if (assurance_text == "unverified") {
-    assurance = core::RequestAssuranceDTO::kUnverified;
-  } else if (assurance_text == "externally_authenticated") {
-    assurance = core::RequestAssuranceDTO::kExternallyAuthenticated;
-  } else {
-    Fail("request attribution assurance is invalid");
-  }
-  std::optional<std::string> principal_id;
+  const auto &transport_text = String(Member(value, "transport"), "transport");
+  const auto &assurance_text = String(Member(value, "assurance"), "assurance");
   const auto &principal = Member(value, "principal_id");
-  if (!std::holds_alternative<std::nullptr_t>(principal.storage())) {
-    principal_id = String(principal, "principal_id");
-  }
-  core::RequestAttributionDTO result{
-      transport,
-      assurance,
-      std::move(principal_id),
-  };
-  if (!result.locally_valid()) {
-    Fail("request attribution is invalid");
-  }
-  return result;
+  return CheckedAttribution(
+      transport_text, assurance_text,
+      std::holds_alternative<std::nullptr_t>(principal.storage())
+          ? std::nullopt
+          : std::optional<std::string>(String(principal, "principal_id")));
 }
 
 CanonicalValue RequestOperation(const core::SceneOperationRequestDTO &value,
@@ -1468,22 +1418,10 @@ core::ProgramCycleStatusDTO DecodeProgramCycleStatus(const CanonicalValue &value
     return member.is_null() ? std::optional<std::uint64_t>{}
                             : std::optional{DecodeUnsigned(member, label)};
   };
-  const auto &state_text = String(Member(value, "state"), "state");
-  std::optional<core::ProgramCycleStateDTO> state;
-  for (const auto candidate : {core::ProgramCycleStateDTO::kIdleAfterReset,
-                               core::ProgramCycleStateDTO::kStarting,
-                               core::ProgramCycleStateDTO::kRunning,
-                               core::ProgramCycleStateDTO::kStopping,
-                               core::ProgramCycleStateDTO::kTerminalAwaitingReset,
-                               core::ProgramCycleStateDTO::kInterventionOrRecovery,
-                               core::ProgramCycleStateDTO::kResetting,
-                               core::ProgramCycleStateDTO::kRecoveryRequired}) {
-    if (core::to_string(candidate) == state_text) state = candidate;
-  }
-  if (!state) Fail("Program cycle status has an unknown state");
+  const auto state = CheckedProgramCycleState(String(Member(value, "state"), "state"));
   core::ProgramCycleStatusDTO result;
   result.cycle_generation = DecodeUnsigned(Member(value, "cycle_generation"), "cycle_generation");
-  result.state = *state;
+  result.state = state;
   if (const auto run = optional_unsigned(Member(value, "program_run_id"), "program_run_id"))
     result.program_run_id = core::ProgramRunNumber(*run);
   if (const auto claim = optional_unsigned(Member(value, "cycle_claim_generation"),
@@ -1551,9 +1489,7 @@ core::ProgramResetSceneAuthorizationDTO DecodeProgramResetSceneAuthorization(
             core::ContentDigest(String(Member(reset, "request_payload_digest"), "request_payload_digest")),
             core::CellAdmissionClaimGeneration(DecodeUnsigned(Member(reset, "reset_claim_generation"), "reset_claim_generation"))},
         DecodeProgramCycleStatus(Member(value, "program_cycle_status"))};
-    if (!core::ValidateProgramResetSceneAuthorization(result).ok()) {
-      Fail("idle Program Reset scene authorization is invalid");
-    }
+    CheckProgramResetSceneAuthorization(result);
     return result;
   }
   ExactObject(value, 4U, "Program Reset scene authorization");
@@ -1568,9 +1504,7 @@ core::ProgramResetSceneAuthorizationDTO DecodeProgramResetSceneAuthorization(
       std::nullopt,
       DecodeProgramCycleStatus(Member(value, "program_cycle_status")),
   };
-  if (!core::ValidateProgramResetSceneAuthorization(result).ok()) {
-    Fail("Program Reset scene authorization is invalid");
-  }
+  CheckProgramResetSceneAuthorization(result);
   return result;
 }
 
@@ -1664,6 +1598,10 @@ core::SceneTransactionRequestDTO DecodeRequest(const std::string_view bytes) {
   if (ci::canonical_json(root) != bytes) {
     Fail("scene transaction request is not canonical JSON");
   }
+  return DecodeRequest(root);
+}
+
+core::SceneTransactionRequestDTO DecodeRequest(const CanonicalValue &root) {
   const auto *node_evidence = root.find_object_member("program_node_evidence");
   ExactObject(root, node_evidence == nullptr ? 6U : 7U,
               "scene transaction request");
@@ -1695,12 +1633,10 @@ core::SceneTransactionRequestDTO DecodeRequest(const std::string_view bytes) {
   };
   request.request_context =
       DecodeSceneRequestContext(Member(root, "request_context"), request);
-  if (!request.attribution.locally_valid() ||
-      !request.expected_projection_revision.valid()) {
-    Fail("scene transaction request is invalid");
-  }
+  CheckRequest(request);
   return request;
 }
+
 
 std::string
 EncodeResolvedOperation(const core::ResolvedSceneOperationDTO &operation) {
@@ -1764,6 +1700,130 @@ core::LogicalSceneSnapshotDTO DecodeSnapshot(const std::string_view bytes) {
 }
 
 } // namespace manyforge::scene::logical_scene_codec_internal
+
+namespace manyforge::scene::transaction_rules {
+namespace {
+
+namespace core = manyforge::core;
+
+[[noreturn]] void Fail(const std::string &detail) {
+  throw std::invalid_argument("logical-scene codec: " + detail);
+}
+
+} // namespace
+
+core::RequestAttributionDTO
+CheckedAttribution(const std::string_view transport_text,
+                   const std::string_view assurance_text,
+                   std::optional<std::string> principal_id) {
+  core::RequestTransportDTO transport;
+  if (transport_text == "ros") {
+    transport = core::RequestTransportDTO::kRos;
+  } else if (transport_text == "http") {
+    transport = core::RequestTransportDTO::kHttp;
+  } else if (transport_text == "internal") {
+    transport = core::RequestTransportDTO::kInternal;
+  } else {
+    Fail("request attribution transport is invalid");
+  }
+  core::RequestAssuranceDTO assurance;
+  if (assurance_text == "unverified") {
+    assurance = core::RequestAssuranceDTO::kUnverified;
+  } else if (assurance_text == "externally_authenticated") {
+    assurance = core::RequestAssuranceDTO::kExternallyAuthenticated;
+  } else {
+    Fail("request attribution assurance is invalid");
+  }
+  core::RequestAttributionDTO result{
+      transport,
+      assurance,
+      std::move(principal_id),
+  };
+  if (!result.locally_valid()) {
+    Fail("request attribution is invalid");
+  }
+  return result;
+}
+
+void CheckRequestTransport(const std::string_view transport) {
+  if (transport != "http" && transport != "ws" && transport != "mcp") {
+    Fail("request context transport is unsupported");
+  }
+}
+
+core::ProgramCycleStateDTO CheckedProgramCycleState(const std::string_view text) {
+  for (const auto candidate : {core::ProgramCycleStateDTO::kIdleAfterReset,
+                               core::ProgramCycleStateDTO::kStarting,
+                               core::ProgramCycleStateDTO::kRunning,
+                               core::ProgramCycleStateDTO::kStopping,
+                               core::ProgramCycleStateDTO::kTerminalAwaitingReset,
+                               core::ProgramCycleStateDTO::kInterventionOrRecovery,
+                               core::ProgramCycleStateDTO::kResetting,
+                               core::ProgramCycleStateDTO::kRecoveryRequired}) {
+    if (core::to_string(candidate) == text) return candidate;
+  }
+  Fail("Program cycle status has an unknown state");
+}
+
+void CheckProgramResetSceneAuthorization(
+    const core::ProgramResetSceneAuthorizationDTO &authorization) {
+  if (!core::ValidateProgramResetSceneAuthorization(authorization).ok()) {
+    Fail(authorization.reset_claim
+             ? "idle Program Reset scene authorization is invalid"
+             : "Program Reset scene authorization is invalid");
+  }
+}
+
+void CheckRequestId(const std::string_view text) {
+  if (text.empty() || text.size() > 64U ||
+      !std::all_of(text.begin(), text.end(), [](const char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+               (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-';
+      })) {
+    Fail("request context request_id is invalid");
+  }
+}
+
+double CheckedMass(const double mass_kg) {
+  if (mass_kg <= 0.0) {
+    Fail("mass_kg must be positive when present");
+  }
+  return mass_kg;
+}
+
+void CheckGraspLostResponse(const core::GraspLostResponseDTO &response) {
+  if (response.is_default()) {
+    Fail("on_grasp_lost equal to the defaults must be omitted");
+  }
+  if (!response.valid()) {
+    Fail("on_grasp_lost raise_alarm requires stop_motion and set_key must be "
+         "a non-empty key name");
+  }
+}
+
+void CheckMeshContentDigest(const std::string_view digest) {
+  if (!core::IsExactLowercaseSha256Digest(std::string(digest))) {
+    Fail("mesh_content_digest must be an exact sha256 digest");
+  }
+}
+
+core::RequestKey CheckedRequestKey(const std::string_view text,
+                                   const std::string_view label) {
+  const auto key = core::ParseRequestKey(std::string(text));
+  if (!key.has_value()) {
+    Fail(std::string(label) + " is not a request key");
+  }
+  return *key;
+}
+
+void CheckRequest(const core::SceneTransactionRequestDTO &request) {
+  if (!request.attribution.locally_valid() ||
+      !request.expected_projection_revision.valid()) {
+    Fail("scene transaction request is invalid");
+  }
+}
+
+} // namespace manyforge::scene::transaction_rules
 
 namespace manyforge::scene {
 
@@ -1904,6 +1964,11 @@ DecodeResolvedSceneCandidatePreviewRequest(const std::string_view bytes) {
     throw std::invalid_argument(
         "logical-scene codec: scene candidate request is not canonical JSON");
   }
+  return DecodeResolvedSceneCandidatePreviewRequest(root);
+}
+
+core::ResolvedSceneCandidatePreviewRequestDTO
+DecodeResolvedSceneCandidatePreviewRequest(const CanonicalValue &root) {
   logical_scene_codec_internal::ExactObject(root, 2U,
                                              "scene candidate request");
   std::optional<core::SceneFrameResolutionReceiptDTO> frame_resolution;
@@ -1915,8 +1980,8 @@ DecodeResolvedSceneCandidatePreviewRequest(const std::string_view bytes) {
             encoded_frame);
   }
   return core::ResolvedSceneCandidatePreviewRequestDTO{
-      logical_scene_codec_internal::DecodeRequest(ci::canonical_json(
-          logical_scene_codec_internal::Member(root, "request"))),
+      logical_scene_codec_internal::DecodeRequest(
+          logical_scene_codec_internal::Member(root, "request")),
       std::move(frame_resolution)};
 }
 
@@ -2010,6 +2075,11 @@ std::string EncodeCanonicalSceneTransactionRequest(
 core::SceneTransactionRequestDTO
 DecodeCanonicalSceneTransactionRequest(const std::string_view bytes) {
   return logical_scene_codec_internal::DecodeRequest(bytes);
+}
+
+core::SceneTransactionRequestDTO
+DecodeSceneTransactionRequest(const CanonicalValue &value) {
+  return logical_scene_codec_internal::DecodeRequest(value);
 }
 
 } // namespace manyforge::scene

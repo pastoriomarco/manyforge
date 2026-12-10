@@ -197,11 +197,6 @@ public:
   get_gripper_status(const std::string &) const override {
     return {};
   }
-  [[nodiscard]] core::Result<std::uint64_t>
-  stop_gripper(const std::string &, std::uint64_t,
-               std::uint64_t) override {
-    return unused<std::uint64_t>();
-  }
   [[nodiscard]] core::Result<void> reset_gripper(
       const std::string &, std::uint64_t, std::uint64_t) override {
     return core::Result<void>::Err(

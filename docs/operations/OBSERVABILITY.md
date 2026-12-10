@@ -116,13 +116,17 @@ operator launcher's `standard` profile):
 #### How the application ended
 
 When the application ends because a process exited, a stop signal came,
-`shutdown_runtime` was requested or the Manager failed (an internal error, or
-a failed start of the processes that start after the first baseline), the
+`shutdown_runtime` was requested, the Manager failed (an internal error, or
+a failed start of the processes that start after the first baseline), or the
+execution host's event stream was lost while the host was still running, the
 Manager keeps that first event in memory and, once its stop has ended, writes
 it once to `current/manager-run/application-end.json`
 (`manyforge.application_end.v1`): `ended_by` (`process_exit`, `stop_signal`,
-`shutdown_runtime` or `manager_failure`), `process` (for `process_exit`: its
-`role`, `pid`, `exit_status` or `signal`, and `core_dumped`; otherwise null)
+`shutdown_runtime`, `manager_failure` or `execution_host_stream_lost`, its
+reason in the Manager's log line), `process` (for `process_exit`: its
+`role`, `pid`, `exit_status` or `signal`, and `core_dumped`; for
+`execution_host_stream_lost`: the execution host's exit that the stop
+reaped, when there was one; otherwise null)
 and `ended_at_wall` (UTC). A Manager that fails while it starts up, or is
 killed, writes no file; a failed write is logged as
 `application end record not written: …`. After the Manager exits, the
@@ -188,10 +192,11 @@ The browser mounts only the current summary page and requests detail on
 selection.
 
 History never holds up the cell. A record it cannot take (its queue of 1024
-is full) or cannot write is dropped and counted, logged once per loss
-episode, and motion is not affected. While records are being lost, the
-History health reports `available: false` and the alarm "History is missing
-records" is active; both clear by themselves once History has written its
+is full; beyond that, 194 places only Stop records use) or cannot write is
+dropped and counted, logged once per loss episode, and motion is not
+affected. While records are being lost, the History health reports
+`available: false` and the alarm "History is missing records" is active;
+both clear by themselves once History has written its
 queue empty again. If the alarm stays, check the disk.
 
 ### Collision-check timing
@@ -273,7 +278,7 @@ and the report that lists it as unfinished.
 
 History also records what was asked of the components and the cell, once per
 terminal, with the typed error code and message (each payload's
-`schema_version` is `manyforge.activity_event.v4`):
+`schema_version` is `manyforge.activity_event.v5`):
 
 - `component_action_finished` — one per component action (Prepare, Enable,
   Disable, Recover, Reset position, Power off, Reboot, Sim reset), whoever
@@ -313,13 +318,19 @@ terminal, with the typed error code and message (each payload's
   `program_runner:<start>`), not the time History received it. The
   payload has `subject` (the node type, for example `motion.move_to_pose`),
   `outcome` (`succeeded`, `failed`, `interrupted`, `stopped`, `preempted`,
-  `not_started`),
+  `stopped_by_earlier_failure`, `not_started`),
   `error` (only when `failed` or `interrupted`: `code`, `message` and the
   node's bounded `details` when it has them; for `not_started`, its cause),
   and `attempt`: the
   `program_run_id`, `node_instance_id`, `node_attempt_id`, `started_at_wall`,
-  `finished_at_ns`, `finished_at_wall`, `duration_ms` and, for a scene node,
-  `scene_operation` and `scene_resource_id` (null otherwise). The runner
+  `finished_at_ns`, `finished_at_wall`, `duration_ms`, for a scene node
+  `scene_operation` and `scene_resource_id` (null otherwise), `caused_by`
+  (for `stopped_by_earlier_failure`: the `node_attempt_id` and
+  `node_instance_id` of the attempt whose failure stopped this one; null
+  otherwise), `ended_by` (how a motion ended: `target`, `commit`,
+  `condition` or `end_reached`; null otherwise) and `assessment` (the
+  execution host's assessment of the operation the attempt ended on; null
+  when there was none, and in a `program_flight_recorder`). The runner
   sends these events in batches; any it could not deliver are counted in
   `node_attempts.lost_count` of `GET /api/program/diagnostics/health`. Severity: WARN when failed, otherwise
   INFO; a failed condition node is ordinary control flow. Filter a run's node

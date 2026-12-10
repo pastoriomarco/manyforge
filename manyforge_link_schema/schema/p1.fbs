@@ -1,0 +1,444 @@
+// P1 program-command.sock (Manager -> Program engine) and M1 manager-run.sock
+// (Headless -> Manager, relayed to P1): the request.
+//
+// Transport (OD-470 (aw) N8, worktrees/DESIGN-042-instant-arrival.md §2.6): P1
+// is ONE persistent SEQPACKET connection from the Manager (P2's single-client
+// pattern), read by the engine's loop from its epoll set (no intake thread, no
+// table of pending connections). The first frame each way is a Hello (common.fbs;
+// roles manager / program_runner) carrying the schema version (OD-470 (j)); a
+// mismatch is an error frame with `link_schema_version_mismatch` and the close
+// (OD-470 (v)). Then the Manager sends requests and the engine answers each one,
+// in request order, on the same connection (p1_reply.fbs); the engine accepts a
+// command at once and sends its reply with a non-blocking send (the socket buffer
+// the only buffer; a Manager that stops reading is a link fault, as on P2). Each
+// reply carries `status_sequence` (M10). Today (0.4.1): one request and one reply
+// per connection (program_link.hpp:47-57).
+// M1 keeps one request per connection (the Manager's relay workers, OD-470 (ay)),
+// with the same frames: the client's Hello and its request sent back to back,
+// the Manager's Hello and its reply (no added wait: SEQPACKET keeps both).
+//
+// Strict (OD-470 (s), (bb)): a frame that does not verify, or a request with a
+// member the schema does not have, is refused with a typed error; the engine's
+// internal `_recovery_*` members (run_owner.cpp:502-507) are no wire members, so
+// no external sender can set them.
+//
+// M1 reuses this root (OD-470 (w), N-INDEPENDENT-REACTION-042.md rev. 2 §3):
+// M1 carries exactly P1's requests, relayed to P1 unchanged
+// (manager_run_relay_internal.hpp:221-248, I-141), plus the four status reads
+// the Manager now answers from its P2 state (`cycle_status`, `read_run`,
+// `read_runtime_controls`, `runs`; marked "Manager" below), which the engine
+// no longer serves. The Manager's own answers on M1 (busy I-142, a P1
+// transport failure I-143, the run-start check I-145, the silence gate I-146)
+// are LinkError replies of p1_reply.fbs.
+//
+// JSON today: {"api_version": "manyforge.program_command.v1", "command":
+// <name>, "request": {...members}} (engine_surface.cpp:453-467). Here the
+// union value's name is the view-only member `command` (json_discriminator on
+// a member that is no field, common.fbs); its table holds `request`'s members.
+// Scoped commands keep today's {program_run_id, body} with the run named
+// twice (engine_surface.cpp:482-503 compares them: `program_run_path_invalid`).
+//
+// Producers: Headless models.py (manyforge_headless_api; each body is a
+// pydantic model_dump: Optional members are always present, null when unset)
+// through program_runner_client.py; the Manager (manager_daemon.cpp:8546
+// node_availability). Fixtures: manyforge_program_engine/test/fixtures/
+// real_producers/p1/*.json. Consumer: the engine's ProgramCommandIntake
+// (engine_surface.cpp:449-649) and CycleOwner::OnOperatorCommand
+// (cycle_owner.cpp:307-460). Paths are of the 0.4.1 tree (e2e-fix-1203).
+include "shared.fbs";
+include "error_details.fbs";
+
+namespace manyforge.link;
+
+// --- shared members --------------------------------------------------------
+
+// The request context every keyed command carries (models.py:267-288
+// RequestContext): `request_key` (Headless forms it, 32 hex; the engine
+// requires a non-empty string on keyed routes, engine_surface.cpp:509-517)
+// and `source_label` (<= 128 bytes NFC, no control characters, models.py:41;
+// History keeps it only as text, cycle_owner.cpp:996-1001).
+// The command tables hold the two members inline, as today's bodies do
+// (shared.fbs RequestContext is the nested form of other links).
+
+/// The table of a request with no members: health, diagnostic_health,
+/// cycle_status, read_persistent_values, reconcile_persistent_values
+/// (engine_surface.cpp:525-531 exact `{}`; reconcile's body is ignored,
+/// cycle_owner.cpp:2537).
+table P1NoMembers {}
+
+/// `{program_run_id}` exactly: read_run, read_runtime_controls,
+/// read_runtime_blackboard (engine_surface.cpp:546-615;
+/// program_runner_client.py:338-349).
+table P1RunRead {
+  program_run_id:ulong;
+}
+
+/// runs (Manager): `{active_only?, limit?}` (engine_surface.cpp:617-632;
+/// producer program_runner_client.py:263-273 always sends both).
+table P1RunsRead {
+  active_only:bool = false;
+  /// 1..4096 (engine_surface.cpp:625; kMaximumRetainedRunStatuses
+  /// engine_surface.hpp:81).
+  limit:ulong = 128;
+}
+
+// --- node_availability (keyless, the loop answers; no row) -----------------
+
+/// `applied.source` (cycle_owner.cpp:2686-2689).
+table P1AppliedSource {
+  record_digest:string (required);
+}
+
+/// `applied`: exactly 7 members (cycle_owner.cpp:2680-2690, I-082).
+/// Producers manager_daemon.cpp:8540-8550 (run-start check), service.py:1610.
+table P1AppliedIdentities {
+  graph_revision:string (required);
+  node_environment_digest:string (required);
+  program_binding_id:string (required);
+  program_revision:string (required);
+  retained_bundle_id:string (required);
+  scenario_id:string (required);
+  source:P1AppliedSource (required);
+}
+
+table P1NodeAvailabilityRequest {
+  applied:P1AppliedIdentities (required);
+}
+
+// --- start_run (keyed) -----------------------------------------------------
+
+/// models.py:749-761 ProgramRunStartRequest; consumer cycle_owner.cpp:486-571,
+/// 806-822 (History keeps `source_label`). I-049..I-053.
+table P1StartRunRequest {
+  request_key:string (required);
+  source_label:string (required);
+  /// ^[a-z][a-z0-9_.-]*$, 1..128 (models.py:752-755).
+  scenario_id:string (required);
+  source_document_digest:string (required);
+  expected_applied_record_digest:string (required);
+  /// The Draft revision the operator saw, compared with the Applied
+  /// `program_revision` (cycle_owner.cpp:567-571; models.py:760 sha256 text).
+  draft_program_revision:string (required);
+}
+
+// --- reset_cycle (keyed) ---------------------------------------------------
+
+/// models.py:833-847 ProgramCycleResetRequest; consumer cycle_owner.cpp:1032-1098
+/// (fences I-054..I-058). The three options are plain bools (absent = false).
+table P1ResetCycleRequest {
+  request_key:string (required);
+  source_label:string (required);
+  reload_initial_scene:bool = false;
+  reset_robot_position:bool = false;
+  reset_stored_values:bool = false;
+  program_run_id:ulong = null (nullable);
+  expected_cycle_generation:ulong;
+  expected_claim_generation:ulong = null (nullable);
+  terminal_reference:string (nullable);
+  settlement_evidence_digest:string (nullable);
+}
+
+// --- apply_recovery_action (keyed) -----------------------------------------
+
+/// models.py:955-973 CycleRecoveryActionRequest; consumer run_owner.cpp:846-1006,
+/// cycle_owner.cpp:380-412 (I-059..I-061).
+table P1RecoveryActionRequest {
+  request_key:string (required);
+  source_label:string (required);
+  offer_id:string (required);
+  offer_revision:ulong;
+  /// A recovery action of the offer, or the option id answering an operator
+  /// question (authored ids; models.py:962-966).
+  action_id:string (required);
+  /// <= 1024 bytes NFC (models.py:57 MAX_STOP_REASON_BYTES).
+  reason:string (nullable);
+}
+
+// --- prepare_applied_scene (keyless route; the reply comes at its end) ------
+
+/// models.py:764-783 ProgramScenePreparationRequest; consumer
+/// cycle_owner.cpp:1786-1813 (I-078, I-079).
+table P1ScenePreparationRequest {
+  /// Minted by Headless (service.py:1945, 2116); the route is keyless
+  /// (engine_surface.cpp:103), so the row shows null when it is absent.
+  request_key:string (nullable);
+  source_label:string (required);
+  clear_empty_scene:bool = false;
+  /// null: a direct clear of the canonical empty Scene.
+  expected_applied_record_digest:string (nullable);
+  /// Echoed only in an `authoring_not_ready` refusal's details (I-079).
+  expected_admission_generation:ulong;
+  /// Set exactly for a direct clear (models.py:776-783).
+  expected_publication_generation:ulong = null (nullable);
+}
+
+// --- stored values (keyed, no cycle-state gate) ----------------------------
+
+/// models.py:904-933 PersistentKeyValueResetRequest; consumer
+/// stored_value_commands.cpp:97-239 (I-074, I-075).
+table P1PersistentValueResetRequest {
+  request_key:string (required);
+  source_label:string (required);
+  project_path:string (required);
+  /// <= 256 bytes NFC (models.py:39).
+  key:string (required);
+  expected_program_revision:string (required);
+  /// Present together with `expected_run_revision` exactly while a run holds
+  /// the values (models.py:927-932; stored_value_commands.cpp:31-39).
+  program_run_id:ulong = null (nullable);
+  expected_run_revision:ulong = null (nullable);
+}
+
+/// models.py:935-938 PersistentKeyValueSetRequest.
+table P1PersistentValueSetRequest {
+  request_key:string (required);
+  source_label:string (required);
+  project_path:string (required);
+  key:string (required);
+  expected_program_revision:string (required);
+  program_run_id:ulong = null (nullable);
+  expected_run_revision:ulong = null (nullable);
+  /// The key's value, of its declared type (checked against the declaration,
+  /// `persistent_key_value_invalid`, stored_value_commands.cpp:97-188).
+  value:ProgramValue (required, json_bare);
+}
+
+/// models.py:890-901 PersistentKeyValuesClearRequest.
+table P1PersistentValuesClearRequest {
+  request_key:string (required);
+  source_label:string (required);
+  project_path:string (required);
+}
+
+// --- scoped run commands: {program_run_id, body} ---------------------------
+
+/// start_motion / resume_motion body: models.py:796-829
+/// ProgramSelectionStartRequest / ProgramSelectionResumeRequest; consumer
+/// run_owner.cpp:135-155, 434-541 (I-062..I-064).
+table P1SelectionReleaseBody {
+  request_key:string (required);
+  source_label:string (required);
+  program_run_id:ulong;
+  /// <= 4096 bytes NFC (models.py:55).
+  reason:string (nullable);
+  /// Group ids (^[a-z][a-z0-9_.-]*$, <= 128 each) or ["all"] (models.py:806-813,
+  /// default ["all"]). The engine's internal `group_id` and `_recovery_*`
+  /// members (run_owner.cpp:502-507, 985-992) are not wire members.
+  group_ids:[string] (required);
+  expected_hold_revision:ulong;
+}
+table P1SelectionReleaseRequest {
+  program_run_id:ulong;
+  body:P1SelectionReleaseBody (required);
+}
+
+/// prepare_manual_handover body: models.py ProgramManualHandoverRequest;
+/// consumer run_owner.cpp:708-777 (I-068, I-069; no fixture).
+table P1ManualHandoverBody {
+  request_key:string (required);
+  source_label:string (required);
+  program_run_id:ulong;
+  reason:string (nullable);
+  expected_run_revision:ulong;
+  /// The Kernel operation (manual_handover set; models.py exact_parent).
+  operation:OperationIntent (required);
+}
+table P1ManualHandoverRequest {
+  program_run_id:ulong;
+  body:P1ManualHandoverBody (required);
+}
+
+/// resume_halt body: models.py:849-868 ProgramHaltResumeRequest; consumer
+/// cycle_owner.cpp:441-455, run_owner.cpp:663-686 (I-065..I-067).
+table P1ResumeHaltBody {
+  request_key:string (required);
+  source_label:string (required);
+  program_run_id:ulong;
+  expected_run_revision:ulong;
+  /// OD-498 (d): one bound, the audit's (p2.fbs P2AuditHaltResumed.reason);
+  /// a longer reason is refused at P1 intake (program_command_port.cpp,
+  /// `program_selection_invalid`).
+  reason:string (nullable, capacity: "text");
+}
+table P1ResumeHaltRequest {
+  program_run_id:ulong;
+  body:P1ResumeHaltBody (required);
+}
+
+/// write_runtime_blackboard body: models.py:880-887 RuntimeBlackboardWriteRequest;
+/// consumer run_owner.cpp:1510-1534 (I-070).
+table P1BlackboardWriteBody {
+  request_key:string (required);
+  source_label:string (required);
+  program_run_id:ulong;
+  expected_run_revision:ulong;
+  key:string (required);
+  /// The key's value, of its declared type (any type a run key may hold).
+  value:ProgramValue (required, json_bare);
+}
+table P1BlackboardWriteRequest {
+  program_run_id:ulong;
+  body:P1BlackboardWriteBody (required);
+}
+
+/// models.py:941 `outcome: Literal["succeeded", "failed"]`.
+enum P1ManualOutcome : ubyte { succeeded, failed }
+
+/// stage_manual_result body: models.py:941-953 ManualResultStageRequest;
+/// consumer run_owner.cpp:1164-1275 (I-071..I-073).
+table P1ManualResultBody {
+  request_key:string (required);
+  source_label:string (required);
+  program_run_id:ulong;
+  expected_run_revision:ulong;
+  node_instance_id:string (required);
+  node_attempt_id:ulong;
+  outcome:P1ManualOutcome;
+  /// Written on success to the leaf's written key, of that key's declared
+  /// type (run_owner.cpp:1248-1275); null: none.
+  output:ProgramValue (nullable, json_bare);
+}
+table P1ManualResultRequest {
+  program_run_id:ulong;
+  body:P1ManualResultBody (required);
+}
+
+/// node_preview.cpp:97 kNodePreviewRequestSchema.
+enum P1NodePreviewRequestSchema : ubyte {
+  v2 (json: "manyforge.program_node_correction_preview_request.v2")
+}
+
+/// One proposed input (models.py:3050-3055 ProposedNodeInputRequest;
+/// node_preview.cpp:136-145 exactly {path, value}).
+table P1ProposedInput {
+  /// A value path into the node's parameters, 1..512 bytes (models.py:3053).
+  path:string (required);
+  // Value: a node parameter's value at `path`; node parameters are open
+  // until they are generated from node_catalog.yaml (node_parameters.fbs,
+  // l2.fbs ProgramNode.parameters; OD-470 (y)). Typed with them.
+  value:Value (required);
+}
+
+/// preview_node_correction body (scoped, keyed at the surface, no row):
+/// models.py:3057-3089 ProgramNodeCorrectionPreviewRequest; consumer
+/// node_preview.cpp:97-147, cycle_owner.cpp:2718-2733 (I-084).
+table P1NodePreviewBody {
+  schema_version:P1NodePreviewRequestSchema;
+  request_key:string (nullable);
+  program_run_id:ulong;
+  program_revision:string (required);
+  program_binding_id:string (required);
+  node_instance_id:string (required);
+  node_attempt_id:ulong;
+  /// Unique paths (node_preview.cpp:141). Headless allows at most 64
+  /// (models.py:3047); the engine has no bound (I-084).
+  proposed_inputs:[P1ProposedInput] (required);
+}
+table P1NodePreviewRequest {
+  program_run_id:ulong;
+  body:P1NodePreviewBody (required);
+}
+
+/// candidate_value_capacity (OD-470 (ap), proposed form; S3's
+/// CandidateCapacityExcess run_starter.hpp:85-93): the read behind Composer's
+/// Apply-time capacity warning. The candidate Program's `value_capacity` and
+/// its persistent key names (the caller takes both from the candidate it is
+/// about to Apply, so the engine parses no Program); the engine checks the
+/// stored values of those keys in its current persistent register (the one
+/// read_persistent_values answers) against that capacity. New (no 0.4.1
+/// counterpart). Read, loop: it answers fresh from the register.
+table P1CandidateCapacityRequest {
+  /// Absent: the defaults (OD-470 (ad): text 64 KiB, lists 4096 items).
+  value_capacity:ValueCapacitySetting (omittable);
+  /// The candidate's keys with persistence `persistent` (program.py:2245).
+  persistent_keys:[string] (required);
+}
+
+// --- the request -------------------------------------------------------------
+
+/// The 24 routes of 0.4.1 (engine_surface.cpp:79-117) and the new
+/// candidate_value_capacity read (OD-470 (ap)). "read" = the silence gate
+/// passes it (engine_silence_internal.hpp:41-145, I-146); "Manager" = M1
+/// only, answered by the Manager from its P2 state (OD-470 (w)).
+union P1Command (reply_union: "P1Answer") {
+  health:P1NoMembers (reply: "health"),                                                           // read
+  diagnostic_health:P1NoMembers (reply: "diagnostic_health"),                                     // read
+  node_availability:P1NodeAvailabilityRequest (reply: "node_availability"),                       // read, keyless, loop
+  preview_node_correction:P1NodePreviewRequest (reply: "node_correction_preview"),                // read, loop, scoped
+  read_runtime_blackboard:P1RunRead (reply: "runtime_blackboard_values"),                         // read, loop (OD-470 (w))
+  read_persistent_values:P1NoMembers (reply: "persistent_values"),                                // read, loop (OD-470 (w))
+  cycle_status:P1NoMembers (reply: "program_cycle"),                                              // read, Manager
+  read_run:P1RunRead (reply: "run_status"),                                                       // read, Manager
+  read_runtime_controls:P1RunRead (reply: "runtime_controls"),                                    // read, Manager
+  runs:P1RunsRead (reply: "run_index"),                                                           // read, Manager
+  reconcile_persistent_values:P1NoMembers (reply: "command_reply"),                               // keyless
+  start_run:P1StartRunRequest (reply: "command_reply"),
+  prepare_applied_scene:P1ScenePreparationRequest (reply: "scene_preparation scene_preparation_replay"),  // keyless
+  reset_cycle:P1ResetCycleRequest (reply: "command_reply"),
+  apply_recovery_action:P1RecoveryActionRequest (reply: "command_reply"),
+  set_persistent_value:P1PersistentValueSetRequest (reply: "command_reply"),
+  reset_persistent_value:P1PersistentValueResetRequest (reply: "command_reply"),
+  clear_persistent_values:P1PersistentValuesClearRequest (reply: "command_reply"),
+  resume_motion:P1SelectionReleaseRequest (reply: "command_reply"),                               // scoped
+  start_motion:P1SelectionReleaseRequest (reply: "command_reply"),                                // scoped
+  prepare_manual_handover:P1ManualHandoverRequest (reply: "command_reply"),                       // scoped
+  resume_halt:P1ResumeHaltRequest (reply: "command_reply"),                                       // scoped
+  write_runtime_blackboard:P1BlackboardWriteRequest (reply: "command_reply"),                     // scoped
+  stage_manual_result:P1ManualResultRequest (reply: "command_reply"),                             // scoped
+  candidate_value_capacity:P1CandidateCapacityRequest (reply: "candidate_value_capacity")     // read, loop (OD-470 (ap))
+}
+
+/// P1's fixed bounds, shared by both ends (OD-498 (f), C16: a process ceiling,
+/// one constant): `slots` is the Manager's relay slots, each with at most one
+/// request in the engine (OD-470 (ay), (bd) 95), so the engine keeps one
+/// record per slot. Read in C++ as link::P1Bound::slots.
+enum P1Bound : ubyte { slots = 64 }
+
+/// The id of a P1 request (OD-470 (bd) 95): the Manager's relay worker slot
+/// (one of its fixed P1Bound.slots relay workers, OD-470 (ay)) plus that
+/// slot's generation (raised by one for each request the slot sends), so a
+/// reply names the request it answers without any table: the slot is the
+/// worker that waits for it, the generation tells a late reply to an earlier
+/// request of the same slot apart. The engine echoes it in the reply unchanged
+/// (p1_reply.fbs P1ReplyFrame.request_id); it never interprets it.
+table P1RequestId {
+  /// The relay worker slot, < P1Bound.slots (the Manager's fixed relay workers).
+  slot:ubyte;
+  generation:ulong;
+}
+
+/// A request frame: JSON `{command, request}` as today.
+table P1RequestFrame {
+  /// On P1 always written by the Manager (OD-470 (bd) 95); a P1 frame without
+  /// it is a malformed message on a persistent link (an error frame, then the
+  /// close; OD-470 (s)), since its reply could not name it. Absent on M1 (one
+  /// request per connection: the connection names it) and in today's JSON,
+  /// which has no such member.
+  request_id:P1RequestId (omittable);
+  /// JSON: `request` holds the value's table; `command` its name.
+  request:P1Command (required, json_tag: "", json_discriminator: "command");
+}
+
+/// Manager (or M1 client) -> engine (or Manager): its Hello, then requests.
+/// An error frame ends the connection (a schema version mismatch).
+union P1RequestMessage {
+  hello:Hello,
+  request:P1RequestFrame,
+  error:ErrorFrame
+}
+
+/// request_bytes: kMaximumProgramCommandRequestBytes
+/// (manyforge_headless/include/manyforge_headless/program_link.hpp:94, 1 MiB;
+/// the engine's own bound engine_surface.cpp:22). The reply root is
+/// p1_reply.fbs P1Reply.
+/// path "cold": P1/M1 carry operator commands and reads; Stop and Halt go on
+/// execution-control.sock (gateway_core.cpp:82-89), and no P1 command is
+/// cancel or feedback.
+table P1Request (schema_version: "1", json_api_version: "manyforge.program_command.v1",
+                 request_bytes: "1048576", path: "cold") {
+  /// JSON: the frame's members inline beside `api_version` (today's shape).
+  message:P1RequestMessage (required, json_tag: "", json_inline);
+}
+
+root_type P1Request;
+file_identifier "MFP1";

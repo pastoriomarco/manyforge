@@ -206,7 +206,9 @@ def _generate_p1_fixtures() -> dict[str, tuple[str, dict[str, Any]]]:
         node_instance_id="node_1",
         node_attempt_id=2,
         outcome="succeeded",
-        output={"operator_note": "verified"},
+        # A ProgramValue (shared.fbs ProgramValue: no object arm); the
+        # node's declared output is a string.
+        output="verified",
     )
     fixtures["stage_manual_result"] = (
         "manyforge_headless_api/models.py:ManualResultStageRequest",
@@ -340,122 +342,121 @@ def _generate_p1_fixtures() -> dict[str, tuple[str, dict[str, Any]]]:
 
 
 def _generate_l3_fixtures() -> dict[str, tuple[str, dict[str, Any]]]:
-    """Run the REAL ModelReceiver to capture exact L3 result/interrupted/refusal frames."""
+    """Run the REAL ModelReceiver over the REAL ModelNodeService.
+
+    Only the external model endpoint (the transport), the scene source and
+    the audit sink are stand-ins: the receiver tests' own
+    (manyforge_model_receiver/tests/test_model_service.py), with a fixed
+    clock so the metadata is reproducible.
+    """
     from manyforge_model_receiver.receiver import ModelReceiver
-    from manyforge_model_receiver.service import ModelNodeFailure
+    from manyforge_model_receiver.tests import test_model_service as ms
+    from manyforge_behavior.assistant_program_port import ProgramModelResponse
 
     class _CaptureLink:
         def __init__(self) -> None:
-            self.results: list[tuple[int, dict[str, Any]]] = []
-            self.refusals: list[tuple[int, str, str, dict[str, Any]]] = []
-            self.done = threading.Event()
+            self.answers: dict[int, tuple[str, Any]] = {}
+            self.answered = threading.Event()
 
         def next_request(self, timeout_s: float) -> dict[str, Any] | None:
             return None
 
-        def send_result(self, request_id: int, value: dict[str, Any]) -> bool:
-            self.results.append((request_id, value))
-            self.done.set()
+        # receiver.py ReceiverLink (OD-499 (62) B14): an answer names the
+        # request's `command`; a refusal may name its History record.
+        def send_result(self, request_id: int, command: str, value: dict[str, Any]) -> bool:
+            self.answers.setdefault(request_id, ("result", value))
+            self.answered.set()
             return True
 
         def send_refusal(
             self,
             request_id: int,
+            command: str,
             code: str,
             message: str,
             details: dict[str, Any],
+            history_event_id: str | None = None,
         ) -> bool:
-            self.refusals.append((request_id, code, message, details))
-            self.done.set()
+            self.answers.setdefault(request_id, ("refusal", (code, message, details)))
+            self.answered.set()
             return True
 
         def close(self) -> None:
             pass
 
-    def _sample_request(request_id: int) -> dict[str, Any]:
-        return {
-            "request_id": request_id,
-            "program_run_id": 7,
-            "node": {"node_instance_id": "ask_1", "node_attempt_id": 1},
-            "element": {"kind": "model"},
-            "command": "assistant.query_model",
-            "members": {
-                "parameters": {"output_key": "answer", "timeout_s": 10.0},
-                "blackboard": {},
-                "context": {},
-            },
-        }
+        def wait(self, request_id: int) -> tuple[str, Any]:
+            for _ in range(5_000):
+                if request_id in self.answers:
+                    return self.answers[request_id]
+                self.answered.wait(0.001)
+            raise AssertionError("the model receiver did not answer")
+
+    def _service(transport: Any) -> Any:
+        return ms._service(transport, clock_ns=lambda: 0)
+
+    def _query(attempt: str) -> Any:
+        return ms._query(
+            ms._query_parameters(ms._sphere_context(with_cube=True)), attempt=attempt
+        )
 
     fixtures: dict[str, tuple[str, dict[str, Any]]] = {}
 
-    # 1. Normal ok result via real ModelReceiver._run
-    class _OkService:
-        def open(self, call: Any) -> None:
-            pass
-
-        def run(self, call: Any) -> dict[str, Any]:
-            return {
-                "output": {"target_id": "part_a", "confidence": 0.95},
-                "metadata": {"latency_ms": 12, "provider": "real_producer_fixture"},
-                "completed_at_s": 0.01,
-            }
-
-        def commit_active_model_attempt(self, *args: Any, **kwargs: Any) -> bool:
-            return True
-
+    # 1. A query_model result.
     link_ok = _CaptureLink()
-    recv_ok = ModelReceiver(link_ok, _OkService())
-    recv_ok.dispatch(_sample_request(1))
-    assert link_ok.done.wait(5.0), "ModelReceiver ok result timed out"
-    recv_ok.close()
+    receiver = ModelReceiver(link_ok, _service(ms._ModelTransport([ms._selected_response()])))
+    try:
+        receiver.dispatch(ms._request(_query("fixture-ok"), 1))
+        kind, value = link_ok.wait(1)
+    finally:
+        receiver.close()
+    assert kind == "result", value
     fixtures["model_result_ok"] = (
-        "manyforge_model_receiver/receiver.py:ModelReceiver._run(ok)",
-        {"ok": True, "value": link_ok.results[0][1]},
+        "manyforge_model_receiver/receiver.py:ModelReceiver._run(ok)"
+        "/service.py:ModelNodeService._query_model",
+        {"ok": True, "value": value},
     )
 
-    # 2. Interrupted result via real ModelReceiver._run with cancel_event set
-    class _CancelService:
-        def open(self, call: Any) -> None:
-            pass
-
-        def run(self, call: Any) -> dict[str, Any]:
-            call.cancel_event.set()
-            return {"output": "ignored", "metadata": {}}
-
-        def commit_active_model_attempt(self, *args: Any, **kwargs: Any) -> bool:
-            return True
-
+    # 2. The engine's cancel of an open query: interrupted.
+    transport = ms._LateModelTransport(ms._selected_response())
     link_cancel = _CaptureLink()
-    recv_cancel = ModelReceiver(link_cancel, _CancelService())
-    recv_cancel.dispatch(_sample_request(2))
-    assert link_cancel.done.wait(5.0), "ModelReceiver interrupted result timed out"
-    recv_cancel.close()
+    receiver = ModelReceiver(link_cancel, _service(transport))
+    try:
+        receiver.dispatch(ms._request(_query("fixture-cancel"), 1))
+        assert transport.started.wait(timeout=5.0), "the model transport was not called"
+        receiver.dispatch(
+            {"request_id": 2, "command": "cancel", "members": {"target_request_id": 1}}
+        )
+        kind, value = link_cancel.wait(1)
+    finally:
+        transport.release.set()
+        receiver.close()
+    assert kind == "result", value
     fixtures["model_result_interrupted"] = (
-        "manyforge_model_receiver/receiver.py:ModelReceiver._run(cancelled)",
-        {"ok": True, "value": link_cancel.results[0][1]},
+        "manyforge_model_receiver/receiver.py:ModelReceiver._cancel",
+        {"ok": True, "value": value},
     )
 
-    # 3. Refusal via real ModelReceiver._answer_failure
-    class _FailService:
-        def open(self, call: Any) -> None:
-            pass
-
-        def run(self, call: Any) -> dict[str, Any]:
-            raise ModelNodeFailure(
-                "model_confidence_below_threshold",
-                "model confidence 0.42 is below minimum 0.80",
-                details={"confidence": 0.42, "minimum_confidence": 0.80},
-            )
-
-        def commit_active_model_attempt(self, *args: Any, **kwargs: Any) -> bool:
-            return True
-
+    # 3. A confidence below the authored minimum: the receiver's refusal.
+    low = ProgramModelResponse(
+        tool_name="select_scene_object",
+        tool_arguments={
+            "confidence": 0.5,
+            "matched_attributes": ["shape=sphere"],
+            "outcome": "selected",
+            "reason": "low confidence",
+            "selected_object_id": "sphere_part",
+        },
+        model_version="selection-model-v1.2",
+    )
     link_fail = _CaptureLink()
-    recv_fail = ModelReceiver(link_fail, _FailService())
-    recv_fail.dispatch(_sample_request(3))
-    assert link_fail.done.wait(5.0), "ModelReceiver refusal timed out"
-    recv_fail.close()
-    _rid, code, message, details = link_fail.refusals[0]
+    receiver = ModelReceiver(link_fail, _service(ms._ModelTransport([low])))
+    try:
+        receiver.dispatch(ms._request(_query("fixture-refusal"), 1))
+        kind, answer = link_fail.wait(1)
+    finally:
+        receiver.close()
+    assert kind == "refusal", answer
+    code, message, details = answer
     fixtures["model_refusal"] = (
         "manyforge_model_receiver/receiver.py:ModelReceiver._answer_failure",
         {

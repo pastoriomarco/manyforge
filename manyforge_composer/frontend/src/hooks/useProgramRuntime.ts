@@ -302,7 +302,7 @@ export function programRunProjectionKey(value: ProgramRunStatus | null): string 
   return value === null
     ? 'none'
     : `${value.capture.programRunId}:`
-      + `${value.runRevision}:${value.nodeStatusRevision}`;
+      + `${value.runRevision}:${value.nodeStatusRevision}:${value.valuesRevision}`;
 }
 
 function controlsKey(value: ProgramRuntimeControlProjection | null): string {

@@ -1,6 +1,6 @@
 schema_version: manyforge.operator_alarm_catalog.v1
 catalog_version: 2.13.0
-descriptor_digest: sha256:91ecd935863feb4c6aa72700ab88b846cfd55a07d66f29efdbfae871254b9fde
+descriptor_digest: sha256:c59c4c1404b2bb7712ae53c31f8840c65fa66c3d97372316d4a280960003ddf9
 definitions:
   - definition_id: manyforge.motion.runtime_collision
     version: 2
@@ -405,6 +405,35 @@ definitions:
     acknowledgement_required: false
     acknowledgement_reason_required: false
     requires_motion_attention: true
+    max_evidence_refs: 1
+
+  - definition_id: manyforge.runtime.manager_descriptors_exhausted
+    version: 1
+    title: Manager ran out of file descriptors
+    message_template: "The Manager ran out of file descriptors and stopped accepting new commands; restart ManyForge"
+    alarm_class: runtime_health
+    priority: high
+    priority_rationale: >-
+      A ManyForge defect stops the Manager from taking new commands; the
+      operator must restart ManyForge to restore them.
+    consequence: >-
+      One of ManyForge's parts held more file descriptors than its limit
+      allows, so the Manager stopped accepting new commands. Commands already
+      accepted finish. The details name the connection that hit the limit and
+      whether the process or the system limit was reached.
+    operator_response: >-
+      Collect the logs and report the defect, then restart ManyForge.
+      Acknowledge the alarm to move it to History. Acknowledgement does not
+      clear the fault.
+    scope_fields: [subject_kind, subject_id, resource_ids]
+    set_authority: manyforge.headless.manager_fault_condition
+    clear_authority: manyforge.headless.manager_fault_condition
+    adapter_id: manyforge.alarm_adapter.runtime_health_condition
+    runtime_modes:
+      - all
+    acknowledgement_required: true
+    acknowledgement_reason_required: false
+    requires_motion_attention: false
     max_evidence_refs: 1
 
   - definition_id: manyforge.runtime.kernel_internal_fault

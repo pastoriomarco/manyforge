@@ -1,140 +1,149 @@
-// S2.5: the engine's liveness answers (P3, `program_runner_liveness.v3`),
-// its fence, its internal-error fault (OD-411 R19), the progress counter of
-// a silent engine (OD-418 (3)) and the Manager-loss rule (DL-31). Reference
-// (kept): manyforge_program_runner/tests/test_liveness.py, protocol half;
-// the socket half is manyforge_headless's test_program_engine_sockets.cpp.
+// S2.5: the engine's liveness answers (P3, p3.fbs "MFP3",
+// `program_runner_liveness.v3`), its fence, its internal-error fault (OD-411
+// R19), the progress counter of a silent engine (OD-418 (3)) and the
+// Manager-loss rule (DL-31). The requests are encoded as the Manager encodes
+// them (manager_daemon.cpp EncodeP3). Reference (kept):
+// manyforge_program_runner/tests/test_liveness.py, protocol half; the socket
+// half is manyforge_headless's test_program_engine_sockets.cpp.
 
 #include "engine_test_support.hpp"
 
 #include "manyforge_program_engine/engine_liveness.hpp"
-#include "manyforge_program_engine/json_text.hpp"
+#include "manyforge_program_engine/eventfd_waiter.hpp"
 
 #include <manyforge_content_identity/content_identity.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/p3_encode.generated.hpp>
+
+#include <sys/socket.h>
+#include <unistd.h>
 
 #include <atomic>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace manyforge::program_engine::test {
 namespace {
 
-using Object = CanonicalValue::Object;
+namespace catalog = link::catalog;
 
-CanonicalValue Num(const double value) { return CanonicalValue(value); }
-CanonicalValue Str(std::string text) { return CanonicalValue(std::move(text)); }
+/// A P3 request: `message` in a P3Frame of `version` (manager_daemon.cpp
+/// EncodeP3).
+template <class In>
+std::string Encode(const link::P3Message type, const In &message,
+                   const std::uint32_t version = catalog::kP3FrameSchemaVersion) {
+  link::Encoder encoder(catalog::kP3FrameRequestBytes, catalog::kP3FrameRequestOffsets, false);
+  link::P3FrameIn root;
+  root.schema_version = version;
+  root.message = {type, &message};
+  encoder.Begin();
+  const auto bytes = encoder.Finish(link::Encode(encoder, root), link::P3FrameIdentifier());
+  return std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size());
+}
 
-/// One publication: the Kernel cycle facts (`cycle` overrides an idle
-/// six-member KernelCycleStatus) with a flat frame of the same facts.
-std::shared_ptr<const CycleFrame> Frame(Object cycle, CanonicalValue run = CanonicalValue()) {
-  Object base{{"cycle_generation", Num(7)},
-              {"state", Str("idle_after_reset")},
-              {"program_run_id", CanonicalValue()},
-              {"cycle_claim_generation", CanonicalValue()},
-              {"terminal_or_settlement_reference", CanonicalValue()},
-              {"accepted_reset", CanonicalValue()}};
-  for (auto &[name, value] : cycle) {
-    bool replaced = false;
-    for (auto &[existing, current] : base)
-      if (existing == name) {
-        current = value;
-        replaced = true;
-      }
-    if (!replaced)
-      base.emplace_back(name, value);
-  }
-  Object frame;
-  for (const auto &[name, value] : base)
-    if (name != "accepted_reset")  // not a frame member (ProgramCycleFrameDTO)
-      frame.emplace_back(name, value);
-  frame.emplace_back("run", std::move(run));
-  return std::make_shared<const CycleFrame>(CycleFrame{CanonicalValue(std::move(frame)), std::move(base)});
+std::string Probe(const std::uint32_t version = catalog::kP3FrameSchemaVersion) {
+  link::P3ProbeIn probe;
+  probe.cell_id = "cell";
+  return Encode(link::P3Message::probe, probe, version);
+}
+
+struct HeartbeatFields {
+  std::uint64_t sequence{1U};
+  bool reconciled{true};
+  std::string manager_runtime_unit_id{"component-manager.cell"};
+  std::optional<std::string> reconciliation;
+};
+
+std::string Heartbeat(const HeartbeatFields &fields = {}) {
+  const std::string active = "sha256:" + std::string(64U, 'a');
+  const std::string digest = fields.reconciliation.value_or("sha256:" + std::string(64U, 'b'));
+  const std::string required = "sha256:" + std::string(64U, 'c');
+  link::P3HeartbeatIn heartbeat;
+  heartbeat.active_bundle_id = active;
+  heartbeat.cell_id = "cell";
+  heartbeat.heartbeat_sequence = fields.sequence;
+  heartbeat.manager_runtime_unit_id = fields.manager_runtime_unit_id;
+  heartbeat.receiver_runtime_epoch = "3f9a00000000002a";
+  heartbeat.receiver_runtime_unit_id = "program-runner";
+  if (fields.reconciled)
+    heartbeat.reconciliation_digest = digest;
+  heartbeat.required_runtime_set_digest = required;
+  heartbeat.runtime_policy_id = link::P3PolicyId::manager_presence_v1;
+  heartbeat.runtime_policy_revision = link::P3PolicyRevision::r1;
+  return Encode(link::P3Message::heartbeat, heartbeat);
+}
+
+HeartbeatFields Sequence(const std::uint64_t sequence, const bool reconciled = true) {
+  HeartbeatFields fields;
+  fields.sequence = sequence;
+  fields.reconciled = reconciled;
+  return fields;
 }
 
 struct Receiver {
   explicit Receiver(const bool presence = true)
-      : liveness(LivenessIdentity{"cell", "program-runner", "3f9a00000000002a"}, state, progress,
-                 log, presence) {
-    state.SetFrame(Frame({}));
+      : liveness(LivenessIdentity{"cell", "program-runner", "3f9a00000000002a"}, progress, log,
+                 presence) {}
+  /// The reply's verified frame (kept in `reply`), or null when refused.
+  const link::P3Frame *Send(const std::string &packet) {
+    auto answered = liveness.Handle(packet);
+    if (!answered.has_value())
+      return nullptr;
+    reply = std::move(*answered);
+    const auto *data = reinterpret_cast<const std::uint8_t *>(reply.data());
+    flatbuffers::Verifier::Options options;
+    options.max_depth = catalog::kP3FrameVerifierMaxDepth;
+    options.max_tables = catalog::kP3FrameVerifierMaxTables;
+    flatbuffers::Verifier verifier(data, reply.size(), options);
+    if (!link::VerifyP3FrameBuffer(verifier))
+      throw std::runtime_error("the reply does not verify");
+    const link::P3Frame *frame = link::GetP3Frame(data);
+    if (frame->schema_version() != catalog::kP3FrameSchemaVersion)
+      throw std::runtime_error("the reply has another schema version");
+    return frame;
   }
-  /// The decoded reply, or null when refused.
-  CanonicalValue Send(const CanonicalValue &packet) {
-    const auto reply = liveness.Handle(content_identity::canonical_json(packet));
-    if (!reply.has_value())
-      return CanonicalValue();
-    auto parsed = json_text::Parse(*reply, 16U * 1024U);
-    return std::get<CanonicalValue>(parsed);
+  const link::P3HeartbeatAck *Ack(const std::string &packet) {
+    const link::P3Frame *frame = Send(packet);
+    return frame != nullptr ? frame->message_as_heartbeat_ack() : nullptr;
   }
-  SurfaceState state;
   LoopProgress progress;
   RecordingLog log;
   EngineLiveness liveness;
+  std::string reply;
 };
-
-CanonicalValue Probe() {
-  return CanonicalValue(Object{{"api_version", Str(std::string(kLivenessApiVersion))},
-                               {"cell_id", Str("cell")},
-                               {"kind", Str("probe")}});
-}
-
-CanonicalValue Heartbeat(const double sequence = 1, const bool reconciled = true,
-                         Object changes = {}) {
-  Object packet{
-      {"active_bundle_id", Str("sha256:" + std::string(64U, 'a'))},
-      {"api_version", Str(std::string(kLivenessApiVersion))},
-      {"cell_id", Str("cell")},
-      {"heartbeat_sequence", Num(sequence)},
-      {"kind", Str("heartbeat")},
-      {"manager_runtime_unit_id", Str("component-manager.cell")},
-      {"receiver_runtime_epoch", Str("3f9a00000000002a")},
-      {"receiver_runtime_unit_id", Str("program-runner")},
-      {"reconciliation_digest",
-       reconciled ? Str("sha256:" + std::string(64U, 'b')) : CanonicalValue()},
-      {"required_runtime_set_digest", Str("sha256:" + std::string(64U, 'c'))},
-      {"runtime_policy_id", Str(std::string(kLivenessPolicyId))},
-      {"runtime_policy_revision", Str(std::string(kLivenessPolicyRevision))},
-  };
-  for (auto &[name, value] : changes) {
-    bool replaced = false;
-    for (auto &[existing, current] : packet)
-      if (existing == name) {
-        current = value;
-        replaced = true;
-      }
-    if (!replaced)
-      packet.emplace_back(name, value);
-  }
-  return CanonicalValue(std::move(packet));
-}
-
-const CanonicalValue &At(const CanonicalValue &value, const std::string_view name) {
-  const CanonicalValue *member = value.find_object_member(name);
-  if (member == nullptr)
-    throw std::out_of_range(std::string(name));
-  return *member;
-}
 
 // --- test_liveness.py, protocol half. ---
 
 TEST(EngineLiveness, StartsUnreconciledAndAcceptsOnlyAFreshExactHeartbeat) {
   Receiver receiver;
-  EXPECT_EQ(At(CanonicalValue(receiver.liveness.Status()), "state"), Str("unreconciled"));
+  EXPECT_FALSE(receiver.liveness.Status().current);
   ASSERT_TRUE(receiver.liveness.Refusal().has_value());
-  EXPECT_EQ(receiver.liveness.Refusal()->code, "program_runner_manager_liveness_unavailable");
-  const CanonicalValue ack = receiver.Send(Heartbeat());
-  EXPECT_EQ(At(ack, "kind"), Str("heartbeat_ack"));
-  EXPECT_EQ(At(ack, "schema_version"), Str("manyforge.program_runner_liveness_status.v3"));
-  EXPECT_EQ(At(ack, "state"), Str("current"));
-  EXPECT_EQ(At(ack, "receiver_status_sequence"), Num(2));
-  EXPECT_EQ(At(At(ack, "program_cycle_status"), "state"), Str("idle_after_reset"));
+  EXPECT_EQ(receiver.liveness.Refusal()->code(), "program_runner_manager_liveness_unavailable");
+  EXPECT_EQ(receiver.liveness.Refusal()->producer(), "program_runner");
+  const link::P3HeartbeatAck *ack = receiver.Ack(Heartbeat());
+  ASSERT_NE(ack, nullptr);
+  EXPECT_EQ(ack->schema_version(), link::P3StatusSchema::v3);
+  EXPECT_EQ(ack->state(), link::P3PresenceState::current);
+  EXPECT_FALSE(ack->command_fenced());
+  EXPECT_EQ(ack->receiver_status_sequence(), 2U);
+  EXPECT_EQ(ack->runner_fault(), nullptr);
+  EXPECT_EQ(ack->fault_reference(), nullptr);
   EXPECT_FALSE(receiver.liveness.Refusal().has_value());
-  EXPECT_TRUE(receiver.Send(Heartbeat(0)).is_null());
+  EXPECT_EQ(receiver.Send(Heartbeat(Sequence(0))), nullptr);
 }
 
 TEST(EngineLiveness, RejectsAMalformedHeartbeat) {
   Receiver receiver;
-  EXPECT_TRUE(receiver.Send(Heartbeat(1, true, {{"manager_runtime_unit_id", Str("")}})).is_null());
-  EXPECT_TRUE(receiver.Send(Heartbeat(1, true, {{"reconciliation_digest", Str("sha256:x")}})).is_null());
-  EXPECT_TRUE(receiver.Send(Heartbeat(1.5)).is_null());
+  HeartbeatFields unnamed;
+  unnamed.manager_runtime_unit_id.clear();
+  EXPECT_EQ(receiver.Send(Heartbeat(unnamed)), nullptr);
+  HeartbeatFields digest;
+  digest.reconciliation = "sha256:x";
+  EXPECT_EQ(receiver.Send(Heartbeat(digest)), nullptr);
+  EXPECT_EQ(receiver.Send(Heartbeat(Sequence(9'007'199'254'740'992ULL))), nullptr);
+  EXPECT_EQ(receiver.Send(Heartbeat(Sequence(9'007'199'254'740'992ULL))), nullptr);
   // One log line per distinct refusal in a row.
   EXPECT_EQ(receiver.log.lines.size(), 3U);
 }
@@ -142,167 +151,140 @@ TEST(EngineLiveness, RejectsAMalformedHeartbeat) {
 TEST(EngineLiveness, AHeartbeatWithoutReadinessRenewsOnlyLiveness) {
   for (const bool initially_current : {false, true}) {
     Receiver receiver;
-    if (initially_current)
-      receiver.Send(Heartbeat());
-    for (int sequence = 2; sequence < 6; ++sequence) {
-      const CanonicalValue ack = receiver.Send(Heartbeat(sequence, false));
-      EXPECT_EQ(At(ack, "state"), Str(initially_current ? "current" : "unreconciled"));
-      EXPECT_EQ(At(ack, "command_fenced"), CanonicalValue(!initially_current));
+    if (initially_current) {
+      ASSERT_NE(receiver.Send(Heartbeat()), nullptr);
     }
-    receiver.Send(Heartbeat(6));
+    for (std::uint64_t sequence = 2U; sequence < 6U; ++sequence) {
+      const link::P3HeartbeatAck *ack = receiver.Ack(Heartbeat(Sequence(sequence, false)));
+      ASSERT_NE(ack, nullptr);
+      EXPECT_EQ(ack->state(),
+                initially_current ? link::P3PresenceState::current : link::P3PresenceState::unreconciled);
+      EXPECT_EQ(ack->command_fenced(), !initially_current);
+    }
+    ASSERT_NE(receiver.Send(Heartbeat(Sequence(6))), nullptr);
     EXPECT_FALSE(receiver.liveness.Refusal().has_value());
   }
 }
 
-TEST(EngineLiveness, TheOneManagersHeartbeatsFormOneSeries) {
+TEST(EngineLiveness, ABytesPacketThatIsNoP3FrameOrNoRequestIsRejected) {
   Receiver receiver;
-  receiver.Send(Heartbeat(9));
-  EXPECT_FALSE(receiver.liveness.Refusal().has_value());
-  EXPECT_EQ(CanonicalValue(receiver.liveness.Status()).find_object_member("manager_runtime_epoch"),
-            nullptr);
-  for (const std::string removed : {"manager_owner_epoch", "manager_runtime_epoch"})
-    EXPECT_TRUE(receiver.Send(Heartbeat(10, true, {{removed, Str("manager-1")}})).is_null());
+  EXPECT_FALSE(receiver.liveness.Handle("{\"api_version\":\"x\"}").has_value());
+  EXPECT_FALSE(receiver.liveness.Handle("").has_value());
+  // The engine's own answers are no requests.
+  link::P3EngineProgressIn progress;
+  link::P3ProbeAckIn ack;
+  ack.cell_id = "cell";
+  ack.receiver_runtime_epoch = "3f9a00000000002a";
+  ack.receiver_runtime_unit_id = "program-runner";
+  ack.engine_progress = &progress;
+  EXPECT_EQ(receiver.Send(Encode(link::P3Message::probe_ack, ack)), nullptr);
+  EXPECT_EQ(receiver.log.lines.size(), 2U);
 }
 
-TEST(EngineLiveness, ANoncanonicalOrOpenPacketIsRejected) {
+// OD-470 (j), (v): another schema version is the one refusal P3 answers.
+TEST(EngineLiveness, AnotherSchemaVersionIsAnsweredWithTheMismatchErrorFrame) {
   Receiver receiver;
-  EXPECT_FALSE(receiver.liveness.Handle("{ \"api_version\":\"x\"}").has_value());
-  EXPECT_TRUE(receiver.Send(Heartbeat(1, true, {{"unexpected", CanonicalValue(true)}})).is_null());
-  // v2 is the runner's: refused (the Manager speaks v3 to the engine).
-  Object v2 = Probe().as_object();
-  for (auto &[name, value] : v2)
-    if (name == "api_version")
-      value = Str("manyforge.program_runner_liveness.v2");
-  EXPECT_TRUE(receiver.Send(CanonicalValue(std::move(v2))).is_null());
+  const link::P3Frame *frame = receiver.Send(Probe(catalog::kP3FrameSchemaVersion + 1U));
+  ASSERT_NE(frame, nullptr);
+  const link::ErrorFrame *error = frame->message_as_error();
+  ASSERT_NE(error, nullptr);
+  EXPECT_EQ(error->error()->code()->str(), "link_schema_version_mismatch");
+  EXPECT_EQ(error->error()->producer()->str(), "program_runner");
+  EXPECT_EQ(error->error()->details_type(), link::HistErrorDetails::fallback);
+  EXPECT_FALSE(receiver.liveness.Status().current);
 }
 
-TEST(EngineLiveness, AProbeIsAnsweredWithTheReceiversIdentityAndTheCycle) {
+TEST(EngineLiveness, AProbeIsAnsweredWithTheReceiversIdentity) {
   Receiver receiver;
-  const CanonicalValue ack = receiver.Send(Probe());
-  EXPECT_EQ(At(ack, "kind"), Str("probe_ack"));
-  EXPECT_EQ(At(ack, "receiver_runtime_epoch"), Str("3f9a00000000002a"));
-  EXPECT_EQ(At(ack, "receiver_runtime_unit_id"), Str("program-runner"));
-  EXPECT_EQ(At(ack, "runtime_policy_id"), Str(std::string(kLivenessPolicyId)));
-  EXPECT_EQ(At(At(ack, "program_cycle_status"), "cycle_generation"), Num(7));
-}
-
-TEST(EngineLiveness, AProbeFailsClosedWhenNoCycleCanBeProjected) {
-  Receiver receiver;
-  receiver.state.SetFrame(nullptr);
-  EXPECT_TRUE(receiver.Send(Probe()).is_null());
-  // A malformed cycle: running without its run number.
-  receiver.state.SetFrame(Frame({{"state", Str("running")}}));
-  EXPECT_TRUE(receiver.Send(Probe()).is_null());
-  // CHANGED (O12, OD-411 R2): `recovery_required` is no cycle state any more.
-  receiver.state.SetFrame(Frame({{"state", Str("recovery_required")}}));
-  EXPECT_TRUE(receiver.Send(Probe()).is_null());
-  // Extra members of the cycle frame are not projected (the projection is
-  // closed).
-  receiver.state.SetFrame(Frame({{"foreign", CanonicalValue(true)}}));
-  const CanonicalValue ack = receiver.Send(Probe());
-  EXPECT_EQ(At(ack, "program_cycle_status").find_object_member("foreign"), nullptr);
-}
-
-TEST(EngineLiveness, AProbeReportsAPendingCycleWithoutAClaim) {
-  for (const std::string state : {"starting", "resetting"}) {
-    Receiver receiver;
-    receiver.state.SetFrame(Frame({{"state", Str(state)}, {"program_run_id", Num(7)}}));
-    const CanonicalValue projected = At(receiver.Send(Probe()), "program_cycle_status");
-    EXPECT_EQ(At(projected, "state"), Str(state));
-    EXPECT_TRUE(At(projected, "cycle_claim_generation").is_null());
-    EXPECT_EQ(projected.as_object().size(), 6U);
-    for (const char *member : {"cycle_generation", "state", "program_run_id",
-                               "cycle_claim_generation", "terminal_or_settlement_reference",
-                               "accepted_reset"})
-      EXPECT_NE(projected.find_object_member(member), nullptr) << member;
-  }
-}
-
-TEST(EngineLiveness, AProbeReportsTheStartingWindowBeforeTheRunNumber) {
-  Receiver receiver;
-  receiver.state.SetFrame(Frame({{"state", Str("starting")}}));
-  const CanonicalValue projected = receiver.liveness.ProjectCycle();
-  EXPECT_EQ(At(projected, "state"), Str("starting"));
-  EXPECT_TRUE(At(projected, "program_run_id").is_null());
-  EXPECT_EQ(projected.find_object_member("program_runner_owner_epoch"), nullptr);
-}
-
-TEST(EngineLiveness, AResetWithoutItsContextReportsNoFictitiousRun) {
-  Receiver receiver;
-  receiver.state.SetFrame(Frame({{"state", Str("resetting")}, {"reset_phase", Str("restoring_scene")}}));
-  const CanonicalValue projected = receiver.liveness.ProjectCycle();
-  EXPECT_TRUE(At(projected, "program_run_id").is_null());
-  EXPECT_TRUE(At(projected, "cycle_claim_generation").is_null());
-  EXPECT_TRUE(At(projected, "accepted_reset").is_null());
-}
-
-TEST(EngineLiveness, TheProjectionCarriesTheCycleOwnersClaimEvidenceAndReset) {
-  Receiver receiver;
-  // A terminal cycle without its evidence is refused, never made up.
-  receiver.state.SetFrame(
-      Frame({{"state", Str("terminal_awaiting_reset")}, {"program_run_id", Num(4)}}));
-  EXPECT_TRUE(receiver.Send(Probe()).is_null());
-  const std::string named = "sha256:" + std::string(64U, 'd');
-  receiver.state.SetFrame(Frame({{"state", Str("terminal_awaiting_reset")},
-                                 {"program_run_id", Num(4)},
-                                 {"cycle_claim_generation", Num(11)},
-                                 {"terminal_or_settlement_reference", Str(named)}}));
-  CanonicalValue projected = receiver.liveness.ProjectCycle();
-  EXPECT_EQ(At(projected, "terminal_or_settlement_reference"), Str(named));
-  EXPECT_EQ(At(projected, "cycle_claim_generation"), Num(11));
-  // A claim without its run number is malformed.
-  receiver.state.SetFrame(Frame({{"state", Str("starting")}, {"cycle_claim_generation", Num(3)}}));
-  EXPECT_TRUE(receiver.Send(Probe()).is_null());
-  // An idle Reset's accepted context (liveness.py
-  // `private_heartbeat_reports_selected_idle_reset_without_fictitious_run`).
-  const CanonicalValue context(Object{{"request_key", Str(std::string(31U, '0') + "1")},
-                                      {"request_payload_digest", Str("sha256:" + std::string(64U, 'a'))},
-                                      {"reload_initial_scene", CanonicalValue(true)},
-                                      {"reset_robot_position", CanonicalValue(false)},
-                                      {"reset_claim_generation", CanonicalValue()}});
-  receiver.state.SetFrame(Frame({{"state", Str("resetting")}, {"accepted_reset", context}}));
-  projected = receiver.liveness.ProjectCycle();
-  EXPECT_TRUE(At(projected, "program_run_id").is_null());
-  EXPECT_EQ(At(projected, "accepted_reset"), context);
-  receiver.state.SetFrame(Frame({{"accepted_reset", context}}));
-  EXPECT_TRUE(receiver.Send(Probe()).is_null());  // No current Reset.
+  const link::P3Frame *frame = receiver.Send(Probe());
+  ASSERT_NE(frame, nullptr);
+  const link::P3ProbeAck *ack = frame->message_as_probe_ack();
+  ASSERT_NE(ack, nullptr);
+  EXPECT_EQ(ack->cell_id()->str(), "cell");
+  EXPECT_EQ(ack->receiver_runtime_epoch()->str(), "3f9a00000000002a");
+  EXPECT_EQ(ack->receiver_runtime_unit_id()->str(), "program-runner");
+  EXPECT_EQ(ack->runtime_policy_id(), link::P3PolicyId::manager_presence_v1);
+  EXPECT_EQ(ack->runtime_policy_revision(), link::P3PolicyRevision::r1);
+  // A probe moves no status.
+  EXPECT_EQ(receiver.liveness.Status().receiver_status_sequence, 1U);
 }
 
 // --- The engine's fault (OD-411 R19). ---
 
 TEST(EngineLiveness, AnInternalErrorFencesEveryCommandAndIsTheLivenessFaultForGood) {
   Receiver receiver;
-  receiver.Send(Heartbeat());
+  ASSERT_NE(receiver.Send(Heartbeat()), nullptr);
   receiver.liveness.LatchInternalError("std::logic_error: a tick failed");
   const auto refusal = receiver.liveness.Refusal();
   ASSERT_TRUE(refusal.has_value());
-  EXPECT_EQ(refusal->code, "program_engine_internal_error");
-  const CanonicalValue ack = receiver.Send(Heartbeat(2));
-  EXPECT_EQ(At(ack, "command_fenced"), CanonicalValue(true));
-  EXPECT_EQ(At(At(ack, "runner_fault"), "code"), Str("program_engine_internal_error"));
-  EXPECT_TRUE(content_identity::is_sha256_digest(At(ack, "fault_reference").as_string()));
+  EXPECT_EQ(refusal->code(), "program_engine_internal_error");
+  const link::P3HeartbeatAck *ack = receiver.Ack(Heartbeat(Sequence(2)));
+  ASSERT_NE(ack, nullptr);
+  EXPECT_TRUE(ack->command_fenced());
+  ASSERT_NE(ack->runner_fault(), nullptr);
+  EXPECT_EQ(ack->runner_fault()->code(), link::P3RunnerFaultCode::program_engine_internal_error);
+  EXPECT_EQ(ack->runner_fault()->message()->str(), "std::logic_error: a tick failed");
+  ASSERT_NE(ack->fault_reference(), nullptr);
+  const std::string reference = ack->fault_reference()->str();
+  EXPECT_TRUE(content_identity::is_sha256_digest(reference));
   // Never cleared, never replaced by a publication fault.
   EXPECT_FALSE(receiver.liveness.LatchPublicationFault("late").has_value());
-  EXPECT_FALSE(receiver.liveness.ClearPublicationFault(At(ack, "fault_reference").as_string()));
+  EXPECT_FALSE(receiver.liveness.ClearPublicationFault(reference));
   EXPECT_TRUE(receiver.liveness.Refusal().has_value());
   // A message that is not NFC text is replaced, not passed on.
   Receiver other;
   other.liveness.LatchInternalError(std::string("\xff\xfe", 2U));
-  EXPECT_EQ(At(At(CanonicalValue(other.liveness.Status()), "runner_fault"), "message"),
-            Str("the Program engine failed with an internal error"));
+  EXPECT_EQ(other.liveness.Status().fault->message, "the Program engine failed with an internal error");
+  // A long message is cut to 1024 bytes on a character boundary.
+  Receiver long_message;
+  long_message.liveness.LatchInternalError(std::string(1023U, 'a') + "\xc3\xa9");
+  EXPECT_EQ(long_message.liveness.Status().fault->message, std::string(1023U, 'a'));
 }
 
 TEST(EngineLiveness, APublicationFaultClearsOnlyByItsReference) {
   Receiver receiver;
-  receiver.Send(Heartbeat());
+  ASSERT_NE(receiver.Send(Heartbeat()), nullptr);
   const auto latched = receiver.liveness.LatchPublicationFault("source lost");
   ASSERT_TRUE(latched.has_value());
-  const std::string reference =
-      At(CanonicalValue(receiver.liveness.Status()), "fault_reference").as_string();
-  EXPECT_EQ(*latched, reference);
+  const LivenessStatus status = receiver.liveness.Status();
+  ASSERT_TRUE(status.fault.has_value());
+  EXPECT_EQ(*latched, status.fault->reference);
+  EXPECT_EQ(status.receiver_status_sequence, 3U);
   EXPECT_FALSE(receiver.liveness.ClearPublicationFault("sha256:" + std::string(64U, '0')));
-  EXPECT_TRUE(receiver.liveness.ClearPublicationFault(reference));
+  EXPECT_TRUE(receiver.liveness.ClearPublicationFault(*latched));
   EXPECT_FALSE(receiver.liveness.Refusal().has_value());
+}
+
+// The reference is liveness v3's identity value: the sha256 of the canonical
+// JSON {code, details: {}, message}, the bytes 0.4.1 digested (pinned).
+TEST(EngineLiveness, TheFaultReferenceKeepsItsBytes) {
+  Receiver receiver;
+  EXPECT_EQ(receiver.liveness.LatchPublicationFault("source lost"),
+            "sha256:b81d992ddd08af798d847fa3977e43e2080a779f46da7a148d3679ce5ae1314e");
+}
+
+// OD-470 (bd): a lost engine link is the engine's component fault, with the
+// link's connection-lost code: it replaces a publication fault, is never
+// cleared, and gives way only to the internal error.
+TEST(EngineLiveness, ALostLinkIsTheLivenessFaultWithItsConnectionLostCode) {
+  Receiver receiver;
+  ASSERT_NE(receiver.Send(Heartbeat()), nullptr);
+  ASSERT_TRUE(receiver.liveness.LatchPublicationFault("source lost").has_value());
+  receiver.liveness.LatchLinkFault(LinkId::kExecutionHost, "the host link closed");
+  EXPECT_EQ(receiver.liveness.Refusal()->code(), "execution_owner_connection_lost");
+  const link::P3HeartbeatAck *ack = receiver.Ack(Heartbeat(Sequence(2)));
+  ASSERT_NE(ack, nullptr);
+  EXPECT_TRUE(ack->command_fenced());
+  EXPECT_EQ(ack->runner_fault()->code(), link::P3RunnerFaultCode::execution_owner_connection_lost);
+  const std::string reference = ack->fault_reference()->str();
+  EXPECT_FALSE(receiver.liveness.LatchPublicationFault("late").has_value());
+  EXPECT_FALSE(receiver.liveness.ClearPublicationFault(reference));
+  receiver.liveness.LatchLinkFault(LinkId::kManager, "the Manager link closed");
+  EXPECT_EQ(receiver.liveness.Refusal()->code(), "execution_owner_connection_lost");  // the first stays
+  receiver.liveness.LatchInternalError("failed");
+  EXPECT_EQ(receiver.liveness.Refusal()->code(), "program_engine_internal_error");
+  receiver.liveness.LatchLinkFault(LinkId::kManager, "the Manager link closed");
+  EXPECT_EQ(receiver.liveness.Refusal()->code(), "program_engine_internal_error");
 }
 
 TEST(EngineLiveness, WithoutTheLivenessSocketOnlyTheFaultFences) {
@@ -317,7 +299,7 @@ TEST(EngineLiveness, WithoutTheLivenessSocketOnlyTheFaultFences) {
 TEST(EngineLiveness, AQuietManagerFencesNothingOnceReconciled) {
   // No clock is given to the receiver at all: nothing here can expire.
   Receiver receiver;
-  receiver.Send(Heartbeat());
+  ASSERT_NE(receiver.Send(Heartbeat()), nullptr);
   for (int i = 0; i < 1000; ++i)
     EXPECT_FALSE(receiver.liveness.Refusal().has_value());
 }
@@ -326,88 +308,131 @@ TEST(EngineLiveness, AQuietManagerFencesNothingOnceReconciled) {
 
 TEST(EngineLiveness, EveryAnswerCarriesTheLoopsProgressAndWhetherWorkIsPending) {
   Receiver receiver;
-  CanonicalValue progress = At(receiver.Send(Probe()), "engine_progress");
-  EXPECT_EQ(At(progress, "counter"), Num(0));
-  EXPECT_EQ(At(progress, "work_pending"), CanonicalValue(false));
+  const link::P3EngineProgress *progress = receiver.Send(Probe())->message_as_probe_ack()->engine_progress();
+  EXPECT_EQ(progress->counter(), 0U);
+  EXPECT_FALSE(progress->work_pending());
   receiver.progress.turns.store(41U);
-  receiver.progress.signalled.store(true);
-  progress = At(receiver.Send(Heartbeat()), "engine_progress");
-  EXPECT_EQ(At(progress, "counter"), Num(41));
-  EXPECT_EQ(At(progress, "work_pending"), CanonicalValue(true));
-  receiver.progress.signalled.store(false);
+  // Something waits to be read in the loop's epoll set (N7).
+  RecordingLog log;
+  FakeClock clock;
+  EventLoop loop(clock, log);
+  EventFdWaiter wake;
+  loop.SetWakeFd(wake.fd());
+  receiver.progress.epoll_fd.store(loop.epoll_fd());
+  wake.Signal();
+  progress = receiver.Ack(Heartbeat())->engine_progress();
+  EXPECT_EQ(progress->counter(), 41U);
+  EXPECT_TRUE(progress->work_pending());
+  receiver.progress.epoll_fd.store(-1);
   receiver.progress.in_turn.store(true);  // A turn that does not end.
-  EXPECT_EQ(At(At(receiver.Send(Probe()), "engine_progress"), "work_pending"),
-            CanonicalValue(true));
+  EXPECT_TRUE(receiver.Send(Probe())->message_as_probe_ack()->engine_progress()->work_pending());
 }
 
-/// A waiter whose Signal marks progress; its Wait ends the drive after
-/// `waits` waits.
-class StoppingWaiter final : public LoopWaiter {
+/// Counts the turns; wakes the loop for another one until `stop_at`, then
+/// stops it. Throws at `throw_at`.
+class CountingClient final : public LoopClient {
  public:
-  StoppingWaiter(std::atomic<bool> &stop, const int waits) : stop_(stop), left_(waits) {}
-  void Signal() noexcept override {}
-  void Wait(std::optional<Nanoseconds>) override {
-    ++waits;
-    if (--left_ <= 0)
-      stop_.store(true);
-  }
-  int waits{0};
-
- private:
-  std::atomic<bool> &stop_;
-  int left_;
-};
-
-class ThrowingClient final : public LoopClient {
- public:
+  CountingClient(std::atomic<bool> &stop, EventFdWaiter &wake) : stop_(stop), wake_(wake) {}
   void OnOperatorCommand(OperatorCommand) override {}
   void OnTurnEnd() override {
     if (++turns == throw_at)
       throw std::logic_error("a turn failed");
+    if (turns == stop_at)
+      stop_.store(true);
+    else
+      wake_.Signal();
   }
   int turns{0};
-  int throw_at{3};
+  int throw_at{-1};
+  int stop_at{-1};
+
+ private:
+  std::atomic<bool> &stop_;
+  EventFdWaiter &wake_;
 };
 
-TEST(DriveLoop, TurnsAreCountedAndAPostIsPendingWorkUntilItsTurn) {
+/// A socket in the loop's epoll set that asks to be served when writable.
+class WritableSource final : public LoopSource {
+ public:
+  WritableSource(int fd, std::atomic<bool> &stop) : fd_(fd), stop_(stop) {}
+  [[nodiscard]] int fd() const noexcept override { return fd_; }
+  void OnReadable(EventLoop &) override { ++readable; }
+  void OnWritable(EventLoop &loop) override {
+    ++writable;
+    loop.WatchWritable(*this, false);
+    stop_.store(true);
+  }
+  int readable{0};
+  int writable{0};
+
+ private:
+  int fd_;
+  std::atomic<bool> &stop_;
+};
+
+// OD-470 (bj) 132: a source that asks for writability is served by
+// OnWritable (not OnReadable) once its socket has room, then no more.
+TEST(RunUntil, ASourceWatchingWritabilityIsServedWhenItsSocketHasRoom) {
   FakeClock clock;
-  CountingWaiter inner;
-  LoopProgress progress;
-  ProgressWaiter waiter(inner, progress);
-  EngineInbox inbox(clock, waiter);
   RecordingLog log;
-  EventLoop loop(clock, inbox, log);
-  ThrowingClient client;
-  client.throw_at = -1;
-  loop.SetClient(client);
-  inbox.PostOperatorCommand(OperatorCommand{});
-  EXPECT_TRUE(progress.work_pending());
+  EventLoop loop(clock, log);
+  EventFdWaiter wake;
+  loop.SetWakeFd(wake.fd());
+  int pair[2];
+  ASSERT_EQ(::socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, pair), 0);
   std::atomic<bool> stop{false};
-  StoppingWaiter stopping(stop, 3);
-  ProgressWaiter driven(stopping, progress);
-  DriveLoop(loop, driven, progress, stop, [](std::string) { FAIL(); });
+  WritableSource source(pair[0], stop);
+  loop.AddSource(source);
+  loop.WatchWritable(source, true);
+  LoopProgress progress;
+  loop.RunUntil(stop, progress, [](std::string) { FAIL(); });
+  EXPECT_EQ(source.writable, 1);
+  EXPECT_EQ(source.readable, 0);
+  loop.RemoveSource(source);
+  ::close(pair[0]);
+  ::close(pair[1]);
+}
+
+TEST(RunUntil, TurnsAreCountedAndAWakeIsPendingWorkUntilItsTurn) {
+  FakeClock clock;
+  RecordingLog log;
+  EventLoop loop(clock, log);
+  EventFdWaiter wake;
+  loop.SetWakeFd(wake.fd());
+  std::atomic<bool> stop{false};
+  CountingClient client(stop, wake);
+  client.stop_at = 3;
+  loop.SetClient(client);
+  LoopProgress progress;
+  progress.epoll_fd.store(loop.epoll_fd());
+  wake.Signal();
+  EXPECT_TRUE(progress.work_pending());
+  loop.RunUntil(stop, progress, [](std::string) { FAIL(); });
   EXPECT_EQ(progress.turns.load(), 3U);
   EXPECT_FALSE(progress.work_pending());
 }
 
-TEST(DriveLoop, AnExceptionOutOfATurnIsTheInternalErrorOnceAndTheLoopTurnsNoMore) {
+TEST(RunUntil, AnExceptionOutOfATurnIsTheInternalErrorOnceAndTheLoopTurnsNoMore) {
   FakeClock clock;
-  CountingWaiter inner;
-  LoopProgress progress;
-  ProgressWaiter waiter(inner, progress);
-  EngineInbox inbox(clock, waiter);
   RecordingLog log;
-  EventLoop loop(clock, inbox, log);
-  ThrowingClient client;
-  loop.SetClient(client);
+  EventLoop loop(clock, log);
+  EventFdWaiter wake;
+  loop.SetWakeFd(wake.fd());
   std::atomic<bool> stop{false};
-  StoppingWaiter stopping(stop, 10);
+  CountingClient client(stop, wake);
+  client.throw_at = 3;
+  loop.SetClient(client);
+  LoopProgress progress;
   std::vector<std::string> errors;
-  DriveLoop(loop, stopping, progress, stop,
-            [&errors](std::string message) { errors.push_back(std::move(message)); });
+  loop.RunUntil(stop, progress, [&](std::string message) {
+    errors.push_back(std::move(message));
+    // The application ends (OD-122): the stop signal's write.
+    stop.store(true);
+    wake.Signal();
+  });
   ASSERT_EQ(errors.size(), 1U);
   EXPECT_EQ(errors.front(), "a turn failed");
-  // Three turns, the third of which failed; then only waits.
+  // Three turns, the third of which failed; then only the wake descriptor.
   EXPECT_EQ(client.turns, 3);
   EXPECT_EQ(progress.turns.load(), 3U);
   EXPECT_FALSE(progress.in_turn.load());

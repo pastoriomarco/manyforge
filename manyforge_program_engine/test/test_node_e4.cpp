@@ -10,6 +10,7 @@
 
 #include "engine_test_support.hpp"
 #include "node_action_test_support.hpp"
+#include "typed_values_support.hpp"
 
 #include <set>
 
@@ -18,7 +19,7 @@ namespace {
 
 [[nodiscard]] CanonicalValue::Object Move() {
   return {{"target", Target()},
-          {"base_frame", Obj({{"kind", Text("target_frame")}})},
+          {"base_frame", Obj({{"component_id", Text("arm")}, {"frame_id", Text("base")}})},
           {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
           {"goal", Pose()},
           {"preempted_result", Text("failure")}};
@@ -32,7 +33,7 @@ namespace {
 
 /// The host's I/O observation for the query `request` sent: it echoes the
 /// query (production_ports.py checks the echo) and carries the value.
-[[nodiscard]] CanonicalValue::Object Observed(const OutgoingRequest &request, const CanonicalValue &value,
+[[nodiscard]] CanonicalValue::Object Observed(const SentRequest &request, const CanonicalValue &value,
                                               const std::string &quality) {
   CanonicalValue::Object observation;
   for (const auto &[name, member] : Member(request.members, "query").as_object())
@@ -53,7 +54,7 @@ TEST(E4CompletesByItself, EndedAfterItWasSentItCompletesAndItsKeysAreWritten) {
   ASSERT_FALSE(end.ended());
   EXPECT_EQ(end.wait()->requests().size(), 1U);
   EXPECT_EQ(context.sent.size(), 1U);  // no cancel: a read completes
-  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), Observed(context.Last(), Flag(true), "fresh"))).succeeded());
+  EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), Observed(context.Last(), Flag(true), "fresh"))).succeeded());
   EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read("seen")), Flag(true));
 }
 
@@ -64,7 +65,7 @@ TEST(E4CompletesByItself, UnderAnOperatorStopItsRealResultIsRecorded) {
   auto action = rig.Make("io.set_output", {{"signal", Signal()}, {"value", Flag(true)}});
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"result", Obj({{"outcome", Text("succeeded")}})}}))
+  EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"result", Obj({{"outcome", Text("succeeded")}})}}))
                   .succeeded());
 }
 
@@ -84,13 +85,12 @@ TEST(E4OpensSomething, EndedAfterItWasSentItIsCancelledAndRecordedInterrupted) {
   ASSERT_EQ(context.sent.size(), 2U);
   EXPECT_EQ(context.Last().command, "cancel");
   EXPECT_EQ(Member(context.Last().members, "target_request_id"), Int(1));
-  ASSERT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"status", Text("cancelling")}})).running());
+  ASSERT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"outcome", Text("cancelling")}})).running());
   // D4: resident until settled F4 assessment decides closure, then closes and waits for close answer.
-  ASSERT_TRUE(action->Resume(context, ResultOf(submit, {{"outcome", Text("interrupted")}})).running());
+  ASSERT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, submit, {{"outcome", Text("interrupted")}})).running());
   ASSERT_TRUE(
-      action
-          ->Resume(context,
-                   FactOf(submit, std::string(el::kFactOperationAssessment),
+      JudgeAct(*action, context,
+                   CompleteFactOf(submit, "operation_assessment",
                           {{"operation_id", Int(41)},
                            {"resident", Flag(true)},
                            {"operation", Obj({{"operation_id", Int(41)},
@@ -107,9 +107,9 @@ TEST(E4OpensSomething, EndedAfterItWasSentItIsCancelledAndRecordedInterrupted) {
   ASSERT_EQ(context.sent.size(), 3U);
   EXPECT_EQ(context.Last().command, "apply_operation_recovery");
   const LeafStep result =
-      action->Resume(context, ResultOf(context.LastRef(), {{"result", Obj({{"accepted", Flag(true)}})}}));
+      JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"result", Obj({{"accepted", Flag(true)}})}}));
   EXPECT_TRUE(result.interrupted());
-  EXPECT_EQ(result.failure()->code, "operation_stopped");
+  EXPECT_EQ(result.failure()->code(), "operation_stopped");
   EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read(NodeOutcomeKey("n1"))), Text("none"));
 }
 
@@ -121,7 +121,7 @@ TEST(E4OpensSomething, ARequestThatCompletedBeforeTheCancelRecordsItsRealResultA
   ASSERT_TRUE(action->Enter(context).running());
   const RequestRef submit = context.LastRef();
   static_cast<void>(action->End(context));
-  const LeafStep result = action->Resume(context, ResultOf(submit, {{"outcome", Text("succeeded")}}));
+  const LeafStep result = JudgeAct(*action, context, CompleteResultOf(context, submit, {{"outcome", Text("succeeded")}}));
   EXPECT_TRUE(result.succeeded());
   EXPECT_EQ(std::get<CanonicalValue>(rig.store->Read(NodeOutcomeKey("n1"))), Text("completed"));
 }
@@ -133,9 +133,9 @@ TEST(E4OpensSomething, ARefusedCancellationIsOwnerCancellationFailed) {
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
   static_cast<void>(action->End(context));
-  const LeafStep failed = action->Resume(context, RefusalOf(context.LastRef(), "operation_not_cancellable"));
+  const LeafStep failed = JudgeAct(*action, context, RefusalOf(context.LastRef(), "operation_not_cancellable"));
   ASSERT_TRUE(failed.failed());
-  EXPECT_EQ(failed.failure()->code, "owner_cancellation_failed");
+  EXPECT_EQ(failed.failure()->code(), "owner_cancellation_failed");
 }
 
 // An operator Stop cancels a motion at the element: the result is
@@ -145,7 +145,7 @@ TEST(E4OpensSomething, AnOperatorStopAtTheElementIsRecordedInterrupted) {
   auto action = rig.Make("motion.move_to_pose", Move());
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("interrupted")}})).interrupted());
+  EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"outcome", Text("interrupted")}})).interrupted());
 }
 
 // Not sent, held: the element held the Start before admission (E4 row 1).
@@ -154,7 +154,7 @@ TEST(E4OpensSomething, AStartHeldBeforeAdmissionIsNotStarted) {
   auto action = rig.Make("motion.move_to_pose", Move());
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  EXPECT_TRUE(action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("held_before_admission")}}))
+  EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, context.LastRef(), {{"outcome", Text("held_before_admission")}}))
                   .not_started());
 }
 
@@ -168,15 +168,15 @@ TEST(E4OpensSomething, AWatchEndedEarlyIsReleasedAndAMatchCrossingItIsTheResult)
   const RequestRef watch = context.LastRef();
   ASSERT_FALSE(action->End(context).ended());
   EXPECT_EQ(context.Last().command, "release_io_watch");
-  ASSERT_TRUE(action->Resume(context, FactOf(watch, std::string(el::kFactWatchMatched))).running());
-  EXPECT_TRUE(action->Resume(context, ResultOf(watch, {{"state", Text("matched")}})).succeeded());
+  ASSERT_TRUE(JudgeAct(*action, context, CompleteFactOf(watch, "watch_matched", NoSampleMatch())).running());
+  EXPECT_TRUE(JudgeAct(*action, context, CompleteResultOf(context, watch, {{"released_by", Text("release_io_watch")}, {"outcome", Text("matched")}})).succeeded());
 }
 
 // A pneumatic command (O3) ended early is cancelled at the element.
 TEST(E4OpensSomething, APneumaticCommandEndedEarlyIsCancelledAtTheElement) {
   Rig rig;
   rig.binding.gripper.pneumatic = true;
-  rig.binding.gripper.named_positions = {{"open", Linear(0.0)}, {"closed", Linear(1.0)}};
+  rig.binding.gripper.named_positions = LinearAliases(0.0, 1.0);
   rig.binding.gripper.max_position = 1.0;
   auto action = rig.Make("gripper.command_position", {{"target", Target("gripper", "jaw")}, {"position", Named("open")}});
   auto context = rig.Context();
@@ -237,11 +237,9 @@ struct TreeRig {
     return *std::get<::manyforge::program_engine::Run *>(opened);
   }
   void Answer(const std::uint64_t request_id, CanonicalValue::Object value) {
-    el::Result result;
-    result.seq = ++engine.seq;
-    result.request_id = request_id;
-    result.outcome = std::move(value);
-    engine.inbox.PostFrame(LinkId::kExecutionHost, result);
+    const SentRequest *sent = engine.host.Find(request_id);
+    ASSERT_NE(sent, nullptr);
+    Deliver(engine.loop, CompleteResultFrame(LinkId::kExecutionHost, request_id, sent->arm, std::move(value)));
   }
   // The rig (and its store) outlives the loop, whose runs' node actions
   // release their store watches when they are destroyed.
@@ -267,8 +265,8 @@ TEST(E4Tree, AProgramStopEndsTheTreeOnlyOnceTheCancelledMotionIsRecorded) {
   tree.Answer(1U, {{"outcome", Text("interrupted")}});
   tree.engine.Settle();
   EXPECT_FALSE(run.tree_end().has_value());
-  tree.engine.PostFact(std::string(el::kFactOperationAssessment), {{"request_id", Int(1)}},
-                       {{"operation_id", Int(41)},
+  tree.engine.PostFact("operation_assessment", {{"request_id", Int(1)}},
+                       CompletedFactValue(LinkId::kExecutionHost, "operation_assessment", {{"operation_id", Int(41)},
                         {"resident", Flag(true)},
                         {"operation", Obj({{"operation_id", Int(41)},
                                            {"operation_revision", Int(4)},
@@ -279,7 +277,7 @@ TEST(E4Tree, AProgramStopEndsTheTreeOnlyOnceTheCancelledMotionIsRecorded) {
                                                      {"eligible_close", Flag(true)},
                                                      {"assessment_revision", Int(6)},
                                                      {"control_command_epoch", Int(3)},
-                                                     {"execution_id", Int(19)}})}});
+                                                     {"execution_id", Int(19)}})}}));
   tree.engine.Settle();
   ASSERT_EQ(tree.engine.host.sent.size(), 3U);
   EXPECT_EQ(tree.engine.host.sent[2].command, "apply_operation_recovery");
@@ -334,7 +332,13 @@ TEST(E4Tree, ALateResultOfAnEndedAttemptChangesNoOtherAttempt) {
   tree.engine.Settle();
   run.HoldsChanged();
   tree.engine.Settle();
-  tree.Answer(1U, {{"outcome", Text("succeeded")}});  // the first attempt's again
+  // The first attempt's request again: its result ended it, so the link rule
+  // refuses a second one before any attempt sees it (EventLoop::Admit,
+  // event_loop.cpp:519-523; inventory L-030: a result names an outstanding
+  // request). It reaches no attempt. OD-499 (62) B12: this refusal is the
+  // confirmed E3 reading.
+  const HeldEvent again = CompleteResultFrame(LinkId::kExecutionHost, 1U, "robot_submit", {{"outcome", Text("succeeded")}});
+  EXPECT_TRUE(tree.engine.loop.Admit(again.frame()).has_value());
   tree.engine.Settle();
   EXPECT_FALSE(run.tree_end().has_value());
   tree.Answer(2U, {{"outcome", Text("succeeded")}});

@@ -1,0 +1,914 @@
+include "shared.fbs";
+
+namespace manyforge.link;
+// Execution command socket REQUESTS (manyforge.execution_command.v5; C7, OD-470).
+//
+// Every command DecodeCommand handles (60 command strings) plus the six
+// cell-admission commands the host decodes first with
+// TryDecodeCellAdmissionCommand (66 union values in all).
+//
+// File abbreviations in the doc comments (all under worktrees/rebuild-042):
+//   ECH  manyforge_roboplan/src/execution_host_commands.cpp (DecodeCommand: 1384)
+//   CAC  manyforge_roboplan/src/cell_admission_command_codec.cpp (TryDecode: 594)
+//   EEL  manyforge_roboplan/src/execution_host_engine_elements.cpp
+//   TCP  manyforge_core/src/tcp_selector_codec.cpp
+//   CRC  manyforge_core/src/collision_rule_codec.cpp
+//   GWC  manyforge_headless/src/gateway_core.cpp (attribution policy table: 31)
+//   MGD  manyforge_headless/src/manager_daemon.cpp
+//   PYX  manyforge_headless_api/execution.py      PYM  manyforge_headless_api/models.py
+//   PYC  manyforge_headless_api/cell_admission.py
+//   ENA  manyforge_program_engine/src/node_actions.cpp
+//   ERO  manyforge_program_engine/src/run_owner.cpp
+//   ECO  manyforge_program_engine/src/cycle_owner.cpp
+//   EVL  manyforge_program_engine/src/event_loop.cpp (engine adds `attribution`: 22-61)
+//   EVP  manyforge_program_engine/src/value_publication.cpp
+//
+// Strings: "open" strings (ids, revisions, digests, labels, codes) stay
+// `string`; decoder-closed sets are enums. Decimal-string counters
+// (I/O counters, BB int64) stay `string` (their JSON is a string).
+
+// =========================================================================
+// Shared enums
+// =========================================================================
+
+enum ProgramBlackboardValueType : ubyte {
+  bool_ (json: "bool"),
+  float64,
+  string_ (json: "string"),
+  int64
+}
+
+enum IoOutputOrigin : ubyte { manual, program }
+
+enum ComponentRecoveryEligibility : ubyte { ready, recover, blocked, unknown, excluded }
+enum RecognizedStopRoute : ubyte {
+  stops (json: "/api/execution/stops"),
+  stop_all (json: "/api/execution/stop-all"),
+  halt (json: "/api/execution/halt")
+}
+
+enum ProgramRunnerLossPredicate : ubyte {
+  program_runner_liveness_probe,
+  program_runner_liveness_renewal,
+  program_runner_reconciliation_renewal,
+  program_runner_fault
+}
+
+// Single-value schema versions (the decoder accepts exactly one string).
+enum ProgramBlackboardPublicationSchema : ubyte { v2 (json: "manyforge.program_bbkey_publication.v2") }
+enum MockIoRunPauseSchema : ubyte { v2 (json: "manyforge.mock_io_run_pause.v2") }
+
+enum MockIoNodeEndSchema : ubyte { v2 (json: "manyforge.mock_io_node_end.v2") }
+enum MockIoInputRequestSchema : ubyte { v3 (json: "manyforge.mock_io_input_request.v3") }
+
+enum IoWatchScopeReleaseSchema : ubyte { v2 (json: "manyforge.io_watch_scope_release.v2") }
+enum ProgramExecutionSelectionSchema : ubyte { v3 (json: "manyforge.program_execution_selection.v3") }
+enum ProgramNodeMotionAttentionCheckSchema : ubyte {
+  v2 (json: "manyforge.program_node_motion_attention_check.v2")
+}
+
+enum TargetObservationQuerySchema : ubyte { v3 (json: "manyforge.target_observation_query.v3") }
+
+enum OperatorAlarmAttentionSchema : ubyte { v4 (json: "manyforge.operator_alarm_motion_attention.v4") }
+
+// =========================================================================
+// Shared sub-types
+// =========================================================================
+
+// --- Pick / place --------------------------------------------------------
+/// Consumer ECH:812 (exact 11). Producers PYM:3140, ENA:3503.
+table PickSynthesis {
+  pick_offset_envelope:PickOffsetEnvelope (required);
+  approach_offset_envelope:PickOffsetEnvelope (required);
+  pick_offset_reference:MotionReference (nullable, json_tag: "type");
+  approach_offset_reference:MotionReference (nullable, json_tag: "type");
+  base_tool_orientation_rpy_deg:[double] (required, capacity: 3);  // DecodeTriple, ECH:791-792, 837
+  translation_step_m:double;
+  rotation_step_deg:double;
+  force_vertical_pick:bool;
+  min_tcp_z_m:double = null (nullable);
+  maximum_candidate_count:ulong;
+  search_strategy:PickSearchStrategy;
+}
+/// Consumer ECH:847 (exact 8, 9 with `selected_runtime_object_id`).
+/// Producers PYM:3223, ENA:3751.
+table PickPlanningIntent {
+  sequence_id:string (required);
+  selected_object_id:string (required);
+  selected_runtime_object_id:string (omittable);
+  carrier_frame:FrameReference (required);
+  synthesis:PickSynthesis (required);
+  approach_operation:OperationIntent (required);
+  descend_operation:OperationIntent (required);
+  tool_operation:OperationIntent (required);
+  retreat_operation:OperationIntent (required);
+}
+/// Consumer ECH:874 (exact 7). Producers PYM:3300, ENA:3751.
+table PlacePlanningIntent {
+  sequence_id:string (required);
+  selected_object_id:string (required);
+  carrier_frame:FrameReference (required);
+  approach_operation:OperationIntent (required);
+  descend_operation:OperationIntent (required);
+  tool_operation:OperationIntent (required);
+  retreat_operation:OperationIntent (required);
+}
+
+// --- Operation control / Stop / scale / recovery ------------------------
+/// `reset`'s request. Consumer ECH:891 (exact 4, or 5 with `execution_scope`).
+/// Producers PYM:3347 (reason null|text), EEL:237 (from the engine's members).
+table OperationControlRequest {
+  request_context:RequestContext (required);
+  operation_id:ulong;
+  expected_operation_revision:ulong;
+  reason:string (nullable);
+  execution_scope:NodeAddress (omittable);
+}
+
+table StopOperationTarget {
+  operation_id:ulong;
+  expected_operation_revision:ulong;
+}
+table StopComponentTarget {
+  controllable_component_id:string (required);
+  expected_graph_revision:string (required);
+  expected_component_lifecycle_generation:ulong;
+}
+table StopResourceTarget {
+  resource_id:string (required);
+  expected_graph_revision:string (required);
+  expected_operation_resource_generation:ulong;
+}
+/// Consumer ECH:907: `request_context` + exactly one selector + optional
+/// `reason` (absent, null or text accepted: F8). Producers PYX:582
+/// (exclude_none), EEL:224, MGD:6629.
+table StopIntent {
+  request_context:RequestContext (required);
+  operations:[StopOperationTarget] (omittable);
+  components:[StopComponentTarget] (omittable);
+  resources:[StopResourceTarget] (omittable);
+  reason:string (omittable);
+}
+/// Consumer ECH:977 (exact 2). Producers ERO:2923, ECO:1132.
+table ProgramRunEndIntent {
+  request_context:RequestContext (required);
+  program_run_id:ulong;
+}
+/// Consumer ECH:986 (exact 1). Producers PYM:3515, ENA:3132, MGD:6715.
+table FullStopIntent {
+  request_context:RequestContext (required);
+}
+
+/// Consumer ECH:1025 (exact 4). Producer PYM:3593.
+table RuntimeScaleControlRequest {
+  request_context:RequestContext (required);
+  selector:RuntimeScaleControlSelector (required);
+  expected_control_generation:ulong;
+  scale:double;
+}
+
+/// Consumer ECH:1064 (exact 7, or 8 with `fresh_motion_attempt`).
+/// Producers ERO:625/824, ENA:1999 via EEL:268. `principal_id`/`reason` may be "".
+table OperationRecoveryRequest {
+  request_key:string (required);
+  action:RecoveryAction;
+  principal_id:string (required);
+  expected_assessment_revision:ulong;
+  expected_control_command_epoch:ulong;
+  expected_execution_id:ulong;
+  reason:string (required);
+  fresh_motion_attempt:bool = null (omittable);  // no producer sends it (F12)
+}
+
+// --- Program blackboard publication (ECH:1272) --------------------------
+/// One row (exact 3). `value` by `value_type`: bool -> JSON bool, float64 ->
+/// number, string -> string, int64 -> canonical signed decimal STRING; null
+/// for an unset key.
+table ProgramBlackboardValue {
+  name:string (required);
+  value_type:ProgramBlackboardValueType;
+  // Value: its JSON type is chosen by the sibling `value_type` (a bare
+  // scalar, not an object, so no union fits); JSON null is Value kind Null.
+  value:Value (required);
+}
+/// A `baseline` frame's values (exact 1): every published key.
+table ProgramBlackboardBaseline {
+  values:[ProgramBlackboardValue] (required);  // strictly sorted by name; no bound in ECH
+}
+/// An `update` frame's values (exact 1): the changed keys.
+table ProgramBlackboardUpdate {
+  values:[ProgramBlackboardValue] (required);  // strictly sorted by name; no bound in ECH
+}
+/// `lost`: the sender declares its own source lost (its publication fault).
+/// No value members (OD-499 (52)); the host answers with the typed loss
+/// proof `program_bb_source_lost` (OD-498 (c), C22).
+table ProgramBlackboardSourceLost {}
+/// The frame's kind and what it carries; on JSON its members inline,
+/// discriminated by `kind` (`{"kind": "lost"}` carries no `values`).
+union ProgramBlackboardPublicationBody {
+  baseline:ProgramBlackboardBaseline,
+  update:ProgramBlackboardUpdate,
+  lost:ProgramBlackboardSourceLost
+}
+/// Consumer ECH:1272 (exact 9; `lost`: 8). Producer EVP:102 ValuePublisher::Frame.
+table ProgramBlackboardPublication {
+  schema_version:ProgramBlackboardPublicationSchema;
+  claim_generation:ulong = null (nullable);   // null together with program_run_id
+  program_run_id:ulong = null (nullable);
+  program_binding_id:string (required);
+  active_publication_generation:ulong;
+  cycle_generation:ulong;
+  message_sequence:string (required);    // canonical decimal >= 1; names the frame, never checked for gaps (C22)
+  body:ProgramBlackboardPublicationBody (required, json_inline);
+}
+
+// --- Mock I/O ------------------------------------------------------------
+/// Consumer ECH:1419 (exact 7). Producer ERO:282.
+table MockIoRunPauseRequest {
+  schema_version:MockIoRunPauseSchema;
+  program_binding_id:string (required);
+  claim_generation:ulong;
+  program_run_id:ulong;
+  run_revision:string (required);              // canonical decimal >= 1
+  paused:bool;
+  held_node_instance_ids:[string] (required);  // sorted unique; no bound in ECH
+}
+/// Consumer ECH:1371 (exact 2).
+table MockSimulationChange {
+  after_ms:ulong;
+  value:bool;
+}
+/// Consumer ECH:1362 (exact 3).
+table MockSimulationSignal {
+  signal:SignalReference (required);
+  start_value:bool;
+  change:MockSimulationChange (nullable);
+}
+/// Consumer ECH:1446 (exact 8). Producer ENA:192 MockScript (via EEL:1121).
+table MockIoNodeStartRequest {
+  schema_version:MockIoNodeStartSchema;
+  program_binding_id:string (required);
+  claim_generation:ulong;
+  program_run_id:ulong;
+  node_instance_id:string (required);
+  node_attempt_id:ulong;
+  node_start_index:string (required);       // canonical decimal >= 1
+  signals:[MockSimulationSignal] (required); // non-empty, sorted unique
+}
+/// Consumer ECH:1446 (exact 7). Producer EEL:1134 (start minus signals).
+table MockIoNodeEndRequest {
+  schema_version:MockIoNodeEndSchema;
+  program_binding_id:string (required);
+  claim_generation:ulong;
+  program_run_id:ulong;
+  node_instance_id:string (required);
+  node_attempt_id:ulong;
+  node_start_index:string (required);
+}
+/// Consumer ECH:1474 (exact 5). Producer PYM:2275 via PYX:728.
+table MockIoInputRequest {
+  schema_version:MockIoInputRequestSchema;
+  program_binding_id:string (required);
+  signal:SignalReference (required);
+  expected_source_epoch:string (required);
+  value:bool;
+}
+
+/// Consumer ECH:1505 (exact 7): the three ids iff `level`, `set_key` only then.
+/// Producer MGD:6798.
+table CarriedObjectLostRequest {
+  controllable_component_id:string (required);
+  command_target_id:string (required);
+  level:bool;
+  carried_object_attachment_id:string (nullable);
+  scene_resource_id:string (nullable);
+  loss_event_id:string (nullable);
+  set_key:string (nullable);
+}
+
+/// Consumer ECH:1254 (exact 6).
+table IoWatchScopeRelease {
+  schema_version:IoWatchScopeReleaseSchema;
+  program_binding_id:string (required);
+  claim_generation:ulong;
+  program_run_id:ulong;
+  node_instance_id:string (required);
+  node_attempt_id:ulong;
+}
+
+// --- Program selection / attention / capture ----------------------------
+/// Consumer ECH:1595-1625 (exact 4, or 5 with exactly one of
+/// `node_instance_id` (release only, group_ids empty) and
+/// `stopped_by_node_instance_id` (Stop only)). Producers PYX:1159, ERO:81, ENA:3313.
+table ProgramExecutionSelectionRequest {
+  schema_version:ProgramExecutionSelectionSchema;
+  request_context:RequestContext (required);
+  program_run_id:ulong;
+  group_ids:[string] (required);
+  node_instance_id:string (omittable);
+  stopped_by_node_instance_id:string (omittable);
+}
+/// Consumer ECH:1645 (exact 4). Producers ERO:93, ENA:2066.
+table ProgramNodeMotionAttentionCheck {
+  schema_version:ProgramNodeMotionAttentionCheckSchema;
+  request_context:RequestContext (required);
+  program_run_id:ulong;
+  node_instance_id:string (required);
+}
+/// Consumer ECH:1674 (exact 7). Producer EEL OpenRun (engine `open_run` members).
+table ProgramRunExecutionCapture {
+  schema_version:ProgramRunExecutionCaptureSchema;
+  claim_generation:ulong;
+  program_run_id:ulong;
+  program_revision:string (required);
+  program_binding_id:string (required);
+  retained_bundle_id:string (required);
+  graph_revision:string (required);
+}
+
+// --- Reset position ------------------------------------------------------
+/// Consumer ECH:1705 (exact 8). Producer ECO:1277.
+table ResetPositionAuthorization {
+  cycle_generation:ulong;
+  request_key:string (required);
+  request_payload_digest:string (required);
+  program_run_id:ulong = null (nullable);
+  cycle_claim_generation:ulong = null (nullable);
+  terminal_or_settlement_reference:string (nullable);
+  reset_claim_generation:ulong = null (nullable);
+  program_cycle_status:ProgramCycleStatus (required);
+}
+/// Consumer ECH:1720 (exact 4).
+table ExpectedDeploymentIdentity {
+  application_start_id:string (required);  // 16 hex
+  active_publication_generation:ulong;
+  retained_bundle_id:string (required);
+  graph_revision:string (required);
+}
+
+// --- Target and operation queries (ECH:1763, ECH:1836) -------------------
+/// kind `frame_pose` (5 or 6 members).
+table FramePoseQuery {
+  schema_version:TargetObservationQuerySchema;
+  program_binding_id:string (required);
+  target:TargetReference (required);
+  frame:FrameReference (required);
+  relative_to_frame:FrameReference (omittable);
+}
+/// kind `gripper_status` (exact 4). Producer ENA:1050.
+table GripperStatusQuery {
+  schema_version:TargetObservationQuerySchema;
+  program_binding_id:string (required);
+  target:TargetReference (required);
+}
+/// kind `frame_transform` (exact 6). Producer ENA:638. ECH decodes the
+/// frames with DecodeReference (all six reference types); Python PYM:2502
+/// narrows them to cell_frame/component_frame/scene_resource.
+table FrameTransformQuery {
+  schema_version:TargetObservationQuerySchema;
+  program_binding_id:string (required);
+  pose:Pose (required);
+  source_frame:MotionReference (required, json_tag: "type");
+  target_frame:MotionReference (required, json_tag: "type");
+}
+/// kind `io_signal` (exact 4). Producers ENA:805, EEL:308.
+table IoSignalQuery {
+  schema_version:TargetObservationQuerySchema;
+  program_binding_id:string (required);
+  signal:SignalReference (required);
+}
+/// `query`, discriminated by `kind`. Producer PYM:205 (exclude_none).
+union TargetObservationQuery {
+  frame_pose:FramePoseQuery,
+  gripper_status:GripperStatusQuery,
+  frame_transform:FrameTransformQuery,
+  io_signal:IoSignalQuery
+}
+/// Consumer ECH:1838 (exact 4). Producer ENA:3146 (via EEL:216).
+table ProgramOperationQuery {
+  schema_version:ProgramOperationQuerySchema;
+  program_binding_id:string (required);
+  program_run_id:ulong;
+  target:TargetReference (required);
+}
+
+// --- Component socket ----------------------------------------------------
+/// Consumer ECH:2097 (exact 6). Producer PYM ConfirmedRecoveryComponent.
+table ComponentRecoveryFact {
+  component_id:string (required);
+  cause_code:string (nullable);
+  vendor_code:string (nullable);
+  stop_code:string (nullable);
+  stop_vendor_code:string (nullable);
+  eligibility:ComponentRecoveryEligibility;
+}
+/// Consumer ECH:2093 (exact 2).
+table ComponentRecoveryConfirmation {
+  snapshot_id:string (required);
+  // capacity 2: the preflight's owner and member (decoder 1..2, ECH:2099).
+  confirmed:[ComponentRecoveryFact] (required, capacity: 2);
+}
+/// Consumer ECH:2085 (exact 2, or 3 with `recovery_preflight`, Enable only).
+/// Producers PYX:1193, PYX:1218.
+table ComponentActionRequest {
+  component_id:string (required);
+  action:ComponentAction;
+  recovery_preflight:ComponentRecoveryConfirmation (omittable);
+}
+/// Consumer ECH:2076 (exact 1). Producer PYX:1205.
+table ComponentRecoveryPreflightRequest {
+  component_id:string (required);
+}
+
+// --- I/O outputs ---------------------------------------------------------
+/// Consumer ECH:2137 (exact 3). Producers PYX:1225, ENA:722.
+table SetIoOutputRequest {
+  signal_id:string (required);  // "<component_id>/<signal_name>"
+  // Value: a JSON boolean or number (ECH:2149); a bare scalar of two types.
+  value:Value (required);
+  origin:IoOutputOrigin;
+}
+/// Consumer ECH:2172 (exact 2).
+table IoOutputWrite {
+  signal_id:string (required);
+  // Value: a JSON boolean or number (ECH:2178); a bare scalar of two types.
+  value:Value (required);
+}
+/// Consumer ECH:2161 (exact 2). Producer ENA:773.
+table SetIoOutputsRequest {
+  outputs:[IoOutputWrite] (required);
+  origin:IoOutputOrigin;
+}
+
+/// CAC:241 (exact 6). Producers ECO:1347, ECO:1370.
+table CellAdmissionClaimRelease {
+  owner_role:ApplicationRole;
+  owner_transaction_id:ulong = null (nullable);
+  request_key:string (required);
+  acquired_admission_generation:ulong;
+  claim_generation:ulong;
+  settlement:CellAdmissionSettlement (required);
+}
+/// CAC:314 (exact 4).
+table ProgramRunnerContactLoss {
+  established_cycle:ProgramCycleStatus (required);
+  failure_predicate:ProgramRunnerLossPredicate;
+  message:string (required);
+  fault_code:string (nullable);
+}
+/// CAC:304 (exact 10, or 11 with `program_runner_loss`).
+table CellAdmissionReadinessSnapshot {
+  program_cycle_status_current:bool;
+  program_cycle_status:ProgramCycleStatus (nullable);
+  program_runner_loss:ProgramRunnerContactLoss (omittable);  // F15: null also accepted
+  required_component_status_current:bool;
+  required_component_total:ulong;                            // <= UINT32_MAX
+  required_component_current_compatible_ready_converged:ulong;
+  deployment_status_current:bool;
+  deployment_converged:bool;
+  blocking_fault_count:ulong;
+  unresolved_owner_count:ulong;
+  unsettled_effect_count:ulong;
+}
+/// CAC:360 (exact 3).
+table CellAdmissionRecoveryReceiptQuery {
+  intent:CellAdmissionClaimIntent (required);
+  expected_claim:CellAdmissionClaim (nullable);
+  expected_release:CellAdmissionClaimRelease (nullable);
+}
+/// CAC:378 (exact 2).
+table OperatorAlarmAttentionConfiguration {
+  retained_bundle_id:string (required);
+  graph_revision:string (required);
+}
+/// CAC:404 (exact 3).
+table OperatorAlarmAttentionSubject {
+  subject_kind:string (required);
+  subject_id:string (required);
+  resource_ids:[string] (required);
+}
+/// CAC:397 (exact 4).
+table OperatorAlarmAttentionMember {
+  condition_id:string (required);
+  activation_id:string (required);
+  record_revision:ulong;
+  subject:OperatorAlarmAttentionSubject (required);
+}
+/// CAC:374 (exact 8). Producer PYC:133 (projection from alarm_attention.py).
+table OperatorAlarmAttentionSnapshot {
+  schema_version:OperatorAlarmAttentionSchema;
+  active_configuration:OperatorAlarmAttentionConfiguration (nullable);
+  cell_id:string (required);
+  owner_host_boot_id:string (required);
+  generation:ulong;
+  reconciled:bool;
+  disk_cannot_keep_records:bool;
+  members:[OperatorAlarmAttentionMember] (required);
+}
+
+// =========================================================================
+// The commands: one table per command (members without api_version/command)
+// =========================================================================
+
+/// ECH:1399 (root exact 4; internal attribution). Producers EVP:102 frames via
+/// ERO:2901 and cell_value_source.cpp:339 (attribution EVL:52).
+table PublishProgramBbkeysCommand {
+  attribution:RequestAttribution (required);
+  request:ProgramBlackboardPublication (required);
+}
+/// ECH:1413 (root exact 4; internal). Producer ERO:282.
+table SetMockIoRunPausedCommand {
+  attribution:RequestAttribution (required);
+  request:MockIoRunPauseRequest (required);
+}
+/// ECH:1439 (root exact 4; internal). Producer EEL:1121.
+table StartMockIoNodeSimulationCommand {
+  attribution:RequestAttribution (required);
+  request:MockIoNodeStartRequest (required);
+}
+/// ECH:1439 (root exact 4; internal). Producer EEL:1151/1175.
+table EndMockIoNodeSimulationCommand {
+  attribution:RequestAttribution (required);
+  request:MockIoNodeEndRequest (required);
+}
+/// ECH:1464 (root exact 4; internal). Producer PYX:728 (GWC kFixedInternal).
+table SetMockIoInputCommand {
+  attribution:RequestAttribution (required);
+  request:MockIoInputRequest (required);
+}
+/// ECH:1495 (root exact 4; internal). Producer MGD:6790.
+table SetCarriedObjectLostCommand {
+  attribution:RequestAttribution (required);
+  request:CarriedObjectLostRequest (required);
+}
+/// ECH:1528 (root exact 4; internal). Producer ENA:895 via EEL:1039 (host
+/// strips the engine's `mock_simulation` first, EEL:647).
+table RegisterIoWatchCommand {
+  attribution:RequestAttribution (required);
+  request:IoWatchRequest (required);
+}
+/// ECH:1536 (root exact 4; internal). No producer outside tests found.
+table ReadIoWatchCommand {
+  attribution:RequestAttribution (required);
+  registration:IoWatchRegistration (required);
+}
+/// ECH:1536 (root exact 4; internal): `scope_request` or `registration`.
+/// Producers ENA:984, EEL:1180 (registration only).
+table ReleaseIoWatchCommand {
+  attribution:RequestAttribution (required);
+  registration:IoWatchRegistration (omittable);
+  scope_request:IoWatchScopeRelease (omittable);
+}
+/// ECH:1576 (root exact 4; any attribution). Producers PYX:1159, ENA:3135, ERO:2681.
+table StopProgramSelectionCommand {
+  attribution:RequestAttribution (required);
+  request:ProgramExecutionSelectionRequest (required);
+}
+/// ECH:1576 (root exact 5; internal). Producer ERO:506.
+table StartProgramSelectionCommand {
+  attribution:RequestAttribution (required);
+  request:ProgramExecutionSelectionRequest (required);
+  expected_hold_revision:ulong;
+}
+/// ECH:1576 (root exact 5; internal). Producer ERO:506.
+table ReleaseProgramSelectionCommand {
+  attribution:RequestAttribution (required);
+  request:ProgramExecutionSelectionRequest (required);
+  expected_hold_revision:ulong;
+}
+/// ECH:1635 (root exact 4; internal). Producers ERO:552/1282, ENA:2066.
+table CheckProgramNodeMotionAttentionCommand {
+  attribution:RequestAttribution (required);
+  request:ProgramNodeMotionAttentionCheck (required);
+}
+/// ECH:1657 (root exact 4; any attribution). Producer PYX:996.
+table ReadVolatileMotionTraceCommand {
+  attribution:RequestAttribution (required);
+  allowance_bytes:ulong;  // 1..5 MiB
+}
+/// ECH:1666 (root exact 3). Producer execution_host_surface.cpp:3723.
+table ReadProgramExecutionScopeCommand {
+  program_run_id:ulong;
+}
+/// ECH:1672 (root exact 3). Producer EEL:479 (engine `open_run`).
+table RegisterProgramRunCaptureCommand {
+  capture:ProgramRunExecutionCapture (required);
+}
+/// ECH:1691 (root exact 2). Producer PYX:687.
+table StatusCommand {}
+/// ECH:1695 (root exact 2). Producer PYX:695.
+table IdentityCommand {}
+/// ECH:1699 (root exact 2).
+table ResetRobotPositionCapabilityCommand {}
+/// ECH:1703 (root exact 4; no attribution). Producer ECO:1277.
+table ResetRobotPositionCommand {
+  authorization:ResetPositionAuthorization (required);
+  expected_deployment_identity:ExpectedDeploymentIdentity (required);
+}
+/// ECH:1731 (root exact 2). Producers PYX:698, ECO:691 (engine `targets`).
+table TargetsCommand {}
+/// ECH:1735 (root exact 4).
+table ResolveAttachActiveTcpCommand {
+  program_binding_id:string (required);
+  target:TargetReference (required);
+}
+/// ECH:1746 (root exact 2, or 3 with `ordered`).
+table ReadActiveTcpCommand {
+  ordered:bool = null (omittable);
+}
+/// ECH:1753 (root exact 3; internal). Producer ECO:1883.
+table ResetActiveTcpCommand {
+  attribution:RequestAttribution (required);
+}
+/// ECH:1763 (root exact 3). Producers PYX:720, ENA:638/805/1050/1215/1305, EEL:308.
+/// The engine's Mock script rides beside it on its L1 row (l1_values.fbs
+/// IoQueryTargetMembers, BATCH-050-ROWS-2 C7).
+table QueryTargetCommand {
+  query:TargetObservationQuery (required, json_tag: "kind");
+}
+/// ECH:1836 (root exact 3). Producer EEL:216.
+table QueryOperationCommand {
+  query:ProgramOperationQuery (required);
+}
+/// ECH:1853 (root exact 2). Producer PYX:701.
+table ControlStateCommand {}
+/// ECH:1857: root exact 5 (all three present, wholly null or complete).
+/// Producers PYX:515 (the long-poll session) and PYX:700 via GWC (the
+/// one-shot read, all three null).
+table ObservationCommand {
+  after_application_start_id:string (nullable);  // 16 hex
+  after_source_epoch:string (nullable);
+  after_source_sequence:ulong = null (nullable);
+}
+/// ECH:1886 (root exact 4). Producer gateway (events mirror).
+table EventsCommand {
+  after_sequence:ulong;
+  limit:ulong;  // 1..16 (kMaximumEventPage)
+}
+/// ECH:1896 (root exact 3). Producer PYX:993.
+table ReadCommand {
+  operation_id:ulong;
+}
+/// A Stop event's state (read_stop's StopEventStatus.state; declared here for
+/// ReadStopCommand.known_state).
+enum StopStatusState : ubyte { pending, complete }
+/// ECH:1902 (root exact 4; internal). Producer MGD:6741.
+table ReadStopCommand {
+  attribution:RequestAttribution (required);
+  event_id:ulong;
+  /// OD-499 (48): a held read. Absent: answered at once. Present: the host
+  /// answers once the Stop's state differs from `known_state` (at once when
+  /// it already does), on the Kernel's change, with no time limit (OD-214);
+  /// the read ends with the connection.
+  known_state:StopStatusState = null (omittable);
+}
+/// ECH:1915 (root exact 3). Producer EEL:251.
+table GetOperationRecoveryCommand {
+  operation_id:ulong;
+}
+/// ECH:1921 (root exact 5). Producers ERO:625/824/1029, ENA:1999/2009, EEL:268.
+table ApplyOperationRecoveryCommand {
+  operation_id:ulong;
+  expected_operation_revision:ulong;
+  request:OperationRecoveryRequest (required);
+}
+/// ECH:1931 (root exact 3). Producer PYX:1249.
+table GetRuntimeScaleControlCommand {
+  selector:RuntimeScaleControlSelector (required);
+}
+
+/// ECH:1946 (root exact 4). Producer PYX:767.
+table PreviewMotionCommand {
+  attribution:RequestAttribution (required);
+  operation:OperationIntent (required);
+}
+/// ECH:1946 (root exact 4). Producers PYX:754, ERO:724.
+table ReadManualHandoverCommand {
+  attribution:RequestAttribution (required);
+  operation:OperationIntent (required);
+}
+/// ECH:1960 (root exact 4). Producer PYX:903.
+table PreviewCapabilityCommandCommand {
+  attribution:RequestAttribution (required);
+  operation:OperationIntent (required);
+}
+/// ECH:1972 (root exact 4). Producers PYX:1049, ENA:3493 via EEL PlanJob.
+table PlanPickCommand {
+  attribution:RequestAttribution (required);
+  intent:PickPlanningIntent (required);
+}
+/// ECH:1981 (root exact 3). Producer PYX:1071.
+table ReadPlanningJobCommand {
+  job_id:string (required);  // <= 96 bytes
+}
+/// ECH:1981 (root exact 3). Producers PYX:1078, ENA via EEL:944.
+table CancelPlanningJobCommand {
+  job_id:string (required);
+}
+/// ECH:1981 (root exact 3). Producers PYX:1083, ENA:3468.
+table ReleasePlanningJobCommand {
+  job_id:string (required);
+}
+/// ECH:1994 (root exact 4). Producers PYX:1061, ENA:3493.
+table PlanPlaceCommand {
+  attribution:RequestAttribution (required);
+  intent:PlacePlanningIntent (required);
+}
+/// ECH:2003 (root exact 4). Producers PYX:1098, EEL:224, EEL:296, MGD:6620.
+table StopCommand {
+  attribution:RequestAttribution (required);
+  request:StopIntent (required);
+}
+/// ECH:2011 (root exact 4; internal). Producers ERO:2923, ECO:1132.
+table StopProgramRunCommand {
+  attribution:RequestAttribution (required);
+  request:ProgramRunEndIntent (required);
+}
+/// ECH:2025 (root exact 5; internal). Producer ERO:692-695 (F10).
+table ReleaseHaltCommand {
+  attribution:RequestAttribution (required);
+  program_run_id:ulong;
+  expected_hold_revision:ulong;
+}
+/// ECH:2039 (root exact 4). Producer PYX:1110.
+table StopAllCommand {
+  attribution:RequestAttribution (required);
+  request:FullStopIntent (required);
+}
+/// ECH:2039 (root exact 4). Producers PYX:1122, MGD:6715.
+table HaltCommand {
+  attribution:RequestAttribution (required);
+  request:FullStopIntent (required);
+}
+/// ECH:2039 (root exact 4; internal). Producer ENA:3132.
+table CellStopCommand {
+  attribution:RequestAttribution (required);
+  request:FullStopIntent (required);
+}
+/// ECH:2056 (root exact 7). Producer PYX:1134.
+table RecognizedStopCommand {
+  request_key:string (required);
+  attribution:RequestAttribution (required);
+  recognized_route:RecognizedStopRoute;
+  reason:string (required);
+  source_label:string (nullable);
+}
+/// ECH:2070 (root exact 2). Producer PYX:1187.
+table ReadComponentModelCommand {}
+/// ECH:2074 (root exact 3). Producer PYX:1205.
+table ComponentRecoveryPreflightCommand {
+  request:ComponentRecoveryPreflightRequest (required);
+}
+/// ECH:2082 (root exact 3). Producers PYX:1193, PYX:1218.
+table ComponentActionCommand {
+  request:ComponentActionRequest (required);
+}
+/// ECH:2116 (root exact 4). Producer ENA:1009.
+table SetRuleActiveCommand {
+  rule_id:string (required);
+  active:bool;
+}
+/// ECH:2123 (root exact 2). Producer ECO:1307/1386.
+table ResetRuleActivationCommand {}
+/// ECH:2127 (root exact 4). Producer ENA:1017.
+table ClearOutsideChangeCommand {
+  controllable_component_id:string (required);
+  signal_name:string (required);
+}
+/// ECH:2135 (root exact 3). Producers PYX:1225, ENA:722.
+table SetIoOutputCommand {
+  request:SetIoOutputRequest (required);
+}
+/// ECH:2159 (root exact 3). Producer ENA:773.
+table SetIoOutputsCommand {
+  request:SetIoOutputsRequest (required);
+}
+/// ECH:2193 (root exact 4). Producer PYX:1235.
+table SetRuntimeScaleControlCommand {
+  attribution:RequestAttribution (required);
+  request:RuntimeScaleControlRequest (required);
+}
+/// ECH:2203 (root exact 4). Producers PYX:1088, EEL:233.
+table ResetCommand {
+  attribution:RequestAttribution (required);
+  request:OperationControlRequest (required);
+}
+
+// --- Cell admission commands (CAC:594; no attribution) ------------------
+/// CAC:612 (root exact 2). Producer PYC:111.
+table CellAdmissionGetCommand {}
+/// CAC:617 (root exact 3, or 4 with `program_cycle_status` for a
+/// `program_reset` claim only). Producers PYC:113, ECO:832, ECO:1637.
+table CellAdmissionAcquireCommand {
+  request:CellAdmissionClaimIntent (required);
+  program_cycle_status:ProgramCycleStatus (omittable);
+}
+/// CAC:631 (root exact 3). No JSON producer found (the Manager uses the
+/// binary channel, kernel_cell_admission_rpc_internal.cpp:552).
+table CellAdmissionUpdateReadinessCommand {
+  request:CellAdmissionReadinessSnapshot (required);
+}
+/// CAC:633 (root exact 3). Producers PYC:127, ECO:1347, ECO:1370.
+table CellAdmissionReleaseCommand {
+  request:CellAdmissionClaimRelease (required);
+}
+/// CAC:635 (root exact 3). Producer PYC:130.
+table CellAdmissionRecoveryReceiptCommand {
+  request:CellAdmissionRecoveryReceiptQuery (required);
+}
+/// CAC:637 (root exact 3). Producer PYC:133.
+table CellAdmissionPublishOperatorAlarmAttentionCommand {
+  request:OperatorAlarmAttentionSnapshot (required);
+}
+
+// =========================================================================
+// The command union and the socket root
+// =========================================================================
+
+union Command {
+  publish_program_bbkeys:PublishProgramBbkeysCommand,
+  set_mock_io_run_paused:SetMockIoRunPausedCommand,
+  start_mock_io_node_simulation:StartMockIoNodeSimulationCommand,
+  end_mock_io_node_simulation:EndMockIoNodeSimulationCommand,
+  set_mock_io_input:SetMockIoInputCommand,
+  set_carried_object_lost:SetCarriedObjectLostCommand,
+  register_io_watch:RegisterIoWatchCommand,
+  read_io_watch:ReadIoWatchCommand,
+  release_io_watch:ReleaseIoWatchCommand,
+  stop_program_selection:StopProgramSelectionCommand,
+  start_program_selection:StartProgramSelectionCommand,
+  release_program_selection:ReleaseProgramSelectionCommand,
+  check_program_node_motion_attention:CheckProgramNodeMotionAttentionCommand,
+  read_volatile_motion_trace:ReadVolatileMotionTraceCommand,
+  read_program_execution_scope:ReadProgramExecutionScopeCommand,
+  register_program_run_capture:RegisterProgramRunCaptureCommand,
+  status:StatusCommand,
+  identity:IdentityCommand,
+  reset_robot_position_capability:ResetRobotPositionCapabilityCommand,
+  reset_robot_position:ResetRobotPositionCommand,
+  targets:TargetsCommand,
+  resolve_attach_active_tcp:ResolveAttachActiveTcpCommand,
+  read_active_tcp:ReadActiveTcpCommand,
+  reset_active_tcp:ResetActiveTcpCommand,
+  query_target:QueryTargetCommand,
+  query_operation:QueryOperationCommand,
+  control_state:ControlStateCommand,
+  observation:ObservationCommand,
+  events:EventsCommand,
+  read:ReadCommand,
+  read_stop:ReadStopCommand,
+  get_operation_recovery:GetOperationRecoveryCommand,
+  apply_operation_recovery:ApplyOperationRecoveryCommand,
+  get_runtime_scale_control:GetRuntimeScaleControlCommand,
+  submit:SubmitCommand,
+  preview_motion:PreviewMotionCommand,
+  read_manual_handover:ReadManualHandoverCommand,
+  preview_capability_command:PreviewCapabilityCommandCommand,
+  plan_pick:PlanPickCommand,
+  read_planning_job:ReadPlanningJobCommand,
+  cancel_planning_job:CancelPlanningJobCommand,
+  release_planning_job:ReleasePlanningJobCommand,
+  plan_place:PlanPlaceCommand,
+  stop:StopCommand,
+  stop_program_run:StopProgramRunCommand,
+  release_halt:ReleaseHaltCommand,
+  stop_all:StopAllCommand,
+  halt:HaltCommand,
+  cell_stop:CellStopCommand,
+  recognized_stop:RecognizedStopCommand,
+  read_component_model:ReadComponentModelCommand,
+  component_recovery_preflight:ComponentRecoveryPreflightCommand,
+  component_action:ComponentActionCommand,
+  set_rule_active:SetRuleActiveCommand,
+  reset_rule_activation:ResetRuleActivationCommand,
+  clear_outside_change:ClearOutsideChangeCommand,
+  set_io_output:SetIoOutputCommand,
+  set_io_outputs:SetIoOutputsCommand,
+  set_runtime_scale_control:SetRuntimeScaleControlCommand,
+  reset:ResetCommand,
+  cell_admission_get:CellAdmissionGetCommand,
+  cell_admission_acquire:CellAdmissionAcquireCommand,
+  cell_admission_update_readiness:CellAdmissionUpdateReadinessCommand,
+  cell_admission_release:CellAdmissionReleaseCommand,
+  cell_admission_recovery_receipt:CellAdmissionRecoveryReceiptCommand,
+  cell_admission_publish_operator_alarm_attention:CellAdmissionPublishOperatorAlarmAttentionCommand
+}
+
+/// The execution command socket request (execution-command.sock,
+/// execution-control.sock, execution-component.sock). The JSON is flat:
+/// {"api_version", "command": "<name>", ...members of the command's table}.
+/// request_bytes: kMaximumExecutionPacketBytes
+/// (manyforge_headless/include/manyforge_headless/gateway_core.hpp:122).
+/// path "hot": the socket carries stop, halt and cell_stop (execution-control.sock,
+/// manyforge_headless/src/gateway_core.cpp:82-89).
+table ExecutionCommand (schema_version: "1", json_api_version: "manyforge.execution_command.v5",
+                        request_bytes: "1048576", path: "hot") {
+  /// OD-470 (j): the link's schema version (one request per packet, no Hello,
+  /// as P3 and M3); a request of another version is answered
+  /// `link_schema_version_mismatch` (OD-470 (v)).
+  schema_version:uint;
+  command:Command (required, json_tag: "command", json_inline);
+}
+
+root_type ExecutionCommand;
+file_identifier "MFXC";

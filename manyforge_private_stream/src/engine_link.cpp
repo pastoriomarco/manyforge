@@ -1,485 +1,359 @@
-// The engine link's frames, codec and sequence rules; see engine_link.hpp.
+// The engine links' envelope: verify, hello, cold-path encoders and the
+// request-id rule; see engine_link.hpp.
 
 #include "manyforge_private_stream/engine_link.hpp"
 
-#include <manyforge_content_identity/canonical_value.hpp>
+#include <manyforge_link_schema/encoder.hpp>
+#include <manyforge_link_schema/l1_encode.generated.hpp>
+#include <manyforge_link_schema/l2_link_encode.generated.hpp>
+#include <manyforge_link_schema/l3_link_encode.generated.hpp>
 
-#include <algorithm>
-#include <cmath>
-#include <optional>
-#include <initializer_list>
-#include <string>
+#include <flatbuffers/flatbuffers.h>
+
 #include <utility>
 
 namespace manyforge::engine_link {
 namespace {
 
-namespace ci = manyforge::content_identity;
-using Object = CanonicalValue::Object;
+namespace cat = link::catalog;
 
-[[noreturn]] void Violation(const std::string &message) {
-  throw EnvelopeViolation(message);
+[[nodiscard]] bool VerifyRoot(const std::span<const std::uint8_t> bytes, const std::uint32_t max_depth,
+                              const std::uint32_t max_tables,
+                              bool (*verify)(flatbuffers::Verifier &)) noexcept {
+  flatbuffers::Verifier::Options options;
+  options.max_depth = max_depth;
+  options.max_tables = max_tables;
+  flatbuffers::Verifier verifier(bytes.data(), bytes.size(), options);
+  return verify(verifier);
 }
 
-// --- encoding --------------------------------------------------------------
+// --- cold encoders ---------------------------------------------------------
 
-[[nodiscard]] CanonicalValue Counter(const std::uint64_t value,
-                                     const std::string_view name) {
-  if (value == 0U || value > kMaximumSafeInteger)
-    Violation(std::string(name) + " must be one safe integer from 1");
-  return CanonicalValue(static_cast<double>(value));
+/// A cold encoder bounded by the link's answer bound (the larger of its two:
+/// every link's answer bound is at least its request bound).
+[[nodiscard]] link::Encoder ColdEncoder(const Link which) {
+  switch (which) {
+    case Link::kL1:
+      return link::Encoder(cat::kL1FrameAnswerBytes, cat::kL1FrameAnswerOffsets, false);
+    case Link::kL2:
+      return link::Encoder(cat::kL2FrameAnswerBytes, cat::kL2FrameAnswerOffsets, false);
+    case Link::kL3:
+      break;
+  }
+  return link::Encoder(cat::kL3FrameAnswerBytes, cat::kL3FrameAnswerOffsets, false);
 }
 
-[[nodiscard]] CanonicalValue Text(const std::string &value,
-                                  const std::string_view name) {
-  if (value.empty())
-    Violation(std::string(name) + " must be a non-empty string");
-  return CanonicalValue(value);
+/// One message of `which` whose root's message union value is `message`.
+template <class Message>
+[[nodiscard]] std::optional<std::string> Finish(const Link which, link::Encoder &encoder,
+                                                const Message type, const void *message) {
+  encoder.Begin();
+  std::span<const std::uint8_t> bytes;
+  switch (which) {
+    case Link::kL1: {
+      link::L1FrameIn root;
+      root.message = {static_cast<link::L1Message>(type), message};
+      bytes = encoder.Finish(link::Encode(encoder, root), link::L1FrameIdentifier());
+      break;
+    }
+    case Link::kL2: {
+      link::L2FrameIn root;
+      root.message = {static_cast<link::L2Message>(type), message};
+      bytes = encoder.Finish(link::Encode(encoder, root), link::L2FrameIdentifier());
+      break;
+    }
+    case Link::kL3: {
+      link::L3FrameIn root;
+      root.message = {static_cast<link::L3Message>(type), message};
+      bytes = encoder.Finish(link::Encode(encoder, root), link::L3FrameIdentifier());
+      break;
+    }
+  }
+  if (encoder.failed() || bytes.empty()) return std::nullopt;
+  return std::string(reinterpret_cast<const char *>(bytes.data()), bytes.size());
 }
 
-[[nodiscard]] CanonicalValue ErrorValue(const LinkError &error) {
-  return CanonicalValue(Object{
-      {"code", Text(error.code, "error.code")},
-      {"details", CanonicalValue(error.details)},
-      {"message", CanonicalValue(error.message)},
-      {"producer", CanonicalValue(error.producer)}});
-}
-
-[[nodiscard]] std::string Frame(Object members, const std::string_view type) {
-  members.emplace_back("api_version",
-                       CanonicalValue(std::string(kEngineLinkApiVersion)));
-  members.emplace_back("type", CanonicalValue(std::string(type)));
-  // The value orders the members (RFC 8785).
-  return ci::canonical_json(CanonicalValue(std::move(members)));
-}
-
-// --- decoding --------------------------------------------------------------
-
-/// The root's members are exactly `names` (plus api_version and type).
-void ExactMembers(const CanonicalValue &root,
-                  const std::initializer_list<std::string_view> names,
-                  const std::string_view type) {
-  const auto &members = root.as_object();
-  if (members.size() != names.size() + 2U)
-    Violation("a " + std::string(type) + " frame has other members");
-  for (const auto name : names)
-    if (root.find_object_member(name) == nullptr)
-      Violation("a " + std::string(type) + " frame lacks " + std::string(name));
-}
-
-[[nodiscard]] const CanonicalValue &Member(const CanonicalValue &root,
-                                           const std::string_view name) {
-  const auto *member = root.find_object_member(name);
-  if (member == nullptr)
-    Violation("frame member " + std::string(name) + " is missing");
-  return *member;
-}
-
-[[nodiscard]] std::uint64_t ReadCounter(const CanonicalValue &value,
-                                        const std::string_view name) {
-  if (!value.is_number())
-    Violation(std::string(name) + " must be a number");
-  const double number = value.as_number();
-  if (!(number >= 1.0) || std::floor(number) != number ||
-      number > static_cast<double>(kMaximumSafeInteger))
-    Violation(std::string(name) + " must be one safe integer from 1");
-  return static_cast<std::uint64_t>(number);
-}
-
-/// A subject's `request_id`: one safe integer from 1, else nullopt.
-[[nodiscard]] std::optional<std::uint64_t> SafeCounter(const CanonicalValue &value) {
-  if (!value.is_number()) return std::nullopt;
-  const double number = value.as_number();
-  if (!(number >= 1.0) || std::floor(number) != number ||
-      number > static_cast<double>(kMaximumSafeInteger))
-    return std::nullopt;
-  return static_cast<std::uint64_t>(number);
-}
-
-[[nodiscard]] std::string ReadText(const CanonicalValue &value,
-                                   const std::string_view name,
-                                   const bool non_empty = true) {
-  if (!value.is_string() || (non_empty && value.as_string().empty()))
-    Violation(std::string(name) + " must be a non-empty string");
-  return value.as_string();
-}
-
-[[nodiscard]] Object ReadObject(const CanonicalValue &value,
-                                const std::string_view name) {
-  if (!value.is_object())
-    Violation(std::string(name) + " must be an object");
-  return value.as_object();
-}
-
-[[nodiscard]] Role ReadRole(const CanonicalValue &value) {
-  const auto name = ReadText(value, "role");
-  for (const auto role : {Role::kProgramRunner, Role::kExecutionHost,
-                          Role::kManager, Role::kModelReceiver})
-    if (RoleName(role) == name)
-      return role;
-  Violation("role is unknown");
-}
-
-[[nodiscard]] LinkError ReadError(const CanonicalValue &value) {
-  if (!value.is_object() || value.as_object().size() != 4U)
-    Violation("error must be {code, details, message, producer}");
-  return LinkError{ReadText(Member(value, "code"), "error.code"),
-                   ReadText(Member(value, "message"), "error.message", false),
-                   ReadObject(Member(value, "details"), "error.details"),
-                   ReadText(Member(value, "producer"), "error.producer", false)};
-}
-
-/// The parsed root of one frame and its type.
-struct Parsed {
-  CanonicalValue root;
-  std::string type;
+/// The union index of the hello, the error frame and the result in each
+/// link's message union.
+struct MessageIndex {
+  std::uint8_t hello;
+  std::uint8_t error;
+  std::uint8_t result;
 };
 
-[[nodiscard]] Parsed Parse(const std::string_view bytes,
-                           const std::size_t maximum_bytes) {
-  if (bytes.size() > maximum_bytes)
-    Violation("frame exceeds its byte bound");
-  Parsed parsed;
-  try {
-    ci::CanonicalJsonParseLimits limits;
-    limits.maximum_bytes = maximum_bytes;
-    limits.maximum_depth = ci::kMaximumCanonicalJsonDepth;
-    parsed.root = ci::parse_canonical_json(bytes, limits);
-  } catch (const ci::CanonicalValueError &error) {
-    Violation(std::string("frame is not canonical JSON: ") + error.what());
+[[nodiscard]] MessageIndex IndexOf(const Link which) noexcept {
+  switch (which) {
+    case Link::kL1:
+      return {static_cast<std::uint8_t>(link::L1Message::hello),
+              static_cast<std::uint8_t>(link::L1Message::error),
+              static_cast<std::uint8_t>(link::L1Message::result)};
+    case Link::kL2:
+      return {static_cast<std::uint8_t>(link::L2Message::hello),
+              static_cast<std::uint8_t>(link::L2Message::error),
+              static_cast<std::uint8_t>(link::L2Message::result)};
+    case Link::kL3:
+      break;
   }
-  if (!parsed.root.is_object())
-    Violation("frame root must be an object");
-  const auto *version = parsed.root.find_object_member("api_version");
-  if (version == nullptr || !version->is_string() ||
-      version->as_string() != kEngineLinkApiVersion)
-    Violation("frame version is unsupported");
-  parsed.type = ReadText(Member(parsed.root, "type"), "type");
-  return parsed;
-}
-
-[[nodiscard]] Hello DecodeHello(const CanonicalValue &root) {
-  ExactMembers(root, {"application_start_id", "role"}, "hello");
-  return Hello{ReadRole(Member(root, "role")),
-               ReadText(Member(root, "application_start_id"),
-                        "application_start_id")};
-}
-
-[[nodiscard]] ErrorFrame DecodeError(const CanonicalValue &root) {
-  ExactMembers(root, {"error"}, "error");
-  return ErrorFrame{ReadError(Member(root, "error"))};
-}
-
-[[nodiscard]] Request DecodeRequest(const CanonicalValue &root) {
-  ExactMembers(root,
-               {"command", "element", "members", "node", "program_run_id",
-                "request_id"},
-               "request");
-  Request request;
-  request.request_id = ReadCounter(Member(root, "request_id"), "request_id");
-  if (const auto &run = Member(root, "program_run_id"); !run.is_null())
-    request.program_run_id = ReadCounter(run, "program_run_id");
-  if (const auto &node = Member(root, "node"); !node.is_null()) {
-    if (!node.is_object() || node.as_object().size() != 2U)
-      Violation("node must be {node_attempt_id, node_instance_id} or null");
-    request.node = NodeAddress{
-        ReadText(Member(node, "node_instance_id"), "node.node_instance_id"),
-        ReadCounter(Member(node, "node_attempt_id"), "node.node_attempt_id")};
-  }
-  const auto &element = Member(root, "element");
-  request.element = ReadObject(element, "element");
-  static_cast<void>(ReadText(Member(element, "kind"), "element.kind"));
-  request.command = ReadText(Member(root, "command"), "command");
-  request.members = ReadObject(Member(root, "members"), "members");
-  return request;
-}
-
-[[nodiscard]] Accepted DecodeAccepted(const CanonicalValue &root) {
-  ExactMembers(root, {"request_id", "seq", "value"}, "accepted");
-  return Accepted{ReadCounter(Member(root, "seq"), "seq"),
-                  ReadCounter(Member(root, "request_id"), "request_id"),
-                  ReadObject(Member(root, "value"), "value")};
-}
-
-[[nodiscard]] Result DecodeResult(const CanonicalValue &root) {
-  const auto &ok = Member(root, "ok");
-  if (!ok.is_bool())
-    Violation("result ok must be a boolean");
-  ExactMembers(root, {"ok", "request_id", "seq", ok.as_bool() ? "value" : "error"},
-               "result");
-  Result result;
-  result.seq = ReadCounter(Member(root, "seq"), "seq");
-  result.request_id = ReadCounter(Member(root, "request_id"), "request_id");
-  if (ok.as_bool())
-    result.outcome = ReadObject(Member(root, "value"), "value");
-  else
-    result.outcome = ReadError(Member(root, "error"));
-  return result;
-}
-
-[[nodiscard]] Fact DecodeFact(const CanonicalValue &root) {
-  ExactMembers(root, {"fact", "seq", "subject", "value"}, "fact");
-  return Fact{ReadCounter(Member(root, "seq"), "seq"),
-              ReadText(Member(root, "fact"), "fact"),
-              ReadObject(Member(root, "subject"), "subject"),
-              ReadObject(Member(root, "value"), "value")};
+  return {static_cast<std::uint8_t>(link::L3Message::hello),
+          static_cast<std::uint8_t>(link::L3Message::error),
+          static_cast<std::uint8_t>(link::L3Message::result)};
 }
 
 }  // namespace
 
-std::string_view RoleName(const Role role) noexcept {
-  switch (role) {
-    case Role::kProgramRunner:
-      return "program_runner";
-    case Role::kExecutionHost:
-      return "execution_host";
-    case Role::kManager:
-      return "manager";
-    case Role::kModelReceiver:
-      return "model_receiver";
+std::string_view RoleName(const Role role) noexcept { return link::EnumNameRole(role); }
+
+std::uint32_t SchemaVersion(const Link which) noexcept {
+  switch (which) {
+    case Link::kL1:
+      return cat::kL1FrameSchemaVersion;
+    case Link::kL2:
+      return cat::kL2FrameSchemaVersion;
+    case Link::kL3:
+      break;
   }
-  return "program_runner";
+  return cat::kL3FrameSchemaVersion;
 }
 
-std::string EncodeFrame(const Hello &frame) {
-  return Frame({{"application_start_id",
-                 Text(frame.application_start_id, "application_start_id")},
-                {"role", CanonicalValue(std::string(RoleName(frame.role)))}},
-               "hello");
+bool Verify(const Link which, const std::span<const std::uint8_t> bytes) noexcept {
+  switch (which) {
+    case Link::kL1:
+      return VerifyRoot(bytes, cat::kL1FrameVerifierMaxDepth, cat::kL1FrameVerifierMaxTables,
+                        &link::VerifyL1FrameBuffer);
+    case Link::kL2:
+      return VerifyRoot(bytes, cat::kL2FrameVerifierMaxDepth, cat::kL2FrameVerifierMaxTables,
+                        &link::VerifyL2FrameBuffer);
+    case Link::kL3:
+      break;
+  }
+  return VerifyRoot(bytes, cat::kL3FrameVerifierMaxDepth, cat::kL3FrameVerifierMaxTables,
+                    &link::VerifyL3FrameBuffer);
 }
 
-std::string EncodeFrame(const Request &frame) {
-  bool has_kind = false;
-  for (const auto &[name, value] : frame.element)
-    has_kind = has_kind ||
-               (name == "kind" && value.is_string() && !value.as_string().empty());
-  if (!has_kind)
-    Violation("element must carry a non-empty string kind");
-  CanonicalValue node(nullptr);
-  if (frame.node.has_value())
-    node = CanonicalValue(Object{
-        {"node_attempt_id",
-         Counter(frame.node->node_attempt_id, "node.node_attempt_id")},
-        {"node_instance_id",
-         Text(frame.node->node_instance_id, "node.node_instance_id")}});
-  return Frame(
-      {{"command", Text(frame.command, "command")},
-       {"element", CanonicalValue(frame.element)},
-       {"members", CanonicalValue(frame.members)},
-       {"node", std::move(node)},
-       {"program_run_id", frame.program_run_id.has_value()
-                              ? Counter(*frame.program_run_id, "program_run_id")
-                              : CanonicalValue(nullptr)},
-       {"request_id", Counter(frame.request_id, "request_id")}},
-      "request");
+const link::Hello *HelloOf(const Link which, const std::string_view verified) noexcept {
+  switch (which) {
+    case Link::kL1:
+      return link::GetL1Frame(verified.data())->message_as_hello();
+    case Link::kL2:
+      return link::GetL2Frame(verified.data())->message_as_hello();
+    case Link::kL3:
+      break;
+  }
+  return link::GetL3Frame(verified.data())->message_as_hello();
 }
 
-std::string EncodeFrame(const Accepted &frame) {
-  return Frame({{"request_id", Counter(frame.request_id, "request_id")},
-                {"seq", Counter(frame.seq, "seq")},
-                {"value", CanonicalValue(frame.value)}},
-               "accepted");
+const link::LinkError *ErrorOf(const Link which, const std::string_view verified) noexcept {
+  const link::ErrorFrame *frame = nullptr;
+  switch (which) {
+    case Link::kL1:
+      frame = link::GetL1Frame(verified.data())->message_as_error();
+      break;
+    case Link::kL2:
+      frame = link::GetL2Frame(verified.data())->message_as_error();
+      break;
+    case Link::kL3:
+      frame = link::GetL3Frame(verified.data())->message_as_error();
+      break;
+  }
+  return frame != nullptr ? frame->error() : nullptr;
 }
 
-std::string EncodeFrame(const Result &frame) {
-  Object members{{"ok", CanonicalValue(frame.ok())},
-                 {"request_id", Counter(frame.request_id, "request_id")},
-                 {"seq", Counter(frame.seq, "seq")}};
-  if (const auto *value = std::get_if<Object>(&frame.outcome))
-    members.emplace_back("value", CanonicalValue(*value));
-  else
-    members.emplace_back("error", ErrorValue(std::get<LinkError>(frame.outcome)));
-  return Frame(std::move(members), "result");
-}
-
-std::string EncodeFrame(const Fact &frame) {
-  return Frame({{"fact", Text(frame.fact, "fact")},
-                {"seq", Counter(frame.seq, "seq")},
-                {"subject", CanonicalValue(frame.subject)},
-                {"value", CanonicalValue(frame.value)}},
-               "fact");
-}
-
-std::string EncodeFrame(const ErrorFrame &frame) {
-  return Frame({{"error", ErrorValue(frame.error)}}, "error");
-}
-
-EngineFrame DecodeEngineFrame(const std::string_view bytes,
-                              const std::size_t maximum_bytes) {
-  const auto parsed = Parse(bytes, maximum_bytes);
-  if (parsed.type == "request")
-    return DecodeRequest(parsed.root);
-  if (parsed.type == "hello")
-    return DecodeHello(parsed.root);
-  if (parsed.type == "error")
-    return DecodeError(parsed.root);
-  Violation("an engine frame has type " + parsed.type);
-}
-
-ReceiverFrame DecodeReceiverFrame(const std::string_view bytes,
-                                  const std::size_t maximum_bytes) {
-  const auto parsed = Parse(bytes, maximum_bytes);
-  if (parsed.type == "result")
-    return DecodeResult(parsed.root);
-  if (parsed.type == "fact")
-    return DecodeFact(parsed.root);
-  if (parsed.type == "accepted")
-    return DecodeAccepted(parsed.root);
-  if (parsed.type == "hello")
-    return DecodeHello(parsed.root);
-  if (parsed.type == "error")
-    return DecodeError(parsed.root);
-  Violation("a receiver frame has type " + parsed.type);
-}
-
-HelloCheck CheckHello(const Hello &hello, const Role expected,
-                      const std::string_view application_start_id) {
-  if (hello.role != expected)
-    return HelloCheck::kWrongRole;
-  if (hello.application_start_id != application_start_id)
+HelloCheck CheckHello(const Link which, const link::Hello &hello, const Role expected,
+                      const std::string_view application_start_id) noexcept {
+  if (hello.schema_version() != SchemaVersion(which)) return HelloCheck::kSchemaVersionMismatch;
+  if (hello.role() != expected) return HelloCheck::kWrongRole;
+  if (hello.application_start_id()->string_view() != application_start_id)
     return HelloCheck::kOtherApplicationStart;
   return HelloCheck::kAccepted;
 }
 
-FactRequestRule FactRequestRuleOf(const std::string_view fact) noexcept {
-  if (fact == kFactWatchMatched || fact == kFactFollowedChanged || fact == kFactJob ||
-      fact == kFactBlendStatus || fact == kFactBlendNotPossible || fact == kFactTriggerFired)
-    return FactRequestRule::kWhileOpen;
-  if (fact == kFactOperationAssessment || fact == kFactPreparationDiscarded ||
-      fact == kFactTriggerResult || fact == kFactLateFailure)
-    return FactRequestRule::kAfterSent;
-  return FactRequestRule::kNone;
+std::string EncodeHello(const Link which, const Role role, const std::string_view application_start_id,
+                        const std::uint32_t owner_routes) {
+  link::HelloIn hello;
+  hello.role = role;
+  hello.application_start_id = application_start_id;
+  hello.schema_version = SchemaVersion(which);
+  hello.owner_routes = owner_routes;
+  auto encoder = ColdEncoder(which);
+  // A hello is a role, a 16-hex start id and a number: far inside any bound.
+  return Finish(which, encoder, IndexOf(which).hello, &hello).value_or(std::string());
 }
 
-CanonicalValue::Object SceneRevisionValue(
-    const std::uint64_t scene_revision_id,
-    const ProjectionRevisionFields &projection_revision,
-    const std::span<const SceneAttachmentFields> attachments) {
-  std::vector<const SceneAttachmentFields *> ordered;
-  ordered.reserve(attachments.size());
-  for (const auto &attachment : attachments)
-    ordered.push_back(&attachment);
-  std::sort(ordered.begin(), ordered.end(),
-            [](const SceneAttachmentFields *a, const SceneAttachmentFields *b) {
-              return a->scene_resource_id < b->scene_resource_id;
-            });
-  CanonicalValue::Array rows;
-  rows.reserve(ordered.size());
-  for (const SceneAttachmentFields *attachment : ordered)
-    rows.emplace_back(CanonicalValue::Object{
-        {"carried_object_attachment_id",
-         CanonicalValue(std::string(attachment->carried_object_attachment_id))},
-        {"carried_object_attachment_revision",
-         CanonicalValue(
-             std::string(attachment->carried_object_attachment_revision))},
-        {"command_target_id",
-         CanonicalValue(std::string(attachment->command_target_id))},
-        {"controllable_component_id",
-         CanonicalValue(std::string(attachment->controllable_component_id))},
-        {"scene_resource_id",
-         CanonicalValue(std::string(attachment->scene_resource_id))},
-    });
-  return {{"attachments", CanonicalValue(std::move(rows))},
-          {"projection_revision",
-           CanonicalValue(CanonicalValue::Object{
-               {"graph_revision", CanonicalValue(std::string(
-                                      projection_revision.graph_revision))},
-               {"retained_bundle_id",
-                CanonicalValue(std::string(
-                    projection_revision.retained_bundle_id))},
-               {"scene_revision",
-                CanonicalValue(CanonicalValue::Object{
-                    {"content_hash",
-                     CanonicalValue(std::string(
-                         projection_revision.content_hash))},
-                    {"revision_id",
-                     CanonicalValue(static_cast<double>(
-                         projection_revision.revision_id))},
-                    {"scene_id",
-                     CanonicalValue(std::string(projection_revision.scene_id))},
-                })},
-           })},
-          {"scene_revision_id",
-           CanonicalValue(static_cast<double>(scene_revision_id))}};
+std::optional<std::string> EncodeErrorFrame(const Link which, const LinkErrorIn &error) {
+  link::ErrorFrameIn frame;
+  frame.error = &error;
+  auto encoder = ColdEncoder(which);
+  return Finish(which, encoder, IndexOf(which).error, &frame);
 }
 
-void ReceiverSequence::Sent(const Request &request) {
-  last_sent_request_id_ = std::max(last_sent_request_id_, request.request_id);
-  outstanding_.emplace(request.request_id,
-                       OutstandingRequest{request.request_id,
-                                          request.program_run_id, request.node,
-                                          false});
-}
-
-std::optional<std::string> ReceiverSequence::Admit(const ReceiverFrame &frame) {
-  if (std::holds_alternative<Hello>(frame))
-    return "a second hello";
-  if (std::holds_alternative<ErrorFrame>(frame))
-    return std::nullopt;  // The link closes on it; it has no seq.
-  std::uint64_t seq = 0U;
-  if (const auto *accepted = std::get_if<Accepted>(&frame))
-    seq = accepted->seq;
-  else if (const auto *result = std::get_if<Result>(&frame))
-    seq = result->seq;
-  else if (const auto *fact = std::get_if<Fact>(&frame))
-    seq = fact->seq;
-  if (seq != last_seq_ + 1U)
-    return seq <= last_seq_ ? "a duplicate seq " + std::to_string(seq)
-                            : "a seq gap before " + std::to_string(seq);
-  if (const auto *accepted = std::get_if<Accepted>(&frame)) {
-    const auto request = outstanding_.find(accepted->request_id);
-    if (request == outstanding_.end())
-      return "accepted for unknown request " +
-             std::to_string(accepted->request_id);
-    if (request->second.accepted)
-      return "a second accepted for request " +
-             std::to_string(accepted->request_id);
-    request->second.accepted = true;
-  } else if (const auto *result = std::get_if<Result>(&frame)) {
-    if (outstanding_.erase(result->request_id) == 0U)
-      return "result for unknown request " + std::to_string(result->request_id);
-  } else if (const auto *fact = std::get_if<Fact>(&frame)) {
-    // Ordering R1 for a fact that names a request (S1.6).
-    const auto rule = FactRequestRuleOf(fact->fact);
-    if (rule != FactRequestRule::kNone) {
-      const CanonicalValue *named = nullptr;
-      for (const auto &[name, value] : fact->subject)
-        if (name == "request_id") named = &value;
-      const auto id = named != nullptr ? SafeCounter(*named) : std::nullopt;
-      if (!id) return "fact " + fact->fact + " names no request";
-      const auto request = outstanding_.find(*id);
-      if (rule == FactRequestRule::kWhileOpen) {
-        if (request == outstanding_.end())
-          return "fact " + fact->fact + " for a request not outstanding " + std::to_string(*id);
-        if (!request->second.accepted)
-          return "fact " + fact->fact + " before the accepted of request " + std::to_string(*id);
-      } else if (*id > last_sent_request_id_) {
-        return "fact " + fact->fact + " for unknown request " + std::to_string(*id);
-      } else if (request != outstanding_.end() && !request->second.accepted &&
-                 fact->fact == kFactOperationAssessment) {
-        return "fact " + fact->fact + " before the accepted of request " + std::to_string(*id);
-      }
+std::optional<std::string> EncodeRefusal(const Link which, const std::uint64_t request_id,
+                                         const LinkErrorIn &in) {
+  auto encoder = ColdEncoder(which);
+  switch (which) {
+    case Link::kL1: {
+      link::L1ResultFrameIn frame;
+      frame.request_id = request_id;
+      frame.error = &in;
+      return Finish(which, encoder, IndexOf(which).result, &frame);
     }
+    case Link::kL2: {
+      link::L2ResultFrameIn frame;
+      frame.request_id = request_id;
+      frame.error = &in;
+      return Finish(which, encoder, IndexOf(which).result, &frame);
+    }
+    case Link::kL3:
+      break;
   }
-  last_seq_ = seq;
-  return std::nullopt;
+  link::L3ResultFrameIn frame;
+  frame.request_id = request_id;
+  frame.error = &in;
+  return Finish(which, encoder, IndexOf(which).result, &frame);
 }
 
-std::vector<OutstandingRequest> ReceiverSequence::TakeOutstanding() {
-  std::vector<OutstandingRequest> taken;
-  taken.reserve(outstanding_.size());
-  for (auto &[id, request] : outstanding_)
-    taken.push_back(std::move(request));
-  outstanding_.clear();
-  return taken;
+std::string EncodeReceiverRefusal(const ReceiverProfile &profile, const std::uint64_t request_id,
+                                  const LinkErrorIn &error) {
+  if (auto frame = EncodeRefusal(profile.link, request_id, error)) return std::move(*frame);
+  // A member over its schema capacity: its producer's defect (a refusal at
+  // its schema maxima fits the link's bound: TypedErrorMaxWireBytes).
+  // OD-506 (83) L2: the message names the defect case.
+  const PlainError too_large(profile.frame_too_large_code,
+                             "a member of the refusal's error passes its schema capacity", profile.producer);
+  return *EncodeRefusal(profile.link, request_id, too_large.in());
 }
 
-std::optional<std::string> EngineSequence::Admit(const Request &request) {
-  if (request.request_id <= last_request_id_)
-    return "request id " + std::to_string(request.request_id) +
-           " does not increase";
-  last_request_id_ = request.request_id;
-  return std::nullopt;
+FactView FactOf(const Link which, const std::string_view frame) noexcept {
+  switch (which) {
+    case Link::kL1:
+      if (const auto *fact = link::GetL1Frame(frame.data())->message_as_fact())
+        return {static_cast<std::uint8_t>(fact->fact_type()), fact->fact()};
+      return {};
+    case Link::kL2:
+      if (const auto *fact = link::GetL2Frame(frame.data())->message_as_fact())
+        return {static_cast<std::uint8_t>(fact->fact_type()), fact->fact()};
+      return {};
+    case Link::kL3:
+      break;
+  }
+  return {};  // L3 carries no facts.
+}
+
+cat::FactForm FactFormOf(const Link which, const FactView fact) noexcept {
+  if (which == Link::kL1) return cat::FactFormOf(static_cast<link::L1Fact>(fact.type));
+  if (which == Link::kL2) return cat::FactFormOf(static_cast<link::L2Fact>(fact.type));
+  return cat::FactForm::kLatest;
+}
+
+bool FactScopeSame(const Link which, const FactView first, const FactView other) noexcept {
+  if (which == Link::kL1)
+    return cat::FactScopeSame(static_cast<link::L1Fact>(first.type), first.fact, other.fact);
+  if (which == Link::kL2)
+    return cat::FactScopeSame(static_cast<link::L2Fact>(first.type), first.fact, other.fact);
+  return true;
+}
+
+namespace {
+
+/// Writes `entries` into the frame's placeholders (common.fbs struct
+/// FactEdge, filled in place) and sets `edge_count`, which the producer wrote
+/// as ~0u (`mutate_edge_count` is false otherwise).
+template <class FactFrame>
+[[nodiscard]] bool FillFactEdges(FactFrame *fact, const std::span<const FactEdgeEntry> entries) noexcept {
+  if (fact == nullptr || fact->edge_count() != ~std::uint32_t{0U}) return false;
+  auto *edges = fact->mutable_edges();
+  if (edges == nullptr || entries.size() > edges->size()) return false;
+  for (flatbuffers::uoffset_t i = 0U; i < entries.size(); ++i) {
+    const FactEdgeEntry &entry = entries[i];
+    // FlatBuffers types a struct-vector element `const T *` even when mutable.
+    *const_cast<link::FactEdge *>(edges->GetMutableObject(i)) =
+        link::FactEdge(entry.row, entry.member, entry.element, entry.value);
+  }
+  return fact->mutate_edge_count(static_cast<std::uint32_t>(entries.size()));
+}
+
+}  // namespace
+
+bool SetFactEdges(const Link which, std::string &frame, const std::span<const FactEdgeEntry> entries) noexcept {
+  switch (which) {
+    case Link::kL1: {
+      auto *root = flatbuffers::GetMutableRoot<link::L1Frame>(frame.data());
+      if (root->message_type() != link::L1Message::fact) return false;
+      return FillFactEdges(static_cast<link::L1FactFrame *>(root->mutable_message()), entries);
+    }
+    case Link::kL2: {
+      auto *root = flatbuffers::GetMutableRoot<link::L2Frame>(frame.data());
+      if (root->message_type() != link::L2Message::fact) return false;
+      return FillFactEdges(static_cast<link::L2FactFrame *>(root->mutable_message()), entries);
+    }
+    case Link::kL3:
+      break;
+  }
+  return false;  // L3 carries no facts.
+}
+
+const link::RunCapacityNotice *RunCapacityOf(const Link which, const std::string_view verified) noexcept {
+  switch (which) {
+    case Link::kL1:
+      return nullptr;  // L1 carries it in `open_run` / `close_run`.
+    case Link::kL2:
+      return link::GetL2Frame(verified.data())->message_as_run_capacity();
+    case Link::kL3:
+      break;
+  }
+  return link::GetL3Frame(verified.data())->message_as_run_capacity();
+}
+
+const link::L1RequestFrame *L1RequestOf(const std::string_view verified) noexcept {
+  return link::GetL1Frame(verified.data())->message_as_request();
+}
+
+const link::L2RequestFrame *L2RequestOf(const std::string_view verified) noexcept {
+  return link::GetL2Frame(verified.data())->message_as_request();
+}
+
+const link::L3RequestFrame *L3RequestOf(const std::string_view verified) noexcept {
+  return link::GetL3Frame(verified.data())->message_as_request();
+}
+
+const link::L1RequestFrame *ReceivedRequest::l1() const noexcept {
+  return link_ == Link::kL1 ? L1RequestOf(bytes_) : nullptr;
+}
+
+const link::L2RequestFrame *ReceivedRequest::l2() const noexcept {
+  return link_ == Link::kL2 ? L2RequestOf(bytes_) : nullptr;
+}
+
+const link::L3RequestFrame *ReceivedRequest::l3() const noexcept {
+  return link_ == Link::kL3 ? L3RequestOf(bytes_) : nullptr;
+}
+
+std::uint64_t ReceivedRequest::request_id() const noexcept {
+  switch (link_) {
+    case Link::kL1:
+      return l1()->request_id();
+    case Link::kL2:
+      return l2()->request_id();
+    case Link::kL3:
+      break;
+  }
+  return l3()->request_id();
+}
+
+std::optional<std::uint64_t> ReceivedRequest::program_run_id() const noexcept {
+  const auto read = [](const auto *frame) -> std::optional<std::uint64_t> {
+    const auto run = frame->program_run_id();
+    if (!run.has_value()) return std::nullopt;
+    return run.value();
+  };
+  switch (link_) {
+    case Link::kL1:
+      return read(l1());
+    case Link::kL2:
+      return read(l2());
+    case Link::kL3:
+      break;
+  }
+  return read(l3());
 }
 
 }  // namespace manyforge::engine_link

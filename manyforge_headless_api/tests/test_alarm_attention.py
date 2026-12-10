@@ -11,6 +11,8 @@ from typing import Any
 
 import pytest
 
+import manyforge_headless_py  # type: ignore[import-not-found]
+
 from manyforge_headless_api import cell_admission
 from manyforge_headless_api.alarm_attention import (
     KERNEL_FRESHNESS_SECONDS,
@@ -31,6 +33,24 @@ class _Core:
     def operator_alarm_motion_attention(self) -> dict[str, Any]:
         self.reads += 1
         return {"generation": self.generation}
+
+
+class _ProjectionCore(_Core):
+    """A Core whose projection has the schema's shape: the real transport
+    encodes it (``encode_execution_command``) before anything is sent."""
+
+    def operator_alarm_motion_attention(self) -> dict[str, Any]:
+        self.reads += 1
+        return {
+            "active_configuration": {"graph_revision": "graph.1", "retained_bundle_id": "bundle.1"},
+            "cell_id": "cell.test",
+            "disk_cannot_keep_records": False,
+            "generation": self.generation,
+            "members": [],
+            "owner_host_boot_id": "boot.test",
+            "reconciled": True,
+            "schema_version": "manyforge.operator_alarm_motion_attention.v4",
+        }
 
 
 class _Kernel:
@@ -154,14 +174,20 @@ class _SilentKernelSocket:
         self._peer.start()
 
     def _serve(self) -> None:
-        connection, _address = self._listener.accept()
+        try:
+            connection, _address = self._listener.accept()
+        except OSError:
+            return  # close() shut the listener down: nobody connected
         with connection:
-            connection.recv(cell_admission.MAXIMUM_PACKET_BYTES)
+            connection.recv(manyforge_headless_py.MAXIMUM_EXECUTION_PACKET_BYTES)
             self.received.set()
             self._done.wait()
 
     def close(self) -> None:
         self._done.set()
+        # Ends a pending accept() (EINVAL), so a test that failed before
+        # connecting ends instead of waiting for a peer (C11).
+        self._listener.shutdown(socket.SHUT_RDWR)
         self._peer.join()
         self._listener.close()
 
@@ -173,7 +199,7 @@ def test_shutdown_ends_an_outstanding_publication_on_the_real_transport(
     kernel = _SilentKernelSocket(tmp_path)
     try:
         publisher = OperatorAlarmAttentionPublisher(
-            _Core(), CellAdmissionClient(kernel.run_root, timeout_seconds=1.0)
+            _ProjectionCore(), CellAdmissionClient(kernel.run_root, timeout_seconds=1.0)
         )
         publisher.start()
         assert publisher._stop_read_fd is not None  # noqa: SLF001

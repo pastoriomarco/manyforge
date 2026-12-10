@@ -121,6 +121,8 @@ def _running_cycle(node_revision: int) -> dict[str, Any]:
         "tree_status": "running",
         "halt": None,
         "node_status_revision": node_revision,
+        # The Program values store revision (p2.fbs RunStatus.values_revision).
+        "values_revision": 0,
         "node_statuses": {"root": "running"},
         "node_running_since_utc_ns": {},
         "node_wait_values": {},
@@ -145,7 +147,7 @@ def _running_cycle(node_revision: int) -> dict[str, Any]:
 
 
 def _ingress(stamps: list[Any]) -> ExecutionControlIngress:
-    def dispatch(request, stamp):
+    def dispatch(request, stamp, _cycle):
         stamps.append(stamp)
         return (
             ExecutionIngressResult(
@@ -158,7 +160,7 @@ def _ingress(stamps: list[Any]) -> ExecutionControlIngress:
         )
 
     return ExecutionControlIngress(
-        projection=lambda: 4,
+        projection=lambda: {"execution_control_revision": 4},
         dispatch=dispatch,
         application_start_id=APPLICATION_START_ID,
         authority=ControlFreshnessAuthority(secret=b"x" * 32),
@@ -872,7 +874,7 @@ def test_runtime_scale_and_one_discrete_command_can_progress_independently() -> 
         released = threading.Event()
         kinds: list[str] = []
 
-        def dispatch(request, _stamp):
+        def dispatch(request, _stamp, _cycle):
             kinds.append(request.command_envelope.command_kind)
             assert released.wait(1.0)
             return (
@@ -886,7 +888,7 @@ def test_runtime_scale_and_one_discrete_command_can_progress_independently() -> 
             )
 
         ingress = ExecutionControlIngress(
-            projection=lambda: 4,
+            projection=lambda: {"execution_control_revision": 4},
             dispatch=dispatch,
             application_start_id=APPLICATION_START_ID,
             authority=ControlFreshnessAuthority(secret=b"x" * 32),
@@ -2392,6 +2394,55 @@ def test_slow_control_client_cannot_delay_or_backlog_another_client() -> None:
         assert newest is not None and retained is not None
         assert newest.shell["program_cycle"]["node_status_revision"] == 3
         assert retained.shell["program_cycle"]["node_status_revision"] == 3
+        source._subscriptions.clear()  # noqa: SLF001
+        await source.close()
+
+    try:
+        asyncio.run(exercise())
+    finally:
+        ingress.close()
+
+
+def test_an_accepted_cycle_builds_its_control_projection_once() -> None:
+    """Workflow item (OD-470 (z)): the projection that validates an accepted
+    Program frame is the one published; one freshness context is issued."""
+
+    class NoReadService:
+        def __getattr__(self, name: str):
+            raise AssertionError(f"capacity-one source must not read {name}")
+
+    ingress = _ingress([])
+    issued: list[int] = []
+    freshness_for = ingress.freshness_for
+
+    def counting(revision: int):
+        issued.append(revision)
+        return freshness_for(revision)
+
+    ingress.freshness_for = counting  # type: ignore[method-assign]
+
+    async def exercise() -> None:
+        source = HeadlessControlStateSource(
+            NoReadService(),  # type: ignore[arg-type]
+            ingress,
+            program_status=None,
+        )
+        subscription = ControlStateSubscription(asyncio.Event())
+        source._subscriptions.add(subscription)  # noqa: SLF001
+        original_cycle = _cycle()
+        source._cycle = original_cycle  # noqa: SLF001
+        source._facts = _facts_for_cycle(original_cycle)  # noqa: SLF001
+        source._shell = _shell_for_cycle(original_cycle)  # noqa: SLF001
+        source._program_source_current = True  # noqa: SLF001
+        source.notify_cold = lambda: None  # type: ignore[method-assign]
+
+        source._accept_cycle(  # noqa: SLF001
+            {**original_cycle, "cycle_generation": 3}, "critical"
+        )
+        frame = source.take(subscription)
+        assert frame is not None
+        assert len(issued) == 1
+        assert frame.control.cycle_generation == 3
         source._subscriptions.clear()  # noqa: SLF001
         await source.close()
 

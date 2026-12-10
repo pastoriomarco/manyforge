@@ -399,19 +399,7 @@ Result<MotionInterruptStopProfileDTO> map_motion_controlled_stop_contract_parame
     }
     profile.allow_natural_completion_on_short_path = *natural;
   }
-  const auto* legacy = member(parameters, "recoverable_substitution_mode");
   const auto* fallbacks = member(parameters, "fallback_stop_modes");
-  if (legacy != nullptr && fallbacks != nullptr)
-    return invalid_profile("motion_controlled_stop_substitution_invalid",
-                           "conflicting fallback fields");
-  if (legacy != nullptr) {
-    const auto* substitute = text(legacy);
-    if (profile.stop_mode != MotionInterruptStopMode::kSoftOnPath || substitute == nullptr ||
-        *substitute != "spring_back_hold")
-      return invalid_profile("motion_controlled_stop_substitution_invalid",
-                             "invalid legacy fallback");
-    profile.fallback_stop_modes = {MotionInterruptStopMode::kSpringBackHold};
-  }
   if (fallbacks != nullptr) {
     const auto* modes = std::get_if<JsonValueDTO::Array>(&fallbacks->value);
     if (modes == nullptr || modes->size() > 2U)

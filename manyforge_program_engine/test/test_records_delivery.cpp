@@ -3,10 +3,15 @@
 // test_records_writer.cpp does not cover. Not ported:
 // `thread_start_failure_cannot_fail_program_transition` (a C++ writer thread
 // that cannot start is not a reachable failure we engineer for: no OOM
-// engineering). Waits for the writer are bounded condition waits.
+// engineering). Waits for the writer are bounded condition waits. Each
+// frame is a typed `P4Frame{record}` (OD-470 (p)), read back as the Manager
+// stores it (test_records_writer.cpp covers every record kind).
 
-#include "manyforge_program_engine/json_text.hpp"
 #include "manyforge_program_engine/records_writer.hpp"
+
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/p4_generated.h>
+#include <manyforge_link_schema/schema_json.hpp>
 
 #include <gtest/gtest.h>
 
@@ -67,8 +72,18 @@ class Channel final : public RecordsChannel {
   }
   CanonicalValue Record(const std::size_t index) {
     const std::lock_guard lock(mutex);
-    auto parsed = json_text::Parse(frames.at(index), kMaximumRecordFrameBytes);
-    return *std::get<CanonicalValue>(parsed).find_object_member("record");
+    const std::string &message = frames.at(index);
+    const auto *data = reinterpret_cast<const std::uint8_t *>(message.data());
+    flatbuffers::Verifier::Options options;
+    options.max_depth = link::catalog::kP4FrameVerifierMaxDepth;
+    options.max_tables = link::catalog::kP4FrameVerifierMaxTables;
+    flatbuffers::Verifier verifier(data, message.size(), options);
+    EXPECT_TRUE(link::VerifyP4FrameBuffer(verifier));
+    const link::P4RecordFrame *record = link::GetP4Frame(data)->message_as_record();
+    EXPECT_NE(record, nullptr);
+    return *link::schema_json::ToCanonicalValue(reinterpret_cast<const flatbuffers::Table *>(record),
+                                                link::schema_json::TableIndex("P4RecordFrame"))
+                .find_object_member("record");
   }
   std::mutex mutex;
   std::condition_variable changed;
@@ -83,8 +98,17 @@ LogLineWriter Quiet() {
 UtcClock Utc() {
   return [] { return std::int64_t{1'700'000'000'000'000'000}; };
 }
-CanonicalValue Attempt(const int n) {
-  return CanonicalValue(Object{{"node_attempt_id", CanonicalValue(static_cast<double>(n))}});
+/// One finished attempt's facts (the batch entry of history_records.cpp).
+AttemptRecordFacts Attempt(const int n) {
+  AttemptRecordFacts facts;
+  facts.attempt = NodeAttempt{7U, "pick/approach", static_cast<std::uint64_t>(n)};
+  facts.node_id = "motion.move_to_pose";
+  facts.started_at_utc_ns = 1'700'000'000'000'000'000;
+  facts.finished_at_ns = 123456789012;
+  facts.finished_at_utc_ns = 1'700'000'000'250'000'000;
+  facts.duration_ms = 250.5;
+  facts.outcome = link::P4AttemptOutcome::succeeded;
+  return facts;
 }
 
 TEST(RecordsDelivery, AttemptsLostByAFailedSendAreCountedAndGoWithTheNextBatch) {

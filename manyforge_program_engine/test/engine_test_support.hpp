@@ -1,14 +1,17 @@
 #pragma once
 
 // Test support for the Program engine: a fake monotonic clock (ADR-0004: no
-// sleep, time is advanced by the test), a loop waiter that never waits, a
-// recording log, a fake link sender and scripted test leaves. The loop is
-// driven turn by turn on the test's thread.
+// sleep, time is advanced by the test), a recording log, a fake link sender
+// and scripted test leaves. Frames arrive at the loop on the test's thread
+// (EventLoop::Admit then Arrive, as a link port's read step hands them on,
+// OD-470 (aw)); deadlines are served turn by turn. Requests and frames are
+// the typed link frames (link_frame_support.hpp).
 
 #include <gtest/gtest.h>
 
+#include "link_frame_support.hpp"
+
 #include "manyforge_program_engine/clock.hpp"
-#include "manyforge_program_engine/engine_inbox.hpp"
 #include "manyforge_program_engine/event_loop.hpp"
 #include "manyforge_program_engine/leaf.hpp"
 #include "manyforge_program_engine/run.hpp"
@@ -16,8 +19,6 @@
 #include "manyforge_program_engine/tree.hpp"
 #include "manyforge_program_engine/types.hpp"
 #include "manyforge_program_engine/wait.hpp"
-
-#include <manyforge_private_stream/engine_link.hpp>
 
 #include <atomic>
 #include <cstddef>
@@ -36,8 +37,6 @@
 
 namespace manyforge::program_engine::test {
 
-namespace el = manyforge::engine_link;
-
 inline constexpr Nanoseconds kMs = kMillisecond;
 
 class FakeClock final : public MonotonicClock {
@@ -53,13 +52,6 @@ class FakeClock final : public MonotonicClock {
   std::atomic<Nanoseconds> now_{1'000 * kSecond};
 };
 
-class CountingWaiter final : public LoopWaiter {
- public:
-  void Signal() noexcept override { signals.fetch_add(1U); }
-  void Wait(std::optional<Nanoseconds>) override {}
-  std::atomic<std::uint64_t> signals{0U};
-};
-
 class RecordingLog final : public LogSink {
  public:
   void Line(core::LogSeverity, const std::string_view code,
@@ -71,20 +63,37 @@ class RecordingLog final : public LogSink {
 
 class FakeSender final : public RequestSender {
  public:
-  std::variant<std::uint64_t, el::LinkError> Send(el::Request request) override {
+  std::variant<std::uint64_t, TypedError> Send(const OutgoingRequest &request, const std::optional<RunId> run,
+                                               const link::NodeAddressIn *node) override {
     if (refusal.has_value())
       return *refusal;
-    request.request_id = next++;
+    SentRequest recorded = Recorded(request, next++, run, node);
     if (on_send)
-      on_send(request);
-    sent.push_back(request);
-    return request.request_id;
+      on_send(recorded);
+    sent.push_back(std::move(recorded));
+    return sent.back().request_id;
+  }
+  void SendRunCapacity(const RunId run, const std::uint32_t routes, const bool closed) override {
+    capacities.push_back(RunCapacity{run, routes, closed});
+  }
+  /// The request sent with `request_id`; null when none was.
+  [[nodiscard]] const SentRequest *Find(const std::uint64_t request_id) const {
+    for (const auto &request : sent)
+      if (request.request_id == request_id)
+        return &request;
+    return nullptr;
   }
   /// Called as each request leaves the loop (what was published then).
-  std::function<void(const el::Request &)> on_send;
+  std::function<void(const SentRequest &)> on_send;
   std::uint64_t next{1U};
-  std::vector<el::Request> sent;
-  std::optional<el::LinkError> refusal;
+  std::vector<SentRequest> sent;
+  std::optional<TypedError> refusal;
+  struct RunCapacity {
+    RunId run{};
+    std::uint32_t routes{};
+    bool closed{false};
+  };
+  std::vector<RunCapacity> capacities;
 };
 
 /// What a test leaf does.
@@ -92,6 +101,7 @@ struct LeafScript {
   enum class Kind {
     kInstant,      // succeeds, or fails per `fail_first` / `always_fail`
     kWaitRequest,  // sends one request and waits for its result
+    kWaitSubmit,   // sends one complete robot_submit and waits for its result
     kWaitCommand,  // waits for a command addressed to its attempt
     kWaitDeadline, // waits `duration` of Program time
     kWaitFact,     // waits for the fact `fact`
@@ -111,6 +121,9 @@ struct LeafScript {
   /// code, message, details and producer, as node actions' RefusalOf);
   /// otherwise by its code alone.
   bool owner_refusal{false};
+  /// kWaitSubmit: the bound target the submit names (component, command
+  /// target).
+  std::pair<std::string, std::string> submit_target{"arm", "tcp"};
   /// kWaitRequest: a refusal with one of these codes is not started (E4: a
   /// Start held before admission), with the refusal as its reason.
   std::set<std::string, std::less<>> not_started_codes;
@@ -122,6 +135,22 @@ struct LeafScript {
 };
 
 using Journal = std::vector<std::string>;
+
+/// The value member of a fact frame's fact, as text ("" when it has no
+/// number `value`): the fact's JSON view.
+inline std::string FactValueText(const LinkFrame &frame) {
+  const auto json = content_identity::parse_canonical_json(
+      link::json_view::MessageToJson(FrameRoot(frame.link()),
+                                     reinterpret_cast<const std::uint8_t *>(frame.message().data())),
+      {content_identity::kMaximumArtifactMessageBytes, 65U});
+  const CanonicalValue *value = json.find_object_member("value");
+  const CanonicalValue *member = value != nullptr && value->is_object() ? value->find_object_member("value") : nullptr;
+  if (member == nullptr && value != nullptr && value->is_object())
+    member = value->find_object_member("sequence");  // rule_state rows (no `value` member)
+  if (member == nullptr || !member->is_number())
+    return {};
+  return std::to_string(static_cast<long long>(member->as_number()));
+}
 
 class ScriptedLeaf final : public LeafAction {
  public:
@@ -139,19 +168,21 @@ class ScriptedLeaf final : public LeafAction {
     switch (script_.kind) {
       case LeafScript::Kind::kInstant:
         if (script_.always_fail || number_ <= script_.fail_first)
-          return LeafStep::Failed(NodeFailure{"test_leaf_failed", "failed", {}, {}});
+          return LeafStep::Failed(TypedError::Plain("test_leaf_failed", "failed"));
         return LeafStep::Succeeded();
       case LeafScript::Kind::kWaitRequest: {
-        auto sent = context.Send(LinkId::kExecutionHost,
-                                 OutgoingRequest{{{"kind", CanonicalValue("io")}},
-                                                 "test_command",
-                                                 {},
-                                                 false});
+        // One request with one result (an IO element's `clear_outside_change`).
+        static const link::ClearOutsideChangeCommandIn kBody{"io", "test_signal", {}};
+        OutgoingRequest request;
+        request.frame = OutgoingRequest::L1{{}, {link::L1Request::io_clear_outside_change, &kBody}};
+        auto sent = context.Send(request);
         if (auto *failure = std::get_if<NodeFailure>(&sent))
           return LeafStep::Failed(*failure);
         request_ = std::get<RequestRef>(sent);
         return LeafStep::Running(Wait::ForRequest(*request_));
       }
+      case LeafScript::Kind::kWaitSubmit:
+        return Submit(context);
       case LeafScript::Kind::kWaitCommand:
         return LeafStep::Running(Wait::ForCommand());
       case LeafScript::Kind::kWaitDeadline:
@@ -163,51 +194,26 @@ class ScriptedLeaf final : public LeafAction {
     return LeafStep::Succeeded();
   }
 
-  LeafStep Resume(LeafContext &context, const RunEvent &event) override {
-    const std::string &id = context.attempt().node_instance_id;
-    journal_.push_back("resume:" + id);
-    if (!script_.advance_on_resume.empty()) {
-      clock_.Advance(script_.advance_on_resume.front());
-      script_.advance_on_resume.pop_front();
-    }
-    if (const auto *frame = std::get_if<LinkFrame>(&event)) {
-      if (const auto *result = std::get_if<el::Result>(&frame->frame)) {
-        if (cancel_.has_value() && result->request_id == cancel_->request_id)
-          journal_.push_back("cancelled:" + id);
-        if (result->ok())
-          return LeafStep::Succeeded();
-        const auto &error = std::get<el::LinkError>(result->outcome);
-        if (script_.not_started_codes.contains(error.code))
-          return LeafStep::NotStarted(NodeFailure{error.code, error.message, error.details, error.producer});
-        if (script_.owner_refusal)
-          return LeafStep::Failed(NodeFailure{error.code, error.message, error.details, error.producer});
-        return LeafStep::Failed(NodeFailure{error.code, "", {}, {}});
+  // Judge keeps what it needs of each event (a link frame's views live for
+  // its arrival turn only); Act takes them in order, as 0.4.1's resume took
+  // each.
+  bool Judge(LeafContext &, const RunEvent &event) override {
+    judged_.push_back(Judged::Of(event));
+    return true;
+  }
+
+  LeafStep Act(LeafContext &context) override {
+    std::optional<LeafStep> step;
+    while (!judged_.empty()) {
+      const Judged event = std::move(judged_.front());
+      judged_.pop_front();
+      step = Take(context, event);
+      if (!step->running()) {
+        judged_.clear();
+        break;
       }
-      if (const auto *fact = std::get_if<el::Fact>(&frame->frame)) {
-        // A fact naming its request (F4, the operation's assessment) reaches
-        // the request's waiter: the request's leaf waits on for its result.
-        if (script_.kind == LeafScript::Kind::kWaitRequest && request_.has_value())
-          return LeafStep::Running(Wait::ForRequest(cancel_.value_or(*request_)));
-        std::string value;
-        for (const auto &[key, member] : fact->value)
-          if (key == "value" && member.is_number())
-            value = std::to_string(static_cast<long long>(member.as_number()));
-        journal_.push_back("fact:" + id + ":" + value);
-        if (script_.keep_waiting)
-          return LeafStep::Running(Wait::ForFact(script_.fact));
-        return LeafStep::Succeeded();
-      }
-      // `accepted`: still waiting for the result.
-      return LeafStep::Running(Wait::ForRequest(cancel_.value_or(*request_)));
     }
-    if (const auto *lost = std::get_if<LinkLost>(&event))
-      return LeafStep::Failed(NodeFailure{lost->closed->code, "", {}, {}});
-    if (std::holds_alternative<Command>(event)) {
-      if (script_.keep_waiting)
-        return LeafStep::Running(Wait::ForCommand());
-      return LeafStep::Succeeded();
-    }
-    return LeafStep::Succeeded();  // DeadlineReached.
+    return step.has_value() ? std::move(*step) : LeafStep::Running(Wait::ForCommand());
   }
 
   EndResult End(LeafContext &context) override {
@@ -215,11 +221,10 @@ class ScriptedLeaf final : public LeafAction {
     journal_.push_back("end:" + id);
     if (!script_.cancel_on_end || !request_.has_value())
       return EndResult::Ended();
-    auto sent = context.Send(LinkId::kExecutionHost,
-                             OutgoingRequest{{{"kind", CanonicalValue("io")}},
-                                             "cancel",
-                                             {},
-                                             false});
+    const link::CancelMembersIn cancel{request_->request_id, nullptr, {}};
+    OutgoingRequest request;
+    request.frame = OutgoingRequest::L1{{}, {link::L1Request::io_cancel, &cancel}};
+    auto sent = context.Send(request);
     if (std::holds_alternative<NodeFailure>(sent))
       return EndResult::Ended();
     cancel_ = std::get<RequestRef>(sent);
@@ -227,12 +232,145 @@ class ScriptedLeaf final : public LeafAction {
   }
 
  private:
+  /// What a judged event leaves for Act.
+  struct Judged {
+    enum class Kind { kResult, kAccepted, kFact, kRequestFact, kLost, kCommand, kOther };
+    Kind kind{Kind::kOther};
+    std::optional<std::uint64_t> request_id;
+    std::optional<TypedError> refusal;
+    std::string value;
+    std::string lost_code;
+
+    static Judged Of(const RunEvent &event) {
+      Judged judged;
+      if (const auto *frame = std::get_if<LinkFrame>(&event)) {
+        judged.request_id = frame->request_id();
+        if (frame->is_result()) {
+          judged.kind = Kind::kResult;
+          if (const link::LinkError *refusal = frame->refusal())
+            judged.refusal = TypedError::Of(frame->message(), *refusal);
+        } else if (frame->is_fact()) {
+          judged.kind = judged.request_id.has_value() ? Kind::kRequestFact : Kind::kFact;
+          judged.value = FactValueText(*frame);
+        } else {
+          judged.kind = Kind::kAccepted;
+        }
+      } else if (const auto *lost = std::get_if<LinkLost>(&event)) {
+        judged.kind = Kind::kLost;
+        judged.lost_code = lost->closed->code;
+      } else if (std::holds_alternative<Command>(event)) {
+        judged.kind = Kind::kCommand;
+      }
+      return judged;
+    }
+  };
+
+  /// kWaitSubmit: one `robot_submit` as a motion node sends it (C13,
+  /// OD-499 (63) R1; node_actions.cpp MotionSetTcpAction::Begin): the
+  /// attribution, the node's operation (its request context, one participant
+  /// on the script's bound target with its action span and execution scope,
+  /// a set_tcp payload), the target's element, and its F4 may follow the
+  /// result. The host answers it accepted, then its facts, then its result.
+  LeafStep Submit(LeafContext &context) {
+    const NodeAttempt &attempt = context.attempt();
+    const std::string attempt_id = std::to_string(attempt.node_attempt_id);
+    const std::string request_key = "test:" + attempt.node_instance_id + ":" + attempt_id;
+    const link::RequestContextIn request_context{request_key, "test", {}};
+    const auto &[component, command_target] = script_.submit_target;
+    const link::TargetReferenceIn target{component, command_target, {}};
+    link::ActionSpanIn span;
+    span.action_source = link::ActionSource::program_node;
+    span.action_span_id = attempt_id;
+    span.program_run_id = attempt.program_run_id;
+    span.node_instance_id = std::string_view(attempt.node_instance_id);
+    span.node_attempt_id = std::string_view(attempt_id);
+    const link::NodeAddressIn scope{attempt.node_attempt_id, attempt.node_instance_id, {}};
+    static const link::CurrentTcpIn kCurrentTcp{};
+    link::SetTcpPayloadIn payload;
+    payload.tcp = {link::TcpSelector::current, &kCurrentTcp};
+    link::OperationIntentParticipantIn participant;
+    participant.target = &target;
+    participant.required_capability_id = "execution.trajectory.execute";
+    participant.action_span = &span;
+    participant.payload = {link::OperationPayload::set_tcp, &payload};
+    participant.execution_scope = &scope;
+    link::OperationIntentIn operation;
+    operation.request_context = &request_context;
+    operation.program_run_id = attempt.program_run_id;
+    operation.participants = {&participant, 1U};
+    link::SubmitCommandIn submit;
+    submit.attribution = AttributionOf(link::L1Request::robot_submit);
+    submit.operation = &operation;
+    // The L1 row's members (BATCH-050-ROWS-2 C7): the command, no Mock script.
+    link::SubmitMembersIn members;
+    members.submit = &submit;
+    OutgoingRequest request;
+    link::ElementIn element;
+    element.component_id = std::string_view(component);
+    element.command_target_id = std::string_view(command_target);
+    request.frame = OutgoingRequest::L1{element, {link::L1Request::robot_submit, &members}};
+    request.facts_follow_result = true;
+    auto sent = context.Send(request);
+    if (auto *failure = std::get_if<NodeFailure>(&sent))
+      return LeafStep::Failed(*failure);
+    request_ = std::get<RequestRef>(sent);
+    return LeafStep::Running(Wait::ForRequest(*request_));
+  }
+
+  LeafStep Take(LeafContext &context, const Judged &event) {
+    const std::string &id = context.attempt().node_instance_id;
+    journal_.push_back("resume:" + id);
+    if (!script_.advance_on_resume.empty()) {
+      clock_.Advance(script_.advance_on_resume.front());
+      script_.advance_on_resume.pop_front();
+    }
+    switch (event.kind) {
+      case Judged::Kind::kResult: {
+        if (cancel_.has_value() && event.request_id == cancel_->request_id)
+          journal_.push_back("cancelled:" + id);
+        if (!event.refusal.has_value())
+          return LeafStep::Succeeded();
+        const std::string code(event.refusal->code());
+        if (script_.not_started_codes.contains(code))
+          return LeafStep::NotStarted(*event.refusal);
+        if (script_.owner_refusal)
+          return LeafStep::Failed(*event.refusal);
+        return LeafStep::Failed(TypedError::Plain(code, ""));
+      }
+      case Judged::Kind::kRequestFact:
+        // A fact naming its request (F4, the operation's assessment) reaches
+        // the request's waiter: the request's leaf waits on for its result.
+        if ((script_.kind == LeafScript::Kind::kWaitRequest || script_.kind == LeafScript::Kind::kWaitSubmit) &&
+            request_.has_value())
+          return LeafStep::Running(Wait::ForRequest(cancel_.value_or(*request_)));
+        [[fallthrough]];
+      case Judged::Kind::kFact:
+        journal_.push_back("fact:" + id + ":" + event.value);
+        if (script_.keep_waiting)
+          return LeafStep::Running(Wait::ForFact(script_.fact));
+        return LeafStep::Succeeded();
+      case Judged::Kind::kAccepted:
+        // Still waiting for the result.
+        return LeafStep::Running(Wait::ForRequest(cancel_.value_or(*request_)));
+      case Judged::Kind::kLost:
+        return LeafStep::Failed(TypedError::Plain(event.lost_code, ""));
+      case Judged::Kind::kCommand:
+        if (script_.keep_waiting)
+          return LeafStep::Running(Wait::ForCommand());
+        return LeafStep::Succeeded();
+      case Judged::Kind::kOther:
+        break;
+    }
+    return LeafStep::Succeeded();  // DeadlineReached, ValueMet.
+  }
+
   LeafScript &script_;
   Journal &journal_;
   FakeClock &clock_;
   std::uint64_t number_;
   std::optional<RequestRef> request_;
   std::optional<RequestRef> cancel_;
+  std::deque<Judged> judged_;
 };
 
 /// One script per node_instance_id; unknown leaves succeed at once.
@@ -268,7 +406,7 @@ class RecordingObserver final : public RunObserver {
                       const bool ended_by_parent,
                       const NodeFailure *failure) override {
     finished.push_back(Finished{attempt, end, ended_by_parent,
-                                failure != nullptr ? failure->code : ""});
+                                failure != nullptr ? std::string(failure->code()) : std::string()});
   }
   void OnCompositeFailed(const NodeSpec &node,
                          const NodeFailure &failure) override {
@@ -298,7 +436,7 @@ class QueuedParameters final : public ParameterResolver {
     ++calls;
     auto &queue = answers[std::string(parameter)];
     if (queue.empty())
-      return NodeFailure{"node_input_unavailable", "missing input", {}, {}};
+      return TypedError::Plain("node_input_unavailable", "missing input");
     auto answer = std::move(queue.front());
     queue.pop_front();
     return answer;
@@ -384,9 +522,13 @@ inline NodeSpec Retry(std::string id, const std::int64_t count, NodeSpec child) 
 /// One engine on the test's thread, the execution host link faked.
 struct Engine {
   explicit Engine(const EngineConfig config = {})
-      : loop(clock, inbox, log, config) {
+      : loop(clock, log, config) {
     loop.AttachLink(LinkId::kExecutionHost, host);
   }
+
+  /// The engine-wide subjects the test's facts name (N4: only declared
+  /// subjects are kept and watched).
+  void Declare(std::vector<SubjectDeclaration> subjects) { loop.DeclareSubjects(subjects); }
 
   Run &Open(const RunId id, NodeSpec root, RunObserver *observer = nullptr,
             ParameterResolver *parameters = nullptr,
@@ -400,8 +542,8 @@ struct Engine {
     setup.observer = observer;
     auto opened = loop.OpenRun(std::move(setup));
     if (auto *refused = std::get_if<TypedError>(&opened)) {
-      ADD_FAILURE() << "the run was refused: " << refused->code << " "
-                    << refused->message;
+      ADD_FAILURE() << "the run was refused: " << refused->code() << " "
+                    << refused->message();
       std::abort();
     }
     return *std::get<Run *>(opened);
@@ -427,41 +569,53 @@ struct Engine {
     }
   }
 
+  /// The result of request `request_id` on the execution host link: a value
+  /// (its arm's reply, completed to the schema's strict shape: a required
+  /// `scope` neutral, a nullable one null) or the refusal `test_refused`.
   void Answer(const std::uint64_t request_id, const bool ok = true) {
-    el::Result result;
-    result.seq = ++seq;
-    result.request_id = request_id;
+    const SentRequest *sent = host.Find(request_id);
+    if (sent == nullptr) {
+      ADD_FAILURE() << "no request " << request_id << " was sent";
+      return;
+    }
     if (ok)
-      result.outcome = CanonicalValue::Object{};
+      Deliver(loop, CompleteResultFrame(LinkId::kExecutionHost, request_id, AnswerArm(sent->arm)));
     else
-      result.outcome = el::LinkError{"test_refused", "refused", {}, "kernel"};
-    inbox.PostFrame(LinkId::kExecutionHost, result);
+      Deliver(loop, RefusalFrame(LinkId::kExecutionHost, request_id, "test_refused"));
   }
 
+  /// The `accepted` of request `request_id` on the execution host link (its
+  /// arm's, completed): the host's order is accepted, then the operation's
+  /// facts (F4), then its result (EventLoop::Admit refuses an F4 of an
+  /// outstanding request before its accepted).
+  void Accept(const std::uint64_t request_id) {
+    const SentRequest *sent = host.Find(request_id);
+    if (sent == nullptr) {
+      ADD_FAILURE() << "no request " << request_id << " was sent";
+      return;
+    }
+    Deliver(loop, CompleteAcceptedFrame(RequestRef{LinkId::kExecutionHost, request_id}, AnswerArm(sent->arm)));
+  }
+
+  /// A pushed fact on the execution host link.
   void PostFact(const std::string &fact, CanonicalValue::Object subject,
                 CanonicalValue::Object value) {
-    el::Fact frame;
-    frame.seq = ++seq;
-    frame.fact = fact;
-    frame.subject = std::move(subject);
-    frame.value = std::move(value);
-    inbox.PostFrame(LinkId::kExecutionHost, frame);
+    Deliver(loop, FactFrameOf(LinkId::kExecutionHost, fact, std::move(subject), std::move(value)));
   }
 
+  /// An operator's command to a node attempt (the run owner's DeliverLocal).
   void Poke(const RunId run, const std::string &node,
             const std::uint64_t attempt) {
-    inbox.PostCommand(Command{run, el::NodeAddress{node, attempt}, "poke", {}});
+    if (Run *open = loop.FindRun(run))
+      open->DeliverLocal(Command{run, NodeAddress{node, attempt}, "poke", {}});
   }
 
   FakeClock clock;
-  CountingWaiter waiter;
-  EngineInbox inbox{clock, waiter};
   RecordingLog log;
   EventLoop loop;
   FakeSender host;
   Journal journal;
   ScriptedLeaves leaves{journal, clock};
-  std::uint64_t seq{0U};
 };
 
 inline LeafScript Waits(const LeafScript::Kind kind) {
@@ -476,8 +630,6 @@ inline LeafScript Fails() {
   return script;
 }
 
-inline FactKey RuleFact(const std::string &rule) {
-  return MakeFactKey("rule_state", {{"rule_id", CanonicalValue(rule)}});
-}
+inline FactKey RuleFact(const std::string &rule) { return RuleStateFactKey(rule); }
 
 }  // namespace manyforge::program_engine::test

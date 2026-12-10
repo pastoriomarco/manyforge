@@ -12,6 +12,7 @@
 #include "manyforge_program_engine/node_preview.hpp"
 
 #include <manyforge_core/types/error_catalog.generated.hpp>
+#include <manyforge_deployment/program_value_path.hpp>
 
 #include <set>
 
@@ -23,58 +24,19 @@ namespace codes = core::error_codes;
 
 const std::string kKey = "0123456789abcdef0123456789abcdef";
 
-[[nodiscard]] CanonicalValue Parameter(const char *id, CanonicalValue schema) {
-  return Obj({{"id", Text(id)}, {"schema", std::move(schema)}});
-}
-
-[[nodiscard]] CanonicalValue Open() { return Obj({{"type", Text("object")}, {"additional_properties", Flag(true)}}); }
-
-/// The catalog's move_to_joint_target, move_to_pose and set_value, with
-/// the schemas the proposals are checked against.
-[[nodiscard]] CanonicalValue Catalog() {
-  const CanonicalValue joint = Obj({{"type", Text("object")},
-                                    {"properties", Obj({{"joint_name", Obj({{"type", Text("string")}})},
-                                                        {"position_rad", Obj({{"type", Text("float")}})}})},
-                                    {"required", Arr({Text("joint_name"), Text("position_rad")})}});
-  const CanonicalValue capability = Arr({Obj({{"capability_id", Text("execution.trajectory.execute")},
-                                              {"scope", Text("target_binding")},
-                                              {"target_parameter", Text("target")}})});
-  const CanonicalValue execution = Obj({{"awaits_result", Flag(true)}, {"cancellable", Flag(true)},
-                                        {"owner_api", Text("kernel.operation")}});
-  const auto common = [&](CanonicalValue::Array extra) {
-    CanonicalValue::Array parameters{
-        Parameter("target", Open()),
-        Parameter("tcp_endpoint", Open()),
-        Parameter("velocity_scale", Obj({{"type", Text("float")},
-                                         {"constraints", Obj({{"min_exclusive", Num(0.0)},
-                                                              {"max_inclusive", Num(1.0)}})}})),
-        Parameter("planner", Obj({{"type", Text("object")},
-                                  {"properties", Obj({{"planner_id", Obj({{"type", Text("string")}})}})},
-                                  {"additional_properties", Flag(false)}})),
-        Parameter("collision_rules", Obj({{"type", Text("array")}})),
-        Parameter("target_mode", Obj({{"type", Text("enum")}, {"values", Arr({Text("absolute"), Text("relative")})}}))};
-    for (auto &parameter : extra)
-      parameters.push_back(std::move(parameter));
-    return Arr(std::move(parameters));
-  };
-  return Obj(
-      {{"api_version", Text("manyforge.node_catalog.v4")},
-       {"entries",
-        Arr({Obj({{"id", Text("motion.move_to_joint_target")},
-                  {"parameters", common({Parameter("goal", Obj({{"type", Text("array")}, {"items", joint}}))})},
-                  {"required_capabilities", capability},
-                  {"execution", execution}}),
-             Obj({{"id", Text("motion.move_to_pose")},
-                  {"parameters", common({Parameter("goal", Open())})},
-                  {"required_capabilities", capability},
-                  {"execution", execution}}),
-             Obj({{"id", Text("logic.set_value")},
-                  {"parameters", Arr({Parameter("key", Obj({{"type", Text("string")}})),
-                                      Parameter("value", Obj({{"type", Text("float")}}))})},
-                  {"blackboard", Obj({{"reads", Arr({})},
-                                      {"writes", Arr({Obj({{"key_parameter", Text("key")}})})}})},
-                  {"execution", Obj({{"awaits_result", Flag(false)}, {"cancellable", Flag(false)},
-                                     {"owner_api", Text("orchestration.blackboard")}})}})})}});
+/// A `blackboard_key` value source of `kind`'s `path`, its destination
+/// compiled as the capture compiles it (CaptureAttemptInputs).
+[[nodiscard]] SourcedParameter KeySource(const link::NodeParameters kind, const std::string &path, std::string key,
+                                         const link::ProgramValueType type) {
+  const deployment::ValuePath segments = deployment::parse_value_path(path);
+  SourcedParameter source;
+  source.path = path;
+  source.target = CompileValuePath(kind, segments).value();
+  source.parameter = ParameterIndex(kind, std::get<std::string>(segments.front())).value();
+  source.kind = SourceKind::kBlackboardKey;
+  source.reference = std::move(key);
+  source.value_type = type;
+  return source;
 }
 
 [[nodiscard]] CanonicalValue Joint(const char *name, const double position) {
@@ -94,16 +56,18 @@ const CanonicalValue::Array kNewGoal{Joint("shoulder", 0.1), Joint("elbow", 0.9)
 class NodePreviewTest : public ::testing::Test {
  protected:
   void SetUp() override {
-    auto read = CatalogParameterRules::FromCatalog(catalog_);
-    ASSERT_TRUE(std::holds_alternative<std::shared_ptr<const CatalogParameterRules>>(read));
-    rules_ = std::get<std::shared_ptr<const CatalogParameterRules>>(read);
     store_ = OpenStore(Program({Key(NodeOutcomeKey("move"), "string", KeyAccess::kRead,
                                     Text(std::string(kNodeOutcomeNone))),
                                 Key("speed", "float64", KeyAccess::kReadWrite, Num(0.5)),
                                 Key("unset", "float64")}));
-    leaf_.inputs.node_id = "motion.move_to_joint_target";
     leaf_.inputs.node_instance_id = "move";
-    leaf_.inputs.parameters = JointMove();
+    Author("motion.move_to_joint_target", JointMove());
+  }
+  /// The captured node's kind and typed parameters (catalog defaults, then
+  /// `parameters`).
+  void Author(const std::string &node_id, Object parameters) {
+    leaf_.inputs.kind = params::KindOf(node_id).value();
+    leaf_.inputs.parameters = TypedParameters(node_id, std::move(parameters));
   }
   [[nodiscard]] NodePreviewRequest Request(std::vector<ProposedInput> proposed = {}) const {
     NodePreviewRequest request;
@@ -117,21 +81,30 @@ class NodePreviewTest : public ::testing::Test {
     return request;
   }
   [[nodiscard]] std::variant<NodePreviewOutcome, TypedError> Preview(std::vector<ProposedInput> proposed = {}) {
-    return PreviewNode(NodePreviewCapture{*store_, *rules_, catalog_, binding_, leaf_}, Request(std::move(proposed)));
+    return PreviewNode(NodePreviewCapture{*store_, rules_, binding_, leaf_}, Request(std::move(proposed)));
   }
   [[nodiscard]] NodePreviewOutcome Previewed(std::vector<ProposedInput> proposed = {}) {
     auto previewed = Preview(std::move(proposed));
     EXPECT_TRUE(std::holds_alternative<NodePreviewOutcome>(previewed))
-        << std::get<TypedError>(previewed).code << ": " << std::get<TypedError>(previewed).message;
+        << std::get<TypedError>(previewed).code() << ": " << std::get<TypedError>(previewed).message();
     return std::holds_alternative<NodePreviewOutcome>(previewed) ? std::get<NodePreviewOutcome>(previewed)
                                                                  : NodePreviewOutcome{};
   }
   [[nodiscard]] std::string Refusal(std::vector<ProposedInput> proposed) {
     auto previewed = Preview(std::move(proposed));
-    return std::holds_alternative<TypedError>(previewed) ? std::get<TypedError>(previewed).code : std::string();
+    return std::holds_alternative<TypedError>(previewed) ? std::string(std::get<TypedError>(previewed).code())
+                                                         : std::string();
   }
   [[nodiscard]] static const Object &PayloadOf(const CanonicalValue &operation) {
     return Member(Member(operation.as_object(), "participants").as_array()[0].as_object(), "payload").as_object();
+  }
+  /// The preview's typed operation as L1 carries it (null when none).
+  [[nodiscard]] static CanonicalValue OperationOf(const std::optional<intent::OperationIntent> &operation) {
+    return operation.has_value() ? OperationJson(*operation) : CanonicalValue();
+  }
+  [[nodiscard]] static Object PayloadOf(const std::optional<intent::OperationIntent> &operation) {
+    const CanonicalValue json = OperationOf(operation);
+    return PayloadOf(json);
   }
   [[nodiscard]] static Object Without(Object payload, const std::set<std::string> &names) {
     std::erase_if(payload, [&names](const auto &member) { return names.contains(member.first); });
@@ -147,8 +120,8 @@ class NodePreviewTest : public ::testing::Test {
     return PayloadOf(Member(context.Last().members, "operation"));
   }
 
-  CanonicalValue catalog_{Catalog()};
-  std::shared_ptr<const CatalogParameterRules> rules_;
+  // The build's own catalog (OD-493), as the engine's start reads it.
+  const CatalogParameterRules &rules_{CatalogParameterRules::Build()};
   std::unique_ptr<ValueStore> store_;
   PermissiveBinding binding_;
   LeafCapture leaf_;
@@ -162,8 +135,9 @@ TEST_F(NodePreviewTest, TheExactPreviewIsTheExecutionRequestAndHasNoEffects) {
   EXPECT_FALSE(exact.unavailable.has_value());
   EXPECT_EQ(exact.node_id, "motion.move_to_joint_target");
   EXPECT_EQ(exact.target, Target());
-  ASSERT_TRUE(exact.operation.is_object());
-  const Object &operation = exact.operation.as_object();
+  const CanonicalValue exact_operation = OperationOf(exact.operation);
+  ASSERT_TRUE(exact_operation.is_object());
+  const Object &operation = exact_operation.as_object();
   // The captured identities, the preview's own key, no scene revision.
   EXPECT_EQ(Member(operation, "program_binding_id"), Text("binding-1"));
   EXPECT_EQ(Member(operation, "program_revision"), Text("rev-1"));
@@ -185,7 +159,7 @@ TEST_F(NodePreviewTest, TheExactPreviewIsTheExecutionRequestAndHasNoEffects) {
 // test_held_run_preview_is_the_execution_request_and_has_no_effects (the
 // proposed half): a proposal replaces its value and shadows a value source.
 TEST_F(NodePreviewTest, AProposalReplacesItsValueAndShadowsTheSourceAtItsPath) {
-  leaf_.inputs.value_sources = {{"velocity_scale", ValueSourceSpec{"blackboard_key", "speed", {}, {}}}};
+  leaf_.inputs.value_sources = {KeySource(leaf_.inputs.kind, "velocity_scale", "speed", link::ProgramValueType::float64)};
   const NodePreviewOutcome exact = Previewed();
   const NodePreviewOutcome proposed =
       Previewed({ProposedInput{"goal", Arr(kNewGoal)}, ProposedInput{"velocity_scale", Num(0.25)}});
@@ -236,10 +210,11 @@ TEST_F(NodePreviewTest, AForeignOrInvalidProposalIsRefusedWithoutEffect) {
 }
 
 TEST_F(NodePreviewTest, OnlyAClearanceOfACollisionRuleRowMayBeProposed) {
-  leaf_.inputs.parameters = JointMove();
-  for (auto &[name, value] : leaf_.inputs.parameters)
+  Object parameters = JointMove();
+  for (auto &[name, value] : parameters)
     if (name == "collision_rules")
       value = Arr({Obj({{"rule_id", Text("tip")}, {"clearance_m", Num(0.01)}})});
+  Author("motion.move_to_joint_target", std::move(parameters));
   const NodePreviewOutcome result = Previewed({ProposedInput{"collision_rules[0].clearance_m", Num(0.02)}});
   EXPECT_FALSE(result.unavailable.has_value());
   EXPECT_EQ(Member(Member(PayloadOf(result.operation), "collision_rules").as_array()[0].as_object(), "clearance_m"),
@@ -249,12 +224,12 @@ TEST_F(NodePreviewTest, OnlyAClearanceOfACollisionRuleRowMayBeProposed) {
 // A sourced input that cannot be resolved now is the reply's unavailable
 // reason (`input_failure_reason`), not a refusal.
 TEST_F(NodePreviewTest, AnUnresolvableSourcedInputMakesThePreviewUnavailable) {
-  leaf_.inputs.value_sources = {{"velocity_scale", ValueSourceSpec{"blackboard_key", "unset", {}, {}}}};
+  leaf_.inputs.value_sources = {KeySource(leaf_.inputs.kind, "velocity_scale", "unset", link::ProgramValueType::float64)};
   const NodePreviewOutcome result = Previewed();
   ASSERT_TRUE(result.unavailable.has_value());
   EXPECT_EQ(result.unavailable->first, codes::kNodeInputUnavailable);
   EXPECT_TRUE(result.node_id.empty());
-  EXPECT_TRUE(result.operation.is_null());
+  EXPECT_TRUE(OperationOf(result.operation).is_null());
   // Proposing the sourced value shadows the source: the preview is made.
   EXPECT_FALSE(Previewed({ProposedInput{"velocity_scale", Num(0.3)}}).unavailable.has_value());
 }
@@ -262,29 +237,27 @@ TEST_F(NodePreviewTest, AnUnresolvableSourcedInputMakesThePreviewUnavailable) {
 // production_ports.py `motion_preview_intent`: what the native preview
 // cannot evaluate exactly is unavailable, never approximated.
 TEST_F(NodePreviewTest, ANonMotionNodeARelativeTargetAndAGoalFrameAreUnavailable) {
-  leaf_.inputs.node_id = "motion.move_to_pose";
   // A relative goal stated in the base frame (no frame of its own).
   const CanonicalValue in_base = Obj({{"position_m", Arr({Num(0.1), Num(0.0), Num(0.0)})},
                                       {"orientation", Obj({{"xyzw", Arr({Num(0.0), Num(0.0), Num(0.0), Num(1.0)})}})}});
-  leaf_.inputs.parameters = {{"target", Target()},
-                             {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
-                             {"goal", in_base},
-                             {"target_mode", Text("relative")}};
+  Author("motion.move_to_pose", {{"target", Target()},
+                                 {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
+                                 {"goal", in_base},
+                                 {"target_mode", Text("relative")}});
   auto result = Previewed();
   ASSERT_TRUE(result.unavailable.has_value());
   EXPECT_EQ(result.unavailable->first, "relative_motion_preview_unsupported");
   EXPECT_EQ(result.node_id, "motion.move_to_pose");  // the inputs resolved
-  EXPECT_TRUE(result.operation.is_null());
+  EXPECT_TRUE(OperationOf(result.operation).is_null());
   // An absolute goal in another frame (the cell's).
-  leaf_.inputs.parameters = {{"target", Target()},
-                             {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
-                             {"goal", Pose()},
-                             {"target_mode", Text("absolute")}};
+  Author("motion.move_to_pose", {{"target", Target()},
+                                 {"tcp_endpoint", Obj({{"kind", Text("default_of_target")}, {"target", Target()}})},
+                                 {"goal", Pose()},
+                                 {"target_mode", Text("absolute")}});
   result = Previewed();
   ASSERT_TRUE(result.unavailable.has_value());
   EXPECT_EQ(result.unavailable->first, "goal_frame_motion_preview_unsupported");
-  leaf_.inputs.node_id = "logic.set_value";
-  leaf_.inputs.parameters = {{"key", Text("speed")}, {"value", Num(0.7)}};
+  Author("logic.set_value", {{"key", Text("speed")}, {"value", Num(0.7)}});
   result = Previewed();
   ASSERT_TRUE(result.unavailable.has_value());
   EXPECT_EQ(result.unavailable->first, codes::kNodeMotionPreviewUnsupported);
@@ -293,31 +266,24 @@ TEST_F(NodePreviewTest, ANonMotionNodeARelativeTargetAndAGoalFrameAreUnavailable
 }
 
 TEST(NodePreviewRequest, TheBodyIsTheRequestModelsShape) {
+  // OD-470 (bj) 130: the members, their types and the schema version are
+  // p1.fbs's (the port reads them); the request model's value rules stay.
   const std::string digest = "sha256:" + std::string(64U, 'a');
-  Object body{{"schema_version", Text(std::string(kNodePreviewRequestSchema))},
-              {"request_key", Text(kKey)},
-              {"program_run_id", Int(3)},
-              {"program_revision", Text(digest)},
-              {"program_binding_id", Text(digest)},
-              {"node_instance_id", Text("move")},
-              {"node_attempt_id", Int(2)},
-              {"proposed_inputs", Arr({Obj({{"path", Text("goal")}, {"value", Num(1.0)}})})}};
-  const auto request = DecodeNodePreviewRequest(3U, body);
-  ASSERT_TRUE(request.has_value());
-  EXPECT_EQ(request->node_attempt_id, 2U);
-  ASSERT_EQ(request->proposed.size(), 1U);
-  EXPECT_EQ(request->proposed[0].path, "goal");
-  // A repeated path, an unknown member or another schema: malformed.
-  Object repeated = body;
-  repeated.back().second = Arr({Obj({{"path", Text("goal")}, {"value", Num(1.0)}}),
-                                Obj({{"path", Text("goal")}, {"value", Num(2.0)}})});
-  EXPECT_FALSE(DecodeNodePreviewRequest(3U, repeated).has_value());
-  Object extra = body;
-  extra.emplace_back("source_label", Text("operator_ui"));
-  EXPECT_FALSE(DecodeNodePreviewRequest(3U, extra).has_value());
-  Object other = body;
-  other.front().second = Text("manyforge.program_node_correction_preview_request.v1");
-  EXPECT_FALSE(DecodeNodePreviewRequest(3U, other).has_value());
+  const NodePreviewRequest request{kKey, 3U, digest, digest, "move", 2U, {ProposedInput{"goal", Num(1.0)}}};
+  EXPECT_TRUE(ValidNodePreviewRequest(request));
+  // A repeated path, a revision that is no digest, no node, no attempt: malformed.
+  NodePreviewRequest repeated = request;
+  repeated.proposed.push_back(ProposedInput{"goal", Num(2.0)});
+  EXPECT_FALSE(ValidNodePreviewRequest(repeated));
+  NodePreviewRequest revision = request;
+  revision.program_revision = "p1";
+  EXPECT_FALSE(ValidNodePreviewRequest(revision));
+  NodePreviewRequest node = request;
+  node.node_instance_id.clear();
+  EXPECT_FALSE(ValidNodePreviewRequest(node));
+  NodePreviewRequest attempt = request;
+  attempt.node_attempt_id = 0U;
+  EXPECT_FALSE(ValidNodePreviewRequest(attempt));
 }
 
 }  // namespace

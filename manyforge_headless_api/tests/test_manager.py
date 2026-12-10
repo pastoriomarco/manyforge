@@ -26,6 +26,11 @@ MANAGER_RESPONSE_VERSION = "manyforge.manager_command_response.v3"
 
 
 # Formed keys (class 3 HTTP client keys) of the requests below.
+# A Manager reply is one framed message: each packet starts with its marker,
+# and a one-packet reply is the last packet (packet_framing.hpp kLastPacket,
+# OD-470 (bl) 139), as the Manager daemon sends it.
+_LAST_PACKET = b"\x02"
+
 _APPLY_KEY = "c0" + "01" * 15
 _SCENE_KEY = "c0" + "02" * 15
 _ACK_KEY = "c0" + "03" * 15
@@ -184,7 +189,8 @@ def test_manager_command_waits_for_its_reply_or_the_closed_connection(
             connection.recv(16 * 1024)
             time.sleep(0.5)
             connection.send(
-                b'{"api_version":"manyforge.manager_command_response.v3",'
+                _LAST_PACKET
+                + b'{"api_version":"manyforge.manager_command_response.v3",'
                 b'"error":{"code":"kernel_owner_unavailable",'
                 b'"message":"Apply is unavailable"},"ok":false,'
                 b'"request_key":"' + _APPLY_KEY.encode() + b'"}'
@@ -221,7 +227,8 @@ def test_manager_client_uses_one_canonical_bounded_seqpacket(tmp_path: Path) -> 
         with connection:
             received.append(connection.recv(16 * 1024))
             connection.send(
-                b'{"api_version":"manyforge.manager_command_response.v3",'
+                _LAST_PACKET
+                + b'{"api_version":"manyforge.manager_command_response.v3",'
                 b'"error":{"code":"kernel_owner_unavailable",'
                 b'"message":"Apply is unavailable"},"ok":false,'
                 b'"request_key":"' + _APPLY_KEY.encode() + b'"}'
@@ -288,7 +295,8 @@ def test_manager_client_default_wait_covers_a_bounded_durable_mutation(
             # sent, so the production client must wait for the bounded result.
             time.sleep(0.3)
             connection.send(
-                b'{"api_version":"manyforge.manager_command_response.v3",'
+                _LAST_PACKET
+                + b'{"api_version":"manyforge.manager_command_response.v3",'
                 b'"error":null,"ok":true,"request_key":"' + _APPLY_KEY.encode() + b'"}'
             )
 
@@ -641,7 +649,8 @@ def test_scene_client_stamps_attribution_and_uses_one_canonical_packet(
         with connection:
             received.append(connection.recv(132 * 1024))
             connection.send(
-                json.dumps(
+                _LAST_PACKET
+                + json.dumps(
                     {
                         "api_version": "manyforge.manager_command_response.v3",
                         "committed_projection_revision": {
@@ -1011,7 +1020,7 @@ def test_manager_rejects_the_previous_response_version(tmp_path: Path) -> None:
         connection, _ = server.accept()
         with connection:
             connection.recv(128 * 1024)
-            connection.send(rfc8785.dumps({
+            connection.send(_LAST_PACKET + rfc8785.dumps({
                 "api_version": "manyforge.manager_command_response.v2",
                 "ok": False,
                 "error": {"code": "busy", "message": "busy"},

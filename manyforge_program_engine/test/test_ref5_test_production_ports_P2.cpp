@@ -8,6 +8,9 @@
 // one translation unit).
 
 #include "node_action_test_support.hpp"
+#include "operation_oracle_support.hpp"
+
+#include <manyforge_core/types/error_catalog.generated.hpp>
 
 namespace manyforge::program_engine::test {
 namespace {
@@ -41,10 +44,17 @@ using Object = CanonicalValue::Object;
 
 /// The operation's pushed recovery assessment (F4) of `status`, as the host
 /// sends it for a failed operation that the owner holds for intervention.
-[[nodiscard]] Object HeldAssessment(const std::string &status) {
-  return {{"recovery_assessment", Obj({{"recovery_class", Text("planning_failed")},
-                                       {"status", Text(status)},
-                                       {"assessment_revision", Int(2)}})}};
+/// In its full form (operation_oracle_support.hpp): the closed enums have no
+/// `planning_failed` class and no `intervention_required` status, so the held
+/// operation is `intervention_required` (OperationStateName), its assessment
+/// `failed_validation` (a local failure's class, as H12), `action_required`,
+/// execution state InterventionRequired.
+[[nodiscard]] Object HeldAssessment(const std::string &state) {
+  return FullAssessmentValue(FullOperation(4, 2, state),
+                             FullRecoveryAssessment({{"recovery_class", Text("failed_validation")},
+                                                     {"status", Text("action_required")},
+                                                     {"execution_state", Text("InterventionRequired")},
+                                                     {"assessment_revision", Int(2)}}));
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_failed_native_operation_is_observed_as_a_failure_with_its_owner_reason
@@ -52,7 +62,8 @@ using Object = CanonicalValue::Object;
 // terminal error ends the motion failed with that error's code
 // (`planning_failed`). The held state arrives as the pushed assessment first.
 TEST(NativeOperationFailureReference, FailedNativeOperationIsObservedAsAFailureWithItsOwnerReason) {
-  const CanonicalValue error = Obj({{"code", Text("planning_failed")}, {"message", Text("goal is unreachable")}});
+  const CanonicalValue error =
+      Obj({{"code", Text("planning_failed")}, {"message", Text("goal is unreachable")}, {"details", Obj({})}});
   for (const std::string state : {"failed", "intervention_required"}) {
     SCOPED_TRACE(state);
     Rig rig({OutcomeKeyOf()});
@@ -60,21 +71,18 @@ TEST(NativeOperationFailureReference, FailedNativeOperationIsObservedAsAFailureW
     auto context = rig.Context();
     ASSERT_TRUE(action->Enter(context).running());
     if (state == "intervention_required") {
-      ASSERT_TRUE(action->Resume(context, FactOf(context.LastRef(), std::string(el::kFactOperationAssessment),
+      ASSERT_TRUE(JudgeAct(*action, context, FactOf(context.LastRef(), "operation_assessment",
                                                  HeldAssessment(state)))
                       .running());
     }
-    const LeafStep step = action->Resume(
-        context, ResultOf(context.LastRef(),
-                          {{"outcome", Text("failed")},
-                           {"operation", Obj({{"operation_id", Int(4)},
-                                              {"operation_revision", Int(3)},
-                                              {"state", Text(state)},
-                                              {"participants", Arr({Obj({{"state", Text(state)},
-                                                                         {"terminal_error", error}})})}})},
-                           {"terminal_error", error}}));
+    const LeafStep step = JudgeAct(*action,
+        context, ResultOf(context, context.LastRef(),
+                          SubmitResultOf({{"outcome", Text("failed")},
+                                          {"operation", FullOperation(4, 3, state,
+                                                                      {FullParticipant(4, state, {{"terminal_error", error}})})},
+                                          {"terminal_error", error}})));
     ASSERT_TRUE(step.failed());
-    EXPECT_EQ(step.failure()->code, "planning_failed");
+    EXPECT_EQ(step.failure()->code(), "planning_failed");
   }
 }
 
@@ -87,9 +95,9 @@ TEST(NativeOperationFailureReference, FailedNativeOperationWithoutAnOwnerErrorIs
   auto action = rig.Make("motion.move_to_pose", MoveTo());
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep step = action->Resume(context, ResultOf(context.LastRef(), {{"outcome", Text("failed")}}));
+  const LeafStep step = JudgeAct(*action, context, ResultOf(context, context.LastRef(), SubmitResultOf({{"outcome", Text("failed")}})));
   ASSERT_TRUE(step.failed());
-  EXPECT_EQ(step.failure()->code, "operation_failed");
+  EXPECT_EQ(step.failure()->code(), "operation_failed");
 }
 
 // KEEP-AS-REFERENCE test_production_ports.py::test_owner_failures_name_the_reference_that_failed
@@ -98,8 +106,10 @@ TEST(NativeOperationFailureReference, FailedNativeOperationWithoutAnOwnerErrorIs
 // appends the reference to the message text (`(reason; reference
 // component_frame 'tcp' of component 'gripper')`); the engine keeps the
 // owner's message verbatim and carries the reference in `details`
-// (node_actions.cpp TerminalFailure, 50-64), text only at presentation. The
-// message expectation below is the runner's and is expected to fail.
+// (node_action_base.cpp TerminalFailureOf), text only at presentation
+// (OD-495 (2), C19; OD-499 (62) B6): the catalog text of the code is rendered
+// where it is presented (error_catalog.tsv `missing_reference`, generated
+// for Python and TypeScript; the C++ catalog carries the codes only).
 TEST(NativeOperationFailureReference, OwnerFailuresNameTheReferenceThatFailed) {
   const Object details{{"reason", Text("program_reference_robot_frame_missing")},
                        {"reference_type", Text("component_frame")},
@@ -109,22 +119,20 @@ TEST(NativeOperationFailureReference, OwnerFailuresNameTheReferenceThatFailed) {
   auto action = rig.Make("motion.move_to_pose", MoveTo());
   auto context = rig.Context();
   ASSERT_TRUE(action->Enter(context).running());
-  const LeafStep step = action->Resume(
+  const LeafStep step = JudgeAct(*action,
       context,
-      ResultOf(context.LastRef(),
-               {{"outcome", Text("failed")},
-                {"terminal_error", Obj({{"code", Text("missing_reference")},
-                                        {"message", Text("robot frame role is absent from the retained target map")},
-                                        {"details", Obj(details)}})}}));
+      ResultOf(context, context.LastRef(),
+               SubmitResultOf({{"outcome", Text("failed")},
+                               {"terminal_error", Obj({{"code", Text("missing_reference")},
+                                                       {"message", Text("robot frame role is absent from the retained target map")},
+                                                       {"details", Obj(details)}})}})));
   ASSERT_TRUE(step.failed());
-  EXPECT_EQ(step.failure()->code, "missing_reference");
-  ASSERT_EQ(step.failure()->details.size(), details.size());
+  EXPECT_EQ(step.failure()->code(), "missing_reference");
+  ASSERT_EQ(PresentedDetails(*step.failure()).size(), details.size());
   for (const auto &[name, value] : details)  // the same members (in canonical order)
-    EXPECT_EQ(Member(step.failure()->details, name), value) << name;
-  EXPECT_EQ(step.failure()->message,
-            "robot frame role is absent from the retained target map "
-            "(program_reference_robot_frame_missing; "
-            "reference component_frame 'tcp' of component 'gripper')");
+    EXPECT_EQ(Member(PresentedDetails(*step.failure()), name), value) << name;
+  EXPECT_EQ(step.failure()->code(), core::error_codes::kMissingReference);  // a catalogued code
+  EXPECT_EQ(step.failure()->message(), "robot frame role is absent from the retained target map");
 }
 
 }  // namespace

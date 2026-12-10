@@ -1,14 +1,20 @@
 #include "execution_host_commands.hpp"
+#include "cell_admission_command_codec.hpp"
 #include "execution_host_posix.hpp"
 #include <manyforge_deployment/artifact_codec.hpp>
-#include <manyforge_core/tcp_selector_codec.hpp>
 #include <manyforge_core/collision_rule_codec.hpp>
+#include <manyforge_link_schema/link_catalog.generated.hpp>
+#include <manyforge_link_schema/schema_json.hpp>
 #include <algorithm>
 #include <cmath>
 #include <charconv>
 #include <limits>
 
 namespace manyforge::roboplan_backend::host_detail {
+
+// ===========================================================================
+// JSON readers (the Manager's scene replies, the authored Program, this
+// host's own reply values)
 
 void RequireExactObjectSize(const CanonicalValue &value, std::size_t size,
                             std::string_view label) {
@@ -30,23 +36,6 @@ std::string Text(const CanonicalValue &root, std::string_view name,
               value->size() <= kMaximumIdentityBytes,
           "command field " + std::string(name) + " must be one bounded string");
   return *value;
-}
-
-core::RequestKey RequestKeyMember(const CanonicalValue &root, std::string_view name) {
-  const auto *value = std::get_if<std::string>(&Member(root, name).storage());
-  const auto key =
-      value != nullptr ? core::ParseRequestKey(*value) : std::optional<core::RequestKey>{};
-  Require(key.has_value(), "command field " + std::string(name) + " must be 32 hex characters");
-  return *key;
-}
-
-core::ApplicationStartId ApplicationStartIdMember(const CanonicalValue &root,
-                                                  std::string_view name) {
-  const auto *value = std::get_if<std::string>(&Member(root, name).storage());
-  const auto start =
-      value != nullptr ? core::ParseApplicationStartId(*value) : std::nullopt;
-  Require(start.has_value(), "command field " + std::string(name) + " must be 16 hex characters");
-  return *start;
 }
 
 double Number(const CanonicalValue &root, std::string_view name) {
@@ -73,66 +62,6 @@ std::uint64_t Counter(const CanonicalValue &root, std::string_view name,
   return static_cast<std::uint64_t>(value);
 }
 
-std::optional<double> OptionalNumber(const CanonicalValue &root,
-                                     std::string_view name) {
-  const auto &member = Member(root, name);
-  if (std::holds_alternative<std::nullptr_t>(member.storage())) {
-    return std::nullopt;
-  }
-  const auto *value = std::get_if<double>(&member.storage());
-  Require(value != nullptr && std::isfinite(*value),
-          "command field " + std::string(name) + " must be null or finite");
-  return *value;
-}
-
-std::optional<std::uint64_t> OptionalCounter(const CanonicalValue &root,
-                                             const std::string_view name,
-                                             const std::uint64_t minimum) {
-  const auto value = OptionalNumber(root, name);
-  if (!value.has_value()) {
-    return std::nullopt;
-  }
-  Require(*value >= static_cast<double>(minimum) &&
-              std::floor(*value) == *value && *value <= kMaximumSafeInteger,
-          "command field " + std::string(name) +
-              " must be null or one safe unsigned integer");
-  return static_cast<std::uint64_t>(*value);
-}
-
-/// A Program run number, or null for manual work.
-std::optional<core::ProgramRunNumber> OptionalRun(const CanonicalValue &root) {
-  const auto run = OptionalCounter(root, "program_run_id", 1U);
-  return run ? std::optional{core::ProgramRunNumber(*run)} : std::nullopt;
-}
-
-std::optional<std::string> OptionalText(const CanonicalValue &root,
-                                        std::string_view name) {
-  const auto &member = Member(root, name);
-  if (std::holds_alternative<std::nullptr_t>(member.storage())) {
-    return std::nullopt;
-  }
-  const auto *value = std::get_if<std::string>(&member.storage());
-  Require(value != nullptr && !value->empty() &&
-              value->size() <= kMaximumIdentityBytes,
-          "command field " + std::string(name) +
-              " must be null or one bounded string");
-  return *value;
-}
-
-std::optional<std::string> OptionalBoundedText(const CanonicalValue &root,
-                                               std::string_view name,
-                                               std::size_t maximum_bytes) {
-  const auto &member = Member(root, name);
-  if (std::holds_alternative<std::nullptr_t>(member.storage())) {
-    return std::nullopt;
-  }
-  const auto *value = std::get_if<std::string>(&member.storage());
-  Require(value != nullptr && !value->empty() && value->size() <= maximum_bytes,
-          "command field " + std::string(name) +
-              " must be null or one bounded string");
-  return *value;
-}
-
 const CanonicalValue::Array &Array(const CanonicalValue &root,
                                    std::string_view name) {
   const auto &member = Member(root, name);
@@ -140,186 +69,6 @@ const CanonicalValue::Array &Array(const CanonicalValue &root,
   Require(values != nullptr,
           "command field " + std::string(name) + " must be an array");
   return *values;
-}
-
-std::vector<std::string> TextArray(const CanonicalValue &root,
-                                   std::string_view name, std::size_t maximum) {
-  const auto &values = Array(root, name);
-  Require(values.size() <= maximum,
-          "command text array exceeds its fixed bound");
-  std::vector<std::string> result;
-  result.reserve(values.size());
-  for (const auto &value : values) {
-    const auto *text = std::get_if<std::string>(&value.storage());
-    Require(text != nullptr && !text->empty() &&
-                text->size() <= kMaximumIdentityBytes,
-            "command text array contains an invalid value");
-    result.push_back(*text);
-  }
-  return result;
-}
-
-std::vector<double> NumberArray(const CanonicalValue &root,
-                                std::string_view name, std::size_t maximum) {
-  const auto &values = Array(root, name);
-  Require(values.size() <= maximum,
-          "command number array exceeds its fixed bound");
-  std::vector<double> result;
-  result.reserve(values.size());
-  for (const auto &value : values) {
-    const auto *number = std::get_if<double>(&value.storage());
-    Require(number != nullptr && std::isfinite(*number),
-            "command number array contains a non-finite value");
-    result.push_back(*number);
-  }
-  return result;
-}
-
-[[nodiscard]] core::Pose3DTO DecodePose(const CanonicalValue &value) {
-  RequireExactObjectSize(value, 2U, "pose");
-  const auto &position = Member(value, "position_m");
-  const auto &orientation = Member(value, "orientation");
-  RequireExactObjectSize(position, 3U, "pose position");
-  RequireExactObjectSize(orientation, 4U, "pose orientation");
-  return core::Pose3DTO{
-      core::Vector3DTO{Number(position, "x_m"), Number(position, "y_m"),
-                       Number(position, "z_m")},
-      core::QuaternionDTO{Number(orientation, "x"), Number(orientation, "y"),
-                          Number(orientation, "z"), Number(orientation, "w")}};
-}
-
-/// Decode a direct component reference or one of the existing scene forms.
-[[nodiscard]] core::ReferenceDTO
-DecodeReference(const CanonicalValue &value) {
-  Require(value.is_object(), "motion reference must be an object");
-  const auto type = Text(value, "type");
-  if (type == "cell_frame") {
-    RequireExactObjectSize(value, 1U, "cell-frame reference");
-    return core::ReferenceDTO(core::ReferenceDTO::Type::kCellFrame, std::string{});
-  }
-  RequireExactObjectSize(value, 2U, "motion reference");
-  if (type == "component_frame") {
-    const auto &frame = Member(value, "frame");
-    RequireExactObjectSize(frame, 2U, "component frame reference");
-    return core::ReferenceDTO(core::ProgramFrameReferenceDTO{
-        core::ControllableComponentId(Text(frame, "component_id")),
-        core::FrameRoleId(Text(frame, "frame_id"))});
-  }
-  if (type == "component_body") {
-    const auto &body = Member(value, "body");
-    RequireExactObjectSize(body, 2U, "component body reference");
-    return core::ReferenceDTO(core::ProgramCollisionBodyReferenceDTO{
-        core::ControllableComponentId(Text(body, "component_id")),
-        core::CollisionBodyRoleId(Text(body, "collision_body_id"))});
-  }
-  if (type == "scene_resource") {
-    return core::ReferenceDTO(core::ReferenceDTO::Type::kSceneResource,
-                              Text(value, "scene_resource_id"));
-  }
-  if (type == "runtime_object") {
-    return core::ReferenceDTO(core::ReferenceDTO::Type::kRuntimeObject,
-                              Text(value, "runtime_object_id"));
-  }
-  if (type == "pose") {
-    return core::ReferenceDTO(DecodePose(Member(value, "pose")));
-  }
-  Fail("motion reference type is unsupported");
-}
-
-[[nodiscard]] std::optional<core::ReferenceDTO>
-DecodeOptionalReference(const CanonicalValue &root, const std::string_view name) {
-  const auto &value = Member(root, name);
-  if (std::holds_alternative<std::nullptr_t>(value.storage())) {
-    return std::nullopt;
-  }
-  return DecodeReference(value);
-}
-
-[[nodiscard]] core::MotionSpecDTO
-DecodeMotionSpec(const CanonicalValue &value) {
-  const auto kind = Text(value, "kind");
-  if (kind == "joint_goal") {
-    RequireExactObjectSize(value, 3U, "joint goal");
-    return core::JointGoalDTO{
-        TextArray(value, "joint_names", core::kMaxOperationParticipants),
-        NumberArray(value, "positions_rad", core::kMaxOperationParticipants)};
-  }
-  if (kind == "pose_goal") {
-    if (value.find_object_member("motion_type") == nullptr) {
-      RequireExactObjectSize(value, 2U, "pose goal");
-      return core::PoseGoalDTO{DecodePose(Member(value, "goal"))};
-    }
-    // A linear pose goal (OD-341): `motion_type: linear` and the line's
-    // settings; `speed_mode` is the one optional field (absent: the
-    // Deployment's `cartesian_timing`).
-    Require(Text(value, "motion_type") == "linear",
-            "pose goal motion type is unsupported");
-    const auto *speed_mode = value.find_object_member("speed_mode");
-    RequireExactObjectSize(value, speed_mode == nullptr ? 8U : 9U,
-                           "linear pose goal");
-    core::LinearPoseMotionDTO linear;
-    linear.max_translation_step_m = Number(value, "max_translation_step_m");
-    linear.max_rotation_step_rad = Number(value, "max_rotation_step_rad");
-    if (speed_mode != nullptr) {
-      linear.speed_mode =
-          core::parse_cartesian_speed_mode(Text(value, "speed_mode"));
-      Require(linear.speed_mode.has_value(),
-              "Cartesian speed mode is unsupported");
-    }
-    linear.max_angular_speed_rad_s = Number(value, "max_angular_speed_rad_s");
-    linear.max_linear_acceleration_mps2 =
-        Number(value, "max_linear_acceleration_mps2");
-    linear.max_angular_acceleration_rad_s2 =
-        Number(value, "max_angular_acceleration_rad_s2");
-    return core::PoseGoalDTO{DecodePose(Member(value, "goal")),
-                             std::move(linear)};
-  }
-  if (kind == "cartesian_path") {
-    const auto *speed_mode = value.find_object_member("speed_mode");
-    // A Cartesian path has nine required fields; `speed_mode` is the one
-    // optional tenth field (absent: the Deployment's `cartesian_timing`).
-    // Keep the decoder aligned with the frontend/headless CartesianPath
-    // contract.
-    RequireExactObjectSize(value, speed_mode == nullptr ? 9U : 10U,
-                           "Cartesian path");
-    const auto &encoded_waypoints = Array(value, "waypoints");
-    Require(!encoded_waypoints.empty() &&
-                encoded_waypoints.size() <= core::kMaxOperationParticipants,
-            "Cartesian path waypoint count is outside its fixed bound");
-    std::vector<core::Pose3DTO> waypoints;
-    waypoints.reserve(encoded_waypoints.size());
-    for (const auto &waypoint : encoded_waypoints) {
-      waypoints.push_back(DecodePose(waypoint));
-    }
-    std::optional<core::CartesianSpeedModeDTO> mode;
-    if (speed_mode != nullptr) {
-      mode = core::parse_cartesian_speed_mode(Text(value, "speed_mode"));
-      Require(mode.has_value(), "Cartesian speed mode is unsupported");
-    }
-    core::CartesianFallbackPolicyDTO fallback;
-    const auto fallback_name = Text(value, "fallback_policy");
-    if (fallback_name == "fail_closed") {
-      fallback = core::CartesianFallbackPolicyDTO::kFailClosed;
-    } else if (fallback_name == "allow_joint_space_fallback") {
-      fallback = core::CartesianFallbackPolicyDTO::kAllowJointSpaceFallback;
-    } else {
-      Fail("Cartesian fallback policy is unsupported");
-    }
-    core::CartesianPathDTO result{
-        std::move(waypoints),
-        Number(value, "max_translation_step_m"),
-        Number(value, "max_rotation_step_rad"),
-        mode,
-        Number(value, "max_angular_speed_rad_s"),
-        Number(value, "max_linear_acceleration_mps2"),
-        Number(value, "max_angular_acceleration_rad_s2"),
-        fallback,
-        NumberArray(value, "blend_radii_m", core::kMaxOperationParticipants)};
-    Require(result.blend_radii_m.size() == result.waypoints.size(),
-            "Cartesian blend radii must give one radius per waypoint");
-    return result;
-  }
-  Fail("motion specification kind is unsupported");
 }
 
 [[nodiscard]] core::SceneRevision
@@ -334,184 +83,593 @@ DecodeSceneRevision(const CanonicalValue &value) {
                              core::ContentDigest(Text(value, "content_hash"))};
 }
 
-[[nodiscard]] core::ActionSpanDTO
-DecodeActionSpan(const CanonicalValue &value) {
-  RequireExactObjectSize(value, 6U, "action span");
-  const auto source =
-      core::action_source_from_string(Text(value, "action_source"));
-  Require(source.has_value(), "action span source is unsupported");
-  const auto optional_or_empty = [&](std::string_view name) {
-    return OptionalText(value, name).value_or(std::string{});
-  };
-  return core::ActionSpanDTO{*source,
-                             Text(value, "action_span_id"),
-                             OptionalRun(value),
-                             optional_or_empty("node_instance_id"),
-                             optional_or_empty("node_attempt_id"),
-                             optional_or_empty("parent_node_attempt_id")};
+namespace {
+
+/// A canonical unsigned decimal (I/O counters and sequences, which the wire
+/// carries as text).
+std::uint64_t DecimalCounter(const std::string_view text, const std::uint64_t minimum) {
+  Require(!text.empty() && text.size() <= 20U &&
+              (text.size() == 1U || text.front() != '0'),
+          "I/O counter is not canonical unsigned decimal");
+  std::uint64_t result{};
+  const auto parsed = std::from_chars(text.data(), text.data() + text.size(), result);
+  Require(parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() &&
+              result >= minimum,
+          "I/O counter exceeds its unsigned range");
+  return result;
 }
 
-[[nodiscard]] core::PublicRequestContextDTO
-DecodeRequestContext(const CanonicalValue &value) {
-  RequireExactObjectSize(value, 2U, "public request context");
-  return core::PublicRequestContextDTO{RequestKeyMember(value, "request_key"),
-                                       Text(value, "source_label")};
+std::uint64_t IoCounter(const CanonicalValue &object, std::string_view name,
+                        std::uint64_t minimum) {
+  const auto &value = Member(object, name);
+  Require(value.is_string(), "I/O counter must be a canonical decimal string");
+  return DecimalCounter(value.as_string(), minimum);
 }
 
-[[nodiscard]] core::RequestAttributionDTO
-DecodeRequestAttribution(const CanonicalValue &value) {
-  RequireExactObjectSize(value, 3U, "request attribution");
-  core::RequestTransportDTO transport;
-  const auto transport_name = Text(value, "transport");
-  if (transport_name == "ros") {
-    transport = core::RequestTransportDTO::kRos;
-  } else if (transport_name == "http") {
-    transport = core::RequestTransportDTO::kHttp;
-  } else if (transport_name == "internal") {
-    transport = core::RequestTransportDTO::kInternal;
-  } else {
-    Fail("request attribution transport is unsupported");
+}  // namespace
+
+core::IoWatchRegistrationDTO DecodeIoWatchRegistration(const CanonicalValue &value) {
+  RequireExactObjectSize(value, 3U, "I/O watch registration");
+  const auto &scope = Member(value, "scope");
+  RequireExactObjectSize(scope, 2U, "I/O watch scope");
+  const auto &node = Member(scope, "node");
+  RequireExactObjectSize(node, 2U, "I/O watch node scope");
+  core::ProgramNodeExecutionScopeDTO node_scope{
+      core::ProgramNodeInstanceId(Text(node, "node_instance_id")),
+      core::NodeAttemptNumber(Counter(node, "node_attempt_id", 1U))};
+  Require(core::valid_program_node_execution_scope(node_scope),
+          "I/O watch node scope is invalid");
+  return {IoCounter(value, "catalog_generation", 1U),
+          IoCounter(value, "registration_id", 1U),
+          {core::ProgramRunNumber(Counter(scope, "program_run_id", 1U)),
+           std::move(node_scope)}};
+}
+
+std::vector<core::ProgramMockSimulationSignalDTO>
+DecodeProgramMockSimulationSignals(const CanonicalValue &rows) {
+  Require(rows.is_array() && !rows.as_array().empty(), "Mock simulation signals must be a nonempty array");
+  std::vector<core::ProgramMockSimulationSignalDTO> result;
+  result.reserve(rows.as_array().size());
+  for (const auto &row : rows.as_array()) {
+    RequireExactObjectSize(row, 3U, "Mock simulation row");
+    const auto &selector = Member(row, "signal");
+    RequireExactObjectSize(selector, 2U, "Mock simulation selector");
+    std::optional<core::ProgramMockSimulationChangeDTO> change;
+    if (const auto &value = Member(row, "change"); !value.is_null()) {
+      RequireExactObjectSize(value, 2U, "Mock simulation change");
+      change = core::ProgramMockSimulationChangeDTO{Counter(value, "after_ms", 0U), Boolean(value, "value")};
+    }
+    core::ProgramMockSimulationSignalDTO next{
+        {core::ControllableComponentId(Text(selector, "component_id")),
+         Text(selector, "signal_name")}, Boolean(row, "start_value"), change};
+    if (!result.empty()) {
+      const auto &previous = result.back();
+      Require(previous.signal < next.signal,
+              "Mock simulation selectors must be sorted and unique");
+    }
+    result.push_back(std::move(next));
   }
-  core::RequestAssuranceDTO assurance;
-  const auto assurance_name = Text(value, "assurance");
-  if (assurance_name == "unverified") {
-    assurance = core::RequestAssuranceDTO::kUnverified;
-  } else if (assurance_name == "externally_authenticated") {
-    assurance = core::RequestAssuranceDTO::kExternallyAuthenticated;
-  } else {
-    Fail("request attribution assurance is unsupported");
+  return result;
+}
+
+// ===========================================================================
+// The typed execution command (OD-470 (b), (s)). The verifier checked the
+// shape (members, types, required members, nesting); what follows are
+// today's value checks with today's messages.
+
+namespace {
+
+using FbString = flatbuffers::String;
+template <class T> using FbVector = flatbuffers::Vector<T>;
+template <class T> using FbTables = flatbuffers::Vector<flatbuffers::Offset<T>>;
+
+std::string Name(const std::string_view name) { return std::string(name); }
+
+/// A required string: non-empty unless `allow_empty`, at most
+/// kMaximumIdentityBytes.
+std::string Str(const FbString *value, const std::string_view name, const bool allow_empty = false) {
+  Require(value != nullptr && (allow_empty || value->size() != 0U) &&
+              value->size() <= kMaximumIdentityBytes,
+          "command field " + Name(name) + " must be one bounded string");
+  return value->str();
+}
+
+/// A nullable string: null, or a non-empty string of at most `maximum` bytes.
+std::optional<std::string> OptStr(const FbString *value, const std::string_view name,
+                                  const std::size_t maximum = kMaximumIdentityBytes) {
+  if (value == nullptr) return std::nullopt;
+  Require(value->size() != 0U && value->size() <= maximum,
+          "command field " + Name(name) + " must be null or one bounded string");
+  return value->str();
+}
+
+core::RequestKey Key(const FbString *value, const std::string_view name) {
+  const auto key = value != nullptr ? core::ParseRequestKey(value->string_view())
+                                    : std::optional<core::RequestKey>{};
+  Require(key.has_value(), "command field " + Name(name) + " must be 32 hex characters");
+  return *key;
+}
+
+core::ApplicationStartId StartId(const FbString *value, const std::string_view name) {
+  const auto start = value != nullptr ? core::ParseApplicationStartId(value->string_view())
+                                      : std::nullopt;
+  Require(start.has_value(), "command field " + Name(name) + " must be 16 hex characters");
+  return *start;
+}
+
+double Finite(const double value, const std::string_view name) {
+  Require(std::isfinite(value), "command field " + Name(name) + " must be one finite number");
+  return value;
+}
+
+std::optional<double> OptFinite(const flatbuffers::Optional<double> value,
+                                const std::string_view name) {
+  if (!value.has_value()) return std::nullopt;
+  Require(std::isfinite(*value), "command field " + Name(name) + " must be null or finite");
+  return *value;
+}
+
+std::uint64_t Count(const std::uint64_t value, const std::string_view name,
+                    const std::uint64_t minimum) {
+  Require(value >= minimum && static_cast<double>(value) <= kMaximumSafeInteger,
+          "command field " + Name(name) + " must be one safe unsigned integer");
+  return value;
+}
+
+std::optional<std::uint64_t> OptCount(const flatbuffers::Optional<std::uint64_t> value,
+                                      const std::string_view name, const std::uint64_t minimum) {
+  if (!value.has_value()) return std::nullopt;
+  Require(*value >= minimum && static_cast<double>(*value) <= kMaximumSafeInteger,
+          "command field " + Name(name) + " must be null or one safe unsigned integer");
+  return *value;
+}
+
+/// A Program run number, or null for manual work.
+std::optional<core::ProgramRunNumber> OptRun(const flatbuffers::Optional<std::uint64_t> value) {
+  const auto run = OptCount(value, "program_run_id", 1U);
+  return run ? std::optional{core::ProgramRunNumber(*run)} : std::nullopt;
+}
+
+std::uint64_t IoCount(const FbString *value, const std::uint64_t minimum) {
+  return DecimalCounter(value != nullptr ? value->string_view() : std::string_view{}, minimum);
+}
+
+std::vector<std::string> TextArray(const FbVector<flatbuffers::Offset<FbString>> *values,
+                                   const std::size_t maximum) {
+  const auto size = values != nullptr ? values->size() : 0U;
+  Require(size <= maximum, "command text array exceeds its fixed bound");
+  std::vector<std::string> result;
+  result.reserve(size);
+  for (flatbuffers::uoffset_t index = 0U; index < size; ++index) {
+    const auto *text = values->Get(index);
+    Require(text != nullptr && text->size() != 0U && text->size() <= kMaximumIdentityBytes,
+            "command text array contains an invalid value");
+    result.push_back(text->str());
   }
-  core::RequestAttributionDTO attribution{transport, assurance,
-                                          OptionalText(value, "principal_id")};
-  Require(attribution.locally_valid(),
-          "request attribution is internally inconsistent");
+  return result;
+}
+
+std::vector<double> NumberArray(const FbVector<double> *values, const std::size_t maximum) {
+  const auto size = values != nullptr ? values->size() : 0U;
+  Require(size <= maximum, "command number array exceeds its fixed bound");
+  std::vector<double> result;
+  result.reserve(size);
+  for (flatbuffers::uoffset_t index = 0U; index < size; ++index) {
+    const double number = values->Get(index);
+    Require(std::isfinite(number), "command number array contains a non-finite value");
+    result.push_back(number);
+  }
+  return result;
+}
+
+std::array<double, 3U> Triple(const FbVector<double> *values, const std::string_view name) {
+  const auto decoded = NumberArray(values, 3U);
+  Require(decoded.size() == 3U,
+          "command field " + Name(name) + " must contain exactly three numbers");
+  return {decoded[0], decoded[1], decoded[2]};
+}
+
+bool IsInternalOwner(const core::RequestAttributionDTO &attribution) noexcept {
+  return attribution.transport == core::RequestTransportDTO::kInternal &&
+         attribution.assurance == core::RequestAssuranceDTO::kUnverified &&
+         !attribution.principal_id.has_value();
+}
+
+/// The attribution of a command only the Program owner sends.
+core::RequestAttributionDTO InternalAttribution(const link::RequestAttribution *value,
+                                                const std::string_view refusal) {
+  auto attribution = DecodeRequestAttribution(*value);
+  Require(IsInternalOwner(attribution), std::string(refusal));
   return attribution;
 }
 
-[[nodiscard]] core::JointDynamicsLimitDTO
-DecodeDynamicsLimit(const CanonicalValue &value) {
-  RequireExactObjectSize(value, 3U, "joint dynamics limit");
-  return {OptionalNumber(value, "max_velocity_rad_s"),
-          OptionalNumber(value, "max_acceleration_rad_s2"),
-          OptionalNumber(value, "max_jerk_rad_s3")};
+// --- References, poses, targets ----------------------------------------------
+
+core::Pose3DTO DecodePose(const link::Pose &value) {
+  const auto &position = *value.position_m();
+  const auto &orientation = *value.orientation();
+  return core::Pose3DTO{
+      core::Vector3DTO{Finite(position.x_m(), "x_m"), Finite(position.y_m(), "y_m"),
+                       Finite(position.z_m(), "z_m")},
+      core::QuaternionDTO{Finite(orientation.x(), "x"), Finite(orientation.y(), "y"),
+                          Finite(orientation.z(), "z"), Finite(orientation.w(), "w")}};
 }
 
-/// The motion's `planner` block: any subset of its members; absent or null
-/// members take the Deployment planner default.
-[[nodiscard]] core::PlannerOverrideDTO
-DecodePlannerOverride(const CanonicalValue &value) {
-  Require(value.is_object(), "motion planner must be an object");
-  for (const auto &[name, member] : value.as_object()) {
-    static_cast<void>(member);
-    Require(name == "search" || name == "optimize" || name == "n" ||
-                name == "collision_check_step_rad" || name == "max_nodes",
-            "motion planner has an unknown field");
+core::ProgramTargetReferenceDTO DecodeTarget(const link::TargetReference &value) {
+  return {core::ControllableComponentId(Str(value.component_id(), "component_id")),
+          core::CommandTargetId(Str(value.command_target_id(), "command_target_id"))};
+}
+
+core::ProgramFrameReferenceDTO DecodeFrame(const link::FrameReference &value) {
+  return {core::ControllableComponentId(Str(value.component_id(), "component_id")),
+          core::FrameRoleId(Str(value.frame_id(), "frame_id"))};
+}
+
+core::ProgramSignalReferenceDTO DecodeSignal(const link::SignalReference &value) {
+  return {core::ControllableComponentId(Str(value.component_id(), "component_id")),
+          Str(value.signal_name(), "signal_name")};
+}
+
+/// A direct component, scene, or inline-pose reference.
+core::ReferenceDTO DecodeReference(const link::MotionReference type, const void *value) {
+  switch (type) {
+    case link::MotionReference::cell_frame:
+      return core::ReferenceDTO(core::ReferenceDTO::Type::kCellFrame, std::string{});
+    case link::MotionReference::component_frame:
+      return core::ReferenceDTO(
+          DecodeFrame(*static_cast<const link::ComponentFrameReference *>(value)->frame()));
+    case link::MotionReference::component_body: {
+      const auto &body = *static_cast<const link::ComponentBodyReference *>(value)->body();
+      return core::ReferenceDTO(core::ProgramCollisionBodyReferenceDTO{
+          core::ControllableComponentId(Str(body.component_id(), "component_id")),
+          core::CollisionBodyRoleId(Str(body.collision_body_id(), "collision_body_id"))});
+    }
+    case link::MotionReference::scene_resource:
+      return core::ReferenceDTO(
+          core::ReferenceDTO::Type::kSceneResource,
+          Str(static_cast<const link::SceneResourceReference *>(value)->scene_resource_id(),
+              "scene_resource_id"));
+    case link::MotionReference::runtime_object:
+      return core::ReferenceDTO(
+          core::ReferenceDTO::Type::kRuntimeObject,
+          Str(static_cast<const link::RuntimeObjectReference *>(value)->runtime_object_id(),
+              "runtime_object_id"));
+    case link::MotionReference::pose:
+      return core::ReferenceDTO(DecodePose(*static_cast<const link::PoseReference *>(value)->pose()));
+    default:
+      break;
   }
-  const auto set = [&](std::string_view name) {
-    const auto *member = value.find_object_member(name);
-    return member != nullptr && !member->is_null();
+  Fail("motion reference type is unsupported");
+}
+
+std::optional<core::ReferenceDTO> DecodeOptionalReference(const link::MotionReference type,
+                                                          const void *value) {
+  if (value == nullptr) return std::nullopt;
+  return DecodeReference(type, value);
+}
+
+core::SceneRevision DecodeSceneRevision(const link::SceneRevision &value) {
+  const auto revision = value.revision_id();
+  Require(revision >= 1U && static_cast<double>(revision) <= kMaximumSafeInteger,
+          "scene revision id is invalid");
+  return core::SceneRevision{core::SceneId(Str(value.scene_id(), "scene_id")), revision,
+                             core::ContentDigest(Str(value.content_hash(), "content_hash"))};
+}
+
+core::PublicRequestContextDTO DecodeRequestContext(const link::RequestContext &value) {
+  return core::PublicRequestContextDTO{Key(value.request_key(), "request_key"),
+                                       Str(value.source_label(), "source_label")};
+}
+
+core::ProgramNodeExecutionScopeDTO DecodeNode(const link::NodeAddress &node,
+                                              const std::string_view refusal) {
+  core::ProgramNodeExecutionScopeDTO scope{
+      core::ProgramNodeInstanceId(Str(node.node_instance_id(), "node_instance_id")),
+      core::NodeAttemptNumber(Count(node.node_attempt_id(), "node_attempt_id", 1U))};
+  Require(core::valid_program_node_execution_scope(scope), std::string(refusal));
+  return scope;
+}
+
+// --- Active TCP and collision rules (the motion payload's) -------------------
+
+core::TcpSelectorDTO DecodeTcpSelector(const link::TcpSelector type, const void *value) {
+  const auto text = [](const FbString *member) {
+    Require(member != nullptr && member->size() != 0U, "the TCP selector is malformed");
+    return member->str();
   };
-  const auto u32 = [&](std::string_view name) {
-    const auto counter = Counter(value, name, 0U);
-    Require(counter <= std::numeric_limits<std::uint32_t>::max(),
-            "motion planner " + std::string(name) + " is out of range");
-    return static_cast<std::uint32_t>(counter);
+  const auto target = [&](const link::TargetReference &reference) {
+    return core::ProgramTargetReferenceDTO{core::ControllableComponentId(text(reference.component_id())),
+                                           core::CommandTargetId(text(reference.command_target_id()))};
+  };
+  switch (type) {
+    case link::TcpSelector::current:
+      return core::TcpSelectorDTO{core::CurrentTcpDTO{}};
+    case link::TcpSelector::default_of_target:
+      return core::TcpSelectorDTO{core::DefaultTcpOfTargetDTO{
+          target(*static_cast<const link::DefaultTcpOfTarget *>(value)->target())}};
+    case link::TcpSelector::entry: {
+      const auto &entry = *static_cast<const link::TcpEntrySelector *>(value);
+      return core::TcpSelectorDTO{core::TcpEntryReferenceDTO{
+          target(*entry.target()),
+          {core::ControllableComponentId(text(entry.frame()->component_id())),
+           core::FrameRoleId(text(entry.frame()->frame_id()))}}};
+    }
+    default:
+      break;
+  }
+  Fail("the TCP selector is malformed");
+}
+
+/// The motion's collision rules (manyforge_core/src/collision_rule_codec.cpp
+/// decode_value / decode_side: today's reasons) followed by
+/// `collision_rules_shape_violation`; a move rule never selects a model group.
+std::vector<core::CollisionRuleDTO> DecodeCollisionRules(const FbTables<link::CollisionRule> &rows) {
+  const auto invalid = [](const std::string_view reason) -> std::string {
+    return "motion collision rules are invalid: " + std::string(reason);
+  };
+  Require(rows.size() <= core::kMaxCollisionRules, invalid("collision_rules_bound_exceeded"));
+  const auto selection = [&](const link::CollisionRuleSelection kind,
+                             const void *value) -> core::CollisionRuleSelectionDTO {
+    constexpr std::string_view reason = "collision_rule_selection_invalid";
+    switch (kind) {
+      case link::CollisionRuleSelection::component:
+        return core::CollisionRuleComponentSelection{core::ControllableComponentId(
+            static_cast<const link::CollisionRuleComponentSelection *>(value)->component_id()->str())};
+      case link::CollisionRuleSelection::collision_body: {
+        const auto &body = *static_cast<const link::CollisionRuleCollisionBodySelection *>(value);
+        return core::CollisionRuleCollisionBodySelection{core::ProgramCollisionBodyReferenceDTO{
+            core::ControllableComponentId(body.component_id()->str()),
+            core::CollisionBodyRoleId(body.collision_body_id()->str())}};
+      }
+      case link::CollisionRuleSelection::link: {
+        const auto &link_selection = *static_cast<const link::CollisionRuleLinkSelection *>(value);
+        return core::CollisionRuleLinkSelection{
+            core::ControllableComponentId(link_selection.component_id()->str()),
+            link_selection.link()->str()};
+      }
+      case link::CollisionRuleSelection::model_group:
+        // Model groups are selections of the Deployment's rules only.
+        Fail(invalid("a move rule cannot select a model group"));
+      case link::CollisionRuleSelection::attached_object: {
+        const auto &attached = *static_cast<const link::CollisionRuleAttachedObjectSelection *>(value);
+        core::CollisionRuleAttachedObjectSelection decoded{
+            core::ControllableComponentId(attached.component_id()->str())};
+        if (attached.collision_body_role_id() != nullptr)
+          decoded.collision_body_role_id = attached.collision_body_role_id()->str();
+        return decoded;
+      }
+      case link::CollisionRuleSelection::scene_objects:
+        return core::CollisionRuleSceneObjectsSelection{};
+      case link::CollisionRuleSelection::scene_object:
+        return core::CollisionRuleSceneObjectSelection{core::SceneResourceId(
+            static_cast<const link::CollisionRuleSceneObjectSelection *>(value)
+                ->scene_resource_id()->str())};
+      case link::CollisionRuleSelection::active_tcp_contact_bodies:
+        return core::CollisionRuleActiveTcpContactBodiesSelection{};
+      default:
+        break;
+    }
+    Fail(invalid(reason));
+  };
+  const auto side = [&](const FbVector<link::CollisionRuleSelection> *types,
+                        const FbVector<flatbuffers::Offset<void>> *values) {
+    std::vector<core::CollisionRuleSelectionDTO> selections;
+    if (values == nullptr) return selections;
+    Require(values->size() != 0U && types != nullptr && types->size() == values->size(),
+            invalid("collision_rule_selection_invalid"));
+    selections.reserve(values->size());
+    for (flatbuffers::uoffset_t index = 0U; index < values->size(); ++index)
+      selections.push_back(selection(types->Get(index), values->Get(index)));
+    return selections;
+  };
+  std::vector<core::CollisionRuleDTO> rules;
+  rules.reserve(rows.size());
+  for (const auto *row : rows) {
+    core::CollisionRuleDTO rule;
+    rule.rule_id = row->rule_id()->str();
+    rule.a = side(row->a_type(), row->a());
+    rule.b = side(row->b_type(), row->b());
+    const auto clearance = row->clearance_m();
+    const int values = (clearance.has_value() ? 1 : 0) + (row->contact() != nullptr ? 1 : 0) +
+                       (row->release() != nullptr ? 1 : 0);
+    Require(values == 1, invalid("collision_rule_value_invalid"));
+    if (clearance.has_value()) {
+      rule.value = core::CollisionClearanceRule{*clearance};
+    } else if (const auto *contact = row->contact()) {
+      core::CollisionContactRule decoded;
+      if (contact->max_penetration_m().has_value())
+        decoded.max_penetration_m = *contact->max_penetration_m();
+      if (contact->end_from_fraction().has_value())
+        decoded.end_from_fraction = *contact->end_from_fraction();
+      if (contact->max_compression_step_m().has_value())
+        decoded.max_compression_step_m = *contact->max_compression_step_m();
+      if (const auto *group = contact->spring_group()) {
+        Require(group->axis()->size() == 3U, invalid("collision_rule_value_invalid"));
+        decoded.spring_group = core::CollisionSpringGroup{
+            core::ControllableComponentId(group->component_id()->str()), group->element_id()->str(),
+            {group->axis()->Get(0), group->axis()->Get(1), group->axis()->Get(2)}};
+      }
+      rule.value = std::move(decoded);
+    } else {
+      const auto &release = *row->release();
+      core::CollisionReleaseRule decoded;
+      switch (release.release_evidence_mode()) {
+        case link::ContactReleaseEvidenceMode::signed_penetration:
+          decoded.release_evidence_mode = core::ContactReleaseEvidenceMode::kSignedPenetration;
+          break;
+        case link::ContactReleaseEvidenceMode::binary_contact:
+          decoded.release_evidence_mode = core::ContactReleaseEvidenceMode::kBinaryContact;
+          break;
+        default:
+          Fail(invalid("collision_rule_value_invalid"));
+      }
+      decoded.enforce_max_start_penetration = release.enforce_max_start_penetration();
+      decoded.max_start_penetration_m = release.max_start_penetration_m();
+      decoded.release_tolerance_m = release.release_tolerance_m();
+      decoded.min_release_progress_m = release.min_release_progress_m();
+      decoded.require_separation_by_end = release.require_separation_by_end();
+      decoded.require_strictly_decreasing_penetration =
+          release.require_strictly_decreasing_penetration();
+      decoded.allow_recontact = release.allow_recontact();
+      rule.value = decoded;
+    }
+    rules.push_back(std::move(rule));
+  }
+  if (const auto violation = core::collision_rules_shape_violation(rules); !violation.empty())
+    Fail(invalid(violation));
+  return rules;
+}
+
+// --- Motion ------------------------------------------------------------------
+
+core::MotionSpecDTO DecodeMotionSpec(const link::MotionSpec type, const void *value) {
+  const auto speed_mode = [](const flatbuffers::Optional<link::CartesianSpeedMode> mode)
+      -> std::optional<core::CartesianSpeedModeDTO> {
+    if (!mode.has_value()) return std::nullopt;
+    const auto parsed = core::parse_cartesian_speed_mode(link::EnumNameCartesianSpeedMode(*mode));
+    Require(parsed.has_value(), "Cartesian speed mode is unsupported");
+    return parsed;
+  };
+  switch (type) {
+    case link::MotionSpec::joint_goal: {
+      const auto &goal = *static_cast<const link::JointGoal *>(value);
+      return core::JointGoalDTO{TextArray(goal.joint_names(), core::kMaxOperationParticipants),
+                                NumberArray(goal.positions_rad(), core::kMaxOperationParticipants)};
+    }
+    case link::MotionSpec::pose_goal: {
+      const auto &goal = *static_cast<const link::PoseGoal *>(value);
+      const bool any_linear =
+          goal.max_translation_step_m().has_value() || goal.max_rotation_step_rad().has_value() ||
+          goal.max_angular_speed_rad_s().has_value() ||
+          goal.max_linear_acceleration_mps2().has_value() ||
+          goal.max_angular_acceleration_rad_s2().has_value() || goal.speed_mode().has_value();
+      if (!goal.motion_type().has_value()) {
+        Require(!any_linear, "pose goal has an unknown or missing field");
+        return core::PoseGoalDTO{DecodePose(*goal.goal())};
+      }
+      // A linear pose goal (OD-341): `motion_type: linear` and the line's
+      // settings; `speed_mode` is the one optional member (absent: the
+      // Deployment's `cartesian_timing`).
+      Require(*goal.motion_type() == link::PoseMotionType::linear,
+              "pose goal motion type is unsupported");
+      Require(goal.max_translation_step_m().has_value() && goal.max_rotation_step_rad().has_value() &&
+                  goal.max_angular_speed_rad_s().has_value() &&
+                  goal.max_linear_acceleration_mps2().has_value() &&
+                  goal.max_angular_acceleration_rad_s2().has_value(),
+              "linear pose goal has an unknown or missing field");
+      core::LinearPoseMotionDTO linear;
+      linear.max_translation_step_m = Finite(*goal.max_translation_step_m(), "max_translation_step_m");
+      linear.max_rotation_step_rad = Finite(*goal.max_rotation_step_rad(), "max_rotation_step_rad");
+      linear.speed_mode = speed_mode(goal.speed_mode());
+      linear.max_angular_speed_rad_s = Finite(*goal.max_angular_speed_rad_s(), "max_angular_speed_rad_s");
+      linear.max_linear_acceleration_mps2 =
+          Finite(*goal.max_linear_acceleration_mps2(), "max_linear_acceleration_mps2");
+      linear.max_angular_acceleration_rad_s2 =
+          Finite(*goal.max_angular_acceleration_rad_s2(), "max_angular_acceleration_rad_s2");
+      return core::PoseGoalDTO{DecodePose(*goal.goal()), std::move(linear)};
+    }
+    case link::MotionSpec::cartesian_path: {
+      const auto &path = *static_cast<const link::CartesianPath *>(value);
+      const auto &encoded = *path.waypoints();
+      Require(encoded.size() != 0U && encoded.size() <= core::kMaxOperationParticipants,
+              "Cartesian path waypoint count is outside its fixed bound");
+      std::vector<core::Pose3DTO> waypoints;
+      waypoints.reserve(encoded.size());
+      for (const auto *waypoint : encoded) waypoints.push_back(DecodePose(*waypoint));
+      const auto mode = speed_mode(path.speed_mode());
+      core::CartesianFallbackPolicyDTO fallback;
+      switch (path.fallback_policy()) {
+        case link::CartesianFallbackPolicy::fail_closed:
+          fallback = core::CartesianFallbackPolicyDTO::kFailClosed;
+          break;
+        case link::CartesianFallbackPolicy::allow_joint_space_fallback:
+          fallback = core::CartesianFallbackPolicyDTO::kAllowJointSpaceFallback;
+          break;
+        default:
+          Fail("Cartesian fallback policy is unsupported");
+      }
+      core::CartesianPathDTO result{
+          std::move(waypoints),
+          Finite(path.max_translation_step_m(), "max_translation_step_m"),
+          Finite(path.max_rotation_step_rad(), "max_rotation_step_rad"),
+          mode,
+          Finite(path.max_angular_speed_rad_s(), "max_angular_speed_rad_s"),
+          Finite(path.max_linear_acceleration_mps2(), "max_linear_acceleration_mps2"),
+          Finite(path.max_angular_acceleration_rad_s2(), "max_angular_acceleration_rad_s2"),
+          fallback,
+          NumberArray(path.blend_radii_m(), core::kMaxOperationParticipants)};
+      Require(result.blend_radii_m.size() == result.waypoints.size(),
+              "Cartesian blend radii must give one radius per waypoint");
+      return result;
+    }
+    default:
+      break;
+  }
+  Fail("motion specification kind is unsupported");
+}
+
+/// The motion's `planner` block: any subset of its members; an absent
+/// member takes the Deployment planner default.
+core::PlannerOverrideDTO DecodePlannerOverride(const link::PlannerOverride &value) {
+  const auto u32 = [](const std::uint64_t counter, const std::string_view name) {
+    const auto checked = Count(counter, name, 0U);
+    Require(checked <= std::numeric_limits<std::uint32_t>::max(),
+            "motion planner " + Name(name) + " is out of range");
+    return static_cast<std::uint32_t>(checked);
   };
   core::PlannerOverrideDTO planner;
-  if (set("search")) {
-    planner.search = core::planner_search_from_string(Text(value, "search"));
+  if (value.search().has_value()) {
+    planner.search = core::planner_search_from_string(link::EnumNamePlannerSearch(*value.search()));
     Require(planner.search.has_value(), "motion planner search is unsupported");
   }
-  if (set("optimize")) {
+  if (value.optimize().has_value()) {
     planner.optimize =
-        core::planner_optimize_from_string(Text(value, "optimize"));
-    Require(planner.optimize.has_value(),
-            "motion planner optimize is unsupported");
+        core::planner_optimize_from_string(link::EnumNamePlannerOptimize(*value.optimize()));
+    Require(planner.optimize.has_value(), "motion planner optimize is unsupported");
   }
-  if (set("n")) planner.n = u32("n");
-  if (set("collision_check_step_rad"))
-    planner.collision_check_step_rad = Number(value, "collision_check_step_rad");
-  if (set("max_nodes")) planner.max_nodes = u32("max_nodes");
-  Require(core::valid_planner_override(planner),
-          "motion planner value is out of range");
+  if (value.n().has_value()) planner.n = u32(*value.n(), "n");
+  if (value.collision_check_step_rad().has_value())
+    planner.collision_check_step_rad =
+        Finite(*value.collision_check_step_rad(), "collision_check_step_rad");
+  if (value.max_nodes().has_value()) planner.max_nodes = u32(*value.max_nodes(), "max_nodes");
+  Require(core::valid_planner_override(planner), "motion planner value is out of range");
   return planner;
 }
 
-[[nodiscard]] core::MotionParticipantIntentDTO
-DecodeMotionPayload(const CanonicalValue &value) {
-  const bool has_runtime_object_bindings =
-      value.is_object() &&
-      value.find_object_member("runtime_object_bindings") != nullptr;
-  // Optional nullable member; omitted by callers that predate framed goals.
-  const bool has_goal_frame_member =
-      value.is_object() &&
-      value.find_object_member("goal_frame_reference") != nullptr;
-  // Optional nullable member; absent or null means the Deployment planner.
-  const bool has_planner_member =
-      value.is_object() && value.find_object_member("planner") != nullptr;
-  Require(value.is_object() &&
-              value.as_object().size() ==
-                  15U + (has_runtime_object_bindings ? 1U : 0U) +
-                      (has_goal_frame_member ? 1U : 0U) +
-                      (has_planner_member ? 1U : 0U),
-          "motion payload has an unknown or missing field");
-  Require(Text(value, "kind") == "motion",
-          "operation payload kind is unsupported");
-
-  // Active TCP: the three-form selector; the older
-  // `{target_role_id, frame_role_id}` endpoint is refused typed.
-  auto endpoint = core::DecodeTcpSelector(Member(value, "tcp_endpoint"));
-  Require(endpoint.ok(), endpoint.ok() ? std::string{} : endpoint.error().message);
-
-  const auto &tolerances = Member(value, "tolerances");
-  RequireExactObjectSize(tolerances, 3U, "motion tolerances");
-  const auto &speed = Member(value, "speed_profile");
-  RequireExactObjectSize(speed, 3U, "motion speed profile");
-  const auto &timeouts = Member(value, "timeouts");
-  RequireExactObjectSize(timeouts, 2U, "motion timeouts");
+core::MotionParticipantIntentDTO DecodeMotionPayload(const link::MotionPayload &value) {
+  // Active TCP: the three-form selector.
+  auto endpoint = DecodeTcpSelector(value.tcp_endpoint_type(), value.tcp_endpoint());
+  const auto &tolerances = *value.tolerances();
+  const auto &speed = *value.speed_profile();
+  const auto &timeouts = *value.timeouts();
 
   core::CacheMode cache_mode;
-  const auto cache = Text(value, "cache_mode");
-  if (cache == "default") {
-    cache_mode = core::CacheMode::kDefault;
-  } else if (cache == "disable") {
-    cache_mode = core::CacheMode::kDisable;
-  } else {
-    Fail("motion cache mode is unsupported");
+  switch (value.cache_mode()) {
+    case link::MotionCacheMode::default_: cache_mode = core::CacheMode::kDefault; break;
+    case link::MotionCacheMode::disable: cache_mode = core::CacheMode::kDisable; break;
+    default: Fail("motion cache mode is unsupported");
   }
-  const auto planner =
-      has_planner_member && !Member(value, "planner").is_null()
-          ? DecodePlannerOverride(Member(value, "planner"))
-          : core::PlannerOverrideDTO{};
+  const auto planner = value.planner() != nullptr ? DecodePlannerOverride(*value.planner())
+                                                  : core::PlannerOverrideDTO{};
   core::MotionTargetModeDTO target_mode;
-  const auto target_mode_name = Text(value, "target_mode");
-  if (target_mode_name == "absolute") {
-    target_mode = core::MotionTargetModeDTO::kAbsolute;
-  } else if (target_mode_name == "relative") {
-    target_mode = core::MotionTargetModeDTO::kRelative;
-  } else {
-    Fail("motion target mode is unsupported");
+  switch (value.target_mode()) {
+    case link::MotionTargetMode::absolute: target_mode = core::MotionTargetModeDTO::kAbsolute; break;
+    case link::MotionTargetMode::relative: target_mode = core::MotionTargetModeDTO::kRelative; break;
+    default: Fail("motion target mode is unsupported");
   }
-  auto target_reference =
-      DecodeOptionalReference(value, "target_reference");
-  auto offset_reference =
-      DecodeOptionalReference(value, "offset_reference");
+  auto target_reference = DecodeOptionalReference(value.target_reference_type(), value.target_reference());
+  auto offset_reference = DecodeOptionalReference(value.offset_reference_type(), value.offset_reference());
   auto goal_frame_reference =
-      has_goal_frame_member
-          ? DecodeOptionalReference(value, "goal_frame_reference")
-          : std::nullopt;
-  Require(Array(value, "motion_interrupt_scopes").empty(),
+      DecodeOptionalReference(value.goal_frame_reference_type(), value.goal_frame_reference());
+  Require(value.motion_interrupt_scopes()->size() == 0U,
           "native motion cannot carry interrupt scopes");
 
-  const auto &motion = Member(value, "motion");
-  auto decoded_motion = DecodeMotionSpec(motion);
-  const bool joint_goal =
-      std::holds_alternative<core::JointGoalDTO>(decoded_motion);
+  auto decoded_motion = DecodeMotionSpec(value.motion_type(), value.motion());
+  const bool joint_goal = std::holds_alternative<core::JointGoalDTO>(decoded_motion);
   if (goal_frame_reference.has_value()) {
     Require(target_mode == core::MotionTargetModeDTO::kAbsolute &&
                 (std::holds_alternative<core::PoseGoalDTO>(decoded_motion) ||
-                 std::holds_alternative<core::CartesianPathDTO>(
-                     decoded_motion)) &&
+                 std::holds_alternative<core::CartesianPathDTO>(decoded_motion)) &&
                 goal_frame_reference->type != core::ReferenceDTO::Type::kPose,
             "goal frame requires an absolute pose or Cartesian goal and a "
             "named frame");
@@ -528,77 +686,54 @@ DecodeMotionPayload(const CanonicalValue &value) {
   }
 
   // The node's rows: `rule_id`, `a` and `b` together or neither, one value.
-  auto decoded_rules =
-      core::DecodeCollisionRules(Member(value, "collision_rules"));
-  Require(decoded_rules.ok(),
-          decoded_rules.ok() ? std::string()
-                             : "motion collision rules are invalid: " +
-                                   decoded_rules.error().details.at("reason"));
-  auto collision_rules = std::move(decoded_rules.value());
-  // Model groups are selections of the Deployment's rules only.
-  for (const auto &rule : collision_rules) {
-    for (const auto *side : {&rule.a, &rule.b}) {
-      Require(std::none_of(side->begin(), side->end(),
-                           [](const core::CollisionRuleSelectionDTO &selection) {
-                             return std::holds_alternative<
-                                 core::CollisionRuleModelGroupSelection>(selection);
-                           }),
-              "motion collision rules are invalid: a move rule cannot select "
-              "a model group");
-    }
-  }
-  std::vector<core::RuntimeObjectReferenceBindingDTO> runtime_objects;
-  if (has_runtime_object_bindings) {
-    const auto &encoded_runtime_objects =
-        Array(value, "runtime_object_bindings");
-    Require(encoded_runtime_objects.size() <=
-                core::kMaxOperationRuntimeObjectBindings,
-            "runtime-object binding count exceeds its fixed bound");
-    runtime_objects.reserve(encoded_runtime_objects.size());
-    for (const auto &encoded : encoded_runtime_objects) {
-      RequireExactObjectSize(encoded, 2U, "runtime-object binding");
-      runtime_objects.push_back(core::RuntimeObjectReferenceBindingDTO{
-          core::RuntimeObjectId(Text(encoded, "runtime_object_id")),
-          core::SceneResourceId(Text(encoded, "scene_resource_id"))});
-    }
-  }
+  auto collision_rules = DecodeCollisionRules(*value.collision_rules());
 
+  const auto &bindings = *value.runtime_object_bindings();
+  Require(bindings.size() <= core::kMaxOperationRuntimeObjectBindings,
+          "runtime-object binding count exceeds its fixed bound");
+  std::vector<core::RuntimeObjectReferenceBindingDTO> runtime_objects;
+  runtime_objects.reserve(bindings.size());
+  for (const auto *binding : bindings)
+    runtime_objects.push_back(core::RuntimeObjectReferenceBindingDTO{
+        core::RuntimeObjectId(Str(binding->runtime_object_id(), "runtime_object_id")),
+        core::SceneResourceId(Str(binding->scene_resource_id(), "scene_resource_id"))});
   // Runtime-object bindings serve target references only; a joint goal has
   // none.
-  if (joint_goal) {
-    Require(runtime_objects.empty(),
-            "joint motion cannot carry runtime-object bindings");
-  }
+  if (joint_goal)
+    Require(runtime_objects.empty(), "joint motion cannot carry runtime-object bindings");
 
-  const auto &dynamics = Member(value, "per_joint_dynamics_limits");
-  Require(dynamics.is_object() &&
-              dynamics.as_object().size() <= core::kMaxOperationParticipants,
+  // OD-470 (bm), decision 141 B: each member is optional; an unset one is
+  // null and the planner uses the model limit for it.
+  const auto &dynamics = *value.per_joint_dynamics_limits();
+  Require(dynamics.size() <= core::kMaxOperationParticipants,
           "joint dynamics map exceeds its fixed bound");
   std::map<std::string, core::JointDynamicsLimitDTO> limits;
-  for (const auto &[joint_name, limit] : dynamics.as_object()) {
-    Require(!joint_name.empty() && joint_name.size() <= kMaximumIdentityBytes,
+  for (const auto *entry : dynamics) {
+    const auto *joint_name = entry->joint_name();
+    Require(joint_name->size() != 0U && joint_name->size() <= kMaximumIdentityBytes,
             "joint dynamics map contains an invalid name");
-    const auto [position, inserted] =
-        limits.emplace(joint_name, DecodeDynamicsLimit(limit));
+    const auto &limit = *entry->limit();
+    const auto [position, inserted] = limits.emplace(
+        joint_name->str(),
+        core::JointDynamicsLimitDTO{OptFinite(limit.max_velocity_rad_s(), "max_velocity_rad_s"),
+                                    OptFinite(limit.max_acceleration_rad_s2(), "max_acceleration_rad_s2"),
+                                    OptFinite(limit.max_jerk_rad_s3(), "max_jerk_rad_s3")});
     static_cast<void>(position);
     Require(inserted, "joint dynamics map repeats one name");
   }
 
-  const auto &base_frame = Member(value, "base_frame");
-  RequireExactObjectSize(base_frame, 2U, "motion base frame");
   return core::MotionParticipantIntentDTO{
-      core::MoveId(Text(value, "move_id")),
-      {core::ControllableComponentId(Text(base_frame, "component_id")),
-       core::FrameRoleId(Text(base_frame, "frame_id"))},
-      std::move(endpoint.value()),
-      core::TolerancesDTO{Number(tolerances, "joint_position_tol_rad"),
-                          Number(tolerances, "translation_tol_m"),
-                          Number(tolerances, "rotation_tol_rad")},
-      core::SpeedProfileDTO{Number(speed, "velocity_scale"),
-                            Number(speed, "acceleration_scale"),
-                            OptionalNumber(speed, "max_tcp_linear_speed_mps")},
-      core::TimeoutsDTO{Number(timeouts, "planning_timeout_s"),
-                        Number(timeouts, "execution_timeout_s")},
+      core::MoveId(Str(value.move_id(), "move_id")),
+      DecodeFrame(*value.base_frame()),
+      std::move(endpoint),
+      core::TolerancesDTO{Finite(tolerances.joint_position_tol_rad(), "joint_position_tol_rad"),
+                          Finite(tolerances.translation_tol_m(), "translation_tol_m"),
+                          Finite(tolerances.rotation_tol_rad(), "rotation_tol_rad")},
+      core::SpeedProfileDTO{Finite(speed.velocity_scale(), "velocity_scale"),
+                            Finite(speed.acceleration_scale(), "acceleration_scale"),
+                            OptFinite(speed.max_tcp_linear_speed_mps(), "max_tcp_linear_speed_mps")},
+      core::TimeoutsDTO{Finite(timeouts.planning_timeout_s(), "planning_timeout_s"),
+                        Finite(timeouts.execution_timeout_s(), "execution_timeout_s")},
       cache_mode,
       planner,
       target_mode,
@@ -612,168 +747,753 @@ DecodeMotionPayload(const CanonicalValue &value) {
       std::move(collision_rules)};
 }
 
-[[nodiscard]] core::CoordinatePositionDTO
-DecodeCoordinatePosition(const CanonicalValue &value) {
-  RequireExactObjectSize(value, 2U, "coordinate position");
-  const auto kind = Text(value, "kind");
-  if (kind == "angular_rad") {
-    return core::AngularPositionDTO{Number(value, "value_rad")};
-  }
-  if (kind == "linear_m") {
-    return core::LinearPositionDTO{Number(value, "value_m")};
+core::CoordinatePositionDTO DecodeCoordinatePosition(const link::CoordinatePosition type,
+                                                     const void *value) {
+  switch (type) {
+    case link::CoordinatePosition::angular_rad:
+      return core::AngularPositionDTO{
+          Finite(static_cast<const link::AngularPosition *>(value)->value_rad(), "value_rad")};
+    case link::CoordinatePosition::linear_m:
+      return core::LinearPositionDTO{
+          Finite(static_cast<const link::LinearPosition *>(value)->value_m(), "value_m")};
+    default:
+      break;
   }
   Fail("coordinate position kind is unsupported");
 }
 
-[[nodiscard]] core::CoordinateEffortDTO
-DecodeCoordinateEffort(const CanonicalValue &value) {
-  RequireExactObjectSize(value, 2U, "coordinate effort");
-  const auto kind = Text(value, "kind");
-  if (kind == "angular_newton_meter") {
-    return core::AngularEffortDTO{Number(value, "value_nm")};
-  }
-  if (kind == "linear_newton") {
-    return core::LinearEffortDTO{Number(value, "value_n")};
+core::CoordinateEffortDTO DecodeCoordinateEffort(const link::CoordinateEffort type,
+                                                 const void *value) {
+  switch (type) {
+    case link::CoordinateEffort::angular_newton_meter:
+      return core::AngularEffortDTO{
+          Finite(static_cast<const link::AngularEffort *>(value)->value_nm(), "value_nm")};
+    case link::CoordinateEffort::linear_newton:
+      return core::LinearEffortDTO{
+          Finite(static_cast<const link::LinearEffort *>(value)->value_n(), "value_n")};
+    default:
+      break;
   }
   Fail("coordinate effort kind is unsupported");
 }
 
-[[nodiscard]] core::CapabilityCommandIntentDTO
-DecodeCapabilityCommandPayload(const CanonicalValue &value) {
-  Require(Text(value, "kind") == "capability_command",
-          "operation payload kind is unsupported");
-  const auto &command_value = Member(value, "command_value");
-  RequireExactObjectSize(command_value, 3U, "capability-command value");
-  Require(Text(command_value, "kind") == "gripper_position",
+core::CapabilityCommandIntentDTO DecodeCapabilityCommandPayload(
+    const link::CapabilityCommandPayload &value) {
+  Require(value.command_value_type() == link::CapabilityCommandValue::gripper_position,
           "capability-command value kind is unsupported");
+  const auto &command_value = *value.command_value_as_gripper_position();
   std::optional<core::CoordinateEffortDTO> max_effort;
-  const auto &effort = Member(command_value, "max_effort");
-  if (!std::holds_alternative<std::nullptr_t>(effort.storage())) {
-    max_effort = DecodeCoordinateEffort(effort);
-  }
+  if (command_value.max_effort() != nullptr)
+    max_effort = DecodeCoordinateEffort(command_value.max_effort_type(), command_value.max_effort());
   core::GripperPositionCommandValueDTO decoded_value{
-      DecodeCoordinatePosition(Member(command_value, "position")),
+      DecodeCoordinatePosition(command_value.position_type(), command_value.position()),
       std::move(max_effort)};
-
-  RequireExactObjectSize(value, 6U, "capability-command payload");
   const std::optional<double> completion_timeout_s =
-      Number(value, "completion_timeout_s");
+      Finite(value.completion_timeout_s(), "completion_timeout_s");
 
-  const auto &option_values = Array(value, "caller_options");
-  Require(option_values.size() <= core::kMaxOperationCommandOptions,
+  const auto &options = *value.caller_options();
+  Require(options.size() <= core::kMaxOperationCommandOptions,
           "capability-command options exceed their fixed bound");
   std::vector<core::CommandOptionDTO> caller_options;
-  caller_options.reserve(option_values.size());
-  for (const auto &option : option_values) {
-    RequireExactObjectSize(option, 2U, "capability-command option");
-    core::CommandOptionId option_id(Text(option, "option_id"));
-    if (option.find_object_member("value_bool") != nullptr) {
-      caller_options.push_back(
-          core::CommandOptionDTO{std::move(option_id), Boolean(option, "value_bool")});
+  caller_options.reserve(options.size());
+  for (const auto *option : options) {
+    Require(!(option->value_bool().has_value() && option->value_s().has_value()),
+            "capability-command option has an unknown or missing field");
+    core::CommandOptionId option_id(Str(option->option_id(), "option_id"));
+    if (option->value_bool().has_value()) {
+      caller_options.push_back(core::CommandOptionDTO{std::move(option_id), *option->value_bool()});
     } else {
+      Require(option->value_s().has_value(), "command is missing field value_s");
       caller_options.push_back(
-          core::CommandOptionDTO{std::move(option_id), Number(option, "value_s")});
+          core::CommandOptionDTO{std::move(option_id), Finite(*option->value_s(), "value_s")});
     }
   }
-
   return core::CapabilityCommandIntentDTO{
-      core::CommandSchemaId(Text(value, "command_schema_id")),
-      core::CommandSchemaRevision(Text(value, "command_schema_revision")),
+      core::CommandSchemaId(Str(value.command_schema_id(), "command_schema_id")),
+      core::CommandSchemaRevision(Str(value.command_schema_revision(), "command_schema_revision")),
       std::move(decoded_value), completion_timeout_s, std::move(caller_options)};
 }
 
-[[nodiscard]] core::OperationParticipantPayloadDTO
-DecodeParticipantPayload(const CanonicalValue &value) {
-  const auto kind = Text(value, "kind");
-  if (kind == "motion") {
-    return DecodeMotionPayload(value);
-  }
-  if (kind == "capability_command") {
-    return DecodeCapabilityCommandPayload(value);
-  }
-  if (kind == "set_tcp") {
-    // Active TCP: `{"kind": "set_tcp", "tcp": <selector>}`.
-    RequireExactObjectSize(value, 2U, "Set TCP payload");
-    auto tcp = core::DecodeTcpSelector(Member(value, "tcp"));
-    Require(tcp.ok(), tcp.ok() ? std::string{} : tcp.error().message);
-    return core::SetTcpParticipantIntentDTO{std::move(tcp.value())};
+core::OperationParticipantPayloadDTO DecodeParticipantPayload(const link::OperationPayload type,
+                                                              const void *value) {
+  switch (type) {
+    case link::OperationPayload::motion:
+      return DecodeMotionPayload(*static_cast<const link::MotionPayload *>(value));
+    case link::OperationPayload::capability_command:
+      return DecodeCapabilityCommandPayload(*static_cast<const link::CapabilityCommandPayload *>(value));
+    case link::OperationPayload::set_tcp: {
+      // Active TCP: `{"kind": "set_tcp", "tcp": <selector>}`.
+      const auto &payload = *static_cast<const link::SetTcpPayload *>(value);
+      return core::SetTcpParticipantIntentDTO{DecodeTcpSelector(payload.tcp_type(), payload.tcp())};
+    }
+    default:
+      break;
   }
   Fail("operation payload kind is unsupported");
 }
 
-[[nodiscard]] std::optional<core::ProgramNodeExecutionScopeDTO>
-DecodeProgramExecutionScope(const CanonicalValue &value,
-                            const core::RequestAttributionDTO &attribution) {
-  const auto *scope = value.find_object_member("execution_scope");
-  if (scope == nullptr)
-    return std::nullopt;
-  Require(attribution.transport == core::RequestTransportDTO::kInternal &&
-              attribution.assurance == core::RequestAssuranceDTO::kUnverified &&
-              !attribution.principal_id.has_value(),
+std::optional<core::ProgramNodeExecutionScopeDTO> DecodeProgramExecutionScope(
+    const link::NodeAddress *scope, const core::RequestAttributionDTO &attribution) {
+  if (scope == nullptr) return std::nullopt;
+  Require(IsInternalOwner(attribution),
           "Program origin requires the private owner-client path");
-  RequireExactObjectSize(*scope, 2U, "Program node execution scope");
-  core::ProgramNodeExecutionScopeDTO decoded{
-      core::ProgramNodeInstanceId(Text(*scope, "node_instance_id")),
-      core::NodeAttemptNumber(Counter(*scope, "node_attempt_id", 1U))};
-  Require(core::valid_program_node_execution_scope(decoded),
-          "Program node execution scope is malformed or oversized");
+  return DecodeNode(*scope, "Program node execution scope is malformed or oversized");
+}
+
+core::ActionSpanDTO DecodeActionSpan(const link::ActionSpan &value) {
+  const auto source = core::action_source_from_string(link::EnumNameActionSource(value.action_source()));
+  Require(source.has_value(), "action span source is unsupported");
+  return core::ActionSpanDTO{*source,
+                             Str(value.action_span_id(), "action_span_id"),
+                             OptRun(value.program_run_id()),
+                             OptStr(value.node_instance_id(), "node_instance_id").value_or(std::string{}),
+                             OptStr(value.node_attempt_id(), "node_attempt_id").value_or(std::string{}),
+                             OptStr(value.parent_node_attempt_id(), "parent_node_attempt_id")
+                                 .value_or(std::string{})};
+}
+
+// --- Pick and place -----------------------------------------------------------
+
+core::PickOffsetEnvelopeDTO DecodePickEnvelope(const link::PickOffsetEnvelope &value) {
+  const auto position_min = Triple(value.position_min_m(), "position_min_m");
+  const auto position_max = Triple(value.position_max_m(), "position_max_m");
+  const auto orientation_min = Triple(value.orientation_rpy_min_deg(), "orientation_rpy_min_deg");
+  const auto orientation_max = Triple(value.orientation_rpy_max_deg(), "orientation_rpy_max_deg");
+  for (std::size_t index = 0U; index < 3U; ++index) {
+    Require(position_min[index] <= position_max[index] &&
+                orientation_min[index] <= orientation_max[index],
+            "pick offset envelope minimum exceeds its maximum");
+  }
+  return {position_min, position_max, orientation_min, orientation_max};
+}
+
+core::PickCandidateSynthesisIntentDTO DecodePickSynthesis(const link::PickSynthesis &value) {
+  core::PickCandidateSearchStrategyDTO strategy;
+  switch (value.search_strategy()) {
+    case link::PickSearchStrategy::first_feasible:
+      strategy = core::PickCandidateSearchStrategyDTO::kFirstFeasible;
+      break;
+    case link::PickSearchStrategy::best_cost:
+      strategy = core::PickCandidateSearchStrategyDTO::kBestCost;
+      break;
+    default:
+      Fail("pick search strategy is unsupported");
+  }
+  const auto maximum = Count(value.maximum_candidate_count(), "maximum_candidate_count", 1U);
+  Require(maximum <= 4096U, "pick maximum candidate count exceeds its fixed bound");
+  const auto translation_step = Finite(value.translation_step_m(), "translation_step_m");
+  const auto rotation_step = Finite(value.rotation_step_deg(), "rotation_step_deg");
+  const auto min_tcp_z = OptFinite(value.min_tcp_z_m(), "min_tcp_z_m");
+  Require(translation_step > 0.0 && rotation_step > 0.0 &&
+              (!min_tcp_z.has_value() || *min_tcp_z >= 0.0),
+          "pick synthesis step or minimum TCP height is invalid");
+  return core::PickCandidateSynthesisIntentDTO{
+      DecodePickEnvelope(*value.pick_offset_envelope()),
+      DecodePickEnvelope(*value.approach_offset_envelope()),
+      DecodeOptionalReference(value.pick_offset_reference_type(), value.pick_offset_reference()),
+      DecodeOptionalReference(value.approach_offset_reference_type(), value.approach_offset_reference()),
+      Triple(value.base_tool_orientation_rpy_deg(), "base_tool_orientation_rpy_deg"),
+      translation_step,
+      rotation_step,
+      value.force_vertical_pick(),
+      min_tcp_z,
+      static_cast<std::size_t>(maximum),
+      strategy};
+}
+
+core::PickSequencePlanningIntentDTO DecodePickPlanningIntent(
+    const link::PickPlanningIntent &value, const core::RequestAttributionDTO &attribution) {
+  // Present only when the synthesis offset names the selected object by its
+  // runtime-object key; absent leaves the id empty.
+  return core::PickSequencePlanningIntentDTO{
+      Str(value.sequence_id(), "sequence_id"),
+      core::SceneResourceId(Str(value.selected_object_id(), "selected_object_id")),
+      core::RuntimeObjectId(value.selected_runtime_object_id() != nullptr
+                                ? Str(value.selected_runtime_object_id(), "selected_runtime_object_id")
+                                : std::string{}),
+      DecodeFrame(*value.carrier_frame()),
+      DecodePickSynthesis(*value.synthesis()),
+      DecodeOperation(*value.approach_operation(), attribution),
+      DecodeOperation(*value.descend_operation(), attribution),
+      DecodeOperation(*value.tool_operation(), attribution),
+      DecodeOperation(*value.retreat_operation(), attribution)};
+}
+
+core::PlaceSequencePlanningIntentDTO DecodePlacePlanningIntent(
+    const link::PlacePlanningIntent &value, const core::RequestAttributionDTO &attribution) {
+  return core::PlaceSequencePlanningIntentDTO{
+      Str(value.sequence_id(), "sequence_id"),
+      core::SceneResourceId(Str(value.selected_object_id(), "selected_object_id")),
+      DecodeFrame(*value.carrier_frame()),
+      DecodeOperation(*value.approach_operation(), attribution),
+      DecodeOperation(*value.descend_operation(), attribution),
+      DecodeOperation(*value.tool_operation(), attribution),
+      DecodeOperation(*value.retreat_operation(), attribution)};
+}
+
+// --- Control, Stop, scale, recovery ------------------------------------------
+
+core::OperationControlRequestDTO DecodeOperationControlRequest(
+    const link::OperationControlRequest &value, const core::RequestAttributionDTO &attribution) {
+  auto execution_scope = DecodeProgramExecutionScope(value.execution_scope(), attribution);
+  return core::OperationControlRequestDTO{
+      DecodeRequestContext(*value.request_context()),
+      core::OperationNumber(Count(value.operation_id(), "operation_id", 1U)),
+      core::OperationRevision(Count(value.expected_operation_revision(), "expected_operation_revision", 1U)),
+      OptStr(value.reason(), "reason", kMaximumReasonBytes),
+      attribution,
+      std::move(execution_scope)};
+}
+
+core::StopIntentDTO DecodeStopIntent(const link::StopIntent &value,
+                                     const core::RequestAttributionDTO &attribution) {
+  const auto selector_count = static_cast<std::size_t>(value.operations() != nullptr) +
+                              static_cast<std::size_t>(value.components() != nullptr) +
+                              static_cast<std::size_t>(value.resources() != nullptr);
+  Require(selector_count == 1U, "Stop intent must contain exactly one selector kind");
+  core::StopSelectorDTO selector;
+  if (const auto *operations = value.operations()) {
+    const auto *rows = operations;
+    Require(rows->size() != 0U && rows->size() <= core::kMaximumStopSelectorTargets,
+            "Stop operation selector exceeds its row bound");
+    std::vector<core::StopOperationTargetDTO> targets;
+    targets.reserve(rows->size());
+    for (const auto *target : *rows)
+      targets.push_back(core::StopOperationTargetDTO{
+          core::OperationNumber(Count(target->operation_id(), "operation_id", 1U)),
+          core::OperationRevision(
+              Count(target->expected_operation_revision(), "expected_operation_revision", 1U))});
+    selector = std::move(targets);
+  } else if (const auto *components = value.components()) {
+    const auto *rows = components;
+    Require(rows->size() != 0U && rows->size() <= core::kMaximumStopSelectorTargets,
+            "Stop component selector exceeds its row bound");
+    std::vector<core::StopComponentTargetDTO> targets;
+    targets.reserve(rows->size());
+    for (const auto *target : *rows)
+      targets.push_back(core::StopComponentTargetDTO{
+          core::ControllableComponentId(Str(target->controllable_component_id(), "controllable_component_id")),
+          core::GraphRevision(Str(target->expected_graph_revision(), "expected_graph_revision")),
+          core::ComponentLifecycleGeneration(Count(target->expected_component_lifecycle_generation(),
+                                                   "expected_component_lifecycle_generation", 1U))});
+    selector = std::move(targets);
+  } else {
+    const auto *rows = value.resources();
+    Require(rows->size() != 0U && rows->size() <= core::kMaximumStopSelectorTargets,
+            "Stop resource selector exceeds its row bound");
+    std::vector<core::StopResourceTargetDTO> targets;
+    targets.reserve(rows->size());
+    for (const auto *target : *rows)
+      targets.push_back(core::StopResourceTargetDTO{
+          core::ResourceId(Str(target->resource_id(), "resource_id")),
+          core::GraphRevision(Str(target->expected_graph_revision(), "expected_graph_revision")),
+          Count(target->expected_operation_resource_generation(),
+                "expected_operation_resource_generation", 0U)});
+    selector = std::move(targets);
+  }
+  return core::StopIntentDTO{DecodeRequestContext(*value.request_context()), std::move(selector),
+                             OptStr(value.reason(), "reason", kMaximumReasonBytes), attribution};
+}
+
+core::RuntimeScaleControlSelectorDTO DecodeRuntimeScaleControlSelector(
+    const link::RuntimeScaleControlSelector &value) {
+  const auto *targets = value.group_targets();
+  if (targets == nullptr) {
+    Require(value.component_id() != nullptr && value.command_target_id() != nullptr,
+            "runtime-scale control selector has an unknown or missing field");
+    return core::RuntimeScaleControlSelectorDTO{
+        core::ProgramBindingId(Str(value.program_binding_id(), "program_binding_id")),
+        core::ControllableComponentId(Str(value.component_id(), "component_id")),
+        core::CommandTargetId(Str(value.command_target_id(), "command_target_id"))};
+  }
+  Require(value.component_id() == nullptr && value.command_target_id() == nullptr,
+          "runtime-scale group selector has an unknown or missing field");
+  Require(targets->size() >= 2U && targets->size() <= core::kMaxOperationParticipants,
+          "runtime-scale group selector target count is out of bounds");
+  std::vector<core::RuntimeScaleControlTargetDTO> decoded;
+  decoded.reserve(targets->size());
+  for (const auto *target : *targets) {
+    const auto reference = DecodeTarget(*target);
+    core::RuntimeScaleControlTargetDTO item{reference.component_id, reference.command_target_id};
+    Require(std::none_of(decoded.begin(), decoded.end(),
+                         [&](const auto &prior) { return prior == item; }),
+            "runtime-scale group selector contains duplicate targets");
+    decoded.push_back(std::move(item));
+  }
+  return core::RuntimeScaleControlSelectorDTO{
+      core::ProgramBindingId(Str(value.program_binding_id(), "program_binding_id")),
+      core::ControllableComponentId(""), core::CommandTargetId(""), std::move(decoded)};
+}
+
+core::RecoveryAction DecodeRecoveryAction(const link::RecoveryAction value) {
+  switch (value) {
+    case link::RecoveryAction::retry_motion_from_current_state:
+      return core::RecoveryAction::kRetryMotionFromCurrentState;
+    case link::RecoveryAction::acknowledge_and_continue:
+      return core::RecoveryAction::kAcknowledgeAndContinue;
+    case link::RecoveryAction::retry_after_scene_repair:
+      return core::RecoveryAction::kRetryAfterSceneRepair;
+    case link::RecoveryAction::replan_from_stopped_state:
+      return core::RecoveryAction::kReplanFromStoppedState;
+    case link::RecoveryAction::close_operation:
+      return core::RecoveryAction::kCloseOperation;
+    case link::RecoveryAction::reset_cycle:
+      return core::RecoveryAction::kResetCycle;
+    default:
+      break;
+  }
+  Fail("operation recovery action is unsupported");
+}
+
+core::KernelRecoveryActionRequestDTO DecodeOperationRecoveryRequest(
+    const link::OperationRecoveryRequest &value) {
+  return core::KernelRecoveryActionRequestDTO{
+      Key(value.request_key(), "request_key"),
+      DecodeRecoveryAction(value.action()),
+      Str(value.principal_id(), "principal_id", true),
+      Count(value.expected_assessment_revision(), "expected_assessment_revision", 1U),
+      Count(value.expected_control_command_epoch(), "expected_control_command_epoch", 0U),
+      Count(value.expected_execution_id(), "expected_execution_id", 1U),
+      Str(value.reason(), "reason", true),
+      value.fresh_motion_attempt().value_or(false)};
+}
+
+// --- Program values, mock I/O, watches ---------------------------------------
+
+/// The Program runner's current cycle status carried by a Reset position
+/// command (OD-139); the Kernel validates it in memory.
+core::ProgramCycleStatusDTO DecodeProgramCycleStatus(const link::ProgramCycleStatus &status) {
+  std::optional<core::ProgramCycleStateDTO> state;
+  switch (status.state()) {
+    using enum link::ProgramCycleState;
+    case idle_after_reset: state = core::ProgramCycleStateDTO::kIdleAfterReset; break;
+    case starting: state = core::ProgramCycleStateDTO::kStarting; break;
+    case running: state = core::ProgramCycleStateDTO::kRunning; break;
+    case stopping: state = core::ProgramCycleStateDTO::kStopping; break;
+    case terminal_awaiting_reset: state = core::ProgramCycleStateDTO::kTerminalAwaitingReset; break;
+    case intervention_or_recovery: state = core::ProgramCycleStateDTO::kInterventionOrRecovery; break;
+    case resetting: state = core::ProgramCycleStateDTO::kResetting; break;
+    case recovery_required: state = core::ProgramCycleStateDTO::kRecoveryRequired; break;
+    default: break;
+  }
+  Require(state.has_value(), "Program cycle status has an unknown state");
+  const auto cycle_claim = OptCount(status.cycle_claim_generation(), "cycle_claim_generation", 1U);
+  const auto reference = OptStr(status.terminal_or_settlement_reference(), "terminal_or_settlement_reference");
+  std::optional<core::AcceptedProgramResetDTO> accepted;
+  if (const auto *reset = status.accepted_reset()) {
+    const auto reset_claim = OptCount(reset->reset_claim_generation(), "reset_claim_generation", 1U);
+    accepted = core::AcceptedProgramResetDTO{
+        Key(reset->request_key(), "request_key"),
+        core::ContentDigest(Str(reset->request_payload_digest(), "request_payload_digest")),
+        reset->reload_initial_scene(), reset->reset_robot_position(),
+        reset_claim ? std::optional{core::CellAdmissionClaimGeneration(*reset_claim)} : std::nullopt};
+  }
+  return core::ProgramCycleStatusDTO{
+      Count(status.cycle_generation(), "cycle_generation", 1U), *state, OptRun(status.program_run_id()),
+      cycle_claim ? std::optional{core::CellAdmissionClaimGeneration(*cycle_claim)} : std::nullopt,
+      reference ? std::optional{core::ContentDigest(*reference)} : std::nullopt, std::move(accepted)};
+}
+
+core::IoProgramBlackboardPublicationDTO DecodeBlackboardPublication(
+    const link::ProgramBlackboardPublication &request) {
+  Require(request.schema_version() == link::ProgramBlackboardPublicationSchema::v2,
+          "Program BB publication schema is unsupported");
+  Require(request.claim_generation().has_value() == request.program_run_id().has_value(),
+          "Program BB Run and claim must both be present or both null");
+  std::optional<core::CellAdmissionClaimGeneration> claim_generation;
+  std::optional<core::ProgramRunNumber> program_run_id;
+  if (request.claim_generation().has_value()) {
+    claim_generation = core::CellAdmissionClaimGeneration(
+        Count(*request.claim_generation(), "claim_generation", 1U));
+    program_run_id = core::ProgramRunNumber(Count(*request.program_run_id(), "program_run_id", 1U));
+  }
+  // OD-499 (52): the frame's arm; `lost` has no value members.
+  core::IoBlackboardPublicationKind kind = core::IoBlackboardPublicationKind::kLost;
+  const flatbuffers::Vector<flatbuffers::Offset<link::ProgramBlackboardValue>> *rows = nullptr;
+  switch (request.body_type()) {
+    case link::ProgramBlackboardPublicationBody::baseline:
+      kind = core::IoBlackboardPublicationKind::kBaseline;
+      rows = request.body_as_baseline()->values();
+      break;
+    case link::ProgramBlackboardPublicationBody::update:
+      kind = core::IoBlackboardPublicationKind::kUpdate;
+      rows = request.body_as_update()->values();
+      break;
+    case link::ProgramBlackboardPublicationBody::lost:
+      break;
+    default:
+      Fail("Program BB publication kind is unsupported");
+  }
+  std::vector<core::IoBlackboardValueDTO> values;
+  values.reserve(rows != nullptr ? rows->size() : 0U);
+  std::string previous;
+  if (rows != nullptr)
+  for (const auto *row : *rows) {
+    auto name = Str(row->name(), "name");
+    Require(previous < name, "Program BB value names must be unique and canonical-sorted");
+    previous = name;
+    core::IoConditionValueKind value_kind = core::IoConditionValueKind::kBoolean;
+    switch (row->value_type()) {
+      case link::ProgramBlackboardValueType::bool_: value_kind = core::IoConditionValueKind::kBoolean; break;
+      case link::ProgramBlackboardValueType::float64: value_kind = core::IoConditionValueKind::kFloat64; break;
+      case link::ProgramBlackboardValueType::string_: value_kind = core::IoConditionValueKind::kString; break;
+      case link::ProgramBlackboardValueType::int64: value_kind = core::IoConditionValueKind::kInt64; break;
+      default: Fail("Program BB value type is unsupported");
+    }
+    const auto &encoded = *row->value();
+    std::optional<core::IoConditionValueDTO> value;
+    if (encoded.kind() == link::ValueKind::Null) {
+      // Truthful unset key: its declared type is retained independently.
+    } else if (value_kind == core::IoConditionValueKind::kBoolean) {
+      Require(encoded.kind() == link::ValueKind::Bool, "command field value must be boolean");
+      value = core::IoConditionValueDTO{encoded.boolean()};
+    } else if (value_kind == core::IoConditionValueKind::kFloat64) {
+      Require(encoded.kind() == link::ValueKind::Number && std::isfinite(encoded.number()),
+              "command field value must be one finite number");
+      value = core::IoConditionValueDTO{encoded.number()};
+    } else if (value_kind == core::IoConditionValueKind::kString) {
+      Require(encoded.kind() == link::ValueKind::Text && encoded.text() != nullptr,
+              "Program BB string value has the wrong type");
+      value = core::IoConditionValueDTO{encoded.text()->str()};  // Complete packet bounds the payload.
+    } else {
+      const auto *text = encoded.kind() == link::ValueKind::Text ? encoded.text() : nullptr;
+      Require(text != nullptr && text->size() != 0U && text->size() <= 20U,
+              "Program BB int64 must be canonical signed decimal");
+      std::int64_t integer{};
+      const auto parsed = std::from_chars(text->data(), text->data() + text->size(), integer);
+      Require(parsed.ec == std::errc{} && parsed.ptr == text->data() + text->size() &&
+                  std::to_string(integer) == text->string_view(),
+              "Program BB int64 is noncanonical or outside its signed range");
+      value = core::IoConditionValueDTO{integer};
+    }
+    values.push_back({std::move(name), value_kind, std::move(value)});
+  }
+  return {
+      {Count(request.cycle_generation(), "cycle_generation", 1U), std::move(claim_generation),
+       std::move(program_run_id),
+       core::ProgramBindingId(Str(request.program_binding_id(), "program_binding_id")),
+       core::ActiveBundlePublicationGeneration(
+           Count(request.active_publication_generation(), "active_publication_generation", 1U))},
+      kind,
+      IoCount(request.message_sequence(), 1U),
+      std::move(values),
+      0};  // Kernel replaces this with the trusted receiver clock at admission.
+}
+
+std::vector<core::ProgramMockSimulationSignalDTO> DecodeMockSimulationSignals(
+    const FbTables<link::MockSimulationSignal> &rows) {
+  Require(rows.size() != 0U, "Mock simulation signals must be a nonempty array");
+  std::vector<core::ProgramMockSimulationSignalDTO> result;
+  result.reserve(rows.size());
+  for (const auto *row : rows) {
+    std::optional<core::ProgramMockSimulationChangeDTO> change;
+    if (const auto *value = row->change())
+      change = core::ProgramMockSimulationChangeDTO{Count(value->after_ms(), "after_ms", 0U), value->value()};
+    core::ProgramMockSimulationSignalDTO next{DecodeSignal(*row->signal()), row->start_value(), change};
+    if (!result.empty())
+      Require(result.back().signal < next.signal, "Mock simulation selectors must be sorted and unique");
+    result.push_back(std::move(next));
+  }
+  return result;
+}
+
+core::ProgramIoWatchScopeReleaseRequestDTO DecodeIoWatchScopeRelease(const link::IoWatchScopeRelease &request) {
+  Require(request.schema_version() == link::IoWatchScopeReleaseSchema::v2,
+          "I/O watch scope release schema is unsupported");
+  core::ProgramNodeExecutionScopeDTO node{
+      core::ProgramNodeInstanceId(Str(request.node_instance_id(), "node_instance_id")),
+      core::NodeAttemptNumber(Count(request.node_attempt_id(), "node_attempt_id", 1U))};
+  Require(core::valid_program_node_execution_scope(node), "I/O watch node scope is invalid");
+  return {core::ProgramBindingId(Str(request.program_binding_id(), "program_binding_id")),
+          core::CellAdmissionClaimGeneration(Count(request.claim_generation(), "claim_generation", 1U)),
+          core::ProgramRunNumber(Count(request.program_run_id(), "program_run_id", 1U)), std::move(node)};
+}
+
+Command DecodeIoWatchRequest(const link::IoWatchRequest &request) {
+  // v4 (S1.7): `trigger` level | edge (D8). An older version is refused.
+  Require(request.schema_version() == link::IoWatchRequestSchema::v4,
+          "I/O watch request schema is unsupported; send manyforge.io_watch_request.v4");
+  const auto trigger = request.trigger();
+  Require(trigger == link::WatchTrigger::level || trigger == link::WatchTrigger::edge,
+          "I/O watch trigger must be level or edge");
+  core::ProgramNodeExecutionScopeDTO node{
+      core::ProgramNodeInstanceId(Str(request.node_instance_id(), "node_instance_id")),
+      core::NodeAttemptNumber(Count(request.node_attempt_id(), "node_attempt_id", 1U))};
+  Require(core::valid_program_node_execution_scope(node), "I/O watch node scope is invalid");
+  const auto &condition = *request.condition();
+  Command decoded{CommandKind::kRegisterIoWatch};
+  decoded.io_watch_condition_unsupported = condition.kind() != link::IoWatchConditionKind::level;
+  decoded.io_watch_request = core::ProgramIoWatchRequestDTO{
+      core::ProgramBindingId(Str(request.program_binding_id(), "program_binding_id")),
+      core::CellAdmissionClaimGeneration(Count(request.claim_generation(), "claim_generation", 1U)),
+      core::ProgramRunNumber(Count(request.program_run_id(), "program_run_id", 1U)), std::move(node),
+      DecodeSignal(*request.signal()),
+      condition.expected_value(),
+      trigger == link::WatchTrigger::edge ? core::IoWatchTrigger::kEdge : core::IoWatchTrigger::kLevel};
   return decoded;
 }
 
-[[nodiscard]] core::OperationIntentDTO
-DecodeOperation(const CanonicalValue &value,
-                const core::RequestAttributionDTO &attribution) {
-  const auto *manual_context = value.find_object_member("manual_handover");
-  RequireExactObjectSize(value, manual_context == nullptr ? 8U : 9U,
-                         "operation intent");
-  std::optional<core::ManualProgramHandoverContextDTO> manual_handover;
-  if (manual_context != nullptr &&
-      !std::holds_alternative<std::nullptr_t>(manual_context->storage())) {
-    RequireExactObjectSize(*manual_context, 3U, "manual handover context");
-    manual_handover = core::ManualProgramHandoverContextDTO{
-        core::ProgramRunNumber(Counter(*manual_context, "program_run_id", 1U)),
-        core::CellAdmissionClaimGeneration(
-            Counter(*manual_context, "claim_generation", 1U)),
-        Counter(*manual_context, "hold_revision", 0U)};
+/// `signal_id` is `<component_id>/<signal_name>`; the value a boolean or a
+/// number.
+std::pair<core::IoSignalId, std::variant<bool, double>> DecodeIoOutputWrite(
+    const FbString *signal_id_value, const link::Value &value, const std::string_view label) {
+  const auto signal_id = Str(signal_id_value, "signal_id");
+  const auto slash = signal_id.find('/');
+  Require(slash != std::string::npos && slash != 0U && slash + 1U < signal_id.size(),
+          std::string(label) + " signal_id is not <component_id>/<signal_name>");
+  Require(value.kind() == link::ValueKind::Bool ||
+              (value.kind() == link::ValueKind::Number && std::isfinite(value.number())),
+          std::string(label) + " value is not a boolean or a number");
+  return {core::IoSignalId{core::ControllableComponentId(signal_id.substr(0U, slash)),
+                           signal_id.substr(slash + 1U)},
+          value.kind() == link::ValueKind::Bool ? std::variant<bool, double>(value.boolean())
+                                                : std::variant<bool, double>(value.number())};
+}
+
+bool ManualOrigin(const link::IoOutputOrigin origin, const std::string_view label) {
+  Require(origin == link::IoOutputOrigin::manual || origin == link::IoOutputOrigin::program,
+          std::string(label) + " origin is not manual or program");
+  return origin == link::IoOutputOrigin::manual;
+}
+
+/// A digest over the operation's canonical JSON (today's form; the schema's
+/// canonical writer reproduces its bytes, decision 137).
+core::ContentDigest OperationDigest(const link::OperationIntent &operation) {
+  static const int table = link::schema_json::TableIndex("OperationIntent");
+  return core::ContentDigest(content_identity::sha256_digest(link::schema_json::CanonicalJson(
+      reinterpret_cast<const flatbuffers::Table *>(&operation), table)));
+}
+
+Command OperationCommand(const CommandKind kind, const link::RequestAttribution &attribution,
+                         const link::OperationIntent &operation, const bool digest) {
+  Command decoded{kind};
+  decoded.operation = DecodeOperation(operation, DecodeRequestAttribution(attribution));
+  if (digest) decoded.operation_digest = OperationDigest(operation);
+  return decoded;
+}
+
+Command ProgramSelection(const CommandKind kind, const link::RequestAttribution &attribution_value,
+                         const link::ProgramExecutionSelectionRequest &request,
+                         const std::optional<std::uint64_t> expected_hold_revision) {
+  const bool start = kind == CommandKind::kStartProgramSelection;
+  const bool release = kind == CommandKind::kReleaseProgramSelection;
+  const auto attribution = DecodeRequestAttribution(attribution_value);
+  // A Stop comes from any caller and records its principal (K-10); Run and
+  // Resume are the Program owner's.
+  Require(!(start || release) || IsInternalOwner(attribution),
+          "Program selection requires internal owner attribution");
+  const bool node_release = request.node_instance_id() != nullptr;
+  Require(!node_release || release, "exact node selection is exclusive to individual hold release");
+  // OD-342: a Program node's own Stop names the node (stopped_by: program);
+  // only the Program owner sends it, and only for a Stop.
+  const bool program_stop = request.stopped_by_node_instance_id() != nullptr;
+  Require(!program_stop || (!start && !release), "a Program node attribution names only a Stop");
+  Require(!program_stop || IsInternalOwner(attribution),
+          "a Program node Stop requires internal owner attribution");
+  Require(!(node_release && program_stop), "Program selection request has an unknown or missing field");
+  Require(request.schema_version() == link::ProgramExecutionSelectionSchema::v3,
+          "Program selection request schema is unsupported");
+  Command decoded{kind};
+  decoded.program_selection = core::ProgramExecutionSelectionRequestDTO{
+      DecodeRequestContext(*request.request_context()),
+      core::ProgramRunNumber(Count(request.program_run_id(), "program_run_id", 1U)),
+      TextArray(request.group_ids(), core::kMaxProgramExecutionGroups), attribution};
+  if (node_release) {
+    Require(decoded.program_selection->group_ids.empty(),
+            "individual hold release cannot mix node and group selectors");
+    decoded.program_selection->node_instance_id =
+        core::ProgramNodeInstanceId(Str(request.node_instance_id(), "node_instance_id"));
   }
-  const auto &request = Member(value, "request_context");
-  const auto &participant_values = Array(value, "participants");
+  if (program_stop)
+    decoded.program_selection->stopped_by_node_instance_id =
+        core::ProgramNodeInstanceId(Str(request.stopped_by_node_instance_id(), "stopped_by_node_instance_id"));
+  if (expected_hold_revision)
+    decoded.expected_hold_revision = Count(*expected_hold_revision, "expected_hold_revision", 0U);
+  return decoded;
+}
+
+Command PlanningJob(const CommandKind kind, const FbString *job_id) {
+  Command decoded{kind};
+  auto id = Str(job_id, "job_id");
+  Require(id.size() <= core::kMaxPickPlaceSequenceIdBytes, "planning job id exceeds its bound");
+  decoded.planning_job_id = std::move(id);
+  return decoded;
+}
+
+Command CellWideStop(const CommandKind kind, const link::RequestAttribution &attribution_value,
+                     const link::FullStopIntent &request) {
+  const auto attribution = DecodeRequestAttribution(attribution_value);
+  // The cell Stop is the Program node's own primitive, sent by the runner.
+  Require(kind != CommandKind::kCellStop || IsInternalOwner(attribution),
+          "cell Stop requires internal unverified attribution");
+  Command decoded{kind};
+  decoded.cell_wide_stop =
+      core::FullStopIntentDTO{DecodeRequestContext(*request.request_context()), attribution};
+  return decoded;
+}
+
+Command QueryTarget(const link::QueryTargetCommand &command) {
+  const auto schema = [](const link::TargetObservationQuerySchema version) {
+    Require(version == link::TargetObservationQuerySchema::v3,
+            "target observation query schema is unsupported");
+  };
+  Command decoded{CommandKind::kQueryTarget};
+  switch (command.query_type()) {
+    case link::TargetObservationQuery::frame_transform: {
+      const auto &query = *command.query_as_frame_transform();
+      schema(query.schema_version());
+      // The echo keeps the request members' canonical JSON.
+      static const int table = link::schema_json::TableIndex("FrameTransformQuery");
+      const auto echo = link::schema_json::ToCanonicalValue(
+          reinterpret_cast<const flatbuffers::Table *>(&query), table);
+      decoded.target_query = TargetObservationQuery{
+          core::ProgramBindingId(Str(query.program_binding_id(), "program_binding_id")),
+          std::nullopt,
+          std::nullopt,
+          std::nullopt,
+          FrameTransformQuery{DecodePose(*query.pose()),
+                              DecodeReference(query.source_frame_type(), query.source_frame()),
+                              DecodeReference(query.target_frame_type(), query.target_frame()),
+                              Member(echo, "pose"), Member(echo, "source_frame"),
+                              Member(echo, "target_frame")}};
+      return decoded;
+    }
+    case link::TargetObservationQuery::io_signal: {
+      const auto &query = *command.query_as_io_signal();
+      schema(query.schema_version());
+      decoded.target_query = TargetObservationQuery{
+          core::ProgramBindingId(Str(query.program_binding_id(), "program_binding_id")),
+          std::nullopt, {}, {}, {}, DecodeSignal(*query.signal())};
+      return decoded;
+    }
+    case link::TargetObservationQuery::frame_pose: {
+      const auto &query = *command.query_as_frame_pose();
+      schema(query.schema_version());
+      decoded.target_query = TargetObservationQuery{
+          core::ProgramBindingId(Str(query.program_binding_id(), "program_binding_id")),
+          DecodeTarget(*query.target()), DecodeFrame(*query.frame()),
+          query.relative_to_frame() != nullptr ? std::optional(DecodeFrame(*query.relative_to_frame()))
+                                               : std::nullopt};
+      return decoded;
+    }
+    case link::TargetObservationQuery::gripper_status: {
+      const auto &query = *command.query_as_gripper_status();
+      schema(query.schema_version());
+      decoded.target_query = TargetObservationQuery{
+          core::ProgramBindingId(Str(query.program_binding_id(), "program_binding_id")),
+          DecodeTarget(*query.target()), std::nullopt, std::nullopt};
+      return decoded;
+    }
+    default:
+      break;
+  }
+  Fail("target observation kind is unsupported");
+}
+
+Command ComponentAction(const link::ComponentActionRequest &request) {
+  Command decoded{CommandKind::kComponentAction};
+  decoded.component_id = Str(request.component_id(), "component_id");
+  const auto action = core::parse_component_action(link::EnumNameComponentAction(request.action()));
+  Require(action.has_value(), "component action is not a known action");
+  decoded.component_action = *action;
+  if (const auto *confirmation = request.recovery_preflight()) {
+    Require(*action == core::ComponentAction::kEnable, "recovery preflight is only valid for Enable");
+    ComponentRecoveryConfirmation selected;
+    selected.snapshot_id = Str(confirmation->snapshot_id(), "snapshot_id");
+    const auto &rows = *confirmation->confirmed();
+    Require(rows.size() != 0U && rows.size() <= 2U,
+            "recovery confirmation must name the member and optional owner");
+    for (const auto *row : rows) {
+      core::ComponentRecoveryFact fact{Str(row->component_id(), "component_id"),
+                                       OptStr(row->cause_code(), "cause_code"),
+                                       OptStr(row->vendor_code(), "vendor_code"),
+                                       link::EnumNameComponentRecoveryEligibility(row->eligibility())};
+      fact.stop_code = OptStr(row->stop_code(), "stop_code");
+      fact.stop_vendor_code = OptStr(row->stop_vendor_code(), "stop_vendor_code");
+      Require(fact.eligibility == "ready" || fact.eligibility == "recover" ||
+                  fact.eligibility == "blocked" || fact.eligibility == "unknown" ||
+                  fact.eligibility == "excluded",
+              "unknown component recovery eligibility");
+      selected.confirmed.push_back(std::move(fact));
+    }
+    decoded.recovery_preflight = std::move(selected);
+  }
+  return decoded;
+}
+
+Command CellAdmission(component_manager::detail::KernelCellAdmissionRpcPacket packet) {
+  Command decoded{CommandKind::kCellAdmission};
+  decoded.cell_admission = std::move(packet);
+  return decoded;
+}
+
+template <class T>
+const T &Body(const void *body) {
+  return *static_cast<const T *>(body);
+}
+
+}  // namespace
+
+core::RequestAttributionDTO DecodeRequestAttribution(const link::RequestAttribution &value) {
+  core::RequestTransportDTO transport;
+  switch (value.transport()) {
+    case link::AttributionTransport::ros: transport = core::RequestTransportDTO::kRos; break;
+    case link::AttributionTransport::http: transport = core::RequestTransportDTO::kHttp; break;
+    case link::AttributionTransport::internal: transport = core::RequestTransportDTO::kInternal; break;
+    default: Fail("request attribution transport is unsupported");
+  }
+  core::RequestAssuranceDTO assurance;
+  switch (value.assurance()) {
+    case link::AttributionAssurance::unverified: assurance = core::RequestAssuranceDTO::kUnverified; break;
+    case link::AttributionAssurance::externally_authenticated:
+      assurance = core::RequestAssuranceDTO::kExternallyAuthenticated;
+      break;
+    default: Fail("request attribution assurance is unsupported");
+  }
+  core::RequestAttributionDTO attribution{transport, assurance,
+                                          OptStr(value.principal_id(), "principal_id")};
+  Require(attribution.locally_valid(), "request attribution is internally inconsistent");
+  return attribution;
+}
+
+core::IoWatchRegistrationDTO DecodeIoWatchRegistration(const link::IoWatchRegistration &value) {
+  const auto &scope = *value.scope();
+  auto node = DecodeNode(*scope.node(), "I/O watch node scope is invalid");
+  return {IoCount(value.catalog_generation(), 1U), IoCount(value.registration_id(), 1U),
+          {core::ProgramRunNumber(Count(scope.program_run_id(), "program_run_id", 1U)), std::move(node)}};
+}
+
+core::OperationIntentDTO DecodeOperation(const link::OperationIntent &value,
+                                         const core::RequestAttributionDTO &attribution) {
+  std::optional<core::ManualProgramHandoverContextDTO> manual_handover;
+  if (const auto *context = value.manual_handover())
+    manual_handover = core::ManualProgramHandoverContextDTO{
+        core::ProgramRunNumber(Count(context->program_run_id(), "program_run_id", 1U)),
+        core::CellAdmissionClaimGeneration(Count(context->claim_generation(), "claim_generation", 1U)),
+        Count(context->hold_revision(), "hold_revision", 0U)};
+  const auto &participant_values = *value.participants();
   Require(participant_values.size() == 1U, "an operation names exactly one participant");
   std::vector<core::OperationParticipantIntentDTO> participants;
   participants.reserve(participant_values.size());
-  for (const auto &participant : participant_values) {
-    auto execution_scope =
-        DecodeProgramExecutionScope(participant, attribution);
-    RequireExactObjectSize(participant,
-                           4U + (execution_scope.has_value() ? 1U : 0U),
-                           "operation participant");
+  for (const auto *participant : participant_values) {
+    auto execution_scope = DecodeProgramExecutionScope(participant->execution_scope(), attribution);
     std::optional<core::ActionSpanDTO> action_span;
-    const auto &span = Member(participant, "action_span");
-    if (!std::holds_alternative<std::nullptr_t>(span.storage())) {
-      action_span = DecodeActionSpan(span);
-    }
-    auto payload = DecodeParticipantPayload(Member(participant, "payload"));
-    core::CapabilityId capability(Text(participant, "required_capability_id"));
-    const auto &target = Member(participant, "target");
-    RequireExactObjectSize(target, 2U, "operation target");
+    if (const auto *span = participant->action_span()) action_span = DecodeActionSpan(*span);
+    auto payload = DecodeParticipantPayload(participant->payload_type(), participant->payload());
+    core::CapabilityId capability(Str(participant->required_capability_id(), "required_capability_id"));
     participants.push_back(core::OperationParticipantIntentDTO{
-        {core::ControllableComponentId(Text(target, "component_id")),
-         core::CommandTargetId(Text(target, "command_target_id"))},
-        std::move(capability), std::move(action_span), std::move(payload),
-        std::move(execution_scope)});
+        DecodeTarget(*participant->target()), std::move(capability), std::move(action_span),
+        std::move(payload), std::move(execution_scope)});
   }
   std::optional<core::SceneRevision> expected_scene;
-  const auto &scene = Member(value, "expected_scene_revision");
-  if (!std::holds_alternative<std::nullptr_t>(scene.storage())) {
-    expected_scene = DecodeSceneRevision(scene);
-  }
+  if (const auto *scene = value.expected_scene_revision()) expected_scene = DecodeSceneRevision(*scene);
   core::OperationIntentDTO result{
-      DecodeRequestContext(request),
-      core::ProgramRevision(Text(value, "program_revision")),
-      core::ProgramBindingId(Text(value, "program_binding_id")),
-      OptionalRun(value),
-      core::GraphRevision(Text(value, "expected_graph_revision")),
-      core::RetainedBundleId(Text(value, "expected_retained_bundle_id")),
+      DecodeRequestContext(*value.request_context()),
+      core::ProgramRevision(Str(value.program_revision(), "program_revision")),
+      core::ProgramBindingId(Str(value.program_binding_id(), "program_binding_id")),
+      OptRun(value.program_run_id()),
+      core::GraphRevision(Str(value.expected_graph_revision(), "expected_graph_revision")),
+      core::RetainedBundleId(Str(value.expected_retained_bundle_id(), "expected_retained_bundle_id")),
       std::move(expected_scene),
       std::move(participants),
       attribution,
@@ -785,298 +1505,539 @@ DecodeOperation(const CanonicalValue &value,
   return result;
 }
 
-[[nodiscard]] std::array<double, 3U> DecodeTriple(const CanonicalValue &root,
-                                                  const std::string_view name) {
-  const auto values = NumberArray(root, name, 3U);
-  Require(values.size() == 3U, "command field " + std::string(name) +
-                                   " must contain exactly three numbers");
-  return {values[0], values[1], values[2]};
+const link::ExecutionCommand *VerifiedExecutionCommand(const std::string_view bytes) noexcept {
+  flatbuffers::Verifier::Options options;
+  options.max_depth = link::catalog::kExecutionCommandVerifierMaxDepth;
+  options.max_tables = link::catalog::kExecutionCommandVerifierMaxTables;
+  flatbuffers::Verifier verifier(reinterpret_cast<const std::uint8_t *>(bytes.data()), bytes.size(),
+                                 options);
+  return link::VerifyExecutionCommandBuffer(verifier) ? link::GetExecutionCommand(bytes.data())
+                                                      : nullptr;
 }
 
-[[nodiscard]] core::PickOffsetEnvelopeDTO
-DecodePickEnvelope(const CanonicalValue &value) {
-  RequireExactObjectSize(value, 4U, "pick offset envelope");
-  const auto position_min = DecodeTriple(value, "position_min_m");
-  const auto position_max = DecodeTriple(value, "position_max_m");
-  const auto orientation_min = DecodeTriple(value, "orientation_rpy_min_deg");
-  const auto orientation_max = DecodeTriple(value, "orientation_rpy_max_deg");
-  for (std::size_t index = 0U; index < 3U; ++index) {
-    Require(position_min[index] <= position_max[index] &&
-                orientation_min[index] <= orientation_max[index],
-            "pick offset envelope minimum exceeds its maximum");
-  }
-  return {position_min, position_max, orientation_min, orientation_max};
-}
-
-[[nodiscard]] core::PickCandidateSynthesisIntentDTO
-DecodePickSynthesis(const CanonicalValue &value) {
-  RequireExactObjectSize(value, 11U, "pick synthesis intent");
-  core::PickCandidateSearchStrategyDTO strategy;
-  const auto strategy_name = Text(value, "search_strategy");
-  if (strategy_name == "first_feasible") {
-    strategy = core::PickCandidateSearchStrategyDTO::kFirstFeasible;
-  } else if (strategy_name == "best_cost") {
-    strategy = core::PickCandidateSearchStrategyDTO::kBestCost;
-  } else {
-    Fail("pick search strategy is unsupported");
-  }
-  const auto maximum = Counter(value, "maximum_candidate_count", 1U);
-  Require(maximum <= 4096U,
-          "pick maximum candidate count exceeds its fixed bound");
-  const auto translation_step = Number(value, "translation_step_m");
-  const auto rotation_step = Number(value, "rotation_step_deg");
-  const auto min_tcp_z = OptionalNumber(value, "min_tcp_z_m");
-  Require(translation_step > 0.0 && rotation_step > 0.0 &&
-              (!min_tcp_z.has_value() || *min_tcp_z >= 0.0),
-          "pick synthesis step or minimum TCP height is invalid");
-  return core::PickCandidateSynthesisIntentDTO{
-      DecodePickEnvelope(Member(value, "pick_offset_envelope")),
-      DecodePickEnvelope(Member(value, "approach_offset_envelope")),
-      DecodeOptionalReference(value, "pick_offset_reference"),
-      DecodeOptionalReference(value, "approach_offset_reference"),
-      DecodeTriple(value, "base_tool_orientation_rpy_deg"),
-      translation_step,
-      rotation_step,
-      Boolean(value, "force_vertical_pick"),
-      min_tcp_z,
-      static_cast<std::size_t>(maximum),
-      strategy};
-}
-
-[[nodiscard]] core::PickSequencePlanningIntentDTO
-DecodePickPlanningIntent(const CanonicalValue &value,
-                         const core::RequestAttributionDTO &attribution) {
-  // Present only when the synthesis offset names the selected object by its
-  // runtime-object key; absent leaves the id empty.
-  const bool has_runtime_object =
-      value.is_object() &&
-      value.find_object_member("selected_runtime_object_id") != nullptr;
-  RequireExactObjectSize(value, has_runtime_object ? 9U : 8U,
-                         "pick planning intent");
-  const auto &carrier = Member(value, "carrier_frame");
-  RequireExactObjectSize(carrier, 2U, "pick carrier frame");
-  return core::PickSequencePlanningIntentDTO{
-      Text(value, "sequence_id"),
-      core::SceneResourceId(Text(value, "selected_object_id")),
-      core::RuntimeObjectId(has_runtime_object
-                                ? Text(value, "selected_runtime_object_id")
-                                : std::string{}),
-      {core::ControllableComponentId(Text(carrier, "component_id")),
-       core::FrameRoleId(Text(carrier, "frame_id"))},
-      DecodePickSynthesis(Member(value, "synthesis")),
-      DecodeOperation(Member(value, "approach_operation"), attribution),
-      DecodeOperation(Member(value, "descend_operation"), attribution),
-      DecodeOperation(Member(value, "tool_operation"), attribution),
-      DecodeOperation(Member(value, "retreat_operation"), attribution)};
-}
-
-[[nodiscard]] core::PlaceSequencePlanningIntentDTO
-DecodePlacePlanningIntent(const CanonicalValue &value,
-                          const core::RequestAttributionDTO &attribution) {
-  RequireExactObjectSize(value, 7U, "place planning intent");
-  const auto &carrier = Member(value, "carrier_frame");
-  RequireExactObjectSize(carrier, 2U, "place carrier frame");
-  return core::PlaceSequencePlanningIntentDTO{
-      Text(value, "sequence_id"),
-      core::SceneResourceId(Text(value, "selected_object_id")),
-      {core::ControllableComponentId(Text(carrier, "component_id")),
-       core::FrameRoleId(Text(carrier, "frame_id"))},
-      DecodeOperation(Member(value, "approach_operation"), attribution),
-      DecodeOperation(Member(value, "descend_operation"), attribution),
-      DecodeOperation(Member(value, "tool_operation"), attribution),
-      DecodeOperation(Member(value, "retreat_operation"), attribution)};
-}
-
-[[nodiscard]] core::OperationControlRequestDTO
-DecodeOperationControlRequest(const CanonicalValue &value,
-                              const core::RequestAttributionDTO &attribution) {
-  auto execution_scope = DecodeProgramExecutionScope(value, attribution);
-  RequireExactObjectSize(value, 4U + (execution_scope ? 1U : 0U),
-                         "operation control request");
-  return core::OperationControlRequestDTO{
-      DecodeRequestContext(Member(value, "request_context")),
-      core::OperationNumber(Counter(value, "operation_id", 1U)),
-      core::OperationRevision(
-          Counter(value, "expected_operation_revision", 1U)),
-      OptionalBoundedText(value, "reason", kMaximumReasonBytes),
-      attribution,
-      std::move(execution_scope)};
-}
-
-[[nodiscard]] core::StopIntentDTO
-DecodeStopIntent(const CanonicalValue &value,
-                 const core::RequestAttributionDTO &attribution) {
-  Require(value.is_object() && (value.as_object().size() == 2U ||
-                                value.as_object().size() == 3U),
-          "Stop intent has an unknown or missing field");
-  const auto selector_count =
-      static_cast<std::size_t>(value.find_object_member("operations") !=
-                               nullptr) +
-      static_cast<std::size_t>(value.find_object_member("components") !=
-                               nullptr) +
-      static_cast<std::size_t>(value.find_object_member("resources") !=
-                               nullptr);
-  Require(selector_count == 1U,
-          "Stop intent must contain exactly one selector kind");
-  core::StopSelectorDTO selector;
-  if (value.find_object_member("operations") != nullptr) {
-    std::vector<core::StopOperationTargetDTO> targets;
-    const auto &rows = Array(value, "operations");
-    Require(!rows.empty() && rows.size() <= core::kMaximumStopSelectorTargets,
-            "Stop operation selector exceeds its row bound");
-    targets.reserve(rows.size());
-    for (const auto &target : rows) {
-      RequireExactObjectSize(target, 2U, "Stop operation target");
-      targets.push_back(core::StopOperationTargetDTO{
-          core::OperationNumber(Counter(target, "operation_id", 1U)),
-          core::OperationRevision(
-              Counter(target, "expected_operation_revision", 1U))});
+Command DecodeCommand(const link::Command type, const void *body) {
+  using link::Command;
+  switch (type) {
+    case Command::publish_program_bbkeys: {
+      const auto &command = Body<link::PublishProgramBbkeysCommand>(body);
+      static_cast<void>(InternalAttribution(command.attribution(),
+                                            "Program BB publication requires internal owner attribution"));
+      host_detail::Command decoded{CommandKind::kPublishProgramBlackboard};
+      decoded.blackboard_publication = DecodeBlackboardPublication(*command.request());
+      return decoded;
     }
-    selector = std::move(targets);
-  } else if (value.find_object_member("components") != nullptr) {
-    std::vector<core::StopComponentTargetDTO> targets;
-    const auto &rows = Array(value, "components");
-    Require(!rows.empty() && rows.size() <= core::kMaximumStopSelectorTargets,
-            "Stop component selector exceeds its row bound");
-    targets.reserve(rows.size());
-    for (const auto &target : rows) {
-      RequireExactObjectSize(target, 3U, "Stop component target");
-      targets.push_back(core::StopComponentTargetDTO{
-          core::ControllableComponentId(
-              Text(target, "controllable_component_id")),
-          core::GraphRevision(Text(target, "expected_graph_revision")),
-          core::ComponentLifecycleGeneration(
-              Counter(target, "expected_component_lifecycle_generation", 1U))});
+    case Command::set_mock_io_run_paused: {
+      const auto &command = Body<link::SetMockIoRunPausedCommand>(body);
+      static_cast<void>(InternalAttribution(command.attribution(),
+                                            "Run Mock simulation requires internal owner attribution"));
+      const auto &request = *command.request();
+      Require(request.schema_version() == link::MockIoRunPauseSchema::v2,
+              "Run Mock simulation clock schema is unsupported");
+      std::vector<core::ProgramNodeInstanceId> held_nodes;
+      held_nodes.reserve(request.held_node_instance_ids()->size());
+      for (const auto *id : *request.held_node_instance_ids()) {
+        Require(id->size() != 0U && id->size() <= 128U &&
+                    id->string_view().find('\0') == std::string_view::npos &&
+                    (held_nodes.empty() || held_nodes.back().value() < id->string_view()),
+                "Run Mock simulation held mask must contain canonical unique captured node IDs");
+        held_nodes.emplace_back(id->str());
+      }
+      host_detail::Command decoded{CommandKind::kSetMockIoRunPaused};
+      decoded.mock_run_simulation_pause = core::ProgramRunMockSimulationPauseRequestDTO{
+          {core::ProgramBindingId(Str(request.program_binding_id(), "program_binding_id")),
+           core::CellAdmissionClaimGeneration(Count(request.claim_generation(), "claim_generation", 1U)),
+           core::ProgramRunNumber(Count(request.program_run_id(), "program_run_id", 1U))},
+          IoCount(request.run_revision(), 1U), request.paused(), std::move(held_nodes)};
+      return decoded;
     }
-    selector = std::move(targets);
-  } else {
-    std::vector<core::StopResourceTargetDTO> targets;
-    const auto &rows = Array(value, "resources");
-    Require(!rows.empty() && rows.size() <= core::kMaximumStopSelectorTargets,
-            "Stop resource selector exceeds its row bound");
-    targets.reserve(rows.size());
-    for (const auto &target : rows) {
-      RequireExactObjectSize(target, 3U, "Stop resource target");
-      targets.push_back(core::StopResourceTargetDTO{
-          core::ResourceId(Text(target, "resource_id")),
-          core::GraphRevision(Text(target, "expected_graph_revision")),
-          Counter(target, "expected_operation_resource_generation", 0U)});
+    case Command::start_mock_io_node_simulation:
+    case Command::end_mock_io_node_simulation: {
+      const bool ending = type == Command::end_mock_io_node_simulation;
+      const auto *attribution = ending ? Body<link::EndMockIoNodeSimulationCommand>(body).attribution()
+                                       : Body<link::StartMockIoNodeSimulationCommand>(body).attribution();
+      static_cast<void>(
+          InternalAttribution(attribution, "Node Mock simulation requires internal owner attribution"));
+      const auto scope = [](const auto &request) {
+        core::ProgramNodeExecutionScopeDTO node{
+            core::ProgramNodeInstanceId(Str(request.node_instance_id(), "node_instance_id")),
+            core::NodeAttemptNumber(Count(request.node_attempt_id(), "node_attempt_id", 1U))};
+        Require(core::valid_program_node_execution_scope(node), "Node Mock simulation scope is invalid");
+        return core::ProgramNodeMockSimulationScopeDTO{
+            core::ProgramBindingId(Str(request.program_binding_id(), "program_binding_id")),
+            core::CellAdmissionClaimGeneration(Count(request.claim_generation(), "claim_generation", 1U)),
+            core::ProgramRunNumber(Count(request.program_run_id(), "program_run_id", 1U)), std::move(node),
+            IoCount(request.node_start_index(), 1U)};
+      };
+      if (ending) {
+        const auto &request = *Body<link::EndMockIoNodeSimulationCommand>(body).request();
+        Require(request.schema_version() == link::MockIoNodeEndSchema::v2,
+                "Node Mock simulation schema is unsupported");
+        host_detail::Command decoded{CommandKind::kEndMockIoNodeSimulation};
+        decoded.mock_node_simulation_end = scope(request);
+        return decoded;
+      }
+      const auto &request = *Body<link::StartMockIoNodeSimulationCommand>(body).request();
+      Require(request.schema_version() == link::MockIoNodeStartSchema::v3,
+              "Node Mock simulation schema is unsupported");
+      host_detail::Command decoded{CommandKind::kStartMockIoNodeSimulation};
+      decoded.mock_node_simulation = core::ProgramNodeMockSimulationRequestDTO{
+          scope(request), DecodeMockSimulationSignals(*request.signals())};
+      return decoded;
     }
-    selector = std::move(targets);
+    case Command::set_mock_io_input: {
+      const auto &command = Body<link::SetMockIoInputCommand>(body);
+      static_cast<void>(InternalAttribution(command.attribution(),
+                                            "Mock input commands require internal owner attribution"));
+      const auto &request = *command.request();
+      Require(request.schema_version() == link::MockIoInputRequestSchema::v3,
+              "Mock input request schema is unsupported");
+      auto binding = core::ProgramBindingId(Str(request.program_binding_id(), "program_binding_id"));
+      auto reference = DecodeSignal(*request.signal());
+      auto source_epoch = core::IoSourceIncarnation(Str(request.expected_source_epoch(), "expected_source_epoch"));
+      host_detail::Command decoded{CommandKind::kSetMockIoInput};
+      decoded.mock_io_input_set = MockIoInputSetRequest{
+          {std::move(binding), std::nullopt, {}, {}, {}, std::move(reference)},
+          std::move(source_epoch), request.value()};
+      return decoded;
+    }
+    case Command::set_carried_object_lost: {
+      const auto &command = Body<link::SetCarriedObjectLostCommand>(body);
+      static_cast<void>(InternalAttribution(
+          command.attribution(), "carried-object-lost signal requires internal owner attribution"));
+      const auto &request = *command.request();
+      CarriedObjectLostSetRequest decoded_request{
+          core::ControllableComponentId(Str(request.controllable_component_id(), "controllable_component_id")),
+          core::CommandTargetId(Str(request.command_target_id(), "command_target_id")),
+          request.level(),
+          OptStr(request.carried_object_attachment_id(), "carried_object_attachment_id"),
+          OptStr(request.scene_resource_id(), "scene_resource_id"),
+          OptStr(request.loss_event_id(), "loss_event_id"),
+          OptStr(request.set_key(), "set_key")};
+      const bool identified = decoded_request.carried_object_attachment_id &&
+                              decoded_request.scene_resource_id && decoded_request.loss_event_id;
+      const bool anonymous = !decoded_request.carried_object_attachment_id &&
+                             !decoded_request.scene_resource_id && !decoded_request.loss_event_id &&
+                             !decoded_request.set_key;
+      Require(decoded_request.level ? identified : anonymous,
+              "carried-object-lost signal names its attachment, object and loss "
+              "event iff the level is true (and a key only then)");
+      host_detail::Command decoded{CommandKind::kSetCarriedObjectLost};
+      decoded.carried_object_lost_set = std::move(decoded_request);
+      return decoded;
+    }
+    case Command::register_io_watch: {
+      const auto &command = Body<link::RegisterIoWatchCommand>(body);
+      static_cast<void>(InternalAttribution(command.attribution(),
+                                            "I/O watch commands require internal owner attribution"));
+      return DecodeIoWatchRequest(*command.request());
+    }
+    case Command::read_io_watch: {
+      const auto &command = Body<link::ReadIoWatchCommand>(body);
+      static_cast<void>(InternalAttribution(command.attribution(),
+                                            "I/O watch commands require internal owner attribution"));
+      host_detail::Command decoded{CommandKind::kReadIoWatch};
+      decoded.io_watch_registration = DecodeIoWatchRegistration(*command.registration());
+      return decoded;
+    }
+    case Command::release_io_watch: {
+      const auto &command = Body<link::ReleaseIoWatchCommand>(body);
+      static_cast<void>(InternalAttribution(command.attribution(),
+                                            "I/O watch commands require internal owner attribution"));
+      Require(command.registration() == nullptr || command.scope_request() == nullptr,
+              "I/O watch command has an unknown or missing field");
+      host_detail::Command decoded{CommandKind::kReleaseIoWatch};
+      if (command.scope_request() != nullptr) {
+        decoded.io_watch_scope_release = DecodeIoWatchScopeRelease(*command.scope_request());
+      } else {
+        Require(command.registration() != nullptr, "command is missing field registration");
+        decoded.io_watch_registration = DecodeIoWatchRegistration(*command.registration());
+      }
+      return decoded;
+    }
+    case Command::stop_program_selection: {
+      const auto &command = Body<link::StopProgramSelectionCommand>(body);
+      return ProgramSelection(CommandKind::kStopProgramSelection, *command.attribution(),
+                              *command.request(), std::nullopt);
+    }
+    case Command::start_program_selection: {
+      const auto &command = Body<link::StartProgramSelectionCommand>(body);
+      return ProgramSelection(CommandKind::kStartProgramSelection, *command.attribution(),
+                              *command.request(), command.expected_hold_revision());
+    }
+    case Command::release_program_selection: {
+      const auto &command = Body<link::ReleaseProgramSelectionCommand>(body);
+      return ProgramSelection(CommandKind::kReleaseProgramSelection, *command.attribution(),
+                              *command.request(), command.expected_hold_revision());
+    }
+    case Command::check_program_node_motion_attention: {
+      const auto &command = Body<link::CheckProgramNodeMotionAttentionCommand>(body);
+      const auto attribution = InternalAttribution(
+          command.attribution(), "Program node check requires internal owner attribution");
+      const auto &request = *command.request();
+      Require(request.schema_version() == link::ProgramNodeMotionAttentionCheckSchema::v2,
+              "Program node check request schema is unsupported");
+      host_detail::Command decoded{CommandKind::kCheckProgramNodeMotionAttention};
+      decoded.program_node_attention = core::ProgramNodeMotionAttentionCheckDTO{
+          DecodeRequestContext(*request.request_context()),
+          core::ProgramRunNumber(Count(request.program_run_id(), "program_run_id", 1U)),
+          core::ProgramNodeInstanceId(Str(request.node_instance_id(), "node_instance_id")), attribution};
+      return decoded;
+    }
+    case Command::read_volatile_motion_trace: {
+      const auto &command = Body<link::ReadVolatileMotionTraceCommand>(body);
+      static_cast<void>(DecodeRequestAttribution(*command.attribution()));
+      host_detail::Command decoded{CommandKind::kReadVolatileMotionTrace};
+      decoded.trace_allowance_bytes = Count(command.allowance_bytes(), "allowance_bytes", 1U);
+      Require(decoded.trace_allowance_bytes <= 5U * 1024U * 1024U,
+              "volatile motion trace allowance exceeds its bounded range");
+      return decoded;
+    }
+    case Command::read_program_execution_scope: {
+      host_detail::Command decoded{CommandKind::kReadProgramExecutionScope};
+      decoded.program_run_id = core::ProgramRunNumber(
+          Count(Body<link::ReadProgramExecutionScopeCommand>(body).program_run_id(), "program_run_id", 1U));
+      return decoded;
+    }
+    case Command::register_program_run_capture: {
+      const auto &capture = *Body<link::RegisterProgramRunCaptureCommand>(body).capture();
+      Require(capture.schema_version() == link::ProgramRunExecutionCaptureSchema::v2,
+              "Program capture registration schema is unsupported");
+      host_detail::Command decoded{CommandKind::kRegisterProgramCapture};
+      decoded.program_capture = core::ProgramRunExecutionCaptureDTO{
+          core::CellAdmissionClaimGeneration(Count(capture.claim_generation(), "claim_generation", 1U)),
+          core::ProgramRunNumber(Count(capture.program_run_id(), "program_run_id", 1U)),
+          core::ProgramRevision(Str(capture.program_revision(), "program_revision")),
+          core::ProgramBindingId(Str(capture.program_binding_id(), "program_binding_id")),
+          core::RetainedBundleId(Str(capture.retained_bundle_id(), "retained_bundle_id")),
+          core::GraphRevision(Str(capture.graph_revision(), "graph_revision")),
+          {}};
+      return decoded;
+    }
+    case Command::status: return host_detail::Command{CommandKind::kStatus};
+    case Command::identity: return host_detail::Command{CommandKind::kIdentity};
+    case Command::reset_robot_position_capability:
+      return host_detail::Command{CommandKind::kResetRobotPositionCapability};
+    case Command::reset_robot_position: {
+      const auto &command = Body<link::ResetRobotPositionCommand>(body);
+      const auto &authorization = *command.authorization();
+      const auto cycle_claim =
+          OptCount(authorization.cycle_claim_generation(), "cycle_claim_generation", 1U);
+      const auto reference =
+          OptStr(authorization.terminal_or_settlement_reference(), "terminal_or_settlement_reference");
+      const auto reset_claim =
+          OptCount(authorization.reset_claim_generation(), "reset_claim_generation", 1U);
+      core::ProgramResetPositionAuthorizationDTO grant{
+          Count(authorization.cycle_generation(), "cycle_generation", 1U),
+          Key(authorization.request_key(), "request_key"),
+          core::ContentDigest(Str(authorization.request_payload_digest(), "request_payload_digest")),
+          OptRun(authorization.program_run_id()),
+          cycle_claim ? std::optional{core::CellAdmissionClaimGeneration(*cycle_claim)} : std::nullopt,
+          reference ? std::optional{core::ContentDigest(*reference)} : std::nullopt,
+          reset_claim ? std::optional{core::CellAdmissionClaimGeneration(*reset_claim)} : std::nullopt,
+          DecodeProgramCycleStatus(*authorization.program_cycle_status())};
+      Require(core::ValidateProgramResetPositionAuthorization(grant).ok(),
+              "Reset position authorization has an invalid shape");
+      const auto &expected = *command.expected_deployment_identity();
+      host_detail::Command decoded{CommandKind::kResetRobotPosition};
+      decoded.reset_robot_position = ProgramResetPositionRequest{
+          std::move(grant), StartId(expected.application_start_id(), "application_start_id"),
+          core::ActiveBundlePublicationGeneration(
+              Count(expected.active_publication_generation(), "active_publication_generation", 1U)),
+          core::RetainedBundleId(Str(expected.retained_bundle_id(), "retained_bundle_id")),
+          core::GraphRevision(Str(expected.graph_revision(), "graph_revision"))};
+      return decoded;
+    }
+    case Command::targets: return host_detail::Command{CommandKind::kTargets};
+    case Command::resolve_attach_active_tcp: {
+      const auto &command = Body<link::ResolveAttachActiveTcpCommand>(body);
+      host_detail::Command decoded{CommandKind::kResolveAttachActiveTcp};
+      decoded.attach_binding_id = core::ProgramBindingId(Str(command.program_binding_id(), "program_binding_id"));
+      decoded.attach_holder = DecodeTarget(*command.target());
+      return decoded;
+    }
+    case Command::read_active_tcp:
+      return host_detail::Command{Body<link::ReadActiveTcpCommand>(body).ordered().value_or(false)
+                                      ? CommandKind::kReadActiveTcpOrdered
+                                      : CommandKind::kReadActiveTcp};
+    case Command::reset_active_tcp:
+      static_cast<void>(InternalAttribution(Body<link::ResetActiveTcpCommand>(body).attribution(),
+                                            "Active TCP reset requires internal unverified attribution"));
+      return host_detail::Command{CommandKind::kResetActiveTcp};
+    case Command::query_target:
+      return QueryTarget(Body<link::QueryTargetCommand>(body));
+    case Command::query_operation: {
+      const auto &query = *Body<link::QueryOperationCommand>(body).query();
+      Require(query.schema_version() == link::ProgramOperationQuerySchema::v3,
+              "Program operation query schema is unsupported");
+      host_detail::Command decoded{CommandKind::kQueryOperation};
+      decoded.operation_query = ProgramOperationQuery{
+          core::ProgramBindingId(Str(query.program_binding_id(), "program_binding_id")),
+          core::ProgramRunNumber(Count(query.program_run_id(), "program_run_id", 1U)),
+          DecodeTarget(*query.target())};
+      return decoded;
+    }
+    case Command::control_state: return host_detail::Command{CommandKind::kControlState};
+    case Command::observation: {
+      // A wholly null cursor is the initial read: answered like the plain
+      // observation (ObservationResponseAfter returns the current projection
+      // at once for it).
+      const auto &command = Body<link::ObservationCommand>(body);
+      const auto start = OptStr(command.after_application_start_id(), "after_application_start_id");
+      const auto source_epoch = OptStr(command.after_source_epoch(), "after_source_epoch");
+      const auto source_sequence = OptCount(command.after_source_sequence(), "after_source_sequence", 0U);
+      const bool initial = !start && !source_epoch && !source_sequence;
+      const bool complete = start && source_epoch && source_sequence;
+      Require(initial || complete, "observation cursor must be wholly null or complete");
+      host_detail::Command decoded{CommandKind::kObservation};
+      if (complete) {
+        decoded.observation_cursor_supplied = true;
+        decoded.observation_after_application_start_id = core::ParseApplicationStartId(*start);
+        Require(decoded.observation_after_application_start_id.has_value(),
+                "observation cursor start identity is invalid");
+        decoded.observation_after_source_epoch = *source_epoch;
+        decoded.observation_after_source_sequence = *source_sequence;
+      }
+      return decoded;
+    }
+    case Command::events: {
+      const auto &command = Body<link::EventsCommand>(body);
+      const auto limit = Count(command.limit(), "limit", 1U);
+      Require(limit <= kMaximumEventPage, "events command exceeds its page bound");
+      host_detail::Command decoded{CommandKind::kEvents};
+      decoded.after_sequence = Count(command.after_sequence(), "after_sequence", 0U);
+      decoded.event_limit = static_cast<std::size_t>(limit);
+      return decoded;
+    }
+    case Command::read: {
+      host_detail::Command decoded{CommandKind::kRead};
+      decoded.operation_id =
+          core::OperationNumber(Count(Body<link::ReadCommand>(body).operation_id(), "operation_id", 1U));
+      return decoded;
+    }
+    case Command::read_stop: {
+      const auto &command = Body<link::ReadStopCommand>(body);
+      static_cast<void>(InternalAttribution(command.attribution(),
+                                            "Stop-status read requires internal unverified attribution"));
+      host_detail::Command decoded{CommandKind::kReadStop};
+      decoded.stop_event_id = core::StopEventId(Count(command.event_id(), "event_id", 1U));
+      if (const auto known = command.known_state(); known.has_value()) {
+        Require(*known == link::StopStatusState::pending || *known == link::StopStatusState::complete,
+                "command field known_state must name one Stop state");
+        decoded.stop_known_complete = *known == link::StopStatusState::complete;
+      }
+      return decoded;
+    }
+    case Command::get_operation_recovery: {
+      host_detail::Command decoded{CommandKind::kGetOperationRecovery};
+      decoded.operation_id = core::OperationNumber(
+          Count(Body<link::GetOperationRecoveryCommand>(body).operation_id(), "operation_id", 1U));
+      return decoded;
+    }
+    case Command::apply_operation_recovery: {
+      const auto &command = Body<link::ApplyOperationRecoveryCommand>(body);
+      host_detail::Command decoded{CommandKind::kApplyOperationRecovery};
+      decoded.operation_id = core::OperationNumber(Count(command.operation_id(), "operation_id", 1U));
+      decoded.expected_operation_revision = core::OperationRevision(
+          Count(command.expected_operation_revision(), "expected_operation_revision", 1U));
+      decoded.operation_recovery = DecodeOperationRecoveryRequest(*command.request());
+      return decoded;
+    }
+    case Command::get_runtime_scale_control: {
+      host_detail::Command decoded{CommandKind::kGetRuntimeScaleControl};
+      decoded.runtime_scale_control_selector =
+          DecodeRuntimeScaleControlSelector(*Body<link::GetRuntimeScaleControlCommand>(body).selector());
+      return decoded;
+    }
+    case Command::submit: {
+      const auto &command = Body<link::SubmitCommand>(body);
+      return OperationCommand(CommandKind::kSubmit, *command.attribution(), *command.operation(), false);
+    }
+    case Command::preview_motion: {
+      const auto &command = Body<link::PreviewMotionCommand>(body);
+      return OperationCommand(CommandKind::kPreviewMotion, *command.attribution(), *command.operation(), true);
+    }
+    case Command::read_manual_handover: {
+      const auto &command = Body<link::ReadManualHandoverCommand>(body);
+      return OperationCommand(CommandKind::kReadManualHandover, *command.attribution(),
+                              *command.operation(), true);
+    }
+    case Command::preview_capability_command: {
+      const auto &command = Body<link::PreviewCapabilityCommandCommand>(body);
+      return OperationCommand(CommandKind::kPreviewCapabilityCommand, *command.attribution(),
+                              *command.operation(), true);
+    }
+    case Command::plan_pick: {
+      const auto &command = Body<link::PlanPickCommand>(body);
+      host_detail::Command decoded{CommandKind::kPlanPick};
+      decoded.pick_planning =
+          DecodePickPlanningIntent(*command.intent(), DecodeRequestAttribution(*command.attribution()));
+      return decoded;
+    }
+    case Command::read_planning_job:
+      return PlanningJob(CommandKind::kReadPlanningJob, Body<link::ReadPlanningJobCommand>(body).job_id());
+    case Command::cancel_planning_job:
+      return PlanningJob(CommandKind::kCancelPlanningJob, Body<link::CancelPlanningJobCommand>(body).job_id());
+    case Command::release_planning_job:
+      return PlanningJob(CommandKind::kReleasePlanningJob,
+                         Body<link::ReleasePlanningJobCommand>(body).job_id());
+    case Command::plan_place: {
+      const auto &command = Body<link::PlanPlaceCommand>(body);
+      host_detail::Command decoded{CommandKind::kPlanPlace};
+      decoded.place_planning =
+          DecodePlacePlanningIntent(*command.intent(), DecodeRequestAttribution(*command.attribution()));
+      return decoded;
+    }
+    case Command::stop: {
+      const auto &command = Body<link::StopCommand>(body);
+      host_detail::Command decoded{CommandKind::kStop};
+      decoded.stop = DecodeStopIntent(*command.request(), DecodeRequestAttribution(*command.attribution()));
+      return decoded;
+    }
+    case Command::stop_program_run: {
+      const auto &command = Body<link::StopProgramRunCommand>(body);
+      const auto attribution = InternalAttribution(
+          command.attribution(), "Program-run Stop requires internal unverified attribution");
+      const auto &request = *command.request();
+      host_detail::Command decoded{CommandKind::kStopProgramRun};
+      decoded.program_run_end = core::ProgramRunEndIntentDTO{
+          DecodeRequestContext(*request.request_context()),
+          core::ProgramRunNumber(Count(request.program_run_id(), "program_run_id", 1U)), attribution};
+      return decoded;
+    }
+    case Command::release_halt: {
+      const auto &command = Body<link::ReleaseHaltCommand>(body);
+      static_cast<void>(InternalAttribution(command.attribution(), "Halt release requires internal attribution"));
+      host_detail::Command decoded{CommandKind::kReleaseHalt};
+      decoded.program_run_id = core::ProgramRunNumber(Count(command.program_run_id(), "program_run_id", 1U));
+      decoded.expected_hold_revision = Count(command.expected_hold_revision(), "expected_hold_revision", 0U);
+      return decoded;
+    }
+    case Command::stop_all: {
+      const auto &command = Body<link::StopAllCommand>(body);
+      return CellWideStop(CommandKind::kStopAll, *command.attribution(), *command.request());
+    }
+    case Command::halt: {
+      const auto &command = Body<link::HaltCommand>(body);
+      return CellWideStop(CommandKind::kHalt, *command.attribution(), *command.request());
+    }
+    case Command::cell_stop: {
+      const auto &command = Body<link::CellStopCommand>(body);
+      return CellWideStop(CommandKind::kCellStop, *command.attribution(), *command.request());
+    }
+    case Command::recognized_stop: {
+      const auto &command = Body<link::RecognizedStopCommand>(body);
+      std::string_view route;
+      switch (command.recognized_route()) {
+        case link::RecognizedStopRoute::stops: route = "/api/execution/stops"; break;
+        case link::RecognizedStopRoute::stop_all: route = "/api/execution/stop-all"; break;
+        case link::RecognizedStopRoute::halt: route = "/api/execution/halt"; break;
+        default: Fail("recognized Stop command names an unknown route");
+      }
+      host_detail::Command decoded{CommandKind::kRecognizedStop};
+      decoded.recognized_stop = RecognizedStopCommand{
+          Key(command.request_key(), "request_key"), DecodeRequestAttribution(*command.attribution()),
+          std::string(route), Str(command.reason(), "reason"), OptStr(command.source_label(), "source_label")};
+      return decoded;
+    }
+    case Command::read_component_model: return host_detail::Command{CommandKind::kReadComponentModel};
+    case Command::component_recovery_preflight: {
+      host_detail::Command decoded{CommandKind::kComponentRecoveryPreflight};
+      decoded.component_id =
+          Str(Body<link::ComponentRecoveryPreflightCommand>(body).request()->component_id(), "component_id");
+      return decoded;
+    }
+    case Command::component_action:
+      return ComponentAction(*Body<link::ComponentActionCommand>(body).request());
+    case Command::set_rule_active: {
+      const auto &command = Body<link::SetRuleActiveCommand>(body);
+      host_detail::Command decoded{CommandKind::kSetRuleActive};
+      decoded.rule_id = core::InterruptPolicyId(Str(command.rule_id(), "rule_id"));
+      decoded.rule_active = command.active();
+      return decoded;
+    }
+    case Command::reset_rule_activation: return host_detail::Command{CommandKind::kResetRuleActivation};
+    case Command::clear_outside_change: {
+      const auto &command = Body<link::ClearOutsideChangeCommand>(body);
+      host_detail::Command decoded{CommandKind::kClearOutsideChange};
+      decoded.outside_change_output = core::IoSignalId{
+          core::ControllableComponentId(Str(command.controllable_component_id(), "controllable_component_id")),
+          Str(command.signal_name(), "signal_name")};
+      return decoded;
+    }
+    case Command::set_io_output: {
+      const auto &request = *Body<link::SetIoOutputCommand>(body).request();
+      const bool manual = ManualOrigin(request.origin(), "set I/O output");
+      auto [signal, value] = DecodeIoOutputWrite(request.signal_id(), *request.value(), "set I/O output");
+      host_detail::Command decoded{CommandKind::kSetIoOutput};
+      decoded.io_output_signal = std::move(signal);
+      decoded.io_output_value = value;
+      decoded.io_output_manual = manual;
+      return decoded;
+    }
+    case Command::set_io_outputs: {
+      // OD-432: `outputs` [{signal_id, value}] of ONE component, one write.
+      const auto &request = *Body<link::SetIoOutputsCommand>(body).request();
+      host_detail::Command decoded{CommandKind::kSetIoOutputs};
+      decoded.io_output_manual = ManualOrigin(request.origin(), "set I/O outputs");
+      const auto &outputs = *request.outputs();
+      Require(outputs.size() != 0U && outputs.size() <= 64U, "set I/O outputs names 1 to 64 outputs");
+      decoded.io_outputs.reserve(outputs.size());
+      for (const auto *output : outputs) {
+        auto write = DecodeIoOutputWrite(output->signal_id(), *output->value(), "set I/O outputs");
+        Require(decoded.io_outputs.empty() || decoded.io_outputs.front().first.controllable_component_id ==
+                                                  write.first.controllable_component_id,
+                "set I/O outputs names outputs of more than one component");
+        for (const auto &[named, ignored] : decoded.io_outputs)
+          Require(!(named == write.first), "set I/O outputs names an output twice");
+        decoded.io_outputs.push_back(std::move(write));
+      }
+      return decoded;
+    }
+    case Command::set_runtime_scale_control: {
+      const auto &command = Body<link::SetRuntimeScaleControlCommand>(body);
+      const auto attribution = DecodeRequestAttribution(*command.attribution());
+      const auto &request = *command.request();
+      const double scale = Finite(request.scale(), "scale");
+      Require(scale >= 0.0 && scale <= 1.0, "runtime scale must be in the closed interval [0, 1]");
+      host_detail::Command decoded{CommandKind::kSetRuntimeScaleControl};
+      decoded.runtime_scale_control = core::RuntimeScaleControlRequestDTO{
+          DecodeRequestContext(*request.request_context()),
+          DecodeRuntimeScaleControlSelector(*request.selector()),
+          core::RuntimeScaleControlGeneration(
+              Count(request.expected_control_generation(), "expected_control_generation", 0U)),
+          scale, attribution};
+      return decoded;
+    }
+    case Command::reset: {
+      const auto &command = Body<link::ResetCommand>(body);
+      host_detail::Command decoded{CommandKind::kReset};
+      decoded.control =
+          DecodeOperationControlRequest(*command.request(), DecodeRequestAttribution(*command.attribution()));
+      return decoded;
+    }
+    case Command::cell_admission_get:
+      return CellAdmission(detail::DecodeCellAdmissionBody(Body<link::CellAdmissionGetCommand>(body)));
+    case Command::cell_admission_acquire:
+      return CellAdmission(detail::DecodeCellAdmissionBody(Body<link::CellAdmissionAcquireCommand>(body)));
+    case Command::cell_admission_update_readiness:
+      return CellAdmission(
+          detail::DecodeCellAdmissionBody(Body<link::CellAdmissionUpdateReadinessCommand>(body)));
+    case Command::cell_admission_release:
+      return CellAdmission(detail::DecodeCellAdmissionBody(Body<link::CellAdmissionReleaseCommand>(body)));
+    case Command::cell_admission_recovery_receipt:
+      return CellAdmission(
+          detail::DecodeCellAdmissionBody(Body<link::CellAdmissionRecoveryReceiptCommand>(body)));
+    case Command::cell_admission_publish_operator_alarm_attention:
+      return CellAdmission(detail::DecodeCellAdmissionBody(
+          Body<link::CellAdmissionPublishOperatorAlarmAttentionCommand>(body)));
+    default:
+      break;
   }
-  std::optional<std::string> reason;
-  if (value.find_object_member("reason") != nullptr) {
-    reason = OptionalBoundedText(value, "reason", kMaximumReasonBytes);
-  }
-  return core::StopIntentDTO{
-      DecodeRequestContext(Member(value, "request_context")),
-      std::move(selector), std::move(reason), attribution};
+  Fail("execution command kind is unsupported");
 }
 
-[[nodiscard]] core::ProgramRunEndIntentDTO
-DecodeProgramRunEndIntent(const CanonicalValue &value,
-                          const core::RequestAttributionDTO &attribution) {
-  RequireExactObjectSize(value, 2U, "Program-run end intent");
-  return core::ProgramRunEndIntentDTO{
-      DecodeRequestContext(Member(value, "request_context")),
-      core::ProgramRunNumber(Counter(value, "program_run_id", 1U)), attribution};
-}
-
-[[nodiscard]] core::FullStopIntentDTO
-DecodeFullStopIntent(const CanonicalValue &value,
-                     const core::RequestAttributionDTO &attribution) {
-  RequireExactObjectSize(value, 1U, "cell-wide Stop intent");
-  return core::FullStopIntentDTO{
-      DecodeRequestContext(Member(value, "request_context")), attribution};
-}
-
-[[nodiscard]] core::RuntimeScaleControlSelectorDTO
-DecodeRuntimeScaleControlSelector(const CanonicalValue &value) {
-  if (value.find_object_member("group_targets") == nullptr) {
-    RequireExactObjectSize(value, 3U, "runtime-scale control selector");
-    return core::RuntimeScaleControlSelectorDTO{
-        core::ProgramBindingId(Text(value, "program_binding_id")),
-        core::ControllableComponentId(Text(value, "component_id")),
-        core::CommandTargetId(Text(value, "command_target_id"))};
-  }
-  RequireExactObjectSize(value, 2U, "runtime-scale group selector");
-  const auto &targets = Array(value, "group_targets");
-  Require(targets.size() >= 2U &&
-              targets.size() <= core::kMaxOperationParticipants,
-          "runtime-scale group selector target count is out of bounds");
-  std::vector<core::RuntimeScaleControlTargetDTO> decoded;
-  decoded.reserve(targets.size());
-  for (const auto &target : targets) {
-    RequireExactObjectSize(target, 2U, "runtime-scale group target");
-    core::RuntimeScaleControlTargetDTO item{
-        core::ControllableComponentId(Text(target, "component_id")),
-        core::CommandTargetId(Text(target, "command_target_id"))};
-    Require(std::none_of(decoded.begin(), decoded.end(),
-                         [&](const auto &prior) { return prior == item; }),
-            "runtime-scale group selector contains duplicate targets");
-    decoded.push_back(std::move(item));
-  }
-  return core::RuntimeScaleControlSelectorDTO{
-      core::ProgramBindingId(Text(value, "program_binding_id")),
-      core::ControllableComponentId(""), core::CommandTargetId(""), std::move(decoded)};
-}
-
-[[nodiscard]] core::RuntimeScaleControlRequestDTO
-DecodeRuntimeScaleControlRequest(
-    const CanonicalValue &value,
-    const core::RequestAttributionDTO &attribution) {
-  RequireExactObjectSize(value, 4U, "runtime-scale control request");
-  const double scale = Number(value, "scale");
-  Require(scale >= 0.0 && scale <= 1.0,
-          "runtime scale must be in the closed interval [0, 1]");
-  return core::RuntimeScaleControlRequestDTO{
-      DecodeRequestContext(Member(value, "request_context")),
-      DecodeRuntimeScaleControlSelector(Member(value, "selector")),
-      core::RuntimeScaleControlGeneration(
-          Counter(value, "expected_control_generation", 0U)),
-      scale, attribution};
-}
-
-[[nodiscard]] core::RecoveryAction
-DecodeRecoveryAction(const std::string_view value) {
-  if (value == "retry_motion_from_current_state") {
-    return core::RecoveryAction::kRetryMotionFromCurrentState;
-  }
-  if (value == "acknowledge_and_continue") {
-    return core::RecoveryAction::kAcknowledgeAndContinue;
-  }
-  if (value == "retry_after_scene_repair") {
-    return core::RecoveryAction::kRetryAfterSceneRepair;
-  }
-  if (value == "replan_from_stopped_state") {
-    return core::RecoveryAction::kReplanFromStoppedState;
-  }
-  if (value == "close_operation") {
-    return core::RecoveryAction::kCloseOperation;
-  }
-  if (value == "reset_cycle") {
-    return core::RecoveryAction::kResetCycle;
-  }
-  Fail("operation recovery action is unsupported");
-}
-
-[[nodiscard]] core::KernelRecoveryActionRequestDTO
-DecodeOperationRecoveryRequest(const CanonicalValue &value) {
-  const bool has_fresh_motion_attempt =
-      value.find_object_member("fresh_motion_attempt") != nullptr;
-  RequireExactObjectSize(value, has_fresh_motion_attempt ? 8U : 7U,
-                         "operation recovery request");
-  return core::KernelRecoveryActionRequestDTO{
-      RequestKeyMember(value, "request_key"),
-      DecodeRecoveryAction(Text(value, "action")),
-      Text(value, "principal_id", true),
-      Counter(value, "expected_assessment_revision", 1U),
-      Counter(value, "expected_control_command_epoch", 0U),
-      Counter(value, "expected_execution_id", 1U),
-      Text(value, "reason", true),
-      has_fresh_motion_attempt ? Boolean(value, "fresh_motion_attempt")
-                               : false};
-}
+// ===========================================================================
+// Lanes
 
 /// Commands whose addressed-Kernel entry takes its submission ordering. A
 /// motion-preview session (and pick/place planning built on one) retains that
@@ -1171,1048 +2132,8 @@ DecodeOperationRecoveryRequest(const CanonicalValue &value) {
       component_manager::detail::ProgramResetClaimAcquireRequest>(packet.request);
 }
 
-namespace {
-
-/// The Program runner's current cycle status carried by a Reset position
-/// command (OD-139); the Kernel validates it in memory.
-core::ProgramCycleStatusDTO ProgramCycleStatusMember(const CanonicalValue &root,
-                                                     std::string_view name) {
-  const auto &status = Member(root, name);
-  RequireExactObjectSize(status, 6U, "Program cycle status");
-  const auto state_text = Text(status, "state", false);
-  std::optional<core::ProgramCycleStateDTO> state;
-  for (const auto candidate : {core::ProgramCycleStateDTO::kIdleAfterReset,
-                               core::ProgramCycleStateDTO::kStarting,
-                               core::ProgramCycleStateDTO::kRunning,
-                               core::ProgramCycleStateDTO::kStopping,
-                               core::ProgramCycleStateDTO::kTerminalAwaitingReset,
-                               core::ProgramCycleStateDTO::kInterventionOrRecovery,
-                               core::ProgramCycleStateDTO::kResetting,
-                               core::ProgramCycleStateDTO::kRecoveryRequired})
-    if (core::to_string(candidate) == state_text) state = candidate;
-  Require(state.has_value(), "Program cycle status has an unknown state");
-  const auto cycle_claim = OptionalCounter(status, "cycle_claim_generation", 1U);
-  const auto reference = OptionalText(status, "terminal_or_settlement_reference");
-  std::optional<core::AcceptedProgramResetDTO> accepted;
-  if (const auto &reset = Member(status, "accepted_reset");
-      !std::holds_alternative<std::nullptr_t>(reset.storage())) {
-    RequireExactObjectSize(reset, 5U, "accepted Program Reset");
-    const auto reset_claim = OptionalCounter(reset, "reset_claim_generation", 1U);
-    accepted = core::AcceptedProgramResetDTO{
-        RequestKeyMember(reset, "request_key"),
-        core::ContentDigest(Text(reset, "request_payload_digest", false)),
-        Boolean(reset, "reload_initial_scene"), Boolean(reset, "reset_robot_position"),
-        reset_claim ? std::optional{core::CellAdmissionClaimGeneration(*reset_claim)}
-                    : std::nullopt};
-  }
-  return core::ProgramCycleStatusDTO{
-      Counter(status, "cycle_generation", 1U), *state, OptionalRun(status),
-      cycle_claim ? std::optional{core::CellAdmissionClaimGeneration(*cycle_claim)}
-                  : std::nullopt,
-      reference ? std::optional{core::ContentDigest(*reference)} : std::nullopt,
-      std::move(accepted)};
-}
-
-std::uint64_t IoCounter(const CanonicalValue& object, std::string_view name,
-                        std::uint64_t minimum) {
-  const auto& value = Member(object, name);
-  Require(value.is_string(), "I/O counter must be a canonical decimal string");
-  const auto& text = value.as_string();
-  Require(!text.empty() && text.size() <= 20U &&
-              (text.size() == 1U || text.front() != '0'),
-          "I/O counter is not canonical unsigned decimal");
-  std::uint64_t result{};
-  const auto parsed = std::from_chars(text.data(), text.data() + text.size(), result);
-  Require(parsed.ec == std::errc{} && parsed.ptr == text.data() + text.size() &&
-              result >= minimum,
-          "I/O counter exceeds its unsigned range");
-  return result;
-}
-
-}  // namespace
-
-core::IoWatchRegistrationDTO DecodeIoWatchRegistration(const CanonicalValue& value) {
-  RequireExactObjectSize(value, 3U, "I/O watch registration");
-  const auto& scope = Member(value, "scope");
-  RequireExactObjectSize(scope, 2U, "I/O watch scope");
-  const auto& node = Member(scope, "node");
-  RequireExactObjectSize(node, 2U, "I/O watch node scope");
-  core::ProgramNodeExecutionScopeDTO node_scope{
-      core::ProgramNodeInstanceId(Text(node, "node_instance_id")),
-      core::NodeAttemptNumber(Counter(node, "node_attempt_id", 1U))};
-  Require(core::valid_program_node_execution_scope(node_scope),
-          "I/O watch node scope is invalid");
-  return {IoCounter(value, "catalog_generation", 1U),
-          IoCounter(value, "registration_id", 1U),
-          {core::ProgramRunNumber(Counter(scope, "program_run_id", 1U)),
-           std::move(node_scope)}};
-}
-
-namespace {
-
-core::ProgramIoWatchScopeReleaseRequestDTO
-DecodeIoWatchScopeRelease(const CanonicalValue &request) {
-  RequireExactObjectSize(request, 6U, "I/O watch scope release");
-  Require(Text(request, "schema_version") ==
-              "manyforge.io_watch_scope_release.v2",
-          "I/O watch scope release schema is unsupported");
-  core::ProgramNodeExecutionScopeDTO node{
-      core::ProgramNodeInstanceId(Text(request, "node_instance_id")),
-      core::NodeAttemptNumber(Counter(request, "node_attempt_id", 1U))};
-  Require(core::valid_program_node_execution_scope(node),
-          "I/O watch node scope is invalid");
-  return {core::ProgramBindingId(Text(request, "program_binding_id")),
-          core::CellAdmissionClaimGeneration(
-              Counter(request, "claim_generation", 1U)),
-          core::ProgramRunNumber(Counter(request, "program_run_id", 1U)),
-          std::move(node)};
-}
-
-core::IoProgramBlackboardPublicationDTO
-DecodeBlackboardPublication(const CanonicalValue &request) {
-  RequireExactObjectSize(request, 10U, "Program BB publication");
-  Require(Text(request, "schema_version") ==
-              "manyforge.program_bbkey_publication.v2",
-          "Program BB publication schema is unsupported");
-  const auto &claim = Member(request, "claim_generation");
-  const auto &run = Member(request, "program_run_id");
-  Require(claim.is_null() == run.is_null(),
-          "Program BB Run and claim must both be present or both null");
-  std::optional<core::CellAdmissionClaimGeneration> claim_generation;
-  std::optional<core::ProgramRunNumber> program_run_id;
-  if (!claim.is_null()) {
-    claim_generation = core::CellAdmissionClaimGeneration(
-        Counter(request, "claim_generation", 1U));
-    program_run_id = core::ProgramRunNumber(Counter(request, "program_run_id", 1U));
-  }
-  const auto kind = Text(request, "kind");
-  Require(kind == "baseline" || kind == "update",
-          "Program BB publication kind is unsupported");
-  std::vector<core::IoBlackboardValueDTO> values;
-  std::string previous;
-  for (const auto &row : Array(request, "values")) {
-    RequireExactObjectSize(row, 3U, "Program BB value");
-    auto name = Text(row, "name");
-    Require(previous < name,
-            "Program BB value names must be unique and canonical-sorted");
-    previous = name;
-    const auto type = Text(row, "value_type");
-    core::IoConditionValueKind value_kind =
-        core::IoConditionValueKind::kBoolean;
-    if (type == "bool")
-      value_kind = core::IoConditionValueKind::kBoolean;
-    else if (type == "float64")
-      value_kind = core::IoConditionValueKind::kFloat64;
-    else if (type == "string")
-      value_kind = core::IoConditionValueKind::kString;
-    else if (type == "int64")
-      value_kind = core::IoConditionValueKind::kInt64;
-    else
-      Fail("Program BB value type is unsupported");
-    std::optional<core::IoConditionValueDTO> value;
-    if (Member(row, "value").is_null()) {
-      // Truthful unset key: its declared type is retained independently.
-    } else if (type == "bool")
-      value = core::IoConditionValueDTO{Boolean(row, "value")};
-    else if (type == "float64")
-      value = core::IoConditionValueDTO{Number(row, "value")};
-    else if (type == "string") {
-      const auto &text = Member(row, "value");
-      Require(text.is_string(), "Program BB string value has the wrong type");
-      value = core::IoConditionValueDTO{
-          text.as_string()}; // Complete packet bounds the payload.
-    } else if (type == "int64") {
-      const auto &text = Member(row, "value");
-      Require(text.is_string() && !text.as_string().empty() &&
-                  text.as_string().size() <= 20U,
-              "Program BB int64 must be canonical signed decimal");
-      const auto &bytes = text.as_string();
-      std::int64_t integer{};
-      const auto parsed =
-          std::from_chars(bytes.data(), bytes.data() + bytes.size(), integer);
-      Require(parsed.ec == std::errc{} &&
-                  parsed.ptr == bytes.data() + bytes.size() &&
-                  std::to_string(integer) == bytes,
-              "Program BB int64 is noncanonical or outside its signed range");
-      value = core::IoConditionValueDTO{integer};
-    }
-    values.push_back({std::move(name), value_kind, std::move(value)});
-  }
-  return {
-      {Counter(request, "cycle_generation", 1U), std::move(claim_generation),
-       std::move(program_run_id),
-       core::ProgramBindingId(Text(request, "program_binding_id")),
-       core::ActiveBundlePublicationGeneration(
-           Counter(request, "active_publication_generation", 1U))},
-      kind == "baseline" ? core::IoBlackboardPublicationKind::kBaseline
-                         : core::IoBlackboardPublicationKind::kUpdate,
-      IoCounter(request, "message_sequence", 1U),
-      IoCounter(request, "previous_sequence", 0U),
-      std::move(values),
-      0}; // Kernel replaces this with the trusted receiver clock at admission.
-}
-
-} // namespace
-
-std::vector<core::ProgramMockSimulationSignalDTO>
-DecodeProgramMockSimulationSignals(const CanonicalValue& rows) {
-  Require(rows.is_array() && !rows.as_array().empty(), "Mock simulation signals must be a nonempty array");
-  std::vector<core::ProgramMockSimulationSignalDTO> result;
-  result.reserve(rows.as_array().size());
-  for (const auto& row : rows.as_array()) {
-    RequireExactObjectSize(row, 3U, "Mock simulation row");
-    const auto& selector = Member(row, "signal");
-    RequireExactObjectSize(selector, 2U, "Mock simulation selector");
-    std::optional<core::ProgramMockSimulationChangeDTO> change;
-    if (const auto& value = Member(row, "change"); !value.is_null()) {
-      RequireExactObjectSize(value, 2U, "Mock simulation change");
-      change = core::ProgramMockSimulationChangeDTO{Counter(value, "after_ms", 0U), Boolean(value, "value")};
-    }
-    core::ProgramMockSimulationSignalDTO next{
-        {core::ControllableComponentId(Text(selector, "component_id")),
-         Text(selector, "signal_name")}, Boolean(row, "start_value"), change};
-    if (!result.empty()) {
-      const auto& previous = result.back();
-      Require(previous.signal < next.signal,
-              "Mock simulation selectors must be sorted and unique");
-    }
-    result.push_back(std::move(next));
-  }
-  return result;
-}
-
-[[nodiscard]] Command DecodeCommand(std::string_view bytes) {
-  Require(!bytes.empty() && bytes.size() <= kMaximumPacketBytes,
-          "execution command packet is empty or oversized");
-  CanonicalValue root;
-  try {
-    root = deployment::parse_strict_json_model_yaml(bytes).root();
-  } catch (const std::exception &error) {
-    Fail("execution command is not strict JSON: " + std::string(error.what()));
-  }
-  Require(content_identity::canonical_json(root) == bytes,
-          "execution command must use canonical JSON encoding");
-  Require(root.is_object(), "execution command root must be an object");
-  Require(Text(root, "api_version") == kCommandApiVersion,
-          "execution command API version is unsupported");
-  const auto command = Text(root, "command");
-  if (command == "publish_program_bbkeys") {
-    RequireExactObjectSize(root, 4U, "Program BB publication command");
-    const auto attribution =
-        DecodeRequestAttribution(Member(root, "attribution"));
-    Require(attribution.transport == core::RequestTransportDTO::kInternal &&
-                attribution.assurance ==
-                    core::RequestAssuranceDTO::kUnverified &&
-                !attribution.principal_id.has_value(),
-            "Program BB publication requires internal owner attribution");
-    Command decoded{CommandKind::kPublishProgramBlackboard};
-    decoded.blackboard_publication =
-        DecodeBlackboardPublication(Member(root, "request"));
-    return decoded;
-  }
-  if (command == "set_mock_io_run_paused") {
-    RequireExactObjectSize(root, 4U, "Run Mock simulation clock command");
-    const auto attribution = DecodeRequestAttribution(Member(root, "attribution"));
-    Require(attribution.transport == core::RequestTransportDTO::kInternal &&
-                attribution.assurance == core::RequestAssuranceDTO::kUnverified &&
-                !attribution.principal_id.has_value(), "Run Mock simulation requires internal owner attribution");
-    const auto& request = Member(root, "request");
-    RequireExactObjectSize(request, 7U, "Run Mock simulation clock request");
-    Require(Text(request, "schema_version") == "manyforge.mock_io_run_pause.v2",
-            "Run Mock simulation clock schema is unsupported");
-    std::vector<core::ProgramNodeInstanceId> held_nodes;
-    for (const auto& value : Array(request, "held_node_instance_ids")) {
-      const auto* id = std::get_if<std::string>(&value.storage());
-      Require(id && !id->empty() && id->size() <= 128U && id->find('\0') == std::string::npos &&
-                  (held_nodes.empty() || held_nodes.back().value() < *id),
-              "Run Mock simulation held mask must contain canonical unique captured node IDs");
-      held_nodes.emplace_back(*id);
-    }
-    Command decoded{CommandKind::kSetMockIoRunPaused};
-    decoded.mock_run_simulation_pause = core::ProgramRunMockSimulationPauseRequestDTO{
-        {core::ProgramBindingId(Text(request, "program_binding_id")),
-         core::CellAdmissionClaimGeneration(Counter(request, "claim_generation", 1U)),
-         core::ProgramRunNumber(Counter(request, "program_run_id", 1U))},
-        IoCounter(request, "run_revision", 1U), Boolean(request, "paused"), std::move(held_nodes)};
-    return decoded;
-  }
-  if (command == "start_mock_io_node_simulation" || command == "end_mock_io_node_simulation") {
-    RequireExactObjectSize(root, 4U, "Node Mock simulation command");
-    const auto attribution = DecodeRequestAttribution(Member(root, "attribution"));
-    Require(attribution.transport == core::RequestTransportDTO::kInternal &&
-                attribution.assurance == core::RequestAssuranceDTO::kUnverified &&
-                !attribution.principal_id.has_value(), "Node Mock simulation requires internal owner attribution");
-    const auto& request = Member(root, "request");
-    const bool ending = command == "end_mock_io_node_simulation";
-    RequireExactObjectSize(request, ending ? 7U : 8U, "Node Mock simulation request");
-    Require(Text(request, "schema_version") == (ending ? "manyforge.mock_io_node_end.v2" : "manyforge.mock_io_node_start.v3"),
-            "Node Mock simulation schema is unsupported");
-    core::ProgramNodeExecutionScopeDTO node{core::ProgramNodeInstanceId(Text(request, "node_instance_id")),
-                                           core::NodeAttemptNumber(Counter(request, "node_attempt_id", 1U))};
-    Require(core::valid_program_node_execution_scope(node), "Node Mock simulation scope is invalid");
-    core::ProgramNodeMockSimulationScopeDTO scope{
-        core::ProgramBindingId(Text(request, "program_binding_id")),
-        core::CellAdmissionClaimGeneration(Counter(request, "claim_generation", 1U)),
-        core::ProgramRunNumber(Counter(request, "program_run_id", 1U)), std::move(node),
-        IoCounter(request, "node_start_index", 1U)};
-    Command decoded{ending ? CommandKind::kEndMockIoNodeSimulation : CommandKind::kStartMockIoNodeSimulation};
-    if (ending) decoded.mock_node_simulation_end = std::move(scope);
-    else decoded.mock_node_simulation = core::ProgramNodeMockSimulationRequestDTO{
-        std::move(scope), DecodeProgramMockSimulationSignals(Member(request, "signals"))};
-    return decoded;
-  }
-  if (command == "set_mock_io_input") {
-    RequireExactObjectSize(root, 4U, "Mock input command");
-    const auto attribution =
-        DecodeRequestAttribution(Member(root, "attribution"));
-    Require(attribution.transport == core::RequestTransportDTO::kInternal &&
-                attribution.assurance ==
-                    core::RequestAssuranceDTO::kUnverified &&
-                !attribution.principal_id.has_value(),
-            "Mock input commands require internal owner attribution");
-    const auto &request = Member(root, "request");
-    RequireExactObjectSize(request, 5U, "Mock input request");
-    Require(Text(request, "schema_version") == "manyforge.mock_io_input_request.v3",
-            "Mock input request schema is unsupported");
-    // Validate before nested aggregate construction so refusal unwinds only
-    // independent owning locals, preserving the original field order.
-    auto binding = core::ProgramBindingId(Text(request, "program_binding_id"));
-    const auto &signal = Member(request, "signal");
-    RequireExactObjectSize(signal, 2U, "Mock input signal");
-    core::ProgramSignalReferenceDTO reference{
-        core::ControllableComponentId(Text(signal, "component_id")),
-        Text(signal, "signal_name")};
-    auto source_epoch =
-        core::IoSourceIncarnation(Text(request, "expected_source_epoch"));
-    const auto value = Boolean(request, "value");
-    Command decoded{CommandKind::kSetMockIoInput};
-    decoded.mock_io_input_set = MockIoInputSetRequest{
-        {std::move(binding), std::nullopt, {}, {}, {},
-         std::move(reference)},
-        std::move(source_epoch), value};
-    return decoded;
-  }
-  if (command == "set_carried_object_lost") {
-    RequireExactObjectSize(root, 4U, "carried-object-lost signal command");
-    const auto attribution =
-        DecodeRequestAttribution(Member(root, "attribution"));
-    Require(attribution.transport == core::RequestTransportDTO::kInternal &&
-                attribution.assurance ==
-                    core::RequestAssuranceDTO::kUnverified &&
-                !attribution.principal_id.has_value(),
-            "carried-object-lost signal requires internal owner attribution");
-    const auto &request = Member(root, "request");
-    RequireExactObjectSize(request, 7U, "carried-object-lost signal request");
-    CarriedObjectLostSetRequest decoded_request{
-        core::ControllableComponentId(Text(request, "controllable_component_id")),
-        core::CommandTargetId(Text(request, "command_target_id")),
-        Boolean(request, "level"),
-        OptionalText(request, "carried_object_attachment_id"),
-        OptionalText(request, "scene_resource_id"),
-        OptionalText(request, "loss_event_id"),
-        OptionalText(request, "set_key")};
-    const bool identified = decoded_request.carried_object_attachment_id &&
-                            decoded_request.scene_resource_id &&
-                            decoded_request.loss_event_id;
-    const bool anonymous = !decoded_request.carried_object_attachment_id &&
-                           !decoded_request.scene_resource_id &&
-                           !decoded_request.loss_event_id &&
-                           !decoded_request.set_key;
-    Require(decoded_request.level ? identified : anonymous,
-            "carried-object-lost signal names its attachment, object and loss "
-            "event iff the level is true (and a key only then)");
-    Command decoded{CommandKind::kSetCarriedObjectLost};
-    decoded.carried_object_lost_set = std::move(decoded_request);
-    return decoded;
-  }
-  if (command == "register_io_watch" || command == "read_io_watch" ||
-      command == "release_io_watch") {
-    RequireExactObjectSize(root, 4U, "I/O watch command");
-    const auto attribution = DecodeRequestAttribution(Member(root, "attribution"));
-    Require(attribution.transport == core::RequestTransportDTO::kInternal &&
-                attribution.assurance == core::RequestAssuranceDTO::kUnverified &&
-                !attribution.principal_id.has_value(),
-            "I/O watch commands require internal owner attribution");
-    if (command != "register_io_watch") {
-      Command decoded{command == "read_io_watch"
-                          ? CommandKind::kReadIoWatch
-                          : CommandKind::kReleaseIoWatch};
-      if (command == "release_io_watch" &&
-          root.find_object_member("scope_request"))
-        decoded.io_watch_scope_release =
-            DecodeIoWatchScopeRelease(Member(root, "scope_request"));
-      else
-        decoded.io_watch_registration =
-            DecodeIoWatchRegistration(Member(root, "registration"));
-      return decoded;
-    }
-    const auto &request = Member(root, "request");
-    RequireExactObjectSize(request, 9U, "I/O watch request");
-    // v4 (S1.7): `trigger` level | edge (D8). An older version is refused.
-    Require(Text(request, "schema_version") == "manyforge.io_watch_request.v4",
-            "I/O watch request schema is unsupported; send manyforge.io_watch_request.v4");
-    const auto trigger_text = Text(request, "trigger");
-    Require(trigger_text == "level" || trigger_text == "edge",
-            "I/O watch trigger must be level or edge");
-    const auto& condition = Member(request, "condition");
-    RequireExactObjectSize(condition, 2U, "I/O watch condition");
-    RequireExactObjectSize(Member(request, "signal"), 2U, "I/O watch signal");
-    core::ProgramNodeExecutionScopeDTO node{
-        core::ProgramNodeInstanceId(Text(request, "node_instance_id")),
-        core::NodeAttemptNumber(Counter(request, "node_attempt_id", 1U))};
-    Require(core::valid_program_node_execution_scope(node), "I/O watch node scope is invalid");
-    Command decoded{CommandKind::kRegisterIoWatch};
-    decoded.io_watch_condition_unsupported = Text(condition, "kind") != "level";
-    decoded.io_watch_request = core::ProgramIoWatchRequestDTO{
-        core::ProgramBindingId(Text(request, "program_binding_id")),
-        core::CellAdmissionClaimGeneration(Counter(request, "claim_generation", 1U)),
-        core::ProgramRunNumber(Counter(request, "program_run_id", 1U)), std::move(node),
-        {core::ControllableComponentId(Text(Member(request, "signal"), "component_id")),
-         Text(Member(request, "signal"), "signal_name")},
-        Boolean(condition, "expected_value"),
-        trigger_text == "edge" ? core::IoWatchTrigger::kEdge : core::IoWatchTrigger::kLevel};
-    return decoded;
-  }
-  if (command == "stop_program_selection" ||
-      command == "start_program_selection" ||
-      command == "release_program_selection") {
-    const bool start = command == "start_program_selection";
-    const bool release = command == "release_program_selection";
-    RequireExactObjectSize(root, (start || release) ? 5U : 4U,
-                           "Program selection command");
-    const auto attribution =
-        DecodeRequestAttribution(Member(root, "attribution"));
-    // A Stop comes from any caller and records its principal (K-10); Run
-    // and Resume are the Program owner's.
-    Require(!(start || release) ||
-                (attribution.transport == core::RequestTransportDTO::kInternal &&
-                 attribution.assurance ==
-                     core::RequestAssuranceDTO::kUnverified &&
-                 !attribution.principal_id.has_value()),
-            "Program selection requires internal owner attribution");
-    const auto &request = Member(root, "request");
-    const bool node_release = request.find_object_member("node_instance_id") != nullptr;
-    Require(!node_release || release,
-            "exact node selection is exclusive to individual hold release");
-    // OD-342: a Program node's own Stop names the node (stopped_by:
-    // program); only the Program owner sends it, and only for a Stop.
-    const bool program_stop =
-        request.find_object_member("stopped_by_node_instance_id") != nullptr;
-    Require(!program_stop || (!start && !release),
-            "a Program node attribution names only a Stop");
-    Require(!program_stop ||
-                (attribution.transport == core::RequestTransportDTO::kInternal &&
-                 attribution.assurance == core::RequestAssuranceDTO::kUnverified &&
-                 !attribution.principal_id.has_value()),
-            "a Program node Stop requires internal owner attribution");
-    RequireExactObjectSize(request, (node_release || program_stop) ? 5U : 4U,
-                           "Program selection request");
-    Require(Text(request, "schema_version") ==
-                "manyforge.program_execution_selection.v3",
-            "Program selection request schema is unsupported");
-    Command decoded{start   ? CommandKind::kStartProgramSelection
-                    : release ? CommandKind::kReleaseProgramSelection
-                              : CommandKind::kStopProgramSelection};
-    decoded.program_selection = core::ProgramExecutionSelectionRequestDTO{
-        DecodeRequestContext(Member(request, "request_context")),
-        core::ProgramRunNumber(Counter(request, "program_run_id", 1U)),
-        TextArray(request, "group_ids", core::kMaxProgramExecutionGroups),
-        attribution};
-    if (node_release) {
-      Require(decoded.program_selection->group_ids.empty(),
-              "individual hold release cannot mix node and group selectors");
-      decoded.program_selection->node_instance_id =
-          core::ProgramNodeInstanceId(Text(request, "node_instance_id"));
-    }
-    if (program_stop)
-      decoded.program_selection->stopped_by_node_instance_id =
-          core::ProgramNodeInstanceId(Text(request, "stopped_by_node_instance_id"));
-    if (start || release)
-      decoded.expected_hold_revision =
-          Counter(root, "expected_hold_revision", 0U);
-    return decoded;
-  }
-  if (command == "check_program_node_motion_attention") {
-    RequireExactObjectSize(root, 4U, "Program node motion-attention check");
-    const auto attribution =
-        DecodeRequestAttribution(Member(root, "attribution"));
-    Require(attribution.transport == core::RequestTransportDTO::kInternal &&
-                attribution.assurance ==
-                    core::RequestAssuranceDTO::kUnverified &&
-                !attribution.principal_id.has_value(),
-            "Program node check requires internal owner attribution");
-    const auto &request = Member(root, "request");
-    RequireExactObjectSize(request, 4U, "Program node check request");
-    Require(Text(request, "schema_version") ==
-                "manyforge.program_node_motion_attention_check.v2",
-            "Program node check request schema is unsupported");
-    Command decoded{CommandKind::kCheckProgramNodeMotionAttention};
-    decoded.program_node_attention = core::ProgramNodeMotionAttentionCheckDTO{
-        DecodeRequestContext(Member(request, "request_context")),
-        core::ProgramRunNumber(Counter(request, "program_run_id", 1U)),
-        core::ProgramNodeInstanceId(Text(request, "node_instance_id")),
-        attribution};
-    return decoded;
-  }
-  if (command == "read_volatile_motion_trace") {
-    RequireExactObjectSize(root, 4U, "Volatile motion trace read");
-    (void)DecodeRequestAttribution(Member(root, "attribution"));
-    Command decoded{CommandKind::kReadVolatileMotionTrace};
-    decoded.trace_allowance_bytes = Counter(root, "allowance_bytes", 1U);
-    Require(decoded.trace_allowance_bytes <= 5U * 1024U * 1024U,
-            "volatile motion trace allowance exceeds its bounded range");
-    return decoded;
-  }
-  if (command == "read_program_execution_scope") {
-    RequireExactObjectSize(root, 3U, "Program execution scope read");
-    Command decoded{CommandKind::kReadProgramExecutionScope};
-    decoded.program_run_id = core::ProgramRunNumber(Counter(root, "program_run_id", 1U));
-    return decoded;
-  }
-  if (command == "register_program_run_capture") {
-    RequireExactObjectSize(root, 3U, "Program capture registration command");
-    const auto &capture = Member(root, "capture");
-    RequireExactObjectSize(capture, 7U, "Program capture registration");
-    Require(Text(capture, "schema_version") ==
-                "manyforge.program_run_execution_capture.v2",
-            "Program capture registration schema is unsupported");
-    Command decoded{CommandKind::kRegisterProgramCapture};
-    decoded.program_capture = core::ProgramRunExecutionCaptureDTO{
-        core::CellAdmissionClaimGeneration(
-            Counter(capture, "claim_generation", 1U)),
-        core::ProgramRunNumber(Counter(capture, "program_run_id", 1U)),
-        core::ProgramRevision(Text(capture, "program_revision")),
-        core::ProgramBindingId(Text(capture, "program_binding_id")),
-        core::RetainedBundleId(Text(capture, "retained_bundle_id")),
-        core::GraphRevision(Text(capture, "graph_revision")),
-        {}};
-    return decoded;
-  }
-  if (command == "status") {
-    RequireExactObjectSize(root, 2U, "status command");
-    return Command{CommandKind::kStatus};
-  }
-  if (command == "identity") {
-    RequireExactObjectSize(root, 2U, "identity command");
-    return Command{CommandKind::kIdentity};
-  }
-  if (command == "reset_robot_position_capability") {
-    RequireExactObjectSize(root, 2U, "Reset position capability command");
-    return Command{CommandKind::kResetRobotPositionCapability};
-  }
-  if (command == "reset_robot_position") {
-    RequireExactObjectSize(root, 4U, "Reset position command");
-    const auto &authorization = Member(root, "authorization");
-    RequireExactObjectSize(authorization, 8U, "Reset position authorization");
-    const auto cycle_claim = OptionalCounter(authorization, "cycle_claim_generation", 1U);
-    const auto reference = OptionalText(authorization, "terminal_or_settlement_reference");
-    const auto reset_claim = OptionalCounter(authorization, "reset_claim_generation", 1U);
-    core::ProgramResetPositionAuthorizationDTO grant{
-        Counter(authorization, "cycle_generation", 1U),
-        RequestKeyMember(authorization, "request_key"),
-        core::ContentDigest(Text(authorization, "request_payload_digest")),
-        OptionalRun(authorization),
-        cycle_claim ? std::optional{core::CellAdmissionClaimGeneration(*cycle_claim)} : std::nullopt,
-        reference ? std::optional{core::ContentDigest(*reference)} : std::nullopt,
-        reset_claim ? std::optional{core::CellAdmissionClaimGeneration(*reset_claim)} : std::nullopt,
-        ProgramCycleStatusMember(authorization, "program_cycle_status")};
-    Require(core::ValidateProgramResetPositionAuthorization(grant).ok(),
-            "Reset position authorization has an invalid shape");
-    const auto &expected = Member(root, "expected_deployment_identity");
-    RequireExactObjectSize(expected, 4U, "Reset position expected Deployment");
-    Command decoded{CommandKind::kResetRobotPosition};
-    decoded.reset_robot_position = ProgramResetPositionRequest{
-        std::move(grant), ApplicationStartIdMember(expected, "application_start_id"),
-        core::ActiveBundlePublicationGeneration(Counter(expected, "active_publication_generation", 1U)),
-        core::RetainedBundleId(Text(expected, "retained_bundle_id")),
-        core::GraphRevision(Text(expected, "graph_revision"))};
-    return decoded;
-  }
-  if (command == "targets") {
-    RequireExactObjectSize(root, 2U, "targets command");
-    return Command{CommandKind::kTargets};
-  }
-  if (command == "resolve_attach_active_tcp") {
-    RequireExactObjectSize(root, 4U, "attach Active TCP query");
-    Command decoded{CommandKind::kResolveAttachActiveTcp};
-    decoded.attach_binding_id = core::ProgramBindingId(Text(root, "program_binding_id"));
-    const auto &target = Member(root, "target");
-    RequireExactObjectSize(target, 2U, "attach holder target");
-    decoded.attach_holder = core::ProgramTargetReferenceDTO{
-        core::ControllableComponentId(Text(target, "component_id")),
-        core::CommandTargetId(Text(target, "command_target_id"))};
-    return decoded;
-  }
-  if (command == "read_active_tcp") {
-    const bool has_ordered = root.find_object_member("ordered") != nullptr;
-    RequireExactObjectSize(root, has_ordered ? 3U : 2U, "Active TCP read command");
-    const bool ordered = has_ordered && Boolean(root, "ordered");
-    return Command{ordered ? CommandKind::kReadActiveTcpOrdered
-                           : CommandKind::kReadActiveTcp};
-  }
-  if (command == "reset_active_tcp") {
-    RequireExactObjectSize(root, 3U, "Active TCP reset command");
-    const auto attribution =
-        DecodeRequestAttribution(Member(root, "attribution"));
-    Require(attribution.transport == core::RequestTransportDTO::kInternal &&
-                attribution.assurance == core::RequestAssuranceDTO::kUnverified &&
-                !attribution.principal_id.has_value(),
-            "Active TCP reset requires internal unverified attribution");
-    return Command{CommandKind::kResetActiveTcp};
-  }
-  if (command == "query_target") {
-    RequireExactObjectSize(root, 3U, "target observation command");
-    const auto &query = Member(root, "query");
-    const auto kind = Text(query, "kind");
-    if (kind == "frame_transform") {
-      RequireExactObjectSize(query, 6U, "frame transform query");
-      Require(Text(query, "schema_version") ==
-                  "manyforge.target_observation_query.v3",
-              "target observation query schema is unsupported");
-      const auto &pose = Member(query, "pose");
-      const auto &source = Member(query, "source_frame");
-      const auto &target = Member(query, "target_frame");
-      Command decoded{CommandKind::kQueryTarget};
-      decoded.target_query = TargetObservationQuery{
-          core::ProgramBindingId(Text(query, "program_binding_id")),
-          std::nullopt,
-          std::nullopt,
-          std::nullopt,
-          FrameTransformQuery{DecodePose(pose), DecodeReference(source),
-                              DecodeReference(target), pose, source,
-                              target}};
-      return decoded;
-    }
-    if (kind == "io_signal") {
-      RequireExactObjectSize(query, 4U, "I/O signal query");
-      Require(Text(query, "schema_version") == "manyforge.target_observation_query.v3",
-              "target observation query schema is unsupported");
-      const auto &signal = Member(query, "signal");
-      RequireExactObjectSize(signal, 2U, "I/O signal reference");
-      Command decoded{CommandKind::kQueryTarget};
-      decoded.target_query = TargetObservationQuery{
-          core::ProgramBindingId(Text(query, "program_binding_id")),
-          std::nullopt, {}, {}, {},
-          core::ProgramSignalReferenceDTO{
-              core::ControllableComponentId(Text(signal, "component_id")),
-              Text(signal, "signal_name")}};
-      return decoded;
-    }
-    Require(kind == "frame_pose" || kind == "gripper_status",
-            "target observation kind is unsupported");
-    if (kind == "frame_pose") {
-      Require(query.as_object().size() == 5U || query.as_object().size() == 6U,
-              "target observation query has an unexpected field count");
-    } else {
-      RequireExactObjectSize(query, 4U, "target observation query");
-    }
-    Require(Text(query, "schema_version") ==
-                "manyforge.target_observation_query.v3",
-            "target observation query schema is unsupported");
-    const auto relative_frame =
-        std::find_if(query.as_object().begin(), query.as_object().end(),
-                     [](const auto &member) {
-                       return member.first == "relative_to_frame";
-                     });
-    Command decoded{CommandKind::kQueryTarget};
-    const auto &target = Member(query, "target");
-    RequireExactObjectSize(target, 2U, "observation target");
-    const auto decode_frame = [&](const CanonicalValue &frame) {
-      RequireExactObjectSize(frame, 2U, "observation frame");
-      return core::ProgramFrameReferenceDTO{
-          core::ControllableComponentId(Text(frame, "component_id")),
-          core::FrameRoleId(Text(frame, "frame_id"))};
-    };
-    decoded.target_query = TargetObservationQuery{
-        core::ProgramBindingId(Text(query, "program_binding_id")),
-        core::ProgramTargetReferenceDTO{
-            core::ControllableComponentId(Text(target, "component_id")),
-            core::CommandTargetId(Text(target, "command_target_id"))},
-        kind == "frame_pose" ? std::optional(decode_frame(Member(query, "frame"))) : std::nullopt,
-        kind == "frame_pose" && relative_frame != query.as_object().end()
-            ? std::optional(decode_frame(Member(query, "relative_to_frame"))) : std::nullopt};
-    return decoded;
-  }
-  if (command == "query_operation") {
-    RequireExactObjectSize(root, 3U, "Program operation query command");
-    const auto &query = Member(root, "query");
-    RequireExactObjectSize(query, 4U, "Program operation query");
-    Require(Text(query, "schema_version") ==
-                "manyforge.program_operation_query.v3",
-            "Program operation query schema is unsupported");
-    Command decoded{CommandKind::kQueryOperation};
-    const auto &target = Member(query, "target");
-    RequireExactObjectSize(target, 2U, "operation query target");
-    decoded.operation_query = ProgramOperationQuery{
-        core::ProgramBindingId(Text(query, "program_binding_id")),
-        core::ProgramRunNumber(Counter(query, "program_run_id", 1U)),
-        {core::ControllableComponentId(Text(target, "component_id")),
-         core::CommandTargetId(Text(target, "command_target_id"))}};
-    return decoded;
-  }
-  if (command == "control_state") {
-    RequireExactObjectSize(root, 2U, "control-state command");
-    return Command{CommandKind::kControlState};
-  }
-  if (command == "observation") {
-    Require(root.as_object().size() == 2U || root.as_object().size() == 5U,
-            "observation command has an unexpected field count");
-    Command decoded{CommandKind::kObservation};
-    if (root.as_object().size() == 5U) {
-      decoded.observation_cursor_supplied = true;
-      const auto start = OptionalText(root, "after_application_start_id");
-      const auto source_epoch = OptionalText(root, "after_source_epoch");
-      const auto source_sequence =
-          OptionalCounter(root, "after_source_sequence", 0U);
-      const bool initial = !start.has_value() &&
-                           !source_epoch.has_value() &&
-                           !source_sequence.has_value();
-      const bool complete = start.has_value() &&
-                            source_epoch.has_value() &&
-                            source_sequence.has_value();
-      Require(initial || complete,
-              "observation cursor must be wholly null or complete");
-      if (complete) {
-        decoded.observation_after_application_start_id =
-            core::ParseApplicationStartId(*start);
-        Require(decoded.observation_after_application_start_id.has_value(),
-                "observation cursor start identity is invalid");
-        decoded.observation_after_source_epoch = *source_epoch;
-        decoded.observation_after_source_sequence = *source_sequence;
-      }
-    }
-    return decoded;
-  }
-  if (command == "events") {
-    RequireExactObjectSize(root, 4U, "events command");
-    const auto limit = Counter(root, "limit", 1U);
-    Require(limit <= kMaximumEventPage,
-            "events command exceeds its page bound");
-    Command decoded{CommandKind::kEvents};
-    decoded.after_sequence = Counter(root, "after_sequence", 0U);
-    decoded.event_limit = static_cast<std::size_t>(limit);
-    return decoded;
-  }
-  if (command == "read") {
-    RequireExactObjectSize(root, 3U, "read command");
-    Command decoded{CommandKind::kRead};
-    decoded.operation_id = core::OperationNumber(Counter(root, "operation_id", 1U));
-    return decoded;
-  }
-  if (command == "read_stop") {
-    RequireExactObjectSize(root, 4U, "Stop-status read command");
-    const auto attribution =
-        DecodeRequestAttribution(Member(root, "attribution"));
-    Require(attribution.transport == core::RequestTransportDTO::kInternal &&
-                attribution.assurance ==
-                    core::RequestAssuranceDTO::kUnverified &&
-                !attribution.principal_id.has_value(),
-            "Stop-status read requires internal unverified attribution");
-    Command decoded{CommandKind::kReadStop};
-    decoded.stop_event_id = core::StopEventId(Counter(root, "event_id", 1U));
-    return decoded;
-  }
-  if (command == "get_operation_recovery") {
-    RequireExactObjectSize(root, 3U, "operation recovery query command");
-    Command decoded{CommandKind::kGetOperationRecovery};
-    decoded.operation_id = core::OperationNumber(Counter(root, "operation_id", 1U));
-    return decoded;
-  }
-  if (command == "apply_operation_recovery") {
-    RequireExactObjectSize(root, 5U, "operation recovery action command");
-    Command decoded{CommandKind::kApplyOperationRecovery};
-    decoded.operation_id = core::OperationNumber(Counter(root, "operation_id", 1U));
-    decoded.expected_operation_revision = core::OperationRevision(
-        Counter(root, "expected_operation_revision", 1U));
-    decoded.operation_recovery =
-        DecodeOperationRecoveryRequest(Member(root, "request"));
-    return decoded;
-  }
-  if (command == "get_runtime_scale_control") {
-    RequireExactObjectSize(root, 3U, "runtime-scale control read command");
-    Command decoded{CommandKind::kGetRuntimeScaleControl};
-    decoded.runtime_scale_control_selector =
-        DecodeRuntimeScaleControlSelector(Member(root, "selector"));
-    return decoded;
-  }
-  if (command == "submit") {
-    RequireExactObjectSize(root, 4U, "submit command");
-    const auto attribution =
-        DecodeRequestAttribution(Member(root, "attribution"));
-    Command decoded{CommandKind::kSubmit};
-    decoded.operation = DecodeOperation(Member(root, "operation"), attribution);
-    return decoded;
-  }
-  if (command == "preview_motion" || command == "read_manual_handover") {
-    RequireExactObjectSize(root, 4U, "motion preview command");
-    const auto attribution =
-        DecodeRequestAttribution(Member(root, "attribution"));
-    const auto &operation = Member(root, "operation");
-    Command decoded{command == "preview_motion"
-                        ? CommandKind::kPreviewMotion
-                        : CommandKind::kReadManualHandover};
-    decoded.operation = DecodeOperation(operation, attribution);
-    decoded.operation_digest =
-        core::ContentDigest(content_identity::sha256_digest(
-            content_identity::canonical_json(operation)));
-    return decoded;
-  }
-  if (command == "preview_capability_command") {
-    RequireExactObjectSize(root, 4U, "capability-command preview command");
-    const auto attribution =
-        DecodeRequestAttribution(Member(root, "attribution"));
-    const auto &operation = Member(root, "operation");
-    Command decoded{CommandKind::kPreviewCapabilityCommand};
-    decoded.operation = DecodeOperation(operation, attribution);
-    decoded.operation_digest =
-        core::ContentDigest(content_identity::sha256_digest(
-            content_identity::canonical_json(operation)));
-    return decoded;
-  }
-  if (command == "plan_pick") {
-    RequireExactObjectSize(root, 4U, "pick planning command");
-    const auto attribution =
-        DecodeRequestAttribution(Member(root, "attribution"));
-    Command decoded{CommandKind::kPlanPick};
-    decoded.pick_planning =
-        DecodePickPlanningIntent(Member(root, "intent"), attribution);
-    return decoded;
-  }
-  if (command == "read_planning_job" || command == "cancel_planning_job" ||
-      command == "release_planning_job") {
-    RequireExactObjectSize(root, 3U, "planning job command");
-    Command decoded{command == "read_planning_job" ? CommandKind::kReadPlanningJob
-                    : command == "cancel_planning_job"
-                        ? CommandKind::kCancelPlanningJob
-                        : CommandKind::kReleasePlanningJob};
-    auto job_id = Text(root, "job_id");
-    Require(job_id.size() <= core::kMaxPickPlaceSequenceIdBytes,
-            "planning job id exceeds its bound");
-    decoded.planning_job_id = std::move(job_id);
-    return decoded;
-  }
-  if (command == "plan_place") {
-    RequireExactObjectSize(root, 4U, "place planning command");
-    const auto attribution =
-        DecodeRequestAttribution(Member(root, "attribution"));
-    Command decoded{CommandKind::kPlanPlace};
-    decoded.place_planning =
-        DecodePlacePlanningIntent(Member(root, "intent"), attribution);
-    return decoded;
-  }
-  if (command == "stop") {
-    RequireExactObjectSize(root, 4U, "Stop command");
-    const auto attribution =
-        DecodeRequestAttribution(Member(root, "attribution"));
-    Command decoded{CommandKind::kStop};
-    decoded.stop = DecodeStopIntent(Member(root, "request"), attribution);
-    return decoded;
-  }
-  if (command == "stop_program_run") {
-    RequireExactObjectSize(root, 4U, "Program-run Stop command");
-    const auto attribution =
-        DecodeRequestAttribution(Member(root, "attribution"));
-    Require(attribution.transport == core::RequestTransportDTO::kInternal &&
-                attribution.assurance ==
-                    core::RequestAssuranceDTO::kUnverified &&
-                !attribution.principal_id.has_value(),
-            "Program-run Stop requires internal unverified attribution");
-    Command decoded{CommandKind::kStopProgramRun};
-    decoded.program_run_end =
-        DecodeProgramRunEndIntent(Member(root, "request"), attribution);
-    return decoded;
-  }
-  if (command == "release_halt") {
-    RequireExactObjectSize(root, 5U, "Halt release command");
-    const auto attribution =
-        DecodeRequestAttribution(Member(root, "attribution"));
-    Require(attribution.transport == core::RequestTransportDTO::kInternal &&
-                attribution.assurance ==
-                    core::RequestAssuranceDTO::kUnverified &&
-                !attribution.principal_id.has_value(),
-            "Halt release requires internal attribution");
-    Command decoded{CommandKind::kReleaseHalt};
-    decoded.program_run_id = core::ProgramRunNumber(Counter(root, "program_run_id", 1U));
-    decoded.expected_hold_revision = Counter(root, "expected_hold_revision", 0U);
-    return decoded;
-  }
-  if (command == "stop_all" || command == "halt" || command == "cell_stop") {
-    RequireExactObjectSize(root, 4U, "cell-wide Stop command");
-    const auto attribution =
-        DecodeRequestAttribution(Member(root, "attribution"));
-    // The cell Stop is the Program node's own primitive, sent by the runner.
-    Require(command != "cell_stop" ||
-                (attribution.transport == core::RequestTransportDTO::kInternal &&
-                 attribution.assurance == core::RequestAssuranceDTO::kUnverified &&
-                 !attribution.principal_id.has_value()),
-            "cell Stop requires internal unverified attribution");
-    Command decoded{command == "stop_all" ? CommandKind::kStopAll
-                    : command == "halt"   ? CommandKind::kHalt
-                                          : CommandKind::kCellStop};
-    decoded.cell_wide_stop =
-        DecodeFullStopIntent(Member(root, "request"), attribution);
-    return decoded;
-  }
-  if (command == "recognized_stop") {
-    RequireExactObjectSize(root, 7U, "recognized Stop command");
-    const auto route = Text(root, "recognized_route");
-    Require(route == "/api/execution/stops" ||
-                route == "/api/execution/stop-all" ||
-                route == "/api/execution/halt",
-            "recognized Stop command names an unknown route");
-    Command decoded{CommandKind::kRecognizedStop};
-    decoded.recognized_stop = RecognizedStopCommand{
-        RequestKeyMember(root, "request_key"),
-        DecodeRequestAttribution(Member(root, "attribution")), route,
-        Text(root, "reason"), OptionalText(root, "source_label")};
-    return decoded;
-  }
-  if (command == "read_component_model") {
-    RequireExactObjectSize(root, 2U, "component model query command");
-    return Command{CommandKind::kReadComponentModel};
-  }
-  if (command == "component_recovery_preflight") {
-    RequireExactObjectSize(root, 3U, "component recovery preflight command");
-    const auto &request = Member(root, "request");
-    RequireExactObjectSize(request, 1U, "component recovery preflight request");
-    Command decoded{CommandKind::kComponentRecoveryPreflight};
-    decoded.component_id = Text(request, "component_id");
-    return decoded;
-  }
-  if (command == "component_action") {
-    RequireExactObjectSize(root, 3U, "component action command");
-    const auto &request = Member(root, "request");
-    const auto *confirmation = request.find_object_member("recovery_preflight");
-    RequireExactObjectSize(request, confirmation ? 3U : 2U, "component action request");
-    Command decoded{CommandKind::kComponentAction};
-    decoded.component_id = Text(request, "component_id");
-    const auto action = core::parse_component_action(Text(request, "action"));
-    Require(action.has_value(), "component action is not a known action");
-    decoded.component_action = *action;
-    if (confirmation) {
-      Require(*action == core::ComponentAction::kEnable,
-              "recovery preflight is only valid for Enable");
-      RequireExactObjectSize(*confirmation, 2U, "component recovery confirmation");
-      ComponentRecoveryConfirmation selected;
-      selected.snapshot_id = Text(*confirmation, "snapshot_id");
-      const auto &rows = Member(*confirmation, "confirmed");
-      Require(rows.is_array() && !rows.as_array().empty() && rows.as_array().size() <= 2U,
-              "recovery confirmation must name the member and optional owner");
-      for (const auto &row : rows.as_array()) {
-        RequireExactObjectSize(row, 6U, "component recovery fact");
-        core::ComponentRecoveryFact fact{Text(row, "component_id"), OptionalText(row, "cause_code"),
-                                         OptionalText(row, "vendor_code"), Text(row, "eligibility")};
-        fact.stop_code = OptionalText(row, "stop_code");
-        fact.stop_vendor_code = OptionalText(row, "stop_vendor_code");
-        Require(fact.eligibility == "ready" || fact.eligibility == "recover" ||
-                    fact.eligibility == "blocked" || fact.eligibility == "unknown" ||
-                    fact.eligibility == "excluded", "unknown component recovery eligibility");
-        selected.confirmed.push_back(std::move(fact));
-      }
-      decoded.recovery_preflight = std::move(selected);
-    }
-    return decoded;
-  }
-  if (command == "set_rule_active") {
-    RequireExactObjectSize(root, 4U, "set rule active command");
-    Command decoded{CommandKind::kSetRuleActive};
-    decoded.rule_id = core::InterruptPolicyId(Text(root, "rule_id"));
-    decoded.rule_active = Boolean(root, "active");
-    return decoded;
-  }
-  if (command == "reset_rule_activation") {
-    RequireExactObjectSize(root, 2U, "reset rule activation command");
-    return Command{CommandKind::kResetRuleActivation};
-  }
-  if (command == "clear_outside_change") {
-    RequireExactObjectSize(root, 4U, "clear outside change command");
-    Command decoded{CommandKind::kClearOutsideChange};
-    decoded.outside_change_output = core::IoSignalId{
-        core::ControllableComponentId(Text(root, "controllable_component_id")),
-        Text(root, "signal_name")};
-    return decoded;
-  }
-  if (command == "set_io_output") {
-    // `signal_id` is `<component_id>/<signal_name>`.
-    RequireExactObjectSize(root, 3U, "set I/O output command");
-    const auto &request = Member(root, "request");
-    RequireExactObjectSize(request, 3U, "set I/O output request");
-    const auto signal_id = Text(request, "signal_id");
-    const auto origin = Text(request, "origin");
-    Require(origin == "manual" || origin == "program",
-            "set I/O output origin is not manual or program");
-    const auto slash = signal_id.find('/');
-    Require(slash != std::string::npos && slash != 0U && slash + 1U < signal_id.size(),
-            "set I/O output signal_id is not <component_id>/<signal_name>");
-    const auto &value = Member(request, "value");
-    Require(value.is_bool() || value.is_number(),
-            "set I/O output value is not a boolean or a number");
-    Command decoded{CommandKind::kSetIoOutput};
-    decoded.io_output_signal = core::IoSignalId{
-        core::ControllableComponentId(signal_id.substr(0U, slash)),
-        signal_id.substr(slash + 1U)};
-    decoded.io_output_value = value.is_bool() ? std::variant<bool, double>(value.as_bool())
-                                              : std::variant<bool, double>(value.as_number());
-    decoded.io_output_manual = origin == "manual";
-    return decoded;
-  }
-  if (command == "set_io_outputs") {
-    // OD-432: `outputs` [{signal_id, value}] of ONE component, one write.
-    RequireExactObjectSize(root, 3U, "set I/O outputs command");
-    const auto &request = Member(root, "request");
-    RequireExactObjectSize(request, 2U, "set I/O outputs request");
-    const auto origin = Text(request, "origin");
-    Require(origin == "manual" || origin == "program",
-            "set I/O outputs origin is not manual or program");
-    const auto &outputs = Member(request, "outputs");
-    Require(outputs.is_array() && !outputs.as_array().empty() && outputs.as_array().size() <= 64U,
-            "set I/O outputs names 1 to 64 outputs");
-    Command decoded{CommandKind::kSetIoOutputs};
-    decoded.io_output_manual = origin == "manual";
-    for (const auto &output : outputs.as_array()) {
-      RequireExactObjectSize(output, 2U, "set I/O outputs entry");
-      const auto signal_id = Text(output, "signal_id");
-      const auto slash = signal_id.find('/');
-      Require(slash != std::string::npos && slash != 0U && slash + 1U < signal_id.size(),
-              "set I/O outputs signal_id is not <component_id>/<signal_name>");
-      const auto &value = Member(output, "value");
-      Require(value.is_bool() || value.is_number(), "set I/O outputs value is not a boolean or a number");
-      core::IoSignalId signal{core::ControllableComponentId(signal_id.substr(0U, slash)),
-                              signal_id.substr(slash + 1U)};
-      Require(decoded.io_outputs.empty() ||
-                  decoded.io_outputs.front().first.controllable_component_id == signal.controllable_component_id,
-              "set I/O outputs names outputs of more than one component");
-      for (const auto &[named, ignored] : decoded.io_outputs)
-        Require(!(named == signal), "set I/O outputs names an output twice");
-      decoded.io_outputs.emplace_back(std::move(signal),
-                                      value.is_bool() ? std::variant<bool, double>(value.as_bool())
-                                                      : std::variant<bool, double>(value.as_number()));
-    }
-    return decoded;
-  }
-  if (command == "set_runtime_scale_control") {
-    RequireExactObjectSize(root, 4U, "runtime-scale control command");
-    const auto attribution =
-        DecodeRequestAttribution(Member(root, "attribution"));
-    Command decoded{CommandKind::kSetRuntimeScaleControl};
-    decoded.runtime_scale_control =
-        DecodeRuntimeScaleControlRequest(Member(root, "request"), attribution);
-    return decoded;
-  }
-  CommandKind kind;
-  if (command == "reset") {
-    kind = CommandKind::kReset;
-  } else {
-    Fail("execution command kind is unsupported");
-  }
-  RequireExactObjectSize(root, 4U, "operation control command");
-  const auto attribution =
-      DecodeRequestAttribution(Member(root, "attribution"));
-  Command decoded{kind};
-  decoded.control =
-      DecodeOperationControlRequest(Member(root, "request"), attribution);
-  return decoded;
-}
+// ===========================================================================
+// The Manager's scene replies
 
 [[nodiscard]] core::ProjectionRevisionDTO
 DecodeProjectionRevision(const CanonicalValue &value) {
