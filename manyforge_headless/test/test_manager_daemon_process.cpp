@@ -1442,10 +1442,12 @@ pid_t WaitForSoleManagedChild(const pid_t manager,
       R"({"api_version":"manyforge.execution_command_response.v7","command":"control_state","control_state":{"cell_stop_action":{"available":true,"last_completed":null,"last_event_id":null,"unavailable_reason":null},"manual_operations":[],"observed_targets":[],"runtime_scale_control":null,"schema_version":"manyforge.execution_control_state.v8"},"identity":{"active_publication_generation":1,"application_start_id":"0000000000000001","cell_id":"cell.test","control_management_mode":"component_lifecycle","graph_revision":"graph.test","retained_bundle_id":"bundle.test","schema_version":"manyforge.execution_identity.v5"},"ok":true})");
 }
 
-std::string SendCommand(const std::filesystem::path &path,
-                        const std::string &json_request) {
+/// One request's bytes as they are, on the socket's own framing: the typed
+/// encoder is bypassed, so a request the schema cannot express (an unknown
+/// member) reaches the product's own refusal.
+std::string SendCommandBytes(const std::filesystem::path &path,
+                             const std::string &request) {
   const bool host = IsExecutionHostSocket(path);
-  const std::string request = host ? ExecutionCommandFrame(json_request) : json_request;
   const int client = ::socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
   if (client < 0) {
     throw std::runtime_error("Manager command client socket failed");
@@ -1491,6 +1493,29 @@ std::string SendCommand(const std::filesystem::path &path,
     throw std::runtime_error("Manager command response is invalid");
   }
   return response;
+}
+
+std::string SendCommand(const std::filesystem::path &path,
+                        const std::string &json_request) {
+  return SendCommandBytes(path, IsExecutionHostSocket(path)
+                                    ? ExecutionCommandFrame(json_request)
+                                    : json_request);
+}
+
+/// A decoder-level wire test's request: typed when the schema can express it;
+/// a malformed one (a wrong type, an unknown member, an unknown enumerator) is
+/// not expressible to the typed encoder and is sent as the raw bytes of its
+/// JSON, which the host refuses as a frame that does not verify. A well-formed
+/// request that failed to encode would fail the test on the reply it expects.
+std::string SendDecoderCommand(const std::filesystem::path &path,
+                               const std::string &json_request) {
+  std::string frame;
+  try {
+    frame = ExecutionCommandFrame(json_request);
+  } catch (const std::exception &) {
+    return SendCommandBytes(path, json_request);
+  }
+  return SendCommandBytes(path, frame);
 }
 
 void SendCommandAndDisconnect(const std::filesystem::path &path,
@@ -5125,10 +5150,11 @@ TEST(ManagerDaemonProcess,
       EXPECT_EQ(RequiredText(RequiredMember(valid, "error"), "code"),
                 "deployment_candidate_receipt_mismatch")
           << content_identity::canonical_json(valid);
-      EXPECT_EQ(RequiredText(RequiredMember(RequiredMember(valid, "error"),
-                                            "details"),
-                             "effect"),
-                "none");
+      // `deployment_candidate_receipt_mismatch` has no details arm: its typed
+      // error carries the code alone, so no `details.effect` member is expected.
+      EXPECT_TRUE(RequiredMember(RequiredMember(valid, "error"), "details")
+                      .as_object().empty())
+          << content_identity::canonical_json(valid);
       EXPECT_EQ(RequiredText(valid, "request_key"),
                 TestRequestKeyText("empty-ros-one-mock.1"));
     }
@@ -5369,16 +5395,20 @@ TEST(ManagerDaemonProcess,
         {"expected_scene_revision", CanonicalValue(nullptr)},
         {"participants", CanonicalValue(CanonicalValue::Array{
                              CanonicalValue(std::move(participant))})}});
-    const auto submitted_motion = SendCommand(
-        directory.execution_socket_path(),
-        content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
+    const auto submit_json = content_identity::canonical_json(CanonicalValue(CanonicalValue::Object{
             {"api_version", CanonicalValue("manyforge.execution_command.v5")},
             {"command", CanonicalValue("submit")},
             {"operation", std::move(operation)},
             {"attribution", CanonicalValue(CanonicalValue::Object{
                                 {"assurance", CanonicalValue("unverified")},
                                 {"principal_id", CanonicalValue(nullptr)},
-                                {"transport", CanonicalValue("http")}})}})));
+                                {"transport", CanonicalValue("http")}})}}));
+    // The participant has no retry-context member: a request carrying one is
+    // not expressible to the typed encoder and is sent as its raw bytes.
+    const auto submitted_motion =
+        automatic_retry_context
+            ? SendCommandBytes(directory.execution_socket_path(), submit_json)
+            : SendCommand(directory.execution_socket_path(), submit_json);
     return deployment::parse_strict_json_model_yaml(submitted_motion).root();
   };
 
@@ -5449,7 +5479,9 @@ TEST(ManagerDaemonProcess,
       {"api_version", CanonicalValue("manyforge.execution_command.v5")},
       {"command", CanonicalValue("reset_robot_position_capability")}};
   const auto capability = execution_command(capability_request);
-  ASSERT_EQ(capability.as_object().size(), 5U);
+  // The reply's own members and the execution reply's schema version.
+  ASSERT_EQ(capability.as_object().size(), 6U);
+  EXPECT_EQ(RequiredMember(capability, "schema_version"), CanonicalValue(1.0));
   ASSERT_EQ(RequiredMember(capability, "ok"), CanonicalValue(true));
   EXPECT_EQ(RequiredText(capability, "api_version"), "manyforge.execution_command_response.v7");
   EXPECT_EQ(RequiredText(capability, "command"), "reset_robot_position_capability");
@@ -5494,16 +5526,34 @@ TEST(ManagerDaemonProcess,
   ASSERT_EQ(RequiredMember(refused_reset, "ok"), CanonicalValue(false));
   const auto &reset_error = RequiredMember(refused_reset, "error");
   EXPECT_EQ(RequiredText(reset_error, "code"), "authoring_not_ready");
-  const auto &reset_details = RequiredMember(reset_error, "details");
-  EXPECT_EQ(RequiredText(reset_details, "reason"), "program_reset_claim_not_exact");
-  EXPECT_EQ(RequiredText(reset_details, "effect_disposition"), "known_no_effect");
-  std::vector<CanonicalValue::Object> malformed_reset_commands;
+  // The reason is the error's own member; the `authoring_admission` details
+  // arm has no effect member.
+  EXPECT_EQ(RequiredText(reset_error, "reason"), "program_reset_claim_not_exact");
+  // A member the schema does not have cannot be expressed by the typed
+  // encoder: it is sent as the raw bytes of its JSON, and the host refuses it
+  // as a frame that does not verify.
+  std::vector<CanonicalValue::Object> unknown_member_commands;
   auto extra_authorization = reset_authorization;
   extra_authorization.emplace_back("trusted", CanonicalValue(true));
-  malformed_reset_commands.push_back(reset_command(std::move(extra_authorization), expected_deployment));
+  unknown_member_commands.push_back(reset_command(std::move(extra_authorization), expected_deployment));
   auto caller_targets = expected_deployment;
   caller_targets.emplace_back("joint_positions_rad", CanonicalValue(CanonicalValue::Array{CanonicalValue(0.0)}));
-  malformed_reset_commands.push_back(reset_command(reset_authorization, std::move(caller_targets)));
+  unknown_member_commands.push_back(reset_command(reset_authorization, std::move(caller_targets)));
+  auto extra_capability = capability_request;
+  extra_capability.emplace_back("unexpected", CanonicalValue(true));
+  unknown_member_commands.push_back(std::move(extra_capability));
+  for (auto &request : unknown_member_commands) {
+    const auto bytes = SendCommandBytes(
+        directory.execution_socket_path(),
+        content_identity::canonical_json(CanonicalValue(std::move(request))));
+    const auto invalid = deployment::parse_strict_json_model_yaml(bytes).root();
+    ASSERT_EQ(RequiredMember(invalid, "ok"), CanonicalValue(false));
+    EXPECT_EQ(RequiredText(RequiredMember(invalid, "error"), "code"), "execution_command_invalid");
+    EXPECT_EQ(RequiredText(RequiredMember(invalid, "error"), "reason"), "frame_not_verified");
+  }
+  // Claims of the wrong form are expressible: the typed frame carries them to
+  // the host's own check.
+  std::vector<CanonicalValue::Object> malformed_reset_commands;
   for (const auto *field : {"cycle_claim_generation", "reset_claim_generation"}) {
     auto wrong_claim = reset_authorization;
     for (auto &[key, value] : wrong_claim)
@@ -5511,9 +5561,6 @@ TEST(ManagerDaemonProcess,
         value = key == "cycle_claim_generation" ? CanonicalValue(1.0) : CanonicalValue(nullptr);
     malformed_reset_commands.push_back(reset_command(std::move(wrong_claim), expected_deployment));
   }
-  auto extra_capability = capability_request;
-  extra_capability.emplace_back("unexpected", CanonicalValue(true));
-  malformed_reset_commands.push_back(std::move(extra_capability));
   for (auto &request : malformed_reset_commands) {
     const auto invalid = execution_command(std::move(request));
     ASSERT_EQ(RequiredMember(invalid, "ok"), CanonicalValue(false));
@@ -5625,7 +5672,7 @@ TEST(ManagerDaemonProcess,
   const auto io_command = [&](const std::string &name, const std::string &field,
                               CanonicalValue payload) {
     return deployment::parse_strict_json_model_yaml(
-               SendCommand(
+               SendDecoderCommand(
                    directory.execution_socket_path(),
                    content_identity::canonical_json(
                        CanonicalValue(CanonicalValue::Object{
@@ -5669,8 +5716,7 @@ TEST(ManagerDaemonProcess,
         io_command(command, "registration", CanonicalValue(io_token));
     ASSERT_EQ(RequiredMember(refused, "ok"), CanonicalValue(false));
     EXPECT_EQ(
-        RequiredText(RequiredMember(RequiredMember(refused, "error"), "details"),
-                     "reason"),
+        RequiredText(RequiredMember(refused, "error"), "reason"),
         "io_watch_generation_stale")
         << content_identity::canonical_json(refused);
     for (const auto &bad :
@@ -5702,9 +5748,7 @@ TEST(ManagerDaemonProcess,
                         {"expected_value", CanonicalValue(false)}})}};
   const auto unscoped_watch =
       io_command("register_io_watch", "request", CanonicalValue(io_request));
-  EXPECT_EQ(RequiredText(RequiredMember(RequiredMember(unscoped_watch, "error"),
-                                        "details"),
-                         "reason"),
+  EXPECT_EQ(RequiredText(RequiredMember(unscoped_watch, "error"), "reason"),
             "io_watch_scope_stale");
   CanonicalValue::Object io_scope_release{
       {"schema_version", CanonicalValue("manyforge.io_watch_scope_release.v2")},
@@ -5716,9 +5760,7 @@ TEST(ManagerDaemonProcess,
   const auto stale_scope_release = io_command(
       "release_io_watch", "scope_request", CanonicalValue(io_scope_release));
   EXPECT_EQ(
-      RequiredText(RequiredMember(RequiredMember(stale_scope_release, "error"),
-                                  "details"),
-                   "reason"),
+      RequiredText(RequiredMember(stale_scope_release, "error"), "reason"),
       "io_watch_scope_stale");
   const auto read_scope_refused = io_command("read_io_watch", "scope_request",
                                              CanonicalValue(io_scope_release));
@@ -5819,9 +5861,7 @@ TEST(ManagerDaemonProcess,
       submit_output_value(gripper, CanonicalValue(1.0));
   EXPECT_EQ(RequiredText(RequiredMember(gripper_with_timeout, "error"), "code"),
             "invalid_request");
-  EXPECT_EQ(RequiredText(RequiredMember(RequiredMember(gripper_with_timeout, "error"),
-                                       "details"),
-                         "reason"),
+  EXPECT_EQ(RequiredText(RequiredMember(gripper_with_timeout, "error"), "reason"),
             "program_execution_scope_missing");
 
   for (auto &[key, value] : io_request)
@@ -5831,8 +5871,12 @@ TEST(ManagerDaemonProcess,
                                  {"expected_value", CanonicalValue(false)}});
   const auto unsupported =
       io_command("register_io_watch", "request", CanonicalValue(io_request));
+  // `level` is the schema's only condition kind: another kind is not a frame
+  // the host verifies (IoWatchConditionKind, shared.fbs).
   EXPECT_EQ(RequiredText(RequiredMember(unsupported, "error"), "code"),
-            "io_watch_condition_unsupported");
+            "execution_command_invalid");
+  EXPECT_EQ(RequiredText(RequiredMember(unsupported, "error"), "reason"),
+            "frame_not_verified");
   io_request.emplace_back("unknown", CanonicalValue(false));
   const auto malformed_watch =
       io_command("register_io_watch", "request", CanonicalValue(io_request));
@@ -5848,7 +5892,7 @@ TEST(ManagerDaemonProcess,
           {"signal_name", CanonicalValue("ready_input")}})}};
   const auto query_io = [&](CanonicalValue query) {
     return deployment::parse_strict_json_model_yaml(
-               SendCommand(
+               SendDecoderCommand(
                    directory.execution_socket_path(),
                    content_identity::canonical_json(
                        CanonicalValue(CanonicalValue::Object{
@@ -5907,7 +5951,7 @@ TEST(ManagerDaemonProcess,
             "completed");
   const auto read_recovery = [&] {
     return deployment::parse_strict_json_model_yaml(
-               SendCommand(
+               SendDecoderCommand(
                    directory.execution_socket_path(),
                    content_identity::canonical_json(
                        CanonicalValue(CanonicalValue::Object{
@@ -5922,8 +5966,7 @@ TEST(ManagerDaemonProcess,
   ASSERT_EQ(RequiredMember(recovery, "ok"), CanonicalValue(false))
       << content_identity::canonical_json(recovery);
   EXPECT_EQ(
-      RequiredText(RequiredMember(RequiredMember(recovery, "error"), "details"),
-                   "reason"),
+      RequiredText(RequiredMember(recovery, "error"), "reason"),
       "operation_recovery_unavailable");
   // These inert fences exercise wire validation only. No resident owner can
   // authorize an effect. Live-owner replay/fence behavior has focused Core
@@ -5939,7 +5982,7 @@ TEST(ManagerDaemonProcess,
   const auto apply_recovery = [&](CanonicalValue request_value,
                                   const CanonicalValue &operation_revision) {
     return deployment::parse_strict_json_model_yaml(
-               SendCommand(
+               SendDecoderCommand(
                    directory.execution_socket_path(),
                    content_identity::canonical_json(
                        CanonicalValue(CanonicalValue::Object{
@@ -5963,9 +6006,7 @@ TEST(ManagerDaemonProcess,
     const auto refused = apply_recovery(
         CanonicalValue(std::move(request_value)), stale_revision);
     ASSERT_EQ(RequiredMember(refused, "ok"), CanonicalValue(false));
-    EXPECT_EQ(RequiredText(
-                  RequiredMember(RequiredMember(refused, "error"), "details"),
-                  "reason"),
+    EXPECT_EQ(RequiredText(RequiredMember(refused, "error"), "reason"),
               flag.value_or(false) ? "operation_recovery_unavailable"
                                    : "operation_recovery_stale")
         << content_identity::canonical_json(refused);

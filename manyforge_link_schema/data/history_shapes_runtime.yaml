@@ -554,35 +554,20 @@ shapes:
   trigger_result:
     producers: []
     note: "contract shape; no stored row exists (no producer)"
-    # Sources (manyforge_specs): ERC = docs/plans/industrial-execution/ENGINE-RECEIVER-CONTRACT.md,
-    # S400 = docs/spec/400-program-model-and-artifacts.md, IEM = docs/architecture/
-    # INDUSTRIAL_EXECUTION_MODEL.md. One element per trigger of the motion = the subject index
-    # plus the F14 value (ERC:379) plus the F15 value (ERC:380); the motion `result` carries
-    # this `triggers` record (ERC:242, D30; attempt record ERC:634). Member NAMES and enums are
-    # the contract's. The contract states no JSON types and no presence: types below follow
-    # the unit suffixes (_ns, _s) and the named value sets; presence follows S400:1351-1354 /
-    # IEM:738-740 ("every trigger, fired or not and when, and each write's result as it
-    # arrives"): F14 members null while unfired, F15 members null until the answer arrives
-    # (D35; ERC:395 R6 "F15 may follow" the motion's result). Undefined items: hand-back.
+    # Keep one entry per trigger, including triggers that never fired.
     members:
-      index: {type: unsigned, presence: required, note: "ERC:379-380 subject (motion request_id, index); the motion request_id is the owning result's, not repeated. Bound 0..7: at most 8 triggers (S400:1343, ERC:313)"}
-      fired: {type: bool, presence: required, note: "ERC:317 `fired` is read 'from the node's record'; S400:1353 'fired or not'"}
-      fired_at_ns: {type: integer, presence: nullable, note: "F14 ERC:379; null while unfired (S400:1353 'and when'); int64_text_above_2^53 as other _ns members"}
-      point_used: {type: string, presence: nullable, enum: [point, point_if_not_blended_in, point_if_blending_out, at_commit, at_start], note: "F14 ERC:379 (closed there); null while unfired"}
-      lag_s: {type: number, presence: nullable, note: "F14 ERC:379; the output's declared lag (S400:1347, ERC:322-323); null while unfired"}
-      fired_at_start_by_lag: {type: bool, presence: nullable, note: "F14 ERC:379 'the lag is longer than the time from the start to the point'; S400:1347-1348 'the record says so'; null while unfired"}
-      outcome: {type: string, presence: nullable, enum: [succeeded, failed, unknown], note: "F15 ERC:380 (closed there); null until the write's answer arrives (S400:1353, D35 IEM:974)"}
+      index: {type: unsigned, presence: required, note: "Index 0..7 within the owning motion, which supplies the request ID."}
+      fired: {type: bool, presence: required, note: "Whether this trigger fired."}
+      fired_at_ns: {type: integer, presence: nullable, note: "Null until fired. Encode nanoseconds above 2^53 as integer text."}
+      point_used: {type: string, presence: nullable, enum: [point, point_if_not_blended_in, point_if_blending_out, at_commit, at_start], note: "Actual firing point, null until fired."}
+      lag_s: {type: number, presence: nullable, note: "Declared output lag in seconds, null until fired."}
+      fired_at_start_by_lag: {type: bool, presence: nullable, note: "True when lag exceeds the interval from start to point, null until fired."}
+      outcome: {type: string, presence: nullable, enum: [succeeded, failed, unknown], note: "Null until the output write answers, possibly after motion completion."}
       error:
         type: object
         presence: nullable
         note: >-
-          F15 comes from the I/O device line (ERC:380, "io line"; a trigger's effect is an output write, ERC:313-314,
-          446). The engine has no trigger producer yet (node_action_base.cpp:221 only names the fact; the host only
-          declares kTriggerResult, execution_host_engine_facts.hpp:120), so the failure's type is the one the io line
-          produces today for an output write: IoOutputWriteResponseValue's `error` {code, message}, exactly two
-          strings (manyforge_roboplan/src/execution_host_responses.cpp:1005-1011). Null unless the write's outcome
-          carries an error. From 0.5.0 that error is the one typed LinkError (shared.fbs IoOutputWriteResult.error,
-          OD-516 (3.2)): no `message`. No row holds a trigger (OD-508), so no stored shape is kept.
+          Use the output write's typed LinkError when present, otherwise null.
         ref: LinkError
 
   # =========================================================================

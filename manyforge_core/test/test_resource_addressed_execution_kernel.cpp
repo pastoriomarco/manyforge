@@ -31409,11 +31409,18 @@ TEST(ResourceAddressedExecutionKernelTest,
 
     // Resume: the stopped incumbent is retired by its own Resume, the run's
     // hold is released, and the newcomer's node makes its next attempt.
-    const auto source = kernel.get_operation_state(incumbent.value().operation_id);
+    // Reconcile may have published Waiting while the newcomer still owned
+    // the takeover. Resume names the current Kernel assessment, whose
+    // revision can differ from the fake participant's first revision.
+    const auto source = kernel.get_operation_recovery_assessment(incumbent.value().operation_id);
     ASSERT_TRUE(source.ok()) << ErrorJson(source.error());
+    const auto& assessment = source.value().assessment;
+    ASSERT_EQ(assessment.status, RecoveryAssessmentStatus::kRetryReady);
     KernelRecoveryActionRequestDTO replan{TestRequestKey("od269.replan"),
                                           RecoveryAction::kReplanFromStoppedState,
-                                          "program_runner", 1U, 1U, 41U, "resume"};
+                                          "program_runner", assessment.assessment_revision,
+                                          assessment.control_command_epoch, assessment.execution_id,
+                                          "resume"};
     engine.next_recovery_result = {replan.request_key, replan.action, true, {}, std::nullopt};
     const auto replanned = kernel.apply_operation_recovery_action(
         incumbent.value().operation_id, source.value().operation_revision, replan);
@@ -34854,6 +34861,568 @@ TEST(ResourceAddressedExecutionKernelTest,
                                                  "retry_ready"}));
 }
 
+// A participant's retry-ready assessment of a failed validation, with close
+// permission (the participant's own facts are settled).
+KernelRecoveryAssessmentDTO retry_ready_failed_validation() {
+  KernelRecoveryAssessmentDTO assessment;
+  assessment.assessment_revision = 4U;
+  assessment.execution_state = ExecutionState::kFailed;
+  assessment.recovery_class = RecoveryClass::kFailedValidation;
+  assessment.status = RecoveryAssessmentStatus::kRetryReady;
+  assessment.reason_code = "failed_validation_retryable";
+  assessment.retry_admissible = true;
+  assessment.eligible_close = true;
+  assessment.retry_eligibility = MotionRetryEligibilityDTO{
+      true, MotionRetryCause::kPlanningNoEffect, MotionRetryEffect::kKnownNoEffect,
+      MotionRetryIneligibilityReason::kNone};
+  return assessment;
+}
+
+// C24, C11, E1: the reconcile pass's claim is in flight while the
+// assessment is read. The participant is retry-ready, but the operation
+// cannot close yet: published `waiting` (`operation_close_unavailable`),
+// never the participant's retry-ready. The claim's clear owes the read
+// again, which decides: the dispatched move's failure is held for
+// intervention (no close), so retry-ready as read, and nothing owed after.
+TEST(ResourceAddressedExecutionKernelTest,
+     AssessmentReadUnderTheReconcileClaimWaitsAndIsOwedAtTheClaimsClear) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, journal,
+      ResourceAddressedExecutionKernelConfig{kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  ASSERT_TRUE(ready_cell_admission(kernel).ok());
+  const auto accepted = kernel.execute(motion_operation("request.assessment.claim"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  const auto operation_id = accepted.value().operation_id;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  // The participant fails; the Kernel learns it from its next reconcile pass.
+  engine.recovery_assessment = retry_ready_failed_validation();
+  static_cast<void>(engine.record_transition(ExecutionState::kExecuting, ExecutionState::kFailed,
+                                             MakeError("planning_failed")));
+  std::optional<Result<OperationRecoveryProjectionDTO>> under_claim;
+  engine.status_read_hook = [&] {
+    if (!under_claim) under_claim = kernel.get_operation_recovery_assessment(operation_id);
+  };
+  ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
+  engine.status_read_hook = {};
+  ASSERT_TRUE(under_claim.has_value());
+  ASSERT_TRUE(under_claim->ok()) << ErrorJson(under_claim->error());
+  const auto& waiting = under_claim->value().assessment;
+  EXPECT_EQ(waiting.status, RecoveryAssessmentStatus::kWaiting);
+  EXPECT_EQ(waiting.reason_code, "operation_close_unavailable");
+  EXPECT_FALSE(waiting.eligible_close);
+  EXPECT_EQ(waiting.retry_eligibility.reason, MotionRetryIneligibilityReason::kOperationInFlight);
+
+  // The claim cleared: the read is owed.
+  auto table = kernel.get_operation_table();
+  ASSERT_EQ(table.resident.size(), 1U);
+  EXPECT_EQ(table.resident.front().projection.operation.state,
+            OperationStateKind::kInterventionRequired);
+  EXPECT_EQ(table.recovery_assessment_refresh_owed, (std::vector<OperationNumber>{operation_id}));
+  const auto decided = kernel.get_operation_recovery_assessment(operation_id);
+  ASSERT_TRUE(decided.ok()) << ErrorJson(decided.error());
+  EXPECT_EQ(decided.value().assessment.status, RecoveryAssessmentStatus::kRetryReady);
+  EXPECT_FALSE(decided.value().assessment.eligible_close);
+  EXPECT_GT(decided.value().assessment.assessment_revision, waiting.assessment_revision);
+  table = kernel.get_operation_table();
+  EXPECT_TRUE(table.recovery_assessment_refresh_owed.empty());
+  ASSERT_TRUE(table.resident.front().recovery_assessment.has_value());
+  EXPECT_EQ(table.resident.front().recovery_assessment->status, RecoveryAssessmentStatus::kRetryReady);
+}
+
+// C11, C24, E6: a motion ends needing intervention (controller lost) while
+// the reconcile pass's claim is in flight; the assessment read under the
+// claim is reset-required with `operation_in_flight` eligibility. The
+// Program engine treats an in-flight assessment as not yet decidable, so the
+// claim's clear must owe the read again, or the run waits forever.
+TEST(ResourceAddressedExecutionKernelTest,
+     ResetRequiredAssessmentReadUnderTheReconcileClaimIsOwedAtTheClaimsClear) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, journal,
+      ResourceAddressedExecutionKernelConfig{kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  ASSERT_TRUE(ready_cell_admission(kernel).ok());
+  const auto accepted = kernel.execute(motion_operation("request.assessment.reset_claim"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  const auto operation_id = accepted.value().operation_id;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  KernelRecoveryAssessmentDTO reset_required;
+  reset_required.assessment_revision = 4U;
+  reset_required.execution_state = ExecutionState::kInterventionRequired;
+  reset_required.recovery_class = RecoveryClass::kUnknownFault;
+  reset_required.status = RecoveryAssessmentStatus::kResetRequired;
+  reset_required.reason_code = "recovery_latch_not_retryable";
+  reset_required.allowed_actions = {RecoveryAction::kResetCycle};
+  engine.recovery_assessment = reset_required;
+  static_cast<void>(engine.record_transition(ExecutionState::kExecuting,
+                                             ExecutionState::kInterventionRequired,
+                                             MakeError("controller_binding_lost")));
+  std::optional<Result<OperationRecoveryProjectionDTO>> under_claim;
+  engine.status_read_hook = [&] {
+    if (!under_claim) under_claim = kernel.get_operation_recovery_assessment(operation_id);
+  };
+  ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
+  engine.status_read_hook = {};
+  ASSERT_TRUE(under_claim.has_value());
+  ASSERT_TRUE(under_claim->ok()) << ErrorJson(under_claim->error());
+  const auto& in_flight = under_claim->value().assessment;
+  EXPECT_EQ(in_flight.status, RecoveryAssessmentStatus::kResetRequired);
+  EXPECT_EQ(in_flight.retry_eligibility.reason,
+            MotionRetryIneligibilityReason::kOperationInFlight);
+
+  // The operation ended and the claim cleared: the read is owed.
+  auto table = kernel.get_operation_table();
+  ASSERT_EQ(table.resident.size(), 1U);
+  EXPECT_EQ(table.resident.front().projection.operation.state,
+            OperationStateKind::kInterventionRequired);
+  EXPECT_EQ(table.recovery_assessment_refresh_owed, (std::vector<OperationNumber>{operation_id}));
+  const auto decided = kernel.get_operation_recovery_assessment(operation_id);
+  ASSERT_TRUE(decided.ok()) << ErrorJson(decided.error());
+  EXPECT_EQ(decided.value().assessment.status, RecoveryAssessmentStatus::kResetRequired);
+  EXPECT_NE(decided.value().assessment.retry_eligibility.reason,
+            MotionRetryIneligibilityReason::kOperationInFlight);
+  EXPECT_GT(decided.value().assessment.assessment_revision, in_flight.assessment_revision);
+  table = kernel.get_operation_table();
+  EXPECT_TRUE(table.recovery_assessment_refresh_owed.empty());
+}
+
+// E1: the participant is retry-ready while the operation is still planning
+// (its Prepare in flight, its end not recorded yet). The operation waits;
+// the Prepare's clear owes the read, and the recorded no-effect failure
+// decides: retry-ready with close permission, the automatic retry's path.
+TEST(ResourceAddressedExecutionKernelTest,
+     RetryReadyParticipantOfAPlanningOperationWaitsUntilTheFailureIsRecorded) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, journal,
+      ResourceAddressedExecutionKernelConfig{kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  ASSERT_TRUE(ready_cell_admission(kernel).ok());
+  engine.recovery_assessment = retry_ready_failed_validation();
+  engine.prepare_call_failure = MakeError("planning_failed");
+  std::optional<OperationNumber> planning_id;
+  std::optional<Result<OperationRecoveryProjectionDTO>> planning;
+  engine.prepare_motion_hook = [&] {
+    const auto table = kernel.get_operation_table();
+    if (planning || table.resident.size() != 1U) return;
+    planning_id = table.resident.front().projection.operation.operation_id;
+    planning = kernel.get_operation_recovery_assessment(*planning_id);
+  };
+  const auto accepted = kernel.execute(motion_operation("request.assessment.planning"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  engine.prepare_motion_hook = {};
+  const auto operation_id = accepted.value().operation_id;
+  ASSERT_TRUE(planning.has_value());
+  ASSERT_EQ(planning_id, std::optional<OperationNumber>(operation_id));
+  ASSERT_TRUE(planning->ok()) << ErrorJson(planning->error());
+  EXPECT_EQ(planning->value().assessment.status, RecoveryAssessmentStatus::kWaiting);
+  EXPECT_EQ(planning->value().assessment.reason_code, "operation_close_unavailable");
+  EXPECT_FALSE(planning->value().assessment.eligible_close);
+
+  auto table = kernel.get_operation_table();
+  ASSERT_EQ(table.resident.size(), 1U);
+  const auto ended = table.resident.front().projection.operation.state;
+  EXPECT_TRUE(ended == OperationStateKind::kFailed ||
+              ended == OperationStateKind::kInterventionRequired);
+  EXPECT_EQ(table.recovery_assessment_refresh_owed, (std::vector<OperationNumber>{operation_id}));
+  const auto decided = kernel.get_operation_recovery_assessment(operation_id);
+  ASSERT_TRUE(decided.ok()) << ErrorJson(decided.error());
+  EXPECT_EQ(decided.value().assessment.status, RecoveryAssessmentStatus::kRetryReady);
+  EXPECT_TRUE(decided.value().assessment.eligible_close);
+  EXPECT_TRUE(decided.value().assessment.retry_eligibility.eligible);
+  EXPECT_TRUE(kernel.get_operation_table().recovery_assessment_refresh_owed.empty());
+}
+
+// C11: a close no event will permit is decided, never waited on. The
+// operation's end is recorded and nothing is in flight; its participant is
+// retry-ready but cannot close. Published as read (retry-ready, no close
+// permission), and no read is owed.
+TEST(ResourceAddressedExecutionKernelTest,
+     RetryReadyParticipantThatCannotCloseIsDecidedNotWaitedOn) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, journal,
+      ResourceAddressedExecutionKernelConfig{kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  ASSERT_TRUE(ready_cell_admission(kernel).ok());
+  const auto accepted = kernel.execute(motion_operation("request.assessment.decided"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  const auto operation_id = accepted.value().operation_id;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  engine.recovery_assessment = retry_ready_failed_validation();
+  engine.recovery_assessment.eligible_close = false;
+  engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kFailed,
+                         MakeError("planning_failed"));
+  const auto read = kernel.get_operation_recovery_assessment(operation_id);
+  ASSERT_TRUE(read.ok()) << ErrorJson(read.error());
+  EXPECT_EQ(read.value().assessment.status, RecoveryAssessmentStatus::kRetryReady);
+  EXPECT_FALSE(read.value().assessment.eligible_close);
+  EXPECT_TRUE(kernel.get_operation_table().recovery_assessment_refresh_owed.empty());
+}
+
+// F1 (C11, E6, E7): a retry-ready participant whose operation is still
+// running (its engine assesses ahead of the end the Kernel records) is
+// published `waiting` and awaits the close. Each reconcile pass claims the
+// running participant; a clear that leaves the operation pending raises no
+// change signal, so the pass does not wake the next one (bound: zero raises
+// over the passes, not a timing). The recorded end decides the read.
+TEST(ResourceAddressedExecutionKernelTest,
+     ReconcileClearsWhileAWaitingOperationRunsRaiseNoChangeSignal) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, journal,
+      ResourceAddressedExecutionKernelConfig{kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  ASSERT_TRUE(ready_cell_admission(kernel).ok());
+  const auto accepted = kernel.execute(motion_operation("request.assessment.running"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  const auto operation_id = accepted.value().operation_id;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  engine.recovery_assessment = retry_ready_failed_validation();
+  const auto waiting = kernel.get_operation_recovery_assessment(operation_id);
+  ASSERT_TRUE(waiting.ok()) << ErrorJson(waiting.error());
+  EXPECT_EQ(waiting.value().assessment.status, RecoveryAssessmentStatus::kWaiting);
+  EXPECT_EQ(waiting.value().assessment.reason_code, "operation_close_unavailable");
+  EXPECT_EQ(kernel.get_operation_table().recovery_assessment_refresh_owed,
+            (std::vector<OperationNumber>{operation_id}));
+
+  // The first pass records the speed status it reads first, pending to
+  // applied (`apply_runtime_scale_status`): one recorded change, its signal.
+  ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
+  const auto generation = execution_event_change_signal().Generation();
+  constexpr int kPasses = 5;
+  const auto status_reads = engine.status_read_calls.load();
+  for (int pass = 0; pass < kPasses; ++pass) ASSERT_TRUE(kernel.reconcile_subordinate_state().ok());
+  // Every pass claimed and read the running participant ...
+  EXPECT_EQ(engine.status_read_calls.load(), status_reads + kPasses);
+  // ... and none raised the signal that starts the next one.
+  EXPECT_EQ(execution_event_change_signal().Generation(), generation);
+  const auto still = kernel.get_operation_recovery_assessment(operation_id);
+  ASSERT_TRUE(still.ok()) << ErrorJson(still.error());
+  EXPECT_EQ(still.value().assessment.status, RecoveryAssessmentStatus::kWaiting);
+  EXPECT_EQ(still.value().assessment.assessment_revision, waiting.value().assessment.assessment_revision);
+
+  // The end is recorded: it raises the signal and the read decides.
+  engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kFailed,
+                         MakeError("planning_failed"));
+  EXPECT_NE(execution_event_change_signal().Generation(), generation);
+  EXPECT_EQ(kernel.get_operation_table().recovery_assessment_refresh_owed,
+            (std::vector<OperationNumber>{operation_id}));
+  const auto decided = kernel.get_operation_recovery_assessment(operation_id);
+  ASSERT_TRUE(decided.ok()) << ErrorJson(decided.error());
+  EXPECT_EQ(decided.value().assessment.status, RecoveryAssessmentStatus::kRetryReady);
+  EXPECT_TRUE(kernel.get_operation_table().recovery_assessment_refresh_owed.empty());
+}
+
+// F4 (C11, E6): an ended operation's assessment read under the commit gate
+// of a late callback (no reconcile claim) is `operation_in_flight`; the
+// gate's release is the clear that decides it, owes the change signal and
+// lists the read, which then decides.
+TEST(ResourceAddressedExecutionKernelTest,
+     AssessmentReadUnderTheCommitGateOfAnEndedOperationIsOwedAtTheGatesRelease) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, journal,
+      ResourceAddressedExecutionKernelConfig{kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  ASSERT_TRUE(ready_cell_admission(kernel).ok());
+  const auto accepted = kernel.execute(motion_operation("request.assessment.commit_gate"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  const auto operation_id = accepted.value().operation_id;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  engine.recovery_assessment = retry_ready_failed_validation();
+  engine.recovery_assessment.eligible_close = false;
+  const auto ended = engine.record_transition(ExecutionState::kExecuting, ExecutionState::kFailed,
+                                              MakeError("planning_failed"));
+  engine.deliver_event(ended);
+  const auto ended_state = kernel.get_operation_table().resident.front().projection.operation.state;
+  ASSERT_TRUE(ended_state == OperationStateKind::kFailed ||
+              ended_state == OperationStateKind::kInterventionRequired);
+
+  // The same settlement delivered again: its callback samples the engine
+  // under the operation's commit gate, and the assessment is read there.
+  std::optional<Result<OperationRecoveryProjectionDTO>> under_gate;
+  WakeGeneration after_read{};
+  engine.status_read_hook = [&] {
+    if (under_gate) return;
+    under_gate = kernel.get_operation_recovery_assessment(operation_id);
+    after_read = execution_event_change_signal().Generation();
+  };
+  engine.deliver_event(ended);
+  engine.status_read_hook = {};
+  ASSERT_TRUE(under_gate.has_value());
+  ASSERT_TRUE(under_gate->ok()) << ErrorJson(under_gate->error());
+  const auto& in_flight = under_gate->value().assessment;
+  EXPECT_EQ(in_flight.retry_eligibility.reason,
+            MotionRetryIneligibilityReason::kOperationInFlight);
+
+  // The gate's release owed the signal; the read is listed and decides.
+  EXPECT_NE(execution_event_change_signal().Generation(), after_read);
+  auto table = kernel.get_operation_table();
+  EXPECT_EQ(table.recovery_assessment_refresh_owed, (std::vector<OperationNumber>{operation_id}));
+  const auto decided = kernel.get_operation_recovery_assessment(operation_id);
+  ASSERT_TRUE(decided.ok()) << ErrorJson(decided.error());
+  EXPECT_NE(decided.value().assessment.retry_eligibility.reason,
+            MotionRetryIneligibilityReason::kOperationInFlight);
+  EXPECT_EQ(decided.value().assessment.status, RecoveryAssessmentStatus::kRetryReady);
+  EXPECT_GT(decided.value().assessment.assessment_revision, in_flight.assessment_revision);
+  EXPECT_TRUE(kernel.get_operation_table().recovery_assessment_refresh_owed.empty());
+}
+
+
+// OD-569: a published status and its retry offer agree (C24): `retry_ready`
+// offers a motion-producing recovery and admits it; every other status
+// offers none.
+void ExpectRetryOfferAgreesWithStatus(const KernelRecoveryAssessmentDTO& row) {
+  const bool offers_motion =
+      std::any_of(row.allowed_actions.begin(), row.allowed_actions.end(), [](const auto action) {
+        return action == RecoveryAction::kRetryMotionFromCurrentState ||
+               action == RecoveryAction::kRetryAfterSceneRepair ||
+               action == RecoveryAction::kReplanFromStoppedState;
+      });
+  if (row.status == RecoveryAssessmentStatus::kRetryReady) {
+    EXPECT_TRUE(row.retry_admissible) << row.reason_code;
+    EXPECT_TRUE(offers_motion) << row.reason_code;
+  } else {
+    EXPECT_FALSE(row.retry_admissible) << row.reason_code;
+    EXPECT_FALSE(offers_motion) << row.reason_code;
+  }
+}
+
+KernelRecoveryActionRequestDTO recovery_request_for(const std::string& key,
+                                                    const RecoveryAction action,
+                                                    const KernelRecoveryAssessmentDTO& assessment) {
+  return {TestRequestKey(key),           action,
+          "program_runner",              assessment.assessment_revision,
+          assessment.control_command_epoch, assessment.execution_id,
+          "retry"};
+}
+
+// A participant's retry-ready assessment of a contained Stop.
+KernelRecoveryAssessmentDTO retry_ready_stopped() {
+  KernelRecoveryAssessmentDTO assessment;
+  assessment.assessment_revision = 4U;
+  assessment.execution_state = ExecutionState::kStopped;
+  assessment.recovery_class = RecoveryClass::kOrdinaryOperatorStop;
+  assessment.status = RecoveryAssessmentStatus::kRetryReady;
+  assessment.reason_code = "stop_certified";
+  assessment.retry_admissible = true;
+  assessment.eligible_close = true;
+  assessment.allowed_actions = {RecoveryAction::kReplanFromStoppedState,
+                                RecoveryAction::kResetCycle};
+  return assessment;
+}
+
+KernelRecoveryAssessmentDTO retry_ready_failed_validation_offering_retry() {
+  auto assessment = retry_ready_failed_validation();
+  assessment.allowed_actions = {RecoveryAction::kRetryAfterSceneRepair,
+                                RecoveryAction::kResetCycle};
+  return assessment;
+}
+
+// OD-569 (1): a failed operation that has not closed waits; it offers no
+// retry and admits none, whatever its participant published.
+TEST(ResourceAddressedExecutionKernelTest, OD569FailedOperationNotClosedWaitsAndOffersNoRetry) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, journal,
+      ResourceAddressedExecutionKernelConfig{kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  ASSERT_TRUE(ready_cell_admission(kernel).ok());
+  const auto accepted = kernel.execute(motion_operation("request.od569.failed_open"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  // The participant has failed; the Kernel has not recorded the end yet.
+  engine.recovery_assessment = retry_ready_failed_validation_offering_retry();
+  const auto read = kernel.get_operation_recovery_assessment(accepted.value().operation_id);
+  ASSERT_TRUE(read.ok()) << ErrorJson(read.error());
+  const auto& assessment = read.value().assessment;
+  EXPECT_EQ(assessment.status, RecoveryAssessmentStatus::kWaiting);
+  EXPECT_EQ(assessment.reason_code, "operation_close_unavailable");
+  EXPECT_FALSE(assessment.retry_admissible);
+  EXPECT_EQ(assessment.allowed_actions, (std::vector<RecoveryAction>{RecoveryAction::kResetCycle}));
+  ExpectRetryOfferAgreesWithStatus(assessment);
+}
+
+// OD-569 (2): `retry_ready` is published once the operation has closed its
+// pending facts, and the retry it offers is then accepted.
+TEST(ResourceAddressedExecutionKernelTest, OD569RetryReadyIsPublishedWhenTheRetryIsAccepted) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  FakeOperationJournal journal;
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, journal,
+      ResourceAddressedExecutionKernelConfig{kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  ASSERT_TRUE(ready_cell_admission(kernel).ok());
+  const auto accepted = kernel.execute(motion_operation("request.od569.retry_ready"));
+  ASSERT_TRUE(accepted.ok()) << ErrorJson(accepted.error());
+  const auto operation_id = accepted.value().operation_id;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  engine.recovery_assessment = retry_ready_failed_validation_offering_retry();
+  engine.emit_transition(ExecutionState::kExecuting, ExecutionState::kFailed,
+                         MakeError("planning_failed"));
+  const auto read = kernel.get_operation_recovery_assessment(operation_id);
+  ASSERT_TRUE(read.ok()) << ErrorJson(read.error());
+  const auto& assessment = read.value().assessment;
+  ASSERT_EQ(assessment.status, RecoveryAssessmentStatus::kRetryReady);
+  ExpectRetryOfferAgreesWithStatus(assessment);
+  const auto request = recovery_request_for("request.od569.retry_ready.retry",
+                                            RecoveryAction::kRetryAfterSceneRepair, assessment);
+  engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
+  const auto retried =
+      kernel.apply_operation_recovery_action(operation_id, read.value().operation_revision, request);
+  ASSERT_TRUE(retried.ok()) << ErrorJson(retried.error());
+  EXPECT_TRUE(retried.value().accepted);
+}
+
+// OD-569 (3): the operation's Stop failed (`some_failed`): the operation is
+// `reset_required` whatever its participant published, and the recovery
+// action is refused on the same fact.
+TEST(ResourceAddressedExecutionKernelTest, OD569AStopThatRefusesRecoveryPublishesResetRequired) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  engine.participant_stop_settlement_error = MakeError("participant_terminal_unavailable");
+  engine.recovery_assessment = retry_ready_stopped();
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, default_journal, {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  const auto operation = kernel.execute(motion_operation("request.od569.stop_failed"));
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
+  const auto operation_id = operation.value().operation_id;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  const auto stopped =
+      kernel.stop(stop_request("request.od569.stop_failed.stop", operation.value(), 1U));
+  ASSERT_TRUE(wait_until([&] {
+    const auto status = kernel.read_stop(stopped.event_id);
+    return status.ok() && status.value().complete;
+  }));
+  ASSERT_EQ(kernel.read_stop(stopped.event_id).value().result, StopEventResult::kSomeFailed);
+  // The failed-Stop Halt re-attempts the participant once.
+  ASSERT_TRUE(wait_until([&] { return engine.participant_stop_settlement_calls.load() == 2; }));
+  std::optional<Result<OperationRecoveryProjectionDTO>> read;
+  ASSERT_TRUE(wait_until([&] {
+    read = kernel.get_operation_recovery_assessment(operation_id);
+    return read->ok();
+  }));
+  const auto& assessment = read->value().assessment;
+  EXPECT_EQ(assessment.status, RecoveryAssessmentStatus::kResetRequired);
+  EXPECT_EQ(assessment.reason_code, "recovery_latch_not_retryable");
+  EXPECT_FALSE(assessment.retry_admissible);
+  EXPECT_EQ(assessment.allowed_actions, (std::vector<RecoveryAction>{RecoveryAction::kResetCycle}));
+  ExpectRetryOfferAgreesWithStatus(assessment);
+  const auto request = recovery_request_for("request.od569.stop_failed.replan",
+                                            RecoveryAction::kReplanFromStoppedState, assessment);
+  engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
+  const auto refused =
+      kernel.apply_operation_recovery_action(operation_id, read->value().operation_revision, request);
+  ASSERT_FALSE(refused.ok());
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::operation_recovery_busy)) << ErrorJson(refused.error());
+}
+
+// OD-569 (4), verification only: a Stopped participant's retry in the
+// window before the Kernel's Stop is terminal. While the Stop's stage is
+// still running, the Kernel refuses both the assessment read and the retry
+// (its Stop effect is in flight); once the Stop has ended, the decided
+// `retry_ready` is published and the retry is accepted.
+TEST(ResourceAddressedExecutionKernelTest,
+     OD569AStoppedParticipantsRetryBeforeTheKernelStopEndsIsRefused) {
+  FakeClock clock;
+  ManualScheduler scheduler;
+  FakeParticipantEngine engine;
+  engine.recovery_assessment = retry_ready_stopped();
+  auto kernel_owner = make_claimed_kernel(
+      {registration(make_binding("arm", "execution.trajectory.execute", CoordinateKind::kAngular),
+                    engine)},
+      clock, scheduler, default_journal, {kTestApplicationStartId, CellId("cell.test"), 8U});
+  auto& kernel = *kernel_owner;
+  const auto operation = kernel.execute(motion_operation("request.od569.stop_window"));
+  ASSERT_TRUE(operation.ok()) << ErrorJson(operation.error());
+  const auto operation_id = operation.value().operation_id;
+  engine.emit_transition(ExecutionState::kPlanning, ExecutionState::kExecuting);
+  HeldSettlementCall stage;
+  engine.translate_stop_stage_hook = stage.Blocker();
+  const auto stopped =
+      kernel.stop(stop_request("request.od569.stop_window.stop", operation.value(), 1U));
+  ASSERT_TRUE(stage.Entered());
+  const auto revision = kernel.get_operation_state(operation_id).value().operation_revision;
+  const auto during = kernel.get_operation_recovery_assessment(operation_id);
+  ASSERT_FALSE(during.ok());
+  EXPECT_TRUE(HasReason(during.error(), ErrorReason::operation_recovery_unavailable))
+      << ErrorJson(during.error());
+  const auto early = recovery_request_for("request.od569.stop_window.early",
+                                          RecoveryAction::kReplanFromStoppedState,
+                                          engine.recovery_assessment);
+  engine.next_recovery_result = {early.request_key, early.action, true, {}, std::nullopt};
+  const auto refused = kernel.apply_operation_recovery_action(operation_id, revision, early);
+  ASSERT_FALSE(refused.ok());
+  EXPECT_TRUE(HasReason(refused.error(), ErrorReason::operation_recovery_stale))
+      << ErrorJson(refused.error());
+  EXPECT_EQ(engine.recovery_action_calls.load(), 0);
+  stage.Release();
+  ASSERT_TRUE(wait_until([&] {
+    const auto status = kernel.read_stop(stopped.event_id);
+    return status.ok() && status.value().complete;
+  }));
+  std::optional<Result<OperationRecoveryProjectionDTO>> read;
+  ASSERT_TRUE(wait_until([&] {
+    read = kernel.get_operation_recovery_assessment(operation_id);
+    return read->ok();
+  }));
+  const auto& assessment = read->value().assessment;
+  ASSERT_EQ(assessment.status, RecoveryAssessmentStatus::kRetryReady);
+  ExpectRetryOfferAgreesWithStatus(assessment);
+  const auto request = recovery_request_for("request.od569.stop_window.replan",
+                                            RecoveryAction::kReplanFromStoppedState, assessment);
+  engine.next_recovery_result = {request.request_key, request.action, true, {}, std::nullopt};
+  const auto replanned =
+      kernel.apply_operation_recovery_action(operation_id, read->value().operation_revision, request);
+  ASSERT_TRUE(replanned.ok()) << ErrorJson(replanned.error());
+  EXPECT_TRUE(replanned.value().accepted);
+}
 }  // namespace
 
 // ---------------------------------------------------------------------------

@@ -1798,7 +1798,6 @@ HTTP_STATUS: Final[Mapping[str, int]] = MappingProxyType({
     "stop_not_contained": 500,
     "stop_operation_target_invalid": 400,
     "stop_operation_targets_not_canonical": 500,
-    "stop_owner_active": 500,
     "stop_progress_exception": 500,
     "stop_reason_invalid": 400,
     "stop_request_attribution_invalid": 400,

@@ -1617,6 +1617,15 @@ std::uint64_t RequiredNonnegativeUnsigned(const CanonicalValue &value,
   return result;
 }
 
+std::int64_t RequiredNonnegativeInt64(const CanonicalValue &value,
+                                      const std::string_view label) {
+  try {
+    return content_identity::parse_nonnegative_int64(value);
+  } catch (const content_identity::CanonicalValueError &) {
+    Fail(label, core::ProblemKind::invalid_value);
+  }
+}
+
 core::CellAdmissionClaimDTO
 RequiredParentAuthoringClaim(const CanonicalValue &value) {
   RequireExactObjectSize(value, 4U, "parent authoring claim");
@@ -1653,8 +1662,9 @@ RequiredParentAuthoringClaim(const CanonicalValue &value) {
   const auto acquired_generation = core::AdmissionGeneration(
       RequiredUnsigned(RequiredMember(value, "acquired_admission_generation"),
                        "parent acquired_admission_generation"));
-  const auto accepted_at = manyforge::content_identity::parse_nonnegative_int64(
-      RequiredMember(value, "accepted_at_ns"));
+  const auto accepted_at = RequiredNonnegativeInt64(
+      RequiredMember(value, "accepted_at_ns"),
+      "admission_context.parent_authoring_claim.accepted_at_ns");
   core::CellAdmissionClaimDTO claim{
       {
           core::CellAdmissionClaimKindDTO::kAuthoringMutation,

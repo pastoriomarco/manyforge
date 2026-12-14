@@ -52,7 +52,7 @@ def test_engine_and_execution_host_l1_both_directions() -> None:
             assert accepted, "the host accepted no operation of the run"
             # host -> engine: each of those nodes ended with the host's result.
             for node in accepted:
-                assert observed["last_attempts"][node]["outcome"] == "success", (node, observed)
+                assert observed["last_attempts"][node]["outcome"] == "succeeded", (node, observed)
             runs.reset(client, run)
 
             # The run's Stop: engine -> host `stop_program_run` (Reset of a

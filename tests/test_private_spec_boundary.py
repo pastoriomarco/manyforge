@@ -211,3 +211,21 @@ def test_private_spec_boundary_fails_closed_on_symlinked_scan_root(
     assert completed.returncode == 2
     assert "runtime scan root is a symlink" in completed.stderr
     assert "OK:" not in completed.stdout
+
+
+def test_boundary_covers_schema_sources_and_generated_outputs(tmp_path: Path) -> None:
+    root, checker = _boundary_repository(tmp_path)
+    references = {
+        "manyforge_link_schema/data/history.yaml": "manyforge_specs",
+        "manyforge_link_schema/schema/generated.fbs": "docs/plans/contract.md",
+        "manyforge_composer/frontend/src/generated/types.ts": "docs/decisions/OD_REGISTER.md",
+    }
+    for relative, reference in references.items():
+        path = root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(reference, encoding="utf-8")
+
+    rejected = _run_checker(root, checker)
+    assert rejected.returncode == 1
+    for relative in references:
+        assert relative in rejected.stderr

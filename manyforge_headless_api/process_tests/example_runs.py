@@ -175,14 +175,21 @@ def _groups(client: HeadlessHttpClient, program_run_id: int) -> list[dict[str, A
     return list(selections.get("groups") or [])
 
 
-def execute(stack: ProcessStack, applied: dict[str, Any]) -> int:
-    """Execute (the run starts held), then Run every ready group; the run id."""
+def execute(
+    stack: ProcessStack, applied: dict[str, Any],
+    after_start: Callable[[], None] | None = None,
+) -> int:
+    """Execute (the run starts held), then Run every ready group; the run id.
+    `after_start` runs once the start has succeeded (the engine's L3 link to
+    the model receiver is made at that start), before the groups run."""
 
     started = _start_run(
         stack, scenario_id=applied["scenario_id"],
         source_document_digest=applied["source_document_digest"], applied=applied,
     )
     program_run_id = started["capture"]["program_run_id"]
+    if after_start is not None:
+        after_start()
     _wait_kernel_attention_reconciled(stack)
     with HeadlessHttpClient(stack.composer_url, timeout_seconds=20.0) as client:
         if any(group.get("start_allowed") for group in _groups(client, program_run_id)):
@@ -351,7 +358,13 @@ def observe_run(stack: ProcessStack, program_run_id: int) -> dict[str, Any]:
             lambda rows: any(row["event_type"] == "program_run_finished" for row in rows),
             STEP_BOUND_S, "the run's program_run_finished record in History")
     finished = [row for row in events if row["event_type"] == "program_run_finished"]
-    facts = finished[-1]["payload"].get("facts", {})
+    # The end facts are the record's `run_event` member (flat scalars beside
+    # program_run_id and the times), not a `facts` member. A missing or empty
+    # container would compare only nulls, so it fails here.
+    facts = finished[-1]["payload"].get("run_event")
+    assert isinstance(facts, dict) and facts.get("end_reason"), (
+        f"program_run_finished of run {program_run_id} has no run_event end facts: "
+        f"{finished[-1]['payload']!r}")
     attempts: dict[str, dict[str, Any]] = {}
     for row in events:
         if row["event_type"] != "program_node_attempt_finished":

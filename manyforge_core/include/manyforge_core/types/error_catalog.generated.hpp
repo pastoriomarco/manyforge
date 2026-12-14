@@ -1796,7 +1796,6 @@ inline constexpr std::string_view kStopNotCertified{"stop_not_certified"};
 inline constexpr std::string_view kStopNotContained{"stop_not_contained"};
 inline constexpr std::string_view kStopOperationTargetInvalid{"stop_operation_target_invalid"};
 inline constexpr std::string_view kStopOperationTargetsNotCanonical{"stop_operation_targets_not_canonical"};
-inline constexpr std::string_view kStopOwnerActive{"stop_owner_active"};
 inline constexpr std::string_view kStopProgressException{"stop_progress_exception"};
 inline constexpr std::string_view kStopReasonInvalid{"stop_reason_invalid"};
 inline constexpr std::string_view kStopRequestAttributionInvalid{"stop_request_attribution_invalid"};
@@ -1869,7 +1868,7 @@ inline constexpr std::string_view kXarmStatusUnavailable{"xarm_status_unavailabl
 inline constexpr std::string_view kZeroSpeedHoldTimeout{"zero_speed_hold_timeout"};
 
 /// Every live catalogued code, sorted by code text (byte order).
-inline constexpr std::array<std::string_view, 1859> kSortedCodes{
+inline constexpr std::array<std::string_view, 1858> kSortedCodes{
     kActionNotAllowed,
     kActionServerUnavailable,
     kActivationAuthoringCaptureMismatch,
@@ -3658,7 +3657,6 @@ inline constexpr std::array<std::string_view, 1859> kSortedCodes{
     kStopNotContained,
     kStopOperationTargetInvalid,
     kStopOperationTargetsNotCanonical,
-    kStopOwnerActive,
     kStopProgressException,
     kStopReasonInvalid,
     kStopRequestAttributionInvalid,

@@ -1488,35 +1488,10 @@ table SceneRevisionFact {
 // Catalog unions
 // =========================================================================
 
-// Catalog columns: the engine-receiver contract's where it defines them
-// (manyforge_specs docs/plans/industrial-execution/ENGINE-RECEIVER-CONTRACT.md
-// at 03b5319, "C:<line>"), else what 0.4.1 does (paths relative to
-// rebuild-042; MD = manyforge_headless/src/manager_daemon.cpp).
-// - e4 "completes" for every row: scene_commit (C:245), scene_pose_query
-//   (C:247); the others because the Manager sends no `accepted` and answers
-//   each request once (MD:2935-2983) and L2 has no cancel
-//   (manyforge_program_engine/src/node_actions.cpp:1268-1271).
-// - disposition: scene "line" (C:217, MD:8612-8617 on the command lane in
-//   arrival order); manager reads "at_once" on the command lane, run_readiness
-//   "workers" (the readiness worker, C:216, MD:8188-8193, 8794-8838).
-// - scope "run": node requests name their run (C:202): scene_commit,
-//   scene_pose_query (node_actions.cpp:1320, 1397), scene_runtime_owner_read
-//   and scene_runtime_latch_between_nodes (node_actions.cpp:4121, 4152).
-//   (The scene `close_run` row is deleted, OD-470 (z) W16.) scope "cycle":
-//   the cycle owner's and the scene preparation's own requests: the run-start
-//   reads (cycle_owner.cpp:504-664, scene_preparation.cpp:84-726) and
-//   scene_owner_read (scene_preparation.cpp:285-691). The Manager ignores the
-//   envelope's program_run_id (MD:8625-8628).
-// - capacity_class: "addressed" for the scene's node requests (C:217 "Scene
-//   nodes"); "uncounted" for the rest: the Manager counts no request
-//   (RouteEngineRequest MD:8578-8643 keeps no capacity row).
-// - attribution "none": the engine adds attribution on L1 only
-//   (manyforge_program_engine/src/event_loop.cpp:53).
-// Not derivable: component_frame_lookup's scope (the engine never sends it;
-// the model receiver uses it on M3).
-// - program_frame_facts (OD-470 (x)): new; columns as the other run-start
-//   reads. Its request is FrameFactsIdentities (the selection's identities).
-// - retained_model_map removed (OD-470 (y): the unread model_map read).
+// The Manager answers once per request. Scene commands run in arrival order.
+// Readiness uses a worker. Other reads run on the command lane. Node requests
+// name their run. Preparation and run-start reads belong to the cycle.
+// Only L1 carries engine attribution.
 union L2Request {
   scene_scene_commit:SceneSceneCommitCommand (element: "scene", command: "scene_commit", e4: "completes", scope: "run", disposition: "line", capacity_class: "addressed", attribution: "none"),
   scene_scene_owner_read:SceneSceneOwnerReadCommand (element: "scene", command: "scene_owner_read", e4: "completes", scope: "cycle", disposition: "line", capacity_class: "uncounted", attribution: "none"),

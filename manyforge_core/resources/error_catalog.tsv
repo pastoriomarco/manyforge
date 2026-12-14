@@ -4734,7 +4734,7 @@ stop_not_contained	Stop did not contain motion	The Stop this node sent ended wit
 stop_operation_not_fenceable	Stop resources not held	The resources of the Stop participants are not held by their recorded owner, so the Stop could not fence the operation. Check the operation state and stop again.	0.5.0	code
 stop_operation_target_invalid	Stop operation target invalid	A Stop request names an invalid operation target, so the Stop was widened to the whole cell. Check the robot before continuing.		code
 stop_operation_targets_not_canonical	Stop operation targets malformed	A Stop request lists no operation targets, too many, or lists them out of order or twice, so the Stop was widened to the whole cell. Check the robot before continuing.		code
-stop_owner_active	Stop still running	A Stop is still running, so recovery waits until it has finished.		code
+stop_owner_active	Stop still running	A Stop is still running, so recovery waits until it has finished.	0.5.0	code
 stop_path_collision	Collision on the Stop path	A collision was found on the path the Stop would follow. Check the robot's surroundings before recovering.		reason
 stop_path_time_conversion_invalid	Stop path time conversion invalid	An internal check failed: a Stop trajectory could not be converted to path time, because its derivatives are incomplete or its frozen factor is out of range. Collect the logs and report it.		reason
 stop_pose_failed	Stop pose not computed	An internal check failed: computing the robot pose at a Stop raised an unexpected error. Collect the logs and report it.		reason

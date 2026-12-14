@@ -92,7 +92,7 @@ def test_first_geometric_profile_recollects_retained_cell_sources() -> None:
                 error = observation.get("error") or {}
                 if (observation["quality"] == "unavailable"
                         and error.get("code") == "io_source_unavailable"
-                        and error.get("details", {}).get("reason") == "observed_state_missing_or_stale"):
+                        and error.get("reason") == "observed_state_missing_or_stale"):
                     break
                 assert time.monotonic() < deadline, observation
                 time.sleep(0.02)

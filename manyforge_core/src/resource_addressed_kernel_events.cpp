@@ -2416,6 +2416,16 @@ Result<void> ResourceAddressedExecutionKernel::reconcile_subordinate_state() {
         if (public_participant == operation->state.participants.end()) {
           continue;
         }
+        // StopControl and terminal settlement own these states and the pass
+        // changes nothing in them (below), so it takes no claim on them: a
+        // claim would hold their close and recovery assessment at every pass.
+        // What its clear did for them is done here: OD-450 (a), the mark that
+        // retries a refused retirement of a completion.
+        if (public_participant->state == OperationStateKind::kStopping ||
+            terminal(public_participant->state)) {
+          note_completed_retirement_locked(*operation);
+          continue;
+        }
         participant.reconciliation_in_flight = true;
         std::optional<ControlBindingId> runtime_scale_control_binding_id;
         if (operation->runtime_scale_status.has_value()) {

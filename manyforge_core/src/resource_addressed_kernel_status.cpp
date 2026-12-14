@@ -1,5 +1,6 @@
 #include "resource_addressed_execution_kernel_internal.hpp"
 #include <manyforge_core/execution_recovery_support.hpp>
+#include <manyforge_core/types/reason_codes.hpp>
 
 namespace manyforge::core {
 
@@ -336,7 +337,8 @@ OperationTableDTO ResourceAddressedExecutionKernel::get_operation_table() const 
       row.recovery_assessment = OperationTableRecoveryAssessmentDTO{
           published->assessment_revision, published->status, published->reason_code};
     if (operation.recovery_assessment_inputs_changed !=
-        operation.recovery_assessment_inputs_published)
+            operation.recovery_assessment_inputs_published ||
+        operation.recovery_assessment_awaits_operation())
       table.recovery_assessment_refresh_owed.push_back(resident.operation_id);
   }
   // `last_control` as `operation_projection_locked` finds it (the ledger's
@@ -447,12 +449,7 @@ MotionRetryEligibilityDTO ResourceAddressedExecutionKernel::operation_retry_elig
   if (operation.retry_run_ended)
     return refuse(MotionRetryIneligibilityReason::kProgramScopeRequired);
   if (cell_latched_locked()) return refuse(MotionRetryIneligibilityReason::kLatchPresent);
-  if ((!recovery_owner && operation.recovery_effect_in_flight) || operation.stop_effect_in_flight ||
-      operation.ordinary_commit_in_flight || operation.pending_control ||
-      operation.pre_dispatch_cancellation_in_flight || operation.dispatch_effect_in_flight() ||
-      operation.reconciliation_in_flight() ||
-      std::any_of(operation.participants.begin(), operation.participants.end(),
-                  [](const auto& row) { return row.preparation_borrow_in_flight(); }))
+  if (operation.retry_eligibility_in_flight(recovery_owner))
     return refuse(MotionRetryIneligibilityReason::kOperationInFlight);
   if (operation.participants.size() != 1U) return {};
   if (assessments.empty() || assessments.size() != operation.participants.size() ||
@@ -499,7 +496,6 @@ MotionRetryEligibilityDTO ResourceAddressedExecutionKernel::operation_retry_elig
                   MotionRetryEffect::kEffectObserved);
   for (std::size_t index = 0U; index < assessments.size(); ++index) {
     const auto& row = assessments[index];
-    if (row.stop_owner_active) return refuse(MotionRetryIneligibilityReason::kStopOwnerActive);
     if (row.stronger_authority_active)
       return refuse(MotionRetryIneligibilityReason::kStrongerAuthorityActive);
     if (row.execution_state != ExecutionState::kStopped ||
@@ -575,8 +571,7 @@ bool ResourceAddressedExecutionKernel::operation_close_eligible_locked(
     const auto& assessment = assessments[index];
     const auto* associated_fact = selected_cause_terminal_fact(state);
     if (!terminal(state.state) || row.preparation_borrow_in_flight() ||
-        row.deferred_stop_settlement || assessment.stop_owner_active ||
-        assessment.stronger_authority_active ||
+        row.deferred_stop_settlement || assessment.stronger_authority_active ||
         (associated_fact &&
          associated_fact->effect == ParticipantEffectKnowledge::kEffectUncertain &&
          !rebuilt_unknown(index)))
@@ -703,8 +698,8 @@ ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
     assessment.backend_stop_confirmed =
         std::all_of(operation->participants.begin(), operation->participants.end(),
                     [](const auto& row) { return row.stop.phase == StopPhase::kStopped; });
-    assessment.stop_owner_active =
-        assessment.stop_owner_active || any_participant_stopping(*operation);
+    // The Kernel's own fact on the published row (no participant sets it).
+    assessment.stop_owner_active = any_participant_stopping(*operation);
     // The Stop's attribution decides an ordinary Stop's class: only a Stop
     // the Program's own configuration requested, contained at its first
     // stage, is its ordinary failure; every other Stopped operation stays an
@@ -730,6 +725,33 @@ ResourceAddressedExecutionKernel::get_operation_recovery_assessment(
         assessment.retry_admissible = false;
         assessment.status = RecoveryAssessmentStatus::kResetRequired;
       }
+    }
+    // OD-569 (C24, E1): the status is the operation's, and its status,
+    // `retry_admissible` and `allowed_actions` agree. A status that offers
+    // no retry offers no motion-producing action.
+    const auto withhold_motion_recovery = [&](const RecoveryAssessmentStatus status,
+                                              const char* reason) {
+      std::erase_if(assessment.allowed_actions, motion_producing_recovery);
+      assessment.retry_admissible = false;
+      assessment.status = status;
+      assessment.reason_code = reason;
+    };
+    if (operation->stop_refuses_recovery()) {
+      // (3) A Stop that refuses recovery decides Reset, from the same fact
+      // that refuses the recovery action (`stop_allows_retirement`).
+      withhold_motion_recovery(RecoveryAssessmentStatus::kResetRequired,
+                               reason_codes::kRecoveryLatchNotRetryable);
+      if (std::find(assessment.allowed_actions.begin(), assessment.allowed_actions.end(),
+                    RecoveryAction::kResetCycle) == assessment.allowed_actions.end())
+        assessment.allowed_actions.push_back(RecoveryAction::kResetCycle);
+    } else if (assessment.execution_state == ExecutionState::kFailed &&
+               operation->close_pending()) {
+      // (1) A failed operation not closed yet waits: its retry would be
+      // refused now ((2): the recovery action refuses each pending fact).
+      // Its closing event publishes the decided status. A Stopped
+      // participant keeps its decided publication ((4)).
+      withhold_motion_recovery(RecoveryAssessmentStatus::kWaiting,
+                               reason_codes::kRecoveryOperationCloseUnavailable);
     }
     const auto& retained = operation->recovery_assessment_inputs;
     bool semantic_change =

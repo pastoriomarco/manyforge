@@ -2359,7 +2359,7 @@ def _observe_manager_ros() -> int:
             # Declared/no-W and Disabled must refuse through one of those actual gates;
             # a prepared (not enabled) v2 component refuses with component_not_enabled.
             closed_admission_reasons = {"runtime_route_publication_required", "runtime_route_configuration_not_ready", "component_command_not_eligible", "component_not_enabled"}
-            if refusal["ok"] or refusal["error"]["details"].get("reason") not in closed_admission_reasons:
+            if refusal["ok"] or refusal["error"].get("reason") not in closed_admission_reasons:
                 raise AssertionError(refusal)
             evidence["gripper_submit_refusal"] = refusal
         args.output.write_bytes(canonical_json_bytes(evidence))

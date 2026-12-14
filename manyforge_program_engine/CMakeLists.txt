@@ -192,6 +192,16 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
   set(MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS "60" CACHE STRING
       "Per-test timeout for manyforge_program_engine gtest cases")
 
+  # The tests' common headers (generated link schemas, gtest, the engine's
+  # core headers) are parsed once into a precompiled header that every test
+  # executable reuses; see the REUSE_FROM loop at the end of this file.
+  add_library(program_engine_test_pch STATIC test/test_pch.cpp)
+  target_include_directories(program_engine_test_pch PRIVATE test)
+  target_link_libraries(program_engine_test_pch PRIVATE
+    manyforge_program_engine_core
+    manyforge_link_schema_json_view GTest::gtest_main)
+  target_precompile_headers(program_engine_test_pch PRIVATE test/test_pch.hpp)
+
   foreach(_engine_test
       test_program_clock
       test_composites
@@ -793,4 +803,17 @@ if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
     manyforge_program_engine_core manyforge_link_schema_json_view GTest::gtest_main)
   gtest_discover_tests(program_engine_test_e12_stop_outcome_table
     PROPERTIES TIMEOUT ${MANYFORGE_PROGRAM_ENGINE_GTEST_TIMEOUT_SECONDS})
+endif()
+
+# Every test executable (and the perf measurement) reuses the precompiled
+# header of program_engine_test_pch; the target set is whatever the blocks
+# above defined.
+if(MANYFORGE_PROGRAM_ENGINE_BUILD_TESTING)
+  get_directory_property(_engine_targets BUILDSYSTEM_TARGETS)
+  foreach(_target ${_engine_targets})
+    if(_target MATCHES "^program_engine_(test_|perf_)" AND
+       NOT _target STREQUAL "program_engine_test_pch")
+      target_precompile_headers(${_target} REUSE_FROM program_engine_test_pch)
+    endif()
+  endforeach()
 endif()

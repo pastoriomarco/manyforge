@@ -2402,7 +2402,6 @@ enum ErrorReason : ushort {
   stop_mode_not_soft_on_path (error_codes: "motion_interrupt_backend_stop_failed"),
   stop_mode_not_spring_back_hold (error_codes: "motion_interrupt_backend_stop_failed"),
   stop_not_certified (error_codes: "recovery_action_rejected"),
-  stop_owner_active (error_codes: "recovery_action_rejected"),
   stop_path_collision (error_codes: "execution_aborted runtime_monitor_checks_stopped"),
   stop_path_time_conversion_invalid (error_codes: "motion_interrupt_backend_stop_failed"),
   stop_profile_duration_out_of_range (error_codes: "invalid_request"),
@@ -4788,7 +4787,7 @@ table ErrorDetailsRecordKeeping {
 table ErrorDetailsRecovery {
   /// N arm {action enum}; values not given
   action:string (omittable, capacity: "identity");
-  assessment_reason:ErrorReason = null (omittable, error_reasons: "action_not_allowed assessment_stale contained_failure_acknowledgement_required control_epoch_changed execution_changed failed_not_retryable failed_validation_retryable no_recovery_active observed_state_authority_not_measured observed_state_not_at_rest observed_state_stale observed_state_unavailable operation_close_ready operation_close_unavailable operation_closed owner_rebuild_no_feedback owner_rebuild_observation_pending owner_rebuild_observed_at_rest physical_ownership_transferred principal_id_missing recovery_latch_missing recovery_latch_not_retryable stop_certified stop_not_certified stop_owner_active stronger_authority_active terminal_cleanup_pending terminal_publication_in_progress");
+  assessment_reason:ErrorReason = null (omittable, error_reasons: "action_not_allowed assessment_stale contained_failure_acknowledgement_required control_epoch_changed execution_changed failed_not_retryable failed_validation_retryable no_recovery_active observed_state_authority_not_measured observed_state_not_at_rest observed_state_stale observed_state_unavailable operation_close_ready operation_close_unavailable operation_closed owner_rebuild_no_feedback owner_rebuild_observation_pending owner_rebuild_observed_at_rest physical_ownership_transferred principal_id_missing recovery_latch_missing recovery_latch_not_retryable stop_certified stop_not_certified stronger_authority_active terminal_cleanup_pending terminal_publication_in_progress");
   /// execution_recovery_support.cpp:708
   assessment_status:ErrorDetailsRecoveryAssessmentStatus = null (omittable);
   cleanup_accepted:bool = null (omittable);

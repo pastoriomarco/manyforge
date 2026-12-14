@@ -73,10 +73,6 @@ struct RecoveryAuthorityCapture {
   std::uint64_t control_command_epoch = 0;
   std::uint64_t execution_id = 0;
   ExecutionState execution_state = ExecutionState::kIdle;
-  bool fault_preempt_stop_active = false;
-  bool fault_preempt_worker_active = false;
-  bool operator_stop_active = false;
-  bool motion_trip_stop_active = false;
   bool stronger_authority_active = false;
   std::optional<AddressedMotionStopRecoveryEvidenceDTO> addressed_motion_stop_evidence;
   /// Classified retryable pre-dispatch validation failure, or a Failed

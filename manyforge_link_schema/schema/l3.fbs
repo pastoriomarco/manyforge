@@ -285,21 +285,9 @@ table ModelCancelResult {}
 // Catalog unions
 // =========================================================================
 
-// Catalog columns: the engine-receiver contract's where it defines them
-// (manyforge_specs docs/plans/industrial-execution/ENGINE-RECEIVER-CONTRACT.md
-// at 03b5319, "C:<line>"), else what 0.4.1 does (paths relative to
-// rebuild-042; R = manyforge_model_receiver/receiver.py).
-// - The model requests: e4 "opens" (C:266), scope "run" (node requests name
-//   their run, C:202), disposition "workers" (C:218 "Its workers; no order
-//   between model nodes"), capacity_class "addressed" (C:218 "`assistant.*`
-//   nodes").
-// - cancel: e4 "completes" (always answered `{}`, R:186-216); scope "run" (the
-//   target's run and node, manyforge_program_engine/src/node_action_base.cpp:343-356);
-//   disposition "workers" (its own control worker, R:101-103); capacity_class
-//   "uncounted" (the receiver counts no request,
-//   manyforge_headless/src/model_receiver_link.cpp:139-145).
-// - attribution "none": the engine adds attribution on L1 only
-//   (manyforge_program_engine/src/event_loop.cpp:53).
+// Model requests open run-scoped work without ordering between nodes.
+// Cancellation completes on a separate control worker for the target run.
+// Only L1 carries engine attribution.
 union L3Request {
   model_assistant_query_model:ModelAssistantQueryModelCommand (element: "model", command: "assistant.query_model", e4: "opens", scope: "run", disposition: "workers", capacity_class: "addressed", attribution: "none"),
   model_assistant_build_scene_selection:ModelAssistantBuildSceneSelectionCommand (element: "model", command: "assistant.build_scene_selection", e4: "opens", scope: "run", disposition: "workers", capacity_class: "addressed", attribution: "none"),

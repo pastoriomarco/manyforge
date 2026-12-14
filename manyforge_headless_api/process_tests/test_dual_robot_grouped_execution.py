@@ -1714,7 +1714,7 @@ def test_runner_loss_during_admitted_motion_alarms_stops_the_program_run_and_kee
                 "program_runner_reconciliation_renewal",
             }
             # OD-296 (a): a lost contact is typed end to end.
-            assert first_alarm["details"]["fault_code"] == "program_runner_contact_lost"
+            assert first_alarm["details"]["cause"]["code"] == "program_runner_contact_lost"
             # With the Runner silent, the Kernel stops this Program run's
             # motion once (one `runner_loss` Stop event, no operator level)
             # when it latches the Runner loss.
@@ -2083,7 +2083,7 @@ def _assert_stored_authoring_apply_without_linked_children(
         assert connection.execute(
             "SELECT schema_id,schema_version,cell_id FROM apply_journal_metadata WHERE singleton=1"
         ).fetchone() == (
-            "manyforge.internal.component-manager.apply-journal.v25", 25, stack.cell_id
+            "manyforge.internal.component-manager.apply-journal.v27", 27, stack.cell_id
         )
         key = (status["apply_id"], status["apply_generation"])
         rows = connection.execute(

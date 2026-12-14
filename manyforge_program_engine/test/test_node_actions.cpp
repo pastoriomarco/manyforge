@@ -1451,6 +1451,62 @@ TEST(EveryRowJudged_OD470au, RowsJudgedBeforeTheResultAreWhatTheResultReads) {
   EXPECT_EQ(context.Last().command, "apply_operation_recovery");
 }
 
+// E1, C11: an assessment the Kernel read while its own claim was in flight
+// (retry-ready copied from the participant, no close permission, retry
+// refused `operation_in_flight`) decides nothing, nor does the waiting one
+// the Kernel publishes for it (`operation_close_unavailable`): the failed
+// node keeps waiting, with nothing sent, until the republished assessment
+// decides; then its close before the retry (never a failure after 1 of 4).
+TEST(EveryRowJudged_OD470au, AnAssessmentReadUnderAKernelClaimKeepsTheFailedNodeWaiting) {
+  Rig rig({OutcomeKey()});
+  auto action = rig.Make("motion.move_to_pose", MoveParameters());  // three automatic retries
+  auto context = rig.Context();
+  ASSERT_TRUE(action->Enter(context).running());
+  const RequestRef submit = context.LastRef();
+  const auto assessment = [&](const std::string &status, const std::string &reason, const bool eligible_close,
+                              const bool in_flight) {
+    const CanonicalValue eligibility =
+        in_flight ? Obj({{"eligible", Flag(false)},
+                         {"cause", Text("not_eligible")},
+                         {"effect", Text("effect_uncertain")},
+                         {"reason", Text("operation_in_flight")}})
+                  : Obj({{"eligible", Flag(true)},
+                         {"cause", Text("planning_no_effect")},
+                         {"effect", Text("known_no_effect")}});
+    // Resident: the Kernel still holds the failed operation.
+    return CompleteFactOf(submit, "operation_assessment",
+                          {{"resident", Flag(true)},
+                           {"recovery_assessment",
+                            Obj({{"recovery_class", Text("failed_validation")},
+                                 {"status", Text(status)},
+                                 {"reason_code", Text(reason)},
+                                 {"execution_state", Text("Failed")},
+                                 {"eligible_close", Flag(eligible_close)},
+                                 {"retry_eligibility", eligibility}})}});
+  };
+  ASSERT_TRUE(JudgeAct(*action, context,
+                       assessment("retry_ready", "failed_validation_retryable", false, true))
+                  .running());
+  const std::size_t sent = context.sent.size();
+  ASSERT_TRUE(JudgeAct(*action, context,
+                       CompleteResultOf(context, submit,
+                                        {{"outcome", Text("failed")},
+                                         {"operation", Obj({{"operation_id", Int(1)}, {"operation_revision", Int(2)}})},
+                                         {"terminal_error", Obj({{"code", Text("planning_failed")},
+                                                                 {"details", Obj({})}})}}))
+                  .running());
+  EXPECT_EQ(context.sent.size(), sent);
+  ASSERT_TRUE(JudgeAct(*action, context,
+                       assessment("waiting", "operation_close_unavailable", false, false))
+                  .running());
+  EXPECT_EQ(context.sent.size(), sent);
+  // The Kernel's republication once its claim cleared decides.
+  ASSERT_TRUE(JudgeAct(*action, context, assessment("retry_ready", "failed_validation_retryable", true, false))
+                  .running());
+  ASSERT_EQ(context.sent.size(), sent + 1U);
+  EXPECT_EQ(context.Last().command, "apply_operation_recovery");
+}
+
 TEST(EveryRowJudged_OD470au, TheFirstOperatorAnswerDuringAPauseDecides) {
   Rig rig({Key("choice", "string")});
   const CanonicalValue options = Arr({Obj({{"option_id", Text("go")}, {"label", Text("Go")}, {"result", Text("success")}}),

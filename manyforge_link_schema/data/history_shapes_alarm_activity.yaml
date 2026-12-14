@@ -206,14 +206,8 @@ shapes:
         type: string
         presence: nullable
         note: >-
-          HAC:1655 always null today. NO CONTRACT defines it: the catalog entry
-          (operator-alarm-catalog.v1.yaml:294-318), OBSERVABILITY.md and manyforge_specs
-          (spec 530:189, rationalization.v1.yaml:791-805) name no details members; the only
-          reader is a Composer test fixture that omits it (HeadlessRuntimeSurfaces.test.ts:463).
-          PROPOSED string = wall-time text, as the same report's wall times
-          (ManagerHistoryPreviousSessionV4Payload started_at_wall / reported_at_wall,
-          manager_history_reports.fbs:84-85, string), paired with failure_time_status
-          'unavailable' when null.
+          Wall-time text when available. The producer currently writes null
+          with failure_time_status set to 'unavailable'.
       failure_time_status: {type: string, presence: required, enum: [unavailable], note: "HAC:1656 constant"}
       failure:
         type: object
@@ -391,14 +385,8 @@ shapes:
         type: string
         presence: nullable
         note: >-
-          HAC:1655 always null today. NO CONTRACT defines it: the catalog entry
-          (operator-alarm-catalog.v1.yaml:294-318), OBSERVABILITY.md and manyforge_specs
-          (spec 530:189, rationalization.v1.yaml:791-805) name no details members; the only
-          reader is a Composer test fixture that omits it (HeadlessRuntimeSurfaces.test.ts:463).
-          PROPOSED string = wall-time text, as the same report's wall times
-          (ManagerHistoryPreviousSessionV4Payload started_at_wall / reported_at_wall,
-          manager_history_reports.fbs:84-85, string), paired with failure_time_status
-          'unavailable' when null.
+          Wall-time text when available. The producer currently writes null
+          with failure_time_status set to 'unavailable'.
       failure_time_status: {type: string, presence: required, enum: [unavailable], note: "HAC:1656 constant"}
       failure:
         type: object
@@ -519,7 +507,7 @@ shapes:
       operation_id: {type: unsigned, presence: required, note: "HAC:3413-3414"}
       program_binding_id: {type: string, presence: required, note: "HAC:3415-3416; activation only with a complete entry (HAC:3508)"}
       program_run_id: {type: unsigned, presence: nullable, note: "HAC:3417; EHR:1239"}
-      request_key: {type: string, presence: nullable, note: "HAC:3516 always null today. NO CONTRACT for this definition: the spec row motion_execution_fault_condition lists correlation_fields program_run_id, operation_id, participant_id, latch_id, stop_id, incident_id, error_code and NOT request_key (manyforge_specs docs/spec/artifacts/operator-alarm-rationalization.v1.yaml:542-549; code/spec divergence). PROPOSED string (32 lowercase hex): the same correlations() helper (HAC:3412-3420) writes it for the runtime-monitor rows, whose spec lists request_key (rationalization.v1.yaml:506-510) and whose producer requires IsRequestKeyText (HAC:3465-3467, 428-434)"}
+      request_key: {type: string, presence: nullable, note: "Null for motion execution faults. Runtime monitor keys use 32 lowercase hexadecimal digits."}
 
   alarm_correlations.manyforge.program.operation_failure:
     producers: ["HAC:1060-1068, 1116-1120", "rejection HAC:3807"]

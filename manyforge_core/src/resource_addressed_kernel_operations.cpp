@@ -1857,6 +1857,10 @@ void ResourceAddressedExecutionKernel::settle_completed_control_locked(
     const OperationNumber& operation_id) {
   auto* operation = find_active_operation_locked(operation_id);
   if (operation == nullptr) return;
+  // A claim cleared: an assessment that waited on the operation is read
+  // again at the round this signal starts (OD-396's refresh), once the clear
+  // left nothing it waited on pending.
+  if (operation->recovery_assessment_decidable()) state_mutex_.owe_change_signal();
   if (!operation->pending_control.has_value()) {
     // OD-450: a gate that held a completed operation's settlement cleared.
     note_completed_retirement_locked(*operation);

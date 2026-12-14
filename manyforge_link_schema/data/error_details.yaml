@@ -2387,7 +2387,6 @@ reasons:
 - stop_mode_not_soft_on_path
 - stop_mode_not_spring_back_hold
 - stop_not_certified
-- stop_owner_active
 - stop_path_collision
 - stop_path_time_conversion_invalid
 - stop_profile_duration_out_of_range
@@ -17786,7 +17785,6 @@ codes:
     - recovery_latch_not_retryable
     - stop_certified
     - stop_not_certified
-    - stop_owner_active
     - stronger_authority_active
     - terminal_cleanup_pending
     - terminal_publication_in_progress
@@ -20420,10 +20418,6 @@ codes:
     producers:
     - manyforge_core/src/stop_intent.cpp:70
     note: members are scanner floors (u)
-  stop_owner_active:
-    producers:
-    - manyforge_core/src/execution_recovery_support.cpp:141
-    note: core sites 4 (sheet gives first + 3); members are scanner floors (u)
   stop_progress_exception:
     producers:
     - manyforge_core/src/resource_addressed_kernel_stop.cpp:2369
@@ -25204,7 +25198,6 @@ arms:
         - recovery_latch_not_retryable
         - stop_certified
         - stop_not_certified
-        - stop_owner_active
         - stronger_authority_active
         - terminal_cleanup_pending
         - terminal_publication_in_progress

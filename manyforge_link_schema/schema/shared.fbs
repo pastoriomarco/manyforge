@@ -175,12 +175,11 @@ enum MotionRetryCause : ubyte {
 enum MotionRetryEffect : ubyte { known_no_effect, effect_observed, effect_uncertain }
 
 /// motion_retry_ineligibility_reason_name, execution_recovery_support.cpp:204
-/// (stop_owner_active / stronger_authority_active from reason_codes.hpp:38,46).
+/// (stronger_authority_active from reason_codes.hpp).
 enum MotionRetryIneligibilityReason : ubyte {
   none, not_retryable_state, failure_cause_not_retryable,
   dispatch_absence_unproven, effect_uncertain, effect_observed,
-  validation_not_conclusive_collision, stop_owner_active,
-  stronger_authority_active, latch_present, stop_not_settled,
+  validation_not_conclusive_collision, stronger_authority_active, latch_present, stop_not_settled,
   stop_not_nominal, stop_not_controlled, observation_not_qualified,
   collision_not_conclusive, operation_in_flight, program_scope_required
 }

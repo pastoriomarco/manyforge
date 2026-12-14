@@ -103,7 +103,6 @@ enum class MotionRetryIneligibilityReason {
   kEffectUncertain,
   kEffectObserved,
   kValidationNotConclusiveCollision,
-  kStopOwnerActive,
   kStrongerAuthorityActive,
   kLatchPresent,
   kStopNotSettled,

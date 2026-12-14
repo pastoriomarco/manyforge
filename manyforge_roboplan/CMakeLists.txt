@@ -1232,6 +1232,8 @@ if(BUILD_TESTING)
         target_include_directories(test_retained_motion_leaf_timing PRIVATE
           "${CMAKE_CURRENT_SOURCE_DIR}/src"
           "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test_support/include")
+        target_include_directories(test_retained_motion_leaf_timing SYSTEM PRIVATE
+          "${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test")
         target_compile_definitions(test_retained_motion_leaf_timing PRIVATE
           MANYFORGE_LEAF_TIMING
           MANYFORGE_CORE_TEST_GOLDEN_DIR="${_MANYFORGE_REPOSITORY_SOURCE_ROOT}/manyforge_core/test/golden")
@@ -1241,6 +1243,7 @@ if(BUILD_TESTING)
           manyforge_roboplan_execution_host_support
           manyforge_roboplan_controller_launch_process
           manyforge_roboplan_retained_consumer
+          manyforge_roboplan_cell_admission_command_codec
           manyforge_deployment manyforge_component_manager manyforge_core
           manyforge::content_identity manyforge::scene_value_codec
           manyforge::private_stream SQLite::SQLite3 Threads::Threads

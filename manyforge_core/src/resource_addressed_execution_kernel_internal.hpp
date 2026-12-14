@@ -2311,12 +2311,21 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
     });
   }
 
+  /// The operation's Stop ended with a result that refuses its recovery
+  /// for good (`kSomeFailed`, ...): the refusal `stop_allows_retirement`
+  /// makes once the Stop is terminal, and the assessment's `reset_required`
+  /// (OD-569 (3)), so the two cannot disagree.
+  [[nodiscard]] bool stop_refuses_recovery() const noexcept {
+    const auto outcome = terminal_stop_result();
+    return outcome.has_value() && *outcome != StopEventResult::kStopped &&
+           *outcome != StopEventResult::kStoppedEscalated &&
+           *outcome != StopEventResult::kNoEffect;
+  }
+
   [[nodiscard]] bool stop_allows_retirement() const noexcept {
     if (has_pending_io_rule_response()) return false;
     if (!state.stop_event_id.has_value()) return true;
-    const auto outcome = terminal_stop_result();
-    return outcome == StopEventResult::kStopped || outcome == StopEventResult::kStoppedEscalated ||
-           outcome == StopEventResult::kNoEffect;
+    return terminal_stop_result().has_value() && !stop_refuses_recovery();
   }
 
   [[nodiscard]] ActiveOperationParticipant* participant_for(
@@ -2352,6 +2361,82 @@ struct ResourceAddressedExecutionKernel::ActiveOperation final {
     return std::any_of(participants.begin(), participants.end(), [](const auto& participant) {
       return participant.reconciliation_in_flight;
     });
+  }
+
+  /// The operation's own facts that keep it from closing until an event
+  /// settles them: a Kernel claim, a Stop or I/O-rule response still
+  /// unsettled, an end not yet recorded. Each ends with a change signal (its
+  /// clear, the Stop's end, the recorded state); the reconcile and commit
+  /// claims' clears owe one in `settle_completed_control_locked` when they
+  /// leave nothing pending (`recovery_assessment_decidable`). Facts that
+  /// no event settles (a failed Stop, an uncertain effect, a participant that
+  /// cannot close) are not pending: they decide.
+  [[nodiscard]] bool close_pending() const noexcept {
+    return recovery_effect_in_flight || ordinary_commit_in_flight || stop_effect_in_flight ||
+           pending_control.has_value() || pre_dispatch_cancellation_in_flight ||
+           dispatch_effect_in_flight() || reconciliation_in_flight() || takeover_advance_in_flight ||
+           !pending_motion_takeover.empty() || !next_motion_takeover.empty() ||
+           takeover_source.has_value() || has_pending_io_rule_response() ||
+           (state.stop_event_id.has_value() && !terminal_stop_result()) || !terminal(state.state) ||
+           std::any_of(participants.begin(), participants.end(),
+                       [](const auto& row) {
+                         return row.preparation_borrow_in_flight() ||
+                                row.deferred_stop_settlement.has_value();
+                       }) ||
+           std::any_of(state.participants.begin(), state.participants.end(),
+                       [](const auto& row) { return !terminal(row.state); });
+  }
+
+  /// Retry eligibility's `operation_in_flight`: a Kernel claim or effect
+  /// borrows the operation (the recovery owner's own effect excepted).
+  [[nodiscard]] bool retry_eligibility_in_flight(const bool recovery_owner) const noexcept {
+    return (!recovery_owner && recovery_effect_in_flight) || stop_effect_in_flight ||
+           ordinary_commit_in_flight || pending_control.has_value() ||
+           pre_dispatch_cancellation_in_flight || dispatch_effect_in_flight() ||
+           reconciliation_in_flight() ||
+           std::any_of(participants.begin(), participants.end(),
+                       [](const auto& row) { return row.preparation_borrow_in_flight(); });
+  }
+
+  /// (a) An ended operation's assessment read under a Kernel claim (retry
+  /// eligibility `operation_in_flight`, whatever its status).
+  [[nodiscard]] bool recovery_assessment_awaits_claim() const noexcept {
+    return published_recovery_assessment.has_value() && terminal(state.state) &&
+           published_recovery_assessment->retry_eligibility.reason ==
+               MotionRetryIneligibilityReason::kOperationInFlight;
+  }
+
+  /// (b) The Kernel's own `waiting` for a failed participant whose
+  /// operation cannot close yet (OD-569 (1): `close_pending`, which also
+  /// covers an unsettled Stop, a take-over and an end not yet recorded, none
+  /// of them named by the eligibility). A participant's own `waiting` is
+  /// not the Kernel's: its own republication ends it.
+  [[nodiscard]] bool recovery_assessment_awaits_close() const noexcept {
+    return published_recovery_assessment.has_value() &&
+           published_recovery_assessment->status == RecoveryAssessmentStatus::kWaiting &&
+           !recovery_assessment_inputs.empty() &&
+           recovery_assessment_inputs.front().status != RecoveryAssessmentStatus::kWaiting;
+  }
+
+  /// The published assessment was read while the operation's own facts
+  /// were pending, so it is not the operation's decision yet: (a) or (b)
+  /// above. Listed for a fresh read at each event-stream round until a read
+  /// finds nothing pending. A running operation's in-flight read is not
+  /// listed: the reconcile pass claims it every pass, so listing it would
+  /// keep reading it each round (E7); its end re-reads.
+  [[nodiscard]] bool recovery_assessment_awaits_operation() const noexcept {
+    return recovery_assessment_awaits_claim() || recovery_assessment_awaits_close();
+  }
+
+  /// An awaited assessment's fresh read can now decide: nothing it waited on
+  /// is pending any more. A claim's clear that raises no change signal of
+  /// its own owes one only then (`settle_completed_control_locked`; C11,
+  /// E6); a fact still pending raises its own at its end (`close_pending`).
+  /// Owing one at every clear would wake the reconcile pass that claims a
+  /// still-running participant again, each pass (E7).
+  [[nodiscard]] bool recovery_assessment_decidable() const noexcept {
+    return (recovery_assessment_awaits_claim() && !retry_eligibility_in_flight(false)) ||
+           (recovery_assessment_awaits_close() && !close_pending());
   }
 
   /// Exact Kernel-owned proof that this held operation can never have caused,

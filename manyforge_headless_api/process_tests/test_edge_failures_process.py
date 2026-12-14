@@ -12,6 +12,7 @@ import os
 import shutil
 import signal
 import subprocess
+import time
 from typing import Any
 
 import pytest
@@ -33,22 +34,27 @@ STRESS_ARGUMENTS = ("--cpu", "0", "--io", "2", "--vm", "1", "--vm-bytes", "256M"
 
 
 def test_a_lost_model_receiver_link_ends_the_model_node_typed() -> None:
-    """The model receiver dies (SIGKILL) before the run: the model node ends
+    """The model receiver dies (SIGKILL) after the run started, i.e. after the
+    engine made its link to it (an unreachable receiver at the start is that
+    start's own typed refusal, model_receiver_unavailable): the model node ends
     with the engine's typed link-loss answer, the run ends, nothing hangs."""
 
     with _dual_robot_stack() as stack:
         with runs.model_receiver(stack) as receiver:
             applied, _ = _load_scenario(stack, MODEL_SCENARIO)
-            receiver.send_signal(signal.SIGKILL)
-            receiver.wait(timeout=30)
-        with HeadlessHttpClient(stack.composer_url, timeout_seconds=20.0) as client:
-            run = runs.execute(stack, applied)
-            runs.drive_to_end(client, MODEL_SCENARIO, run)
-            observed = runs.observe_run(stack, run)
-            assert observed["state"] in runs.ENDED_RUN_STATES
-            runs.check_golden(f"{MODEL_SCENARIO}.model_receiver_lost", observed)
-            runs.check_golden(f"{MODEL_SCENARIO}.model_receiver_lost.alarms",
-                              active_alarm_causes(client.alarms(limit=128)))
+
+            def kill_receiver() -> None:
+                receiver.send_signal(signal.SIGKILL)
+                receiver.wait(timeout=30)
+
+            with HeadlessHttpClient(stack.composer_url, timeout_seconds=20.0) as client:
+                run = runs.execute(stack, applied, after_start=kill_receiver)
+                runs.drive_to_end(client, MODEL_SCENARIO, run)
+                observed = runs.observe_run(stack, run)
+                assert observed["state"] in runs.ENDED_RUN_STATES
+                runs.check_golden(f"{MODEL_SCENARIO}.model_receiver_lost", observed)
+                runs.check_golden(f"{MODEL_SCENARIO}.model_receiver_lost.alarms",
+                                  active_alarm_causes(client.alarms(limit=128)))
 
 
 def active_alarm_causes(snapshot: dict[str, Any]) -> dict[str, Any]:
@@ -73,10 +79,17 @@ def _switch_off_arm_controller(component_id: str) -> str:
     rclpy.init()
     node = rclpy.create_node("manyforge_edge_failure_test")
     try:
-        managers = [name.removesuffix("/list_controllers")
-                    for name, types in node.get_service_names_and_types()
-                    if "controller_manager_msgs/srv/ListControllers" in types
-                    and component_id in name]
+        # A new node sees the ROS graph only after discovery: read until the
+        # manager's service shows, up to the bound.
+        deadline = time.monotonic() + runs.STEP_BOUND_S
+        while True:
+            managers = [name.removesuffix("/list_controllers")
+                        for name, types in node.get_service_names_and_types()
+                        if "controller_manager_msgs/srv/ListControllers" in types
+                        and component_id in name]
+            if managers or time.monotonic() > deadline:
+                break
+            rclpy.spin_once(node, timeout_sec=0.05)
         assert len(managers) == 1, f"one controller manager of {component_id}: {managers}"
         (manager,) = managers
 
@@ -131,7 +144,7 @@ def test_a_loaded_machine_gives_the_same_results() -> None:
             [stress, *STRESS_ARGUMENTS, "--timeout", f"{int(runs.RUN_END_BOUND_S)}s", "--quiet"],
             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=os.environ.copy())
         try:
-            with HeadlessHttpClient(stack.composer_url, timeout_seconds=60.0) as client:
+            with HeadlessHttpClient(stack.composer_url, timeout_seconds=30.0) as client:
                 run = runs.execute(stack, applied)
                 runs.drive_to_end(client, PICK_AND_PLACE, run)
                 observed = runs.observe_run(stack, run)

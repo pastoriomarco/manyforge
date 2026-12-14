@@ -137,8 +137,6 @@ const char* motion_retry_ineligibility_reason_name(MotionRetryIneligibilityReaso
       return "effect_observed";
     case MotionRetryIneligibilityReason::kValidationNotConclusiveCollision:
       return "validation_not_conclusive_collision";
-    case MotionRetryIneligibilityReason::kStopOwnerActive:
-      return reason_codes::kRecoveryStopOwnerActive;
     case MotionRetryIneligibilityReason::kStrongerAuthorityActive:
       return reason_codes::kRecoveryStrongerAuthorityActive;
     case MotionRetryIneligibilityReason::kLatchPresent:
@@ -334,9 +332,6 @@ void finish_assessment(KernelRecoveryAssessmentDTO& assessment, std::uint64_t pr
 
 MotionRetryEligibilityDTO planning_retry_eligibility(const RecoveryAuthorityCapture& capture) {
   MotionRetryEligibilityDTO retry;
-  const bool any_stop_owner_active =
-      capture.fault_preempt_stop_active || capture.fault_preempt_worker_active ||
-      capture.operator_stop_active || capture.motion_trip_stop_active;
   if (capture.execution_state == ExecutionState::kFailed) {
     switch (capture.failed_execution_effect) {
       case ParticipantEffectKnowledge::kNoEffect:
@@ -365,8 +360,6 @@ MotionRetryEligibilityDTO planning_retry_eligibility(const RecoveryAuthorityCapt
     } else if (capture.failed_validation_code == kErrorValidationCollision &&
                !capture.failed_validation_conclusive_collision) {
       retry.reason = MotionRetryIneligibilityReason::kValidationNotConclusiveCollision;
-    } else if (any_stop_owner_active) {
-      retry.reason = MotionRetryIneligibilityReason::kStopOwnerActive;
     } else if (capture.stronger_authority_active) {
       retry.reason = MotionRetryIneligibilityReason::kStrongerAuthorityActive;
     } else if (capture.failed_validation_retryable) {
@@ -416,11 +409,6 @@ KernelRecoveryAssessmentDTO build_recovery_assessment(const RecoveryAuthorityCap
     assessment.stop_event_id = addressed->stop_event_id.value();
   }
 
-  const bool any_stop_owner_active =
-      capture.fault_preempt_stop_active || capture.fault_preempt_worker_active ||
-      capture.operator_stop_active || capture.motion_trip_stop_active;
-  assessment.stop_owner_active = any_stop_owner_active;
-
   const auto add_reset_action = [&]() {
     assessment.allowed_actions.push_back(RecoveryAction::kResetCycle);
   };
@@ -463,11 +451,9 @@ KernelRecoveryAssessmentDTO build_recovery_assessment(const RecoveryAuthorityCap
       assessment.recovery_class =
           retryable ? RecoveryClass::kFailedValidation : RecoveryClass::kUnknownFault;
       add_reset_action();
-      if (retryable && (any_stop_owner_active || capture.stronger_authority_active)) {
+      if (retryable && capture.stronger_authority_active) {
         assessment.status = RecoveryAssessmentStatus::kWaiting;
-        assessment.reason_code = any_stop_owner_active
-                                     ? reason_codes::kRecoveryStopOwnerActive
-                                     : reason_codes::kRecoveryStrongerAuthorityActive;
+        assessment.reason_code = reason_codes::kRecoveryStrongerAuthorityActive;
         break;
       }
       if (terminal_cleanup_pending) {
@@ -489,17 +475,16 @@ KernelRecoveryAssessmentDTO build_recovery_assessment(const RecoveryAuthorityCap
     case ExecutionState::kStopped: {
       assessment.recovery_class = RecoveryClass::kOrdinaryOperatorStop;
       add_reset_action();
-      if (any_stop_owner_active || capture.stronger_authority_active) {
+      if (capture.stronger_authority_active) {
         assessment.status = RecoveryAssessmentStatus::kWaiting;
-        assessment.reason_code = any_stop_owner_active
-                                     ? reason_codes::kRecoveryStopOwnerActive
-                                     : reason_codes::kRecoveryStrongerAuthorityActive;
+        assessment.reason_code = reason_codes::kRecoveryStrongerAuthorityActive;
         break;
       }
       // Settled only by the addressed Stop event that contained this
-      // execution (`addressed_contained` above).
+      // execution (`addressed_contained` above). Without that certificate no
+      // event will settle it: Reset is required (OD-570 (3)).
       if (!addressed_contained) {
-        assessment.status = RecoveryAssessmentStatus::kWaiting;
+        assessment.status = RecoveryAssessmentStatus::kResetRequired;
         assessment.reason_code = reason_codes::kRecoveryStopNotCertified;
         break;
       }
@@ -540,7 +525,7 @@ KernelRecoveryAssessmentDTO build_recovery_assessment(const RecoveryAuthorityCap
   assessment.eligible_close = (terminal || rebuilt_unknown) && capture.execution_id != 0U &&
       capture.terminal_cleanup_complete &&
       (capture.terminal_effect != ParticipantEffectKnowledge::kEffectUncertain || rebuilt_unknown) &&
-      !any_stop_owner_active && !capture.stronger_authority_active;
+      !capture.stronger_authority_active;
   if (capture.execution_state == ExecutionState::kFailed && addressed_contained &&
       !assessment.retry_admissible && assessment.eligible_close) {
     assessment.status = RecoveryAssessmentStatus::kActionRequired;
@@ -664,10 +649,6 @@ RecoveryAdmissionDecision evaluate_recovery_admission(
     decision.rejection_reason = reason_codes::kRecoveryActionNotAllowed;
     return decision;
   }
-  if (assessment.stop_owner_active) {
-    decision.rejection_reason = reason_codes::kRecoveryStopOwnerActive;
-    return decision;
-  }
   if (assessment.stronger_authority_active) {
     decision.rejection_reason = reason_codes::kRecoveryStrongerAuthorityActive;
     return decision;
@@ -732,9 +713,7 @@ ErrorDTO recovery_action_rejection_error(const KernelRecoveryActionRequestDTO& r
   // admissible without a reset (waiting states); false for identity/stale
   // mismatches, which need a freshly bound request instead.
   const std::string_view reason = rejection_reason;
-  details.retryable = reason == reason_codes::kRecoveryStopNotCertified ||
-                      reason == reason_codes::kRecoveryStopOwnerActive ||
-                      reason == reason_codes::kRecoveryObservedStateUnavailable ||
+  details.retryable = reason == reason_codes::kRecoveryObservedStateUnavailable ||
                       reason == reason_codes::kRecoveryObservedStateStale ||
                       reason == reason_codes::kRecoveryObservedStateNotAtRest ||
                       reason == reason_codes::kRecoveryObservedStateAuthorityNotMeasured;

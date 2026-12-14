@@ -6048,8 +6048,6 @@ Result<bool> ExecutionKernel::retire_prepared_motion_membership_for_recovery(
         rebuilt_capture.execution_state == ExecutionState::kInterventionRequired &&
         rebuilt_capture.terminal_effect == ParticipantEffectKnowledge::kEffectUncertain &&
         rebuilt_capture.owner_rebuild_rest_qualified && rebuilt_capture.terminal_cleanup_complete &&
-        !rebuilt_capture.fault_preempt_stop_active && !rebuilt_capture.fault_preempt_worker_active &&
-        !rebuilt_capture.operator_stop_active && !rebuilt_capture.motion_trip_stop_active &&
         !rebuilt_capture.stronger_authority_active && source &&
         source->execution_id == rebuilt_source_id && pending->authority.replacement &&
         pending->authority.replacement->source.execution_id == rebuilt_source_id &&

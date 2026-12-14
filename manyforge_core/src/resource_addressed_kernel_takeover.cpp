@@ -927,7 +927,7 @@ Result<bool> ResourceAddressedExecutionKernel::retire_rebuilt_unknown_takeover_f
     return reject<bool>(ErrorReason::owner_rebuild_assessment_unavailable, ErrorCode::kInternalError);
   }
   if (assessment.execution_id != source_id || !assessment.eligible_close ||
-      assessment.reason_code != kOwnerRebuildObservedAtRest || assessment.stop_owner_active ||
+      assessment.reason_code != kOwnerRebuildObservedAtRest ||
       assessment.stronger_authority_active)
     return Result<bool>::Ok(false);
   Result<bool> retired = Result<bool>::Ok(false);

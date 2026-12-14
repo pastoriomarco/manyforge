@@ -217,7 +217,7 @@ table HistAlarmDetailsManyforgeRuntimeHistoryMissingRecords {
 table HistAlarmDetailsManyforgeRuntimePreviousSessionUnclean {
   /// HAC:1659-1661 only when the previous session names an ending: its error, typed (C18, OD-516 (3.2); OD-520: the 0.4.2 form is alarm_details_v4.<id>); PreviousSessionEndMessage (HAC:208-243) is deleted
   failure:ErrorCause (omittable);
-  /// HAC:1655 always null today. NO CONTRACT defines it: the catalog entry (operator-alarm-catalog.v1.yaml:294-318), OBSERVABILITY.md and manyforge_specs (spec 530:189, rationalization.v1.yaml:791-805) name no details members; the only reader is a Composer test fixture that omits it (HeadlessRuntimeSurfaces.test.ts:463). PROPOSED string = wall-time text, as the same report's wall times (ManagerHistoryPreviousSessionV4Payload started_at_wall / reported_at_wall, manager_history_reports.fbs:84-85, string), paired with failure_time_status 'unavailable' when null.
+  /// Wall-time text when available. The producer currently writes null with failure_time_status set to 'unavailable'.
   failure_time:string (nullable);
   /// HAC:1656 constant
   failure_time_status:HistAlarmDetailsManyforgeRuntimePreviousSessionUncleanFailureTimeStatus;
@@ -399,7 +399,7 @@ union HistAlarmDetailsV4ManyforgeRuntimePreviousSessionUncleanPreviousSession {
 table HistAlarmDetailsV4ManyforgeRuntimePreviousSessionUnclean {
   /// HAC:1659-1661 only when PreviousSessionEndMessage (HAC:208-243) names an ending
   failure:HistAlarmDetailsV4ManyforgeRuntimePreviousSessionUncleanFailure (omittable);
-  /// HAC:1655 always null today. NO CONTRACT defines it: the catalog entry (operator-alarm-catalog.v1.yaml:294-318), OBSERVABILITY.md and manyforge_specs (spec 530:189, rationalization.v1.yaml:791-805) name no details members; the only reader is a Composer test fixture that omits it (HeadlessRuntimeSurfaces.test.ts:463). PROPOSED string = wall-time text, as the same report's wall times (ManagerHistoryPreviousSessionV4Payload started_at_wall / reported_at_wall, manager_history_reports.fbs:84-85, string), paired with failure_time_status 'unavailable' when null.
+  /// Wall-time text when available. The producer currently writes null with failure_time_status set to 'unavailable'.
   failure_time:string (nullable);
   /// HAC:1656 constant
   failure_time_status:HistAlarmDetailsManyforgeRuntimePreviousSessionUncleanFailureTimeStatus;
@@ -555,7 +555,7 @@ table HistAlarmCorrelationsManyforgeMotionExecutionFault {
   program_binding_id:string (required);
   /// HAC:3417; EHR:1239
   program_run_id:ulong = null (nullable);
-  /// HAC:3516 always null today. NO CONTRACT for this definition: the spec row motion_execution_fault_condition lists correlation_fields program_run_id, operation_id, participant_id, latch_id, stop_id, incident_id, error_code and NOT request_key (manyforge_specs docs/spec/artifacts/operator-alarm-rationalization.v1.yaml:542-549; code/spec divergence). PROPOSED string (32 lowercase hex): the same correlations() helper (HAC:3412-3420) writes it for the runtime-monitor rows, whose spec lists request_key (rationalization.v1.yaml:506-510) and whose producer requires IsRequestKeyText (HAC:3465-3467, 428-434)
+  /// Null for motion execution faults. Runtime monitor keys use 32 lowercase hexadecimal digits.
   request_key:string (nullable);
 }
 
@@ -747,21 +747,21 @@ table HistActivityMotionTrace {
 
 /// trigger_result.
 table HistTriggerResult {
-  /// F15 comes from the I/O device line (ERC:380, "io line"; a trigger's effect is an output write, ERC:313-314, 446). The engine has no trigger producer yet (node_action_base.cpp:221 only names the fact; the host only declares kTriggerResult, execution_host_engine_facts.hpp:120), so the failure's type is the one the io line produces today for an output write: IoOutputWriteResponseValue's `error` {code, message}, exactly two strings (manyforge_roboplan/src/execution_host_responses.cpp:1005-1011). Null unless the write's outcome carries an error. From 0.5.0 that error is the one typed LinkError (shared.fbs IoOutputWriteResult.error, OD-516 (3.2)): no `message`. No row holds a trigger (OD-508), so no stored shape is kept.
+  /// Use the output write's typed LinkError when present, otherwise null.
   error:LinkError (nullable);
-  /// ERC:317 `fired` is read 'from the node's record'; S400:1353 'fired or not'
+  /// Whether this trigger fired.
   fired:bool;
-  /// F14 ERC:379; null while unfired (S400:1353 'and when'); int64_text_above_2^53 as other _ns members
+  /// Null until fired. Encode nanoseconds above 2^53 as integer text.
   fired_at_ns:long = null (nullable);
-  /// F14 ERC:379 'the lag is longer than the time from the start to the point'; S400:1347-1348 'the record says so'; null while unfired
+  /// True when lag exceeds the interval from start to point, null until fired.
   fired_at_start_by_lag:bool = null (nullable);
-  /// ERC:379-380 subject (motion request_id, index); the motion request_id is the owning result's, not repeated. Bound 0..7: at most 8 triggers (S400:1343, ERC:313)
+  /// Index 0..7 within the owning motion, which supplies the request ID.
   index:ulong;
-  /// F14 ERC:379; the output's declared lag (S400:1347, ERC:322-323); null while unfired
+  /// Declared output lag in seconds, null until fired.
   lag_s:double = null (nullable);
-  /// F15 ERC:380 (closed there); null until the write's answer arrives (S400:1353, D35 IEM:974)
+  /// Null until the output write answers, possibly after motion completion.
   outcome:HistTriggerResultOutcome = null (nullable);
-  /// F14 ERC:379 (closed there); null while unfired
+  /// Actual firing point, null until fired.
   point_used:HistTriggerResultPointUsed = null (nullable);
 }
 

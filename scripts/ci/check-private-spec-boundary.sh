@@ -109,6 +109,8 @@ RUNTIME_PATHS=(
   "docs/reference"
   "manyforge_assistant_bridge"
   "manyforge_composer/backend"
+  "manyforge_composer/frontend"
+  "manyforge_link_schema"
   "manyforge_behavior"
   "manyforge_core"
   "manyforge_roboplan"
@@ -182,9 +184,9 @@ for path in "${RUNTIME_PATHS[@]}"; do
     if ! ulimit -f "${MAX_GREP_OUTPUT_BLOCKS}"; then
       exit 125
     fi
-    exec grep -rFlZ \
+    exec grep -riElZ \
       --include='*.py' --include='*.sh' --include='*.md' \
-      --include='*.yaml' --include='*.yml' --include='*.json' \
+      --include='*.fbs' --include='*.yaml' --include='*.yml' --include='*.json' \
       --include='*.ts' --include='*.tsx' --include='*.js' \
       --include='*.c' --include='*.cc' --include='*.cpp' \
       --include='*.h' --include='*.hh' --include='*.hpp' \
@@ -192,7 +194,7 @@ for path in "${RUNTIME_PATHS[@]}"; do
       --exclude-dir='.git' --exclude-dir='node_modules' \
       --exclude-dir='__pycache__' --exclude-dir='.venv' \
       --exclude-dir='.pytest_cache' --exclude-dir='build' \
-      --exclude-dir='dist' -- "manyforge_specs" "${path}"
+      --exclude-dir='dist' -- 'manyforge_specs|docs/(specs?|plans|decisions)/' "${path}"
   ) >"${HITS_FILE}" 2>"${ERROR_FILE}"; then
     search_status=0
   else

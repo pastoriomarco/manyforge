@@ -1,0 +1,38 @@
+{
+  "end": {
+    "component_id": null,
+    "end_reason": "completed",
+    "node_instance_id": null,
+    "rule_id": null,
+    "stopped_by": null
+  },
+  "history_record_kinds": [
+    "command_finished",
+    "operation_accepted",
+    "operation_acknowledge_completed_accepted",
+    "operation_executing",
+    "operation_planning",
+    "operation_prepared",
+    "operation_validating",
+    "program_node_attempt_finished",
+    "program_run_finished",
+    "program_run_started"
+  ],
+  "last_attempts": {
+    "lite6_joint_motion": {
+      "error_code": null,
+      "outcome": "succeeded"
+    },
+    "ur5e_joint_motion": {
+      "error_code": null,
+      "outcome": "succeeded"
+    }
+  },
+  "node_statuses": {
+    "lite6_joint_motion": "success",
+    "paired_joint_motion": "success",
+    "ur5e_joint_motion": "success"
+  },
+  "run_finished_records": 1,
+  "state": "succeeded"
+}

@@ -1791,7 +1791,6 @@ STOP_NOT_CERTIFIED: Final = "stop_not_certified"
 STOP_NOT_CONTAINED: Final = "stop_not_contained"
 STOP_OPERATION_TARGET_INVALID: Final = "stop_operation_target_invalid"
 STOP_OPERATION_TARGETS_NOT_CANONICAL: Final = "stop_operation_targets_not_canonical"
-STOP_OWNER_ACTIVE: Final = "stop_owner_active"
 STOP_PROGRESS_EXCEPTION: Final = "stop_progress_exception"
 STOP_REASON_INVALID: Final = "stop_reason_invalid"
 STOP_REQUEST_ATTRIBUTION_INVALID: Final = "stop_request_attribution_invalid"
@@ -7100,7 +7099,7 @@ REASONS: Final[Mapping[str, frozenset[str]]] = MappingProxyType({
     "program_selection_revision_stale": frozenset({"manual_handover_read", "program_selection_revision_stale", "selection_read"}),
     "progress_generation_mismatch": frozenset({"progress_cursor_stale"}),
     "projection_state_uncertain": frozenset({"native_projection_bootstrap_rebuild_progressing", "native_projection_bootstrap_rebuild_unacknowledged", "native_projection_bootstrap_status_progressing", "native_projection_bootstrap_status_uncertain", "native_projection_collision_world_build_failed", "native_projection_maintenance_effect_uncertain", "native_projection_maintenance_publication_uncertain", "native_projection_rebuild_failed", "native_projection_rebuild_worker_failed", "native_projection_transaction_progressing"}),
-    "recovery_action_rejected": frozenset({"action_not_allowed", "assessment_stale", "contained_failure_acknowledgement_required", "control_epoch_changed", "execution_changed", "failed_not_retryable", "failed_validation_retryable", "manual_result_forbidden_by_captured_policy", "manual_result_owner_not_acknowledged", "no_recovery_active", "observed_state_authority_not_measured", "observed_state_not_at_rest", "observed_state_stale", "observed_state_unavailable", "operation_close_ready", "operation_close_unavailable", "operation_closed", "owner_rebuild_no_feedback", "owner_rebuild_observation_pending", "owner_rebuild_observed_at_rest", "physical_ownership_transferred", "principal_id_missing", "recovery_latch_missing", "recovery_latch_not_retryable", "stop_certified", "stop_not_certified", "stop_owner_active", "stronger_authority_active", "terminal_cleanup_pending", "terminal_publication_in_progress"}),
+    "recovery_action_rejected": frozenset({"action_not_allowed", "assessment_stale", "contained_failure_acknowledgement_required", "control_epoch_changed", "execution_changed", "failed_not_retryable", "failed_validation_retryable", "manual_result_forbidden_by_captured_policy", "manual_result_owner_not_acknowledged", "no_recovery_active", "observed_state_authority_not_measured", "observed_state_not_at_rest", "observed_state_stale", "observed_state_unavailable", "operation_close_ready", "operation_close_unavailable", "operation_closed", "owner_rebuild_no_feedback", "owner_rebuild_observation_pending", "owner_rebuild_observed_at_rest", "physical_ownership_transferred", "principal_id_missing", "recovery_latch_missing", "recovery_latch_not_retryable", "stop_certified", "stop_not_certified", "stronger_authority_active", "terminal_cleanup_pending", "terminal_publication_in_progress"}),
     "recovery_rejected": frozenset({"recovery_action_not_offered"}),
     "recovery_unavailable": frozenset({"recovery_assessment_unavailable", "recovery_port_unavailable"}),
     "request_id_conflict": frozenset({"request_id_conflict", "request_reuse_conflict"}),
@@ -7444,6 +7443,7 @@ RETIRED_CODES: Final = frozenset({
     "stop_command_source_invalid",
     "stop_event_record_lost",
     "stop_operation_not_fenceable",
+    "stop_owner_active",
     "structured_scalar_invalid",
     "tcp_endpoint_alias_ambiguous",
     "worker_envelope_invalid",
